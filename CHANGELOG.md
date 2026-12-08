@@ -28,6 +28,13 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   it for each expression. A `batch` is faster with it, from about 45 to about 5 ms an entry; it is
   still committed one entry at a time, so it waits on the database for each.
 
+### Security
+
+- **serde_json is 1.0.157** (it was 1.0.151), for RUSTSEC-2026-0650: a JSON body built around the
+  key `$serde_json::private::RawValue` got past the parser's nesting limit, so one request could
+  overflow the stack and stop the server. Any client that can send ReFHIR a body could do it. The
+  update also fixes RUSTSEC-2026-0649 and RUSTSEC-2026-0659.
+
 ## [0.0.12] - 2026-11-27
 
 ### Changed
