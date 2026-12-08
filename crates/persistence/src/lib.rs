@@ -312,6 +312,19 @@ pub trait PersistenceReader: Send + Sync {
         snapshot: Timestamp,
     ) -> Result<Option<DocumentLogEntry>, PersistError>;
 
+    /// `latest_document` for each of `ids`, in the same order: what a transaction that is about
+    /// to read many documents by id asks for up front. A store that can answer them all in one
+    /// statement does; this default asks for each in turn.
+    fn latest_documents(
+        &self,
+        ids: &[DocumentId],
+        snapshot: Timestamp,
+    ) -> Result<Vec<Option<DocumentLogEntry>>, PersistError> {
+        ids.iter()
+            .map(|id| self.latest_document(id, snapshot))
+            .collect()
+    }
+
     /// Newest row with `ts < at`.
     fn previous_revision(
         &self,
@@ -4042,6 +4055,27 @@ pub mod conformance {
         let prev = p.previous_revision(&id, ts2).unwrap().expect("prev");
         assert_eq!(prev.ts, ts1);
         assert_eq!(prev.value.as_deref(), Some("{\"hello\":\"world\"}"));
+
+        // Many ids read at once answer as a read of each would, in the order asked, an id asked
+        // twice twice, and an id with no revision at the snapshot `None`.
+        let nobody = DocumentId::new(tablet.clone(), b"nobody".as_slice());
+        let answers = |ids: &[DocumentId], at: Timestamp| -> Vec<Option<(Timestamp, bool)>> {
+            p.latest_documents(ids, at)
+                .unwrap()
+                .into_iter()
+                .map(|entry| entry.map(|entry| (entry.ts, entry.deleted())))
+                .collect()
+        };
+        assert_eq!(
+            answers(&[nobody.clone(), id.clone(), id.clone()], ts1),
+            [None, Some((ts1, false)), Some((ts1, false))]
+        );
+        assert_eq!(
+            answers(&[id.clone(), nobody], ts2),
+            [Some((ts2, true)), None]
+        );
+        assert_eq!(answers(std::slice::from_ref(&id), Timestamp::ZERO), [None]);
+        assert!(answers(&[], ts2).is_empty());
 
         let exact = p.exact_revision(&id, ts2).unwrap().expect("tombstone row");
         assert!(exact.deleted());

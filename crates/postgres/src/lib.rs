@@ -47,6 +47,10 @@ pub(crate) struct Inner {
     /// each time is planned each time; a prepared one is planned for a few of its first runs and
     /// then not at all.
     ranges: std::collections::HashMap<String, postgres::Statement>,
+    /// The other statements this connection runs often (the writes of a commit, a document read by
+    /// id), prepared once and kept by their text. A statement sent as text is parsed and planned
+    /// each time and costs a round trip more than a prepared one.
+    statements: std::collections::HashMap<String, postgres::Statement>,
     /// The tenant this connection has told the database it serves (`refhir.tenant`), if any. A
     /// connection of a pool that several tenants share serves whichever tenant checked it out
     /// last, and says so again only when that changes.
@@ -58,8 +62,23 @@ impl Inner {
         Self {
             client,
             ranges: std::collections::HashMap::new(),
+            statements: std::collections::HashMap::new(),
             tenant: None,
         }
+    }
+
+    /// `sql` prepared on this connection: the one prepared before, or a new one, kept. A pool that
+    /// several tenants share has a text for each tenant, so the kept ones are bounded.
+    pub(crate) fn prepared(&mut self, sql: &str) -> Result<postgres::Statement, PersistError> {
+        if let Some(statement) = self.statements.get(sql) {
+            return Ok(statement.clone());
+        }
+        let statement = self.client.prepare(sql).map_err(definite)?;
+        if self.statements.len() >= MAX_PREPARED_STATEMENTS {
+            self.statements.clear();
+        }
+        self.statements.insert(sql.to_string(), statement.clone());
+        Ok(statement)
     }
 
     /// A connection that already serves `scope`.
@@ -498,7 +517,58 @@ impl PersistenceReader for PostgresPersistence {
         id: &DocumentId,
         snapshot: Timestamp,
     ) -> Result<Option<DocumentLogEntry>, PersistError> {
-        crate::off_runtime(|| self.one(&sql_latest_document(self.scope), id, snapshot))
+        crate::off_runtime(|| {
+            let mut guard = self.inner.lock()?;
+            let statement = guard.prepared(&sql_latest_document(self.scope))?;
+            let row = guard
+                .client
+                .query_opt(
+                    &statement,
+                    &[&id.tablet.as_bytes(), &id.id, &i64_ts(snapshot)?],
+                )
+                .map_err(definite)?;
+            row.as_ref().map(entry_from_row).transpose()
+        })
+    }
+
+    /// One statement for every `IDS_PER_READ` ids: each id's newest revision at the snapshot,
+    /// found by the same index a single read uses, and nothing for an id that has none.
+    fn latest_documents(
+        &self,
+        ids: &[DocumentId],
+        snapshot: Timestamp,
+    ) -> Result<Vec<Option<DocumentLogEntry>>, PersistError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        crate::off_runtime(|| {
+            let ts = i64_ts(snapshot)?;
+            let mut found: std::collections::HashMap<(Vec<u8>, Vec<u8>), DocumentLogEntry> =
+                std::collections::HashMap::with_capacity(ids.len());
+            let mut guard = self.inner.lock()?;
+            let statement = guard.prepared(&sql_latest_documents(self.scope))?;
+            for chunk in ids.chunks(IDS_PER_READ) {
+                let tables: Vec<&[u8]> = chunk.iter().map(|id| id.tablet.as_bytes()).collect();
+                let keys: Vec<&[u8]> = chunk.iter().map(|id| id.id.as_slice()).collect();
+                let rows = guard
+                    .client
+                    .query(&statement, &[&tables, &keys, &ts])
+                    .map_err(definite)?;
+                for row in &rows {
+                    let entry = entry_from_row(row)?;
+                    let key = (entry.id.tablet.as_bytes().to_vec(), entry.id.id.clone());
+                    found.insert(key, entry);
+                }
+            }
+            Ok(ids
+                .iter()
+                .map(|id| {
+                    found
+                        .get(&(id.tablet.as_bytes().to_vec(), id.id.clone()))
+                        .cloned()
+                })
+                .collect())
+        })
     }
 
     fn previous_revision(
@@ -904,14 +974,16 @@ impl Persistence for PostgresPersistence {
     ) -> Result<(), PersistError> {
         crate::off_runtime(|| {
             let mut guard = self.inner.lock()?;
-            let mut tx = guard.client.transaction().map_err(definite)?;
+            let inner: &mut Inner = &mut guard;
+            let statements = WriteStatements::prepare(inner, self.scope, conflict_strategy)?;
+            let mut tx = inner.client.transaction().map_err(definite)?;
             if let Some(epoch) = self.lease.epoch() {
                 if let Err(err) = lease::check_epoch(&mut tx, self.scope, epoch) {
                     let _ = tx.rollback();
                     return Err(err);
                 }
             }
-            let written = write_in_tx(&mut tx, self.scope, documents, indexes, conflict_strategy);
+            let written = write_in_tx(&mut tx, &statements, self.scope, documents, indexes);
             if let Err(err) = written {
                 let _ = tx.rollback();
                 return Err(err);
@@ -1055,79 +1127,118 @@ impl Persistence for PostgresPersistence {
     }
 }
 
+/// The two statements a commit writes its rows with, prepared on the connection that writes them.
+struct WriteStatements {
+    documents: postgres::Statement,
+    indexes: postgres::Statement,
+    /// Whether a row may replace one with the same key. Rows that share a key are then sent in
+    /// separate statements, since one statement may not change a row twice.
+    overwrite: bool,
+}
+
+impl WriteStatements {
+    fn prepare(
+        inner: &mut Inner,
+        scope: Scope,
+        conflict_strategy: ConflictStrategy,
+    ) -> Result<Self, PersistError> {
+        let overwrite = conflict_strategy == ConflictStrategy::Overwrite;
+        Ok(Self {
+            documents: inner.prepared(&sql_insert_documents(scope, overwrite))?,
+            indexes: inner.prepared(&sql_insert_indexes(scope, overwrite))?,
+            overwrite,
+        })
+    }
+}
+
+/// Writes the rows of one commit, a statement for each chunk of rows of a table (see
+/// `ROWS_PER_INSERT`), and returns how many statements it sent. A commit of a thousand documents
+/// and their index rows is a few statements, not one per row; what a statement does to each row is
+/// what one statement per row did, and a duplicate key still fails the whole transaction.
 fn write_in_tx(
     tx: &mut Transaction<'_>,
+    statements: &WriteStatements,
     scope: Scope,
     documents: &[DocumentLogEntry],
     indexes: &[PersistenceIndexEntry],
-    conflict_strategy: ConflictStrategy,
-) -> Result<(), PersistError> {
-    let (cols, vals) = (scope.cols(), scope.vals());
-    let document_sql = match conflict_strategy {
-        ConflictStrategy::Error => format!(
-            "INSERT INTO documents ({cols}id, ts, table_id, json_value, deleted, prev_ts) \
-             VALUES ({vals}$1, $2, $3, $4, $5, $6)"
-        ),
-        ConflictStrategy::Overwrite => format!(
-            "INSERT INTO documents ({cols}id, ts, table_id, json_value, deleted, prev_ts) \
-             VALUES ({vals}$1, $2, $3, $4, $5, $6) \
-             ON CONFLICT {} DO UPDATE SET \
-             json_value = EXCLUDED.json_value, deleted = EXCLUDED.deleted, prev_ts = EXCLUDED.prev_ts",
-            scope.conflict("ts, table_id, id")
-        ),
+) -> Result<usize, PersistError> {
+    let mut sent = 0;
+    let documents: Vec<&DocumentLogEntry> = if statements.overwrite {
+        last_of_each(documents, |document| (document.ts, &document.id))
+    } else {
+        documents.iter().collect()
     };
-    let index_sql = match conflict_strategy {
-        ConflictStrategy::Error => format!(
-            "INSERT INTO indexes ({cols}index_id, ts, key, deleted, table_id, document_id) \
-             VALUES ({vals}$1, $2, $3, $4, $5, $6)"
-        ),
-        ConflictStrategy::Overwrite => format!(
-            "INSERT INTO indexes ({cols}index_id, ts, key, deleted, table_id, document_id) \
-             VALUES ({vals}$1, $2, $3, $4, $5, $6) \
-             ON CONFLICT {} DO UPDATE SET \
-             deleted = EXCLUDED.deleted, table_id = EXCLUDED.table_id, document_id = EXCLUDED.document_id",
-            scope.conflict("index_id, key, ts")
-        ),
+    let document_size = |document: &&DocumentLogEntry| {
+        document.id.id.len() + document.value.as_ref().map_or(0, String::len) + ROW_OVERHEAD
     };
-    for document in documents {
-        let deleted: i32 = if document.value.is_none() { 1 } else { 0 };
-        let prev = document.prev_ts.and_then(|ts| ts.to_i64().ok());
+    for chunk in size_chunks(&documents, document_size) {
+        let mut ids: Vec<&[u8]> = Vec::with_capacity(chunk.len());
+        let mut timestamps: Vec<i64> = Vec::with_capacity(chunk.len());
+        let mut tables: Vec<&[u8]> = Vec::with_capacity(chunk.len());
+        let mut values: Vec<Option<&str>> = Vec::with_capacity(chunk.len());
+        let mut deleted: Vec<i32> = Vec::with_capacity(chunk.len());
+        let mut previous: Vec<Option<i64>> = Vec::with_capacity(chunk.len());
+        for document in chunk {
+            ids.push(&document.id.id);
+            timestamps.push(i64_ts(document.ts)?);
+            tables.push(document.id.tablet.as_bytes());
+            values.push(document.value.as_deref());
+            deleted.push(i32::from(document.value.is_none()));
+            previous.push(document.prev_ts.and_then(|ts| ts.to_i64().ok()));
+        }
         tx.execute(
-            &document_sql,
-            &[
-                &document.id.id as &(dyn ToSql + Sync),
-                &i64_ts(document.ts)?,
-                &document.id.tablet.as_bytes(),
-                &document.value,
-                &deleted,
-                &prev,
-            ],
+            &statements.documents,
+            &[&ids, &timestamps, &tables, &values, &deleted, &previous],
         )
         .map_err(definite)?;
+        sent += 1;
     }
-    for index in indexes {
-        let deleted: i32 = if index.value.is_none() { 1 } else { 0 };
-        let table_id = index.value.as_ref().map(|id| id.tablet.as_bytes().to_vec());
-        let document_id = index.value.as_ref().map(|id| id.id.clone());
+    let indexes: Vec<&PersistenceIndexEntry> = if statements.overwrite {
+        last_of_each(indexes, |index| (&index.index_id, &index.key, index.ts))
+    } else {
+        indexes.iter().collect()
+    };
+    let index_size = |index: &&PersistenceIndexEntry| {
+        index.index_id.as_bytes().len()
+            + index.key.len()
+            + index.value.as_ref().map_or(0, |id| id.id.len())
+            + ROW_OVERHEAD
+    };
+    for chunk in size_chunks(&indexes, index_size) {
+        let mut index_ids: Vec<&[u8]> = Vec::with_capacity(chunk.len());
+        let mut timestamps: Vec<i64> = Vec::with_capacity(chunk.len());
+        let mut keys: Vec<&[u8]> = Vec::with_capacity(chunk.len());
+        let mut deleted: Vec<i32> = Vec::with_capacity(chunk.len());
+        let mut tables: Vec<Option<&[u8]>> = Vec::with_capacity(chunk.len());
+        let mut document_ids: Vec<Option<&[u8]>> = Vec::with_capacity(chunk.len());
+        for index in chunk {
+            index_ids.push(index.index_id.as_bytes());
+            timestamps.push(i64_ts(index.ts)?);
+            keys.push(&index.key);
+            deleted.push(i32::from(index.value.is_none()));
+            tables.push(index.value.as_ref().map(|id| id.tablet.as_bytes()));
+            document_ids.push(index.value.as_ref().map(|id| id.id.as_slice()));
+        }
         tx.execute(
-            &index_sql,
+            &statements.indexes,
             &[
-                &index.index_id.as_bytes() as &(dyn ToSql + Sync),
-                &i64_ts(index.ts)?,
-                &index.key,
+                &index_ids,
+                &timestamps,
+                &keys,
                 &deleted,
-                &table_id,
-                &document_id,
+                &tables,
+                &document_ids,
             ],
         )
         .map_err(definite)?;
+        sent += 1;
     }
     // A commit with documents is found by `MAX(documents.ts)`. Only an index-only commit (a
     // backfill) needs the global, and the upsert keeps the larger value in one statement so
     // two concurrent persists cannot lower it. Commits with documents never touch this row,
     // so concurrent persists do not queue on it.
     if documents.is_empty() {
-        if let Some(ts) = commit_timestamp(documents, indexes) {
+        if let Some(ts) = commit_timestamp(&[], &indexes) {
             tx.execute(
                 &format!(
                     "INSERT INTO persistence_globals ({}key, json_value) VALUES ({}$1, $2)
@@ -1143,14 +1254,66 @@ fn write_in_tx(
                 ],
             )
             .map_err(definite)?;
+            sent += 1;
         }
     }
-    Ok(())
+    Ok(sent)
+}
+
+/// Most rows one INSERT of a commit sends. An array parameter has no limit of its own, so this and
+/// `BYTES_PER_INSERT` only bound what one statement holds.
+const ROWS_PER_INSERT: usize = 5_000;
+
+/// About the most bytes one INSERT of a commit sends. A connection keeps a buffer as large as the
+/// largest statement it ever sent (see `retire_if_swollen`), so a commit of many large documents is
+/// several statements of this size, not one the size of the commit.
+const BYTES_PER_INSERT: usize = 256 * 1024;
+
+/// What a row costs in a statement beyond its variable-length values: its fixed columns and the
+/// array element headers.
+const ROW_OVERHEAD: usize = 48;
+
+/// `rows` in runs of consecutive rows, each of at most `ROWS_PER_INSERT` rows and, unless one row is
+/// larger on its own, at most `BYTES_PER_INSERT` bytes by `size`.
+fn size_chunks<T>(rows: &[T], size: impl Fn(&T) -> usize) -> Vec<&[T]> {
+    let mut chunks = Vec::new();
+    let (mut start, mut bytes) = (0, 0);
+    for (at, row) in rows.iter().enumerate() {
+        let row_bytes = size(row);
+        if at > start && (at - start >= ROWS_PER_INSERT || bytes + row_bytes > BYTES_PER_INSERT) {
+            chunks.push(&rows[start..at]);
+            start = at;
+            bytes = 0;
+        }
+        bytes += row_bytes;
+    }
+    if start < rows.len() {
+        chunks.push(&rows[start..]);
+    }
+    chunks
+}
+
+/// The last of the rows that share each key, in their order. Writing them one statement per row,
+/// a later row replaced an earlier one; one statement cannot change a row twice, so the earlier
+/// ones are not sent.
+fn last_of_each<'a, T, K: std::hash::Hash + Eq>(
+    rows: &'a [T],
+    key: impl Fn(&'a T) -> K,
+) -> Vec<&'a T> {
+    let mut last = std::collections::HashMap::with_capacity(rows.len());
+    for (at, row) in rows.iter().enumerate() {
+        last.insert(key(row), at);
+    }
+    rows.iter()
+        .enumerate()
+        .filter(|(at, row)| last.get(&key(row)) == Some(at))
+        .map(|(_, row)| row)
+        .collect()
 }
 
 fn commit_timestamp(
-    documents: &[DocumentLogEntry],
-    indexes: &[PersistenceIndexEntry],
+    documents: &[&DocumentLogEntry],
+    indexes: &[&PersistenceIndexEntry],
 ) -> Option<Timestamp> {
     documents
         .iter()
@@ -1248,6 +1411,62 @@ fn sql_latest_document(scope: Scope) -> String {
     )
 }
 
+/// Each document of table `$1[i]` and id `$2[i]` at its newest revision at or before `$3`, for the
+/// ids that have one. Each id is found as `sql_latest_document` finds it, by the index on
+/// (table_id, id, ts).
+fn sql_latest_documents(scope: Scope) -> String {
+    format!(
+        "SELECT d.id, d.ts, d.table_id, d.json_value, d.deleted, d.prev_ts \
+         FROM UNNEST($1::bytea[], $2::bytea[]) AS k(table_id, id) \
+         CROSS JOIN LATERAL ( \
+             SELECT id, ts, table_id, json_value, deleted, prev_ts FROM documents \
+             WHERE {}table_id = k.table_id AND id = k.id AND ts <= $3 \
+             ORDER BY ts DESC LIMIT 1 \
+         ) d",
+        scope.and()
+    )
+}
+
+/// Document rows from six arrays, one element per row: id, ts, table_id, json_value, deleted,
+/// prev_ts. With `overwrite`, a row replaces the one with its key.
+fn sql_insert_documents(scope: Scope, overwrite: bool) -> String {
+    let mut sql = format!(
+        "INSERT INTO documents ({}id, ts, table_id, json_value, deleted, prev_ts) \
+         SELECT {}r.* FROM UNNEST($1::bytea[], $2::int8[], $3::bytea[], $4::text[], $5::int4[], \
+         $6::int8[]) AS r",
+        scope.cols(),
+        scope.vals()
+    );
+    if overwrite {
+        sql.push_str(&format!(
+            " ON CONFLICT {} DO UPDATE SET json_value = EXCLUDED.json_value, \
+             deleted = EXCLUDED.deleted, prev_ts = EXCLUDED.prev_ts",
+            scope.conflict("ts, table_id, id")
+        ));
+    }
+    sql
+}
+
+/// Index rows from six arrays, one element per row: index_id, ts, key, deleted, table_id,
+/// document_id. With `overwrite`, a row replaces the one with its key.
+fn sql_insert_indexes(scope: Scope, overwrite: bool) -> String {
+    let mut sql = format!(
+        "INSERT INTO indexes ({}index_id, ts, key, deleted, table_id, document_id) \
+         SELECT {}r.* FROM UNNEST($1::bytea[], $2::int8[], $3::bytea[], $4::int4[], $5::bytea[], \
+         $6::bytea[]) AS r",
+        scope.cols(),
+        scope.vals()
+    );
+    if overwrite {
+        sql.push_str(&format!(
+            " ON CONFLICT {} DO UPDATE SET deleted = EXCLUDED.deleted, \
+             table_id = EXCLUDED.table_id, document_id = EXCLUDED.document_id",
+            scope.conflict("index_id, key, ts")
+        ));
+    }
+    sql
+}
+
 /// The rows of index `$1` from key `$3` (to `$4` when `upper` is ` AND key < $4`) at or before
 /// timestamp `$2`, in key order. `cap` is empty or ` LIMIT n`.
 fn sql_index_scan_ids(scope: Scope, upper: &str, ord: &str, cap: &str) -> String {
@@ -1296,6 +1515,13 @@ const STATEMENT_SIZES: [usize; 7] = [1, 2, 4, 8, 16, 32, ARMS_PER_STATEMENT];
 
 /// Most statements of `index_scan_ranges` a connection keeps prepared.
 const MAX_PREPARED_RANGES: usize = 64;
+
+/// Most other statements a connection keeps prepared (see `Inner::prepared`): a few for each tenant
+/// it has served lately.
+const MAX_PREPARED_STATEMENTS: usize = 64;
+
+/// Most ids one statement of `latest_documents` asks for.
+const IDS_PER_READ: usize = 5_000;
 
 /// A row of the statement `scan_sql` makes, as the row `index_scan` returns.
 fn scan_row(index_id: &IndexId, row: &Row) -> Result<IndexScanRow, PersistError> {
@@ -1599,6 +1825,154 @@ mod tests {
             .batch_execute(&format!("CREATE DATABASE {name}"))
             .expect("create database");
         crate::test_support::with_database(admin_url, &name)
+    }
+
+    /// The documents and index rows of a commit of `n` small documents at `ts`, ids `{prefix}-i`.
+    fn commit_rows(
+        n: usize,
+        ts: u64,
+        prefix: &str,
+    ) -> (Vec<DocumentLogEntry>, Vec<PersistenceIndexEntry>) {
+        let ts = Timestamp::from_u64(ts).unwrap();
+        let tablet = TabletId::new("Slot");
+        let mut documents = Vec::new();
+        let mut indexes = Vec::new();
+        for at in 0..n {
+            let name = format!("{prefix}-{at}");
+            let id = DocumentId::new(tablet.clone(), name.as_bytes());
+            documents.push(DocumentLogEntry {
+                ts,
+                id: id.clone(),
+                value: Some(format!("{{\"id\":\"{name}\"}}")),
+                prev_ts: None,
+            });
+            for index in ["Slot/by_id", "Slot/status", "Slot/start"] {
+                indexes.push(PersistenceIndexEntry {
+                    ts,
+                    index_id: IndexId::new(index),
+                    key: format!("{name}/{index}").into_bytes(),
+                    value: Some(id.clone()),
+                });
+            }
+        }
+        (documents, indexes)
+    }
+
+    /// Writes rows in one transaction as `write` does, and says how many statements that took.
+    fn statements_for(
+        p: &PostgresPersistence,
+        documents: &[DocumentLogEntry],
+        indexes: &[PersistenceIndexEntry],
+        strategy: ConflictStrategy,
+    ) -> Result<usize, PersistError> {
+        let mut guard = p.inner.lock()?;
+        let inner: &mut Inner = &mut guard;
+        let statements = WriteStatements::prepare(inner, p.scope, strategy)?;
+        let mut tx = inner.client.transaction().map_err(definite)?;
+        let sent = write_in_tx(&mut tx, &statements, p.scope, documents, indexes)?;
+        tx.commit().map_err(definite)?;
+        Ok(sent)
+    }
+
+    /// A commit is a statement per table, however many rows it has, until a statement would grow
+    /// past its bound; what it wrote reads back as written, all ids at once; and a key that is
+    /// already there fails the whole commit, as a statement per row did.
+    #[test]
+    fn a_commit_of_many_rows_is_a_few_statements() {
+        let Some(admin) = test_url("postgres batched writes") else {
+            return;
+        };
+        let p = PostgresPersistence::connect(&fresh_database(&admin, "batched")).unwrap();
+        for (n, ts) in [(1, 1), (10, 2), (1_000, 3)] {
+            let (documents, indexes) = commit_rows(n, ts, &format!("c{ts}"));
+            let sent = statements_for(&p, &documents, &indexes, ConflictStrategy::Error).unwrap();
+            assert_eq!(sent, 2, "a commit of {n} documents");
+        }
+
+        // Large documents are split into statements of a bounded size, not one per row.
+        let (mut documents, indexes) = commit_rows(1_000, 4, "big");
+        for document in &mut documents {
+            document.value = Some(format!("{{\"text\":\"{}\"}}", "x".repeat(2_000)));
+        }
+        let sent = statements_for(&p, &documents, &indexes, ConflictStrategy::Error).unwrap();
+        let bytes = 1_000 * 2_000;
+        assert!(
+            (bytes / BYTES_PER_INSERT..=bytes / BYTES_PER_INSERT + 3).contains(&sent),
+            "{sent} statements for {bytes} bytes"
+        );
+
+        let ts3 = Timestamp::from_u64(3).unwrap();
+        let ids: Vec<DocumentId> = commit_rows(1_000, 3, "c3")
+            .0
+            .into_iter()
+            .map(|document| document.id)
+            .collect();
+        let found = p.latest_documents(&ids, ts3).unwrap();
+        assert_eq!(found.len(), ids.len());
+        for (id, entry) in ids.iter().zip(&found) {
+            let entry = entry.as_ref().expect("written");
+            assert_eq!(&entry.id, id);
+            assert_eq!(entry.ts, ts3);
+            let name = id.id_str().unwrap();
+            assert_eq!(
+                entry.value.as_deref(),
+                Some(&*format!("{{\"id\":\"{name}\"}}"))
+            );
+        }
+        let index = p
+            .index_scan(
+                &IndexId::new("Slot/status"),
+                ts3,
+                &Interval::all(),
+                Order::Asc,
+            )
+            .unwrap();
+        assert_eq!(index.len(), 1_011);
+
+        // A commit with one document whose key is taken fails whole: none of its rows are there.
+        let (mut documents, mut indexes) = commit_rows(5, 3, "late");
+        let (taken, taken_index) = commit_rows(1, 3, "c3");
+        documents.extend(taken);
+        indexes.extend(taken_index);
+        let failed = p.write(&documents, &indexes, ConflictStrategy::Error);
+        assert!(
+            matches!(failed, Err(PersistError::Definite(_))),
+            "{failed:?}"
+        );
+        let late: Vec<DocumentId> = documents
+            .iter()
+            .map(|document| document.id.clone())
+            .collect();
+        let after = p.latest_documents(&late, ts3).unwrap();
+        assert!(after[..5].iter().all(Option::is_none), "{after:?}");
+        assert!(after[5].is_some());
+
+        // With `Overwrite` a later row of the same key replaces an earlier one, in one call too.
+        let (mut documents, indexes) = commit_rows(2, 3, "c3");
+        documents[1] = DocumentLogEntry {
+            value: Some("{\"replaced\":2}".into()),
+            ..documents[0].clone()
+        };
+        documents[0].value = Some("{\"replaced\":1}".into());
+        p.write(&documents, &indexes, ConflictStrategy::Overwrite)
+            .unwrap();
+        let replaced = p.latest_document(&documents[0].id, ts3).unwrap().unwrap();
+        assert_eq!(replaced.value.as_deref(), Some("{\"replaced\":2}"));
+    }
+
+    #[test]
+    fn rows_are_chunked_by_count_and_size() {
+        let rows = vec![10usize; 12_000];
+        let chunks = size_chunks(&rows, |row| *row);
+        assert_eq!(
+            chunks.iter().map(|chunk| chunk.len()).collect::<Vec<_>>(),
+            [ROWS_PER_INSERT, ROWS_PER_INSERT, 2_000]
+        );
+        let big = vec![BYTES_PER_INSERT / 2 + 1; 3];
+        assert_eq!(size_chunks(&big, |row| *row).len(), 3);
+        let huge = vec![BYTES_PER_INSERT * 3];
+        assert_eq!(size_chunks(&huge, |row| *row).len(), 1);
+        assert!(size_chunks(&Vec::<usize>::new(), |row| *row).is_empty());
     }
 
     fn write_doc(p: &PostgresPersistence, ts: u64, name: &str) -> Result<(), PersistError> {
