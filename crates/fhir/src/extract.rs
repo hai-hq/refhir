@@ -1113,12 +1113,12 @@ fn path_match<S: AsRef<str>>(
     }
 }
 
-fn eval_items(
+fn eval_items<'a>(
     expr: &Expr,
-    resource: &Value,
+    resource: &'a Value,
     path_model: &Model,
     host: &dyn Host,
-) -> Vec<refhir_fhirpath::Value> {
+) -> Vec<refhir_fhirpath::Value<'a>> {
     refhir_fhirpath::evaluate(expr, resource, path_model, host).unwrap_or_default()
 }
 
@@ -1126,7 +1126,7 @@ fn focus_nodes(expr: &Expr, resource: &Value, path_model: &Model, host: &dyn Hos
     eval_items(expr, resource, path_model, host)
         .into_iter()
         .filter_map(|item| match item {
-            refhir_fhirpath::Value::Node { json, .. } => Some(json),
+            refhir_fhirpath::Value::Node { json, .. } => Some(json.into_owned()),
             _ => None,
         })
         .collect()
