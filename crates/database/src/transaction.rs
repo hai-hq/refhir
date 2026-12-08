@@ -455,17 +455,16 @@ impl Transaction {
         persisted: Vec<(Vec<u8>, Option<Timestamp>, DocumentId, P)>,
         staged: impl Fn(&str) -> P,
     ) -> Vec<ScannedRow<P>> {
-        let buffered: BTreeSet<(String, String)> = self
-            .writes
-            .iter()
-            .filter(|(_, write)| !write.index_only)
-            .map(|((tablet, id), _)| (tablet.as_str().to_string(), id.clone()))
-            .collect();
         let mut rows = Vec::new();
         for (key, ts, id, payload) in persisted {
-            let tablet = id.tablet.as_str().to_string();
+            // Looked up in the buffer itself: a set of what it holds, built for each range read,
+            // made a bundle of conditional entries cost its square.
             let doc_id = id.id_str().unwrap_or_default().to_string();
-            if buffered.contains(&(tablet, doc_id)) {
+            let overwritten = self
+                .writes
+                .get(&(id.tablet.clone(), doc_id))
+                .is_some_and(|write| !write.index_only);
+            if overwritten {
                 continue;
             }
             rows.push(ScannedRow {

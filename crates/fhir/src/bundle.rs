@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use refhir_database::Transaction;
 use refhir_types::{valid_id, Timestamp};
@@ -114,11 +114,12 @@ fn apply_order(entries: &[Value], references: &[Vec<(String, String)>]) -> Vec<u
         unlocked.sort_unstable();
         ready.extend(unlocked);
     }
-    for index in 0..entries.len() {
-        if !order.contains(&index) {
-            order.push(index);
-        }
+    // Entries in a cycle of references were never ready; they follow, in their own order.
+    let mut placed = vec![false; entries.len()];
+    for &index in &order {
+        placed[index] = true;
     }
+    order.extend((0..entries.len()).filter(|&index| !placed[index]));
     order
 }
 
@@ -720,11 +721,15 @@ fn batch_call(method: &str, url: &str, entry: &Value) -> Result<(String, Value),
 }
 
 pub fn finalize(value: &mut Value, written: &[refhir_database::WrittenId], ts: Timestamp) {
-    stamp_tree(value, written, ts);
+    let written: HashSet<(&str, &str)> = written
+        .iter()
+        .map(|item| (item.tablet.as_str(), item.id.as_str()))
+        .collect();
+    stamp_tree(value, &written, ts);
     rewrite_placeholders(value, ts);
 }
 
-fn stamp_tree(value: &mut Value, written: &[refhir_database::WrittenId], ts: Timestamp) {
+fn stamp_tree(value: &mut Value, written: &HashSet<(&str, &str)>, ts: Timestamp) {
     let resource_type = value
         .get("resourceType")
         .and_then(|item| item.as_str())
@@ -734,10 +739,7 @@ fn stamp_tree(value: &mut Value, written: &[refhir_database::WrittenId], ts: Tim
         .and_then(|item| item.as_str())
         .map(|item| item.to_string());
     if let (Some(resource_type), Some(id)) = (resource_type, id) {
-        if written
-            .iter()
-            .any(|item| item.tablet == resource_type && item.id == id)
-        {
+        if written.contains(&(resource_type.as_str(), id.as_str())) {
             ops::set_version(value, ts);
         }
     }
