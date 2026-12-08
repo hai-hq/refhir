@@ -1076,16 +1076,14 @@ fn terminology_owned_elsewhere(
 
 fn candidate_resources(path: &str, args: &Value) -> Vec<Value> {
     if path == "Bundle/transaction" {
-        let bundle = args
-            .get("resource")
-            .cloned()
-            .unwrap_or_else(|| args.clone());
+        // Only the conformance resources are copied: a bundle of a thousand Slots has none.
+        let bundle = args.get("resource").unwrap_or(args);
         let Some(entries) = bundle.get("entry").and_then(|value| value.as_array()) else {
             return Vec::new();
         };
         return entries
             .iter()
-            .filter_map(|entry| entry.get("resource").cloned())
+            .filter_map(|entry| entry.get("resource"))
             .filter(|resource| {
                 matches!(
                     resource
@@ -1094,6 +1092,7 @@ fn candidate_resources(path: &str, args: &Value) -> Vec<Value> {
                     Some("SearchParameter" | "ValueSet" | "CodeSystem" | "ConceptMap")
                 )
             })
+            .cloned()
             .collect();
     }
     let Some((type_name, op)) = path.split_once('/') else {

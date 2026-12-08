@@ -525,10 +525,7 @@ pub fn batch(
     catalog: &Catalog,
     args: &Value,
 ) -> Result<crate::run::RunResult, crate::run::RunError> {
-    let bundle = args
-        .get("resource")
-        .cloned()
-        .unwrap_or_else(|| args.clone());
+    let bundle = args.get("resource").unwrap_or(args);
     if bundle.get("type").and_then(|value| value.as_str()) != Some("batch") {
         return Err(crate::run::RunError::Fhir(FhirError::Invalid(
             "Bundle.type must be batch".into(),
@@ -537,14 +534,14 @@ pub fn batch(
     let entries = bundle
         .get("entry")
         .and_then(|value| value.as_array())
-        .cloned()
+        .map(Vec::as_slice)
         .unwrap_or_default();
     let mut response = Vec::new();
     let mut last = db.latest_ts();
     let mut wrote = false;
     let mut writes = Vec::new();
     for entry in entries {
-        match batch_entry(db, catalog, args, &entry) {
+        match batch_entry(db, catalog, args, entry) {
             Ok(result) => {
                 wrote |= result.wrote;
                 last = result.ts;
