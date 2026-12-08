@@ -40,7 +40,7 @@ pub trait Host {
 
     /// Extra `%name` bindings. `None` falls through to the built-in variables.
     /// `Some` is the collection, including an empty one.
-    fn lookup_variable(&self, name: &str) -> Result<Option<Vec<Value>>, Error> {
+    fn lookup_variable(&self, name: &str) -> Result<Option<Vec<Value<'static>>>, Error> {
         let _ = name;
         Ok(None)
     }

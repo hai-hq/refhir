@@ -27,24 +27,24 @@ use crate::eval::evaluate_expr;
 
 mod eval;
 
-pub fn evaluate(
+pub fn evaluate<'a>(
     expr: &Expr,
-    root: &Json,
+    root: &'a Json,
     model: &Model,
     host: &dyn Host,
-) -> Result<Vec<Value>, Error> {
+) -> Result<Vec<Value<'a>>, Error> {
     evaluate_expr(expr, root, model, host)
 }
 
-pub fn evaluate_at(
+pub fn evaluate_at<'a>(
     expr: &Expr,
-    focus: &Json,
+    focus: &'a Json,
     focus_path: &str,
-    resource: &Json,
-    root_resource: &Json,
+    resource: &'a Json,
+    root_resource: &'a Json,
     model: &Model,
     host: &dyn Host,
-) -> Result<Vec<Value>, Error> {
+) -> Result<Vec<Value<'a>>, Error> {
     crate::eval::evaluate_at(
         expr,
         focus,
@@ -56,15 +56,15 @@ pub fn evaluate_at(
     )
 }
 
-pub fn evaluate_invariant(
+pub fn evaluate_invariant<'a>(
     expr: &Expr,
-    focus: &Json,
+    focus: &'a Json,
     focus_path: &str,
-    resource: &Json,
-    root_resource: &Json,
+    resource: &'a Json,
+    root_resource: &'a Json,
     model: &Model,
     host: &dyn Host,
-) -> Result<Vec<Value>, Error> {
+) -> Result<Vec<Value<'a>>, Error> {
     crate::eval::evaluate_invariant(
         expr,
         focus,
@@ -76,7 +76,7 @@ pub fn evaluate_invariant(
     )
 }
 
-pub fn evaluate_owned(expression: &str, root: &Json) -> Result<Vec<Value>, Error> {
+pub fn evaluate_owned<'a>(expression: &str, root: &'a Json) -> Result<Vec<Value<'a>>, Error> {
     let expr = parse(expression)?;
     evaluate(&expr, root, &Model::new(), &EmptyHost)
 }

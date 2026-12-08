@@ -12,7 +12,7 @@ use crate::ext::{expression_name, expression_of, value_of, LIBRARY};
 
 pub struct ChartHost<'a> {
     pub chart: RefCell<&'a mut dyn Chart>,
-    pub vars: BTreeMap<String, Vec<Value>>,
+    pub vars: BTreeMap<String, Vec<Value<'static>>>,
 }
 
 impl Host for ChartHost<'_> {
@@ -32,7 +32,7 @@ impl Host for ChartHost<'_> {
             .map_err(Error::eval)
     }
 
-    fn lookup_variable(&self, name: &str) -> Result<Option<Vec<Value>>, Error> {
+    fn lookup_variable(&self, name: &str) -> Result<Option<Vec<Value<'static>>>, Error> {
         Ok(self.vars.get(name).cloned())
     }
 
@@ -55,9 +55,9 @@ impl DataSource for ChartSource<'_> {
     }
 }
 
-pub fn json_value(value: &Json) -> Value {
+pub fn json_value(value: &Json) -> Value<'static> {
     Value::Node {
-        json: value.clone(),
+        json: std::borrow::Cow::Owned(value.clone()),
         fhir_type: value
             .get("resourceType")
             .and_then(|item| item.as_str())
@@ -85,7 +85,7 @@ pub fn value_json(value: &Value) -> Json {
             "system": "http://unitsofmeasure.org",
             "code": unit
         }),
-        Value::Node { json, .. } => json.clone(),
+        Value::Node { json, .. } => json.clone().into_owned(),
         Value::TypeInfo { name, .. } => json!(name),
     }
 }
@@ -95,7 +95,7 @@ pub fn eval_text(
     language: &str,
     expression: &str,
     root: &Json,
-    vars: &BTreeMap<String, Vec<Value>>,
+    vars: &BTreeMap<String, Vec<Value<'static>>>,
 ) -> Result<Vec<Json>, String> {
     let expression = substitute(chart, expression, root, vars)?;
     if is_query(&expression) {
@@ -128,7 +128,7 @@ pub fn bind_variables(
     chart: &mut dyn Chart,
     node: &Json,
     root: &Json,
-    vars: &mut BTreeMap<String, Vec<Value>>,
+    vars: &mut BTreeMap<String, Vec<Value<'static>>>,
 ) -> Result<(), String> {
     for ext in crate::ext::extensions(node, crate::ext::VARIABLE) {
         let Some(name) = expression_name(ext).or_else(|| {
@@ -153,7 +153,7 @@ pub fn library_expression(
     questionnaire: &Json,
     name: &str,
     root: &Json,
-    vars: &BTreeMap<String, Vec<Value>>,
+    vars: &BTreeMap<String, Vec<Value<'static>>>,
 ) -> Result<Option<Vec<Json>>, String> {
     for ext in crate::ext::extensions(questionnaire, LIBRARY) {
         let Some(canonical) = value_of(ext).and_then(|value| value.as_str()) else {
@@ -222,7 +222,7 @@ fn substitute(
     chart: &mut dyn Chart,
     expression: &str,
     root: &Json,
-    vars: &BTreeMap<String, Vec<Value>>,
+    vars: &BTreeMap<String, Vec<Value<'static>>>,
 ) -> Result<String, String> {
     let mut out = String::new();
     let mut rest = expression;

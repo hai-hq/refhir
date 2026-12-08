@@ -1,13 +1,20 @@
 //! FHIRPath values. System literals and FHIR nodes share one enum so operators
 //! can follow the spec's collection and equality rules.
 
+use std::borrow::Cow;
+
 use rust_decimal::Decimal;
 use serde_json::Value as Json;
 
 use crate::ucum::{self, Measured};
 
+/// A value borrows the JSON it was read from for `'a`, the life of the resource it was evaluated
+/// against: reading a member is a pointer into that resource, not a copy of it. Where there is no
+/// such resource to point into (one the host resolved, a string read as a boolean or a number, a
+/// variable the host binds), the value holds its own JSON; [`Value::into_owned`] makes one that
+/// outlives the resource.
 #[derive(Clone, Debug)]
-pub enum Value {
+pub enum Value<'a> {
     Boolean {
         value: bool,
         system: bool,
@@ -28,10 +35,10 @@ pub enum Value {
     },
     /// A FHIR JSON node. `fhir_type` is the concrete type name (`code`, `HumanName`, `Age`).
     Node {
-        json: Json,
+        json: Cow<'a, Json>,
         fhir_type: Option<String>,
         path: String,
-        extensions: Vec<Json>,
+        extensions: Vec<Cow<'a, Json>>,
     },
     TypeInfo {
         namespace: String,
@@ -117,7 +124,7 @@ fn digit_count(mut value: u64) -> u32 {
     count
 }
 
-impl Value {
+impl Value<'_> {
     pub fn system_bool(value: bool) -> Self {
         Self::Boolean {
             value,
@@ -148,6 +155,43 @@ impl Value {
         }
     }
 
+    /// The JSON of a FHIR node; `None` for a System value.
+    pub fn node_json(&self) -> Option<&Json> {
+        match self {
+            Self::Node { json, .. } => Some(json),
+            _ => None,
+        }
+    }
+
+    /// The same value, holding its own JSON, so it can outlive the resource it was read from.
+    pub fn into_owned(self) -> Value<'static> {
+        match self {
+            Self::Boolean { value, system } => Value::Boolean { value, system },
+            Self::Integer(value) => Value::Integer(value),
+            Self::Decimal { value, scale } => Value::Decimal { value, scale },
+            Self::String(value) => Value::String(value),
+            Self::Date(value) => Value::Date(value),
+            Self::DateTime(value) => Value::DateTime(value),
+            Self::Time(value) => Value::Time(value),
+            Self::Quantity { value, scale, unit } => Value::Quantity { value, scale, unit },
+            Self::Node {
+                json,
+                fhir_type,
+                path,
+                extensions,
+            } => Value::Node {
+                json: Cow::Owned(json.into_owned()),
+                fhir_type,
+                path,
+                extensions: extensions
+                    .into_iter()
+                    .map(|item| Cow::Owned(item.into_owned()))
+                    .collect(),
+            },
+            Self::TypeInfo { namespace, name } => Value::TypeInfo { namespace, name },
+        }
+    }
+
     pub fn has_primitive_value(&self) -> bool {
         match self {
             Self::Node { json, .. } => !json.is_null() && !json.is_object() && !json.is_array(),
@@ -157,12 +201,9 @@ impl Value {
     }
 
     pub fn as_singleton_bool(&self) -> Option<bool> {
-        match self {
-            Self::Boolean { value, .. } => Some(*value),
-            Self::Node {
-                json: Json::Bool(value),
-                ..
-            } => Some(*value),
+        match (self, self.node_json()) {
+            (Self::Boolean { value, .. }, _) => Some(*value),
+            (Self::Node { .. }, Some(Json::Bool(value))) => Some(*value),
             _ => None,
         }
     }
@@ -182,7 +223,7 @@ impl Value {
             }
             Self::Node {
                 json, fhir_type, ..
-            } => match (fhir_type.as_deref(), json) {
+            } => match (fhir_type.as_deref(), &**json) {
                 (Some("date" | "dateTime" | "instant"), Json::String(value)) => format!("@{value}"),
                 (Some("time"), Json::String(value)) => format!("@T{value}"),
                 (_, Json::String(value)) => value.clone(),
@@ -252,94 +293,48 @@ pub fn format_offset(minutes: i16) -> String {
 }
 
 pub fn equal_pair(left: &Value, right: &Value) -> Option<bool> {
-    match (left, right) {
-        (Value::Boolean { value: a, .. }, Value::Boolean { value: b, .. }) => Some(a == b),
-        (
-            Value::Boolean { value: a, .. },
-            Value::Node {
-                json: Json::Bool(b),
-                ..
-            },
-        )
-        | (
-            Value::Node {
-                json: Json::Bool(a),
-                ..
-            },
-            Value::Boolean { value: b, .. },
-        ) => Some(a == b),
-        (Value::Integer(a), Value::Integer(b)) => Some(a == b),
-        (Value::Integer(a), Value::Decimal { value: b, .. })
-        | (Value::Decimal { value: b, .. }, Value::Integer(a)) => Some(Decimal::from(*a) == *b),
-        (Value::Decimal { value: a, .. }, Value::Decimal { value: b, .. }) => Some(a == b),
-        (Value::String(a), Value::String(b)) => Some(a == b),
-        (
-            Value::String(a),
-            Value::Node {
-                json: Json::String(b),
-                ..
-            },
-        )
-        | (
-            Value::Node {
-                json: Json::String(a),
-                ..
-            },
-            Value::String(b),
-        ) => Some(a == b),
-        (Value::Node { json: a, .. }, Value::Node { json: b, .. }) => Some(a == b),
-        (Value::Date(a), Value::Date(b)) => same_precision_date(a, b, TimeKind::Date),
-        (
-            Value::Date(a),
-            Value::Node {
-                json: Json::String(text),
-                ..
-            },
-        )
-        | (
-            Value::Node {
-                json: Json::String(text),
-                ..
-            },
-            Value::Date(a),
-        ) => temporal_text_equal(a, text, TimeKind::Date),
-        (Value::DateTime(a), Value::DateTime(b)) => same_precision_date(a, b, TimeKind::DateTime),
-        (
-            Value::DateTime(a),
-            Value::Node {
-                json: Json::String(text),
-                ..
-            },
-        )
-        | (
-            Value::Node {
-                json: Json::String(text),
-                ..
-            },
-            Value::DateTime(a),
-        ) => temporal_text_equal(a, text, TimeKind::DateTime),
-        (Value::Time(a), Value::Time(b)) => same_precision_date(a, b, TimeKind::Time),
-        (
-            Value::Time(a),
-            Value::Node {
-                json: Json::String(text),
-                fhir_type,
-                ..
-            },
-        )
-        | (
-            Value::Node {
-                json: Json::String(text),
-                fhir_type,
-                ..
-            },
-            Value::Time(a),
-        ) => match fhir_type.as_deref() {
-            Some("time") => temporal_text_equal(a, text, TimeKind::Time),
-            Some("date" | "dateTime" | "instant") => Some(false),
-            _ => temporal_text_equal(a, text, TimeKind::Time),
-        },
-        (Value::Quantity { .. }, _) | (_, Value::Quantity { .. }) => quantity_equal(left, right),
+    // A FHIR node is matched by the JSON it holds, beside the value itself.
+    let (left_json, right_json) = (left.node_json(), right.node_json());
+    match (left, left_json, right, right_json) {
+        (Value::Boolean { value: a, .. }, _, Value::Boolean { value: b, .. }, _) => Some(a == b),
+        (Value::Boolean { value: a, .. }, _, Value::Node { .. }, Some(Json::Bool(b)))
+        | (Value::Node { .. }, Some(Json::Bool(a)), Value::Boolean { value: b, .. }, _) => {
+            Some(a == b)
+        }
+        (Value::Integer(a), _, Value::Integer(b), _) => Some(a == b),
+        (Value::Integer(a), _, Value::Decimal { value: b, .. }, _)
+        | (Value::Decimal { value: b, .. }, _, Value::Integer(a), _) => {
+            Some(Decimal::from(*a) == *b)
+        }
+        (Value::Decimal { value: a, .. }, _, Value::Decimal { value: b, .. }, _) => Some(a == b),
+        (Value::String(a), _, Value::String(b), _) => Some(a == b),
+        (Value::String(a), _, Value::Node { .. }, Some(Json::String(b)))
+        | (Value::Node { .. }, Some(Json::String(a)), Value::String(b), _) => Some(a == b),
+        (Value::Node { .. }, Some(a), Value::Node { .. }, Some(b)) => Some(a == b),
+        (Value::Date(a), _, Value::Date(b), _) => same_precision_date(a, b, TimeKind::Date),
+        (Value::Date(a), _, Value::Node { .. }, Some(Json::String(text)))
+        | (Value::Node { .. }, Some(Json::String(text)), Value::Date(a), _) => {
+            temporal_text_equal(a, text, TimeKind::Date)
+        }
+        (Value::DateTime(a), _, Value::DateTime(b), _) => {
+            same_precision_date(a, b, TimeKind::DateTime)
+        }
+        (Value::DateTime(a), _, Value::Node { .. }, Some(Json::String(text)))
+        | (Value::Node { .. }, Some(Json::String(text)), Value::DateTime(a), _) => {
+            temporal_text_equal(a, text, TimeKind::DateTime)
+        }
+        (Value::Time(a), _, Value::Time(b), _) => same_precision_date(a, b, TimeKind::Time),
+        (Value::Time(a), _, Value::Node { fhir_type, .. }, Some(Json::String(text)))
+        | (Value::Node { fhir_type, .. }, Some(Json::String(text)), Value::Time(a), _) => {
+            match fhir_type.as_deref() {
+                Some("time") => temporal_text_equal(a, text, TimeKind::Time),
+                Some("date" | "dateTime" | "instant") => Some(false),
+                _ => temporal_text_equal(a, text, TimeKind::Time),
+            }
+        }
+        (Value::Quantity { .. }, _, _, _) | (_, _, Value::Quantity { .. }, _) => {
+            quantity_equal(left, right)
+        }
         _ => {
             match (temporal_kind(left), temporal_kind(right)) {
                 (Some(TimeKind::Time), Some(other)) | (Some(other), Some(TimeKind::Time))
@@ -364,10 +359,8 @@ fn temporal_kind(value: &Value) -> Option<TimeKind> {
         Value::DateTime(_) => Some(TimeKind::DateTime),
         Value::Time(_) => Some(TimeKind::Time),
         Value::Node {
-            json: Json::String(_),
-            fhir_type,
-            ..
-        } => match fhir_type.as_deref() {
+            json, fhir_type, ..
+        } if json.is_string() => match fhir_type.as_deref() {
             Some("date") => Some(TimeKind::Date),
             Some("dateTime" | "instant") => Some(TimeKind::DateTime),
             Some("time") => Some(TimeKind::Time),
@@ -457,32 +450,17 @@ pub fn precision_rank(value: &Temporal, kind: TimeKind) -> u8 {
 }
 
 pub fn equivalent_pair(left: &Value, right: &Value) -> bool {
+    fn text<'v>(value: &'v Value<'_>) -> Option<&'v str> {
+        match value {
+            Value::String(text) => Some(text.as_str()),
+            Value::Node { json, .. } => json.as_str(),
+            _ => None,
+        }
+    }
+    if let (Some(a), Some(b)) = (text(left), text(right)) {
+        return a.eq_ignore_ascii_case(b);
+    }
     match (left, right) {
-        (Value::String(a), Value::String(b))
-        | (
-            Value::String(a),
-            Value::Node {
-                json: Json::String(b),
-                ..
-            },
-        )
-        | (
-            Value::Node {
-                json: Json::String(a),
-                ..
-            },
-            Value::String(b),
-        )
-        | (
-            Value::Node {
-                json: Json::String(a),
-                ..
-            },
-            Value::Node {
-                json: Json::String(b),
-                ..
-            },
-        ) => a.eq_ignore_ascii_case(b),
         (Value::Decimal { .. }, _)
         | (_, Value::Decimal { .. })
         | (Value::Integer(_), Value::Integer(_)) => number_equivalent(left, right),
@@ -514,11 +492,8 @@ pub fn as_number(value: &Value) -> Option<(Decimal, u32)> {
     match value {
         Value::Integer(value) => Some((Decimal::from(*value), 0)),
         Value::Decimal { value, scale } => Some((*value, *scale)),
-        Value::Node {
-            json: Json::Number(number),
-            ..
-        } => {
-            let text = number.to_string();
+        Value::Node { json, .. } if json.is_number() => {
+            let text = json.to_string();
             let scale = text
                 .split_once('.')
                 .map(|(_, fraction)| fraction.len() as u32)

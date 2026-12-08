@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use regex::Regex;
@@ -14,17 +15,17 @@ use crate::value::{
     Temporal, Value,
 };
 
-struct Ctx<'a> {
+/// `'a` is the life of the resources evaluated against, which every value read from them borrows;
+/// `'c` is this evaluation's.
+struct Ctx<'c, 'a> {
     resource: &'a Json,
     root_resource: &'a Json,
-    /// The focus, borrowed: copying the resource for the context, and again for every `where` or
-    /// `select` that opens a scope of its own, is most of what evaluating a path costs.
-    context: &'a Value,
-    model: &'a Model,
-    host: &'a dyn Host,
-    this_item: Option<Value>,
+    context: &'c Value<'a>,
+    model: &'c Model,
+    host: &'c dyn Host,
+    this_item: Option<Value<'a>>,
     index: Option<i64>,
-    total: Option<Value>,
+    total: Option<Value<'a>>,
     /// Evaluate the way R4 `ElementDefinition.constraint` expressions were written and checked
     /// (by the HL7 reference validator), where that differs from normative FHIRPath:
     /// `as()` applies to each item, where normative FHIRPath rejects a collection; and `is`
@@ -33,12 +34,12 @@ struct Ctx<'a> {
     r4_invariant: bool,
 }
 
-pub fn evaluate_expr(
+pub fn evaluate_expr<'a>(
     expr: &Expr,
-    root: &Json,
+    root: &'a Json,
     model: &Model,
     host: &dyn Host,
-) -> Result<Vec<Value>, Error> {
+) -> Result<Vec<Value<'a>>, Error> {
     evaluate_at(expr, root, "", root, root, model, host)
 }
 
@@ -47,15 +48,15 @@ pub fn evaluate_expr(
 /// `%context` is the focus. `%resource` is the resource that contains it.
 /// `%rootResource` is the outermost resource when the focus sits in a contained
 /// resource. `evaluate_expr` passes the same JSON for all three.
-pub fn evaluate_at(
+pub fn evaluate_at<'a>(
     expr: &Expr,
-    focus: &Json,
+    focus: &'a Json,
     focus_path: &str,
-    resource: &Json,
-    root_resource: &Json,
+    resource: &'a Json,
+    root_resource: &'a Json,
     model: &Model,
     host: &dyn Host,
-) -> Result<Vec<Value>, Error> {
+) -> Result<Vec<Value<'a>>, Error> {
     evaluate_focused(
         expr,
         focus,
@@ -72,15 +73,15 @@ pub fn evaluate_at(
 /// for: `as()` keeps every item that casts (`dom-3` calls `descendants().as(canonical)`), and
 /// a type test of nothing is false as an operand of `and`, `or`, `xor` or `implies` (`ras-2` is
 /// `probability is decimal implies ...`, which a prediction without a probability meets).
-pub fn evaluate_invariant(
+pub fn evaluate_invariant<'a>(
     expr: &Expr,
-    focus: &Json,
+    focus: &'a Json,
     focus_path: &str,
-    resource: &Json,
-    root_resource: &Json,
+    resource: &'a Json,
+    root_resource: &'a Json,
     model: &Model,
     host: &dyn Host,
-) -> Result<Vec<Value>, Error> {
+) -> Result<Vec<Value<'a>>, Error> {
     evaluate_focused(
         expr,
         focus,
@@ -96,18 +97,18 @@ pub fn evaluate_invariant(
 // The evaluator is recursive and passes its traversal context positionally; bundling it would
 // cost an allocation or a copy on every step.
 #[allow(clippy::too_many_arguments)]
-fn evaluate_focused(
+fn evaluate_focused<'a>(
     expr: &Expr,
-    focus: &Json,
+    focus: &'a Json,
     focus_path: &str,
-    resource: &Json,
-    root_resource: &Json,
+    resource: &'a Json,
+    root_resource: &'a Json,
     model: &Model,
     host: &dyn Host,
     r4_invariant: bool,
-) -> Result<Vec<Value>, Error> {
+) -> Result<Vec<Value<'a>>, Error> {
     let focus_node = node_from_json(
-        focus,
+        Cow::Borrowed(focus),
         focus_type(focus, focus_path, model),
         focus_path.to_string(),
         Vec::new(),
@@ -138,13 +139,13 @@ fn focus_type(focus: &Json, focus_path: &str, model: &Model) -> Option<String> {
         .or_else(|| resource_type(focus))
 }
 
-struct Outcome {
-    items: Vec<Value>,
+struct Outcome<'a> {
+    items: Vec<Value<'a>>,
     ordered: bool,
 }
 
-impl Ctx<'_> {
-    fn eval(&self, expr: &Expr, focus: &[Value], ordered: bool) -> Result<Outcome, Error> {
+impl<'c, 'a> Ctx<'c, 'a> {
+    fn eval(&self, expr: &Expr, focus: &[Value<'a>], ordered: bool) -> Result<Outcome<'a>, Error> {
         match expr {
             Expr::Empty => Ok(Outcome {
                 items: vec![],
@@ -246,7 +247,12 @@ impl Ctx<'_> {
         }
     }
 
-    fn eval_ident(&self, name: &str, focus: &[Value], ordered: bool) -> Result<Outcome, Error> {
+    fn eval_ident(
+        &self,
+        name: &str,
+        focus: &[Value<'a>],
+        ordered: bool,
+    ) -> Result<Outcome<'a>, Error> {
         if focus.iter().any(|item| self.model_has_child(item, name)) {
             return self.members(focus, name, ordered);
         }
@@ -271,7 +277,12 @@ impl Ctx<'_> {
         })
     }
 
-    fn members(&self, focus: &[Value], name: &str, ordered: bool) -> Result<Outcome, Error> {
+    fn members(
+        &self,
+        focus: &[Value<'a>],
+        name: &str,
+        ordered: bool,
+    ) -> Result<Outcome<'a>, Error> {
         let mut items = Vec::new();
         for item in focus {
             if let Value::TypeInfo {
@@ -292,18 +303,16 @@ impl Ctx<'_> {
         Ok(Outcome { items, ordered })
     }
 
-    fn child(&self, item: &Value, name: &str) -> Result<Vec<Value>, Error> {
+    fn child(&self, item: &Value<'a>, name: &str) -> Result<Vec<Value<'a>>, Error> {
         let Value::Node { json, path, .. } = item else {
             return Ok(vec![]);
         };
-        if let Some(choice) = self.model.choice_path(path, name) {
-            return Ok(choice_values(json, &choice, path, name));
+        let json = Base::of(json);
+        let step = self.model.step(path, name);
+        if let Some(choice) = &step.choice {
+            return Ok(choice_values(json, choice, path, name));
         }
-        if self.model_loaded_path(path)
-            && !self.model.known_child(path, name)
-            && name != "id"
-            && name != "resourceType"
-        {
+        if step.loaded && !step.known && name != "id" && name != "resourceType" {
             if self.host.strict() {
                 return Err(Error::eval(format!("unknown element {name}")));
             }
@@ -313,41 +322,23 @@ impl Ctx<'_> {
             return Ok(vec![]);
         };
         let extensions = extension_siblings(json, name);
-        let element_path = self
-            .model
-            .canonical(&if path.is_empty() {
-                name.to_string()
-            } else {
-                format!("{path}.{name}")
-            })
-            .to_string();
-        let types = self.model.element_types(&element_path);
-        let fhir_type = types.first().cloned();
-        let child_path = match fhir_type.as_deref() {
-            Some(fhir_type)
-                if !self.model.has_descendants(&element_path)
-                    && self.model.has_descendants(fhir_type) =>
-            {
-                fhir_type.to_string()
-            }
-            _ => element_path,
-        };
         Ok(materialize_list(
             value,
-            &extensions,
-            fhir_type.as_deref(),
-            &child_path,
+            extensions,
+            step.fhir_type.as_deref(),
+            &step.child_path,
         ))
     }
 
-    fn model_has_child(&self, item: &Value, name: &str) -> bool {
+    fn model_has_child(&self, item: &Value<'a>, name: &str) -> bool {
         let Value::Node { path, .. } = item else {
             return false;
         };
-        self.model.known_child(path, name) || self.model.choice_path(path, name).is_some()
+        let step = self.model.step(path, name);
+        step.known || step.choice.is_some()
     }
 
-    fn model_loaded(&self, focus: &[Value]) -> bool {
+    fn model_loaded(&self, focus: &[Value<'a>]) -> bool {
         focus.iter().any(|item| match item {
             Value::Node { path, .. } => self.model_loaded_path(path),
             _ => false,
@@ -358,7 +349,7 @@ impl Ctx<'_> {
         !self.model.element_types(path).is_empty() || self.model.is_type(path)
     }
 
-    fn value_is(&self, item: &Value, target: &str) -> bool {
+    fn value_is(&self, item: &Value<'a>, target: &str) -> bool {
         let (want_namespace, want_name) = split_type(target);
         let (namespace, name) = item.type_name();
         if let Some(want_namespace) = want_namespace {
@@ -389,14 +380,14 @@ impl Ctx<'_> {
         false
     }
 
-    fn is_type(&self, items: &[Value], target: &str) -> Result<Option<bool>, Error> {
+    fn is_type(&self, items: &[Value<'a>], target: &str) -> Result<Option<bool>, Error> {
         let Some(item) = singleton(items)? else {
             return Ok(None);
         };
         Ok(Some(self.value_is(item, target)))
     }
 
-    fn cast(&self, items: &[Value], target: &str) -> Result<Vec<Value>, Error> {
+    fn cast(&self, items: &[Value<'a>], target: &str) -> Result<Vec<Value<'a>>, Error> {
         if self.r4_invariant && items.len() > 1 {
             let mut kept = Vec::new();
             for item in items {
@@ -410,7 +401,7 @@ impl Ctx<'_> {
         Ok(self.cast_one(item, target))
     }
 
-    fn cast_one(&self, item: &Value, target: &str) -> Vec<Value> {
+    fn cast_one(&self, item: &Value<'a>, target: &str) -> Vec<Value<'a>> {
         let cast = cast_one(item, target);
         if cast.is_empty() && self.abstract_resource(item, target) {
             return vec![item.clone()];
@@ -422,9 +413,9 @@ impl Ctx<'_> {
         &self,
         op: UnaryOp,
         inner: &Expr,
-        focus: &[Value],
+        focus: &[Value<'a>],
         ordered: bool,
-    ) -> Result<Outcome, Error> {
+    ) -> Result<Outcome<'a>, Error> {
         let items = self.eval(inner, focus, ordered)?.items;
         if items.is_empty() {
             return Ok(Outcome {
@@ -468,9 +459,9 @@ impl Ctx<'_> {
         op: BinOp,
         left: &Expr,
         right: &Expr,
-        focus: &[Value],
+        focus: &[Value<'a>],
         ordered: bool,
-    ) -> Result<Outcome, Error> {
+    ) -> Result<Outcome<'a>, Error> {
         if matches!(op, BinOp::And | BinOp::Or | BinOp::Xor | BinOp::Implies) {
             return self.eval_logic(op, left, right, focus, ordered);
         }
@@ -575,7 +566,7 @@ impl Ctx<'_> {
     fn logic_operand(
         &self,
         expr: &Expr,
-        focus: &[Value],
+        focus: &[Value<'a>],
         ordered: bool,
     ) -> Result<Option<bool>, Error> {
         let value = bool_operand(&self.eval(expr, focus, ordered)?.items)?;
@@ -595,9 +586,9 @@ impl Ctx<'_> {
         op: BinOp,
         left: &Expr,
         right: &Expr,
-        focus: &[Value],
+        focus: &[Value<'a>],
         ordered: bool,
-    ) -> Result<Outcome, Error> {
+    ) -> Result<Outcome<'a>, Error> {
         let left = self.logic_operand(left, focus, ordered)?;
         let right = self.logic_operand(right, focus, ordered)?;
         let value = match op {
@@ -632,7 +623,12 @@ impl Ctx<'_> {
             }))
     }
 
-    fn arithmetic(&self, op: BinOp, left: &Value, right: &Value) -> Result<Option<Value>, Error> {
+    fn arithmetic(
+        &self,
+        op: BinOp,
+        left: &Value<'a>,
+        right: &Value<'a>,
+    ) -> Result<Option<Value<'a>>, Error> {
         if let Some(result) = date_math(op, left, right)? {
             return Ok(Some(result));
         }
@@ -710,10 +706,10 @@ impl Ctx<'_> {
     fn call(
         &self,
         name: &str,
-        input: &Outcome,
+        input: &Outcome<'a>,
         args: &[Expr],
-        outer: &[Value],
-    ) -> Result<Outcome, Error> {
+        outer: &[Value<'a>],
+    ) -> Result<Outcome<'a>, Error> {
         match name {
             "where" | "select" | "repeat" | "all" | "exists" | "aggregate" | "iif" | "trace"
             | "sort" | "is" | "as" => self.call_expr(name, input, args, outer),
@@ -730,10 +726,10 @@ impl Ctx<'_> {
     fn call_expr(
         &self,
         name: &str,
-        input: &Outcome,
+        input: &Outcome<'a>,
         args: &[Expr],
-        outer: &[Value],
-    ) -> Result<Outcome, Error> {
+        outer: &[Value<'a>],
+    ) -> Result<Outcome<'a>, Error> {
         match name {
             "where" => {
                 let criteria = args
@@ -903,7 +899,7 @@ impl Ctx<'_> {
         }
     }
 
-    fn sort(&self, input: &Outcome, args: &[Expr]) -> Result<Outcome, Error> {
+    fn sort(&self, input: &Outcome<'a>, args: &[Expr]) -> Result<Outcome<'a>, Error> {
         let criteria: Vec<(bool, &Expr)> = args
             .iter()
             .map(|expr| match expr {
@@ -953,9 +949,9 @@ impl Ctx<'_> {
     fn criteria(
         &self,
         expr: &Expr,
-        item: &Value,
+        item: &Value<'a>,
         index: i64,
-        outer: &[Value],
+        outer: &[Value<'a>],
     ) -> Result<bool, Error> {
         let child = self.scoped(Some(item.clone()), Some(index), self.total.clone());
         let _ = outer;
@@ -967,10 +963,10 @@ impl Ctx<'_> {
 
     fn scoped(
         &self,
-        this_item: Option<Value>,
+        this_item: Option<Value<'a>>,
         index: Option<i64>,
-        total: Option<Value>,
-    ) -> Ctx<'_> {
+        total: Option<Value<'a>>,
+    ) -> Ctx<'_, 'a> {
         Ctx {
             resource: self.resource,
             root_resource: self.root_resource,
@@ -987,9 +983,9 @@ impl Ctx<'_> {
     fn call_values(
         &self,
         name: &str,
-        input: &Outcome,
-        args: &[Vec<Value>],
-    ) -> Result<Outcome, Error> {
+        input: &Outcome<'a>,
+        args: &[Vec<Value<'a>>],
+    ) -> Result<Outcome<'a>, Error> {
         if matches!(name, "skip" | "take" | "first" | "last" | "tail" | "single") {
             self.require_ordered(input)?;
         }
@@ -1225,10 +1221,7 @@ impl Ctx<'_> {
                 let json = input
                     .items
                     .first()
-                    .and_then(|item| match item {
-                        Value::Node { json, .. } => Some(json),
-                        _ => None,
-                    })
+                    .and_then(Value::node_json)
                     .unwrap_or(self.resource);
                 if let Some(answer) = self.host.conforms_to(json, &url)? {
                     return Ok(one(Value::system_bool(answer)));
@@ -1255,7 +1248,7 @@ impl Ctx<'_> {
         }
     }
 
-    fn require_ordered(&self, input: &Outcome) -> Result<(), Error> {
+    fn require_ordered(&self, input: &Outcome<'a>) -> Result<(), Error> {
         if self.host.strict() && !input.ordered {
             Err(Error::eval("function requires an ordered collection"))
         } else {
@@ -1263,7 +1256,7 @@ impl Ctx<'_> {
         }
     }
 
-    fn exact_type(&self, item: &Value, target: &str) -> bool {
+    fn exact_type(&self, item: &Value<'a>, target: &str) -> bool {
         let (want_namespace, target) = split_type(target);
         let (namespace, name) = item.type_name();
         if let Some(want_namespace) = want_namespace {
@@ -1280,7 +1273,7 @@ impl Ctx<'_> {
     /// every one but `Bundle`, `Binary` and `Parameters` (`DomainResource`), is a kind of. A
     /// resource is typed by its own `resourceType`, so `ofType(Resource)` and `as(Resource)` ask
     /// for this, not for the name.
-    fn abstract_resource(&self, item: &Value, target: &str) -> bool {
+    fn abstract_resource(&self, item: &Value<'a>, target: &str) -> bool {
         let Value::Node { json, .. } = item else {
             return false;
         };
@@ -1294,7 +1287,7 @@ impl Ctx<'_> {
         }
     }
 
-    fn resolve(&self, input: &Outcome) -> Result<Outcome, Error> {
+    fn resolve(&self, input: &Outcome<'a>) -> Result<Outcome<'a>, Error> {
         let mut items = Vec::new();
         for item in &input.items {
             let reference = reference_text(item);
@@ -1306,8 +1299,8 @@ impl Ctx<'_> {
                     contained(self.root_resource, id).or_else(|| contained(self.resource, id))
                 {
                     items.push(node_from_json(
-                        &resource,
-                        resource_type(&resource),
+                        Cow::Borrowed(resource),
+                        resource_type(resource),
                         String::new(),
                         Vec::new(),
                     ));
@@ -1318,9 +1311,10 @@ impl Ctx<'_> {
                 continue;
             }
             if let Some(resource) = self.host.resolve(&reference)? {
+                let fhir_type = resource_type(&resource);
                 items.push(node_from_json(
-                    &resource,
-                    resource_type(&resource),
+                    Cow::Owned(resource),
+                    fhir_type,
                     String::new(),
                     Vec::new(),
                 ));
@@ -1332,7 +1326,11 @@ impl Ctx<'_> {
         })
     }
 
-    fn member_of(&self, input: &Outcome, args: &[Vec<Value>]) -> Result<Outcome, Error> {
+    fn member_of(
+        &self,
+        input: &Outcome<'a>,
+        args: &[Vec<Value<'a>>],
+    ) -> Result<Outcome<'a>, Error> {
         let value_set = arg_string(args.first().unwrap_or(&vec![])).unwrap_or_default();
         let Some(item) = singleton(&input.items)? else {
             return Ok(Outcome {
@@ -1349,7 +1347,7 @@ impl Ctx<'_> {
         }
     }
 
-    fn convert(&self, name: &str, input: &Outcome) -> Result<Outcome, Error> {
+    fn convert(&self, name: &str, input: &Outcome<'a>) -> Result<Outcome<'a>, Error> {
         let Some(item) = singleton(&input.items)? else {
             return Ok(if name.starts_with("convertsTo") {
                 one(Value::system_bool(false))
@@ -1374,7 +1372,12 @@ impl Ctx<'_> {
         }))
     }
 
-    fn strings(&self, name: &str, input: &Outcome, args: &[Vec<Value>]) -> Result<Outcome, Error> {
+    fn strings(
+        &self,
+        name: &str,
+        input: &Outcome<'a>,
+        args: &[Vec<Value<'a>>],
+    ) -> Result<Outcome<'a>, Error> {
         let Some(item) = singleton(&input.items)? else {
             return Ok(Outcome {
                 items: vec![],
@@ -1515,7 +1518,12 @@ impl Ctx<'_> {
         }
     }
 
-    fn math(&self, name: &str, input: &Outcome, args: &[Vec<Value>]) -> Result<Outcome, Error> {
+    fn math(
+        &self,
+        name: &str,
+        input: &Outcome<'a>,
+        args: &[Vec<Value<'a>>],
+    ) -> Result<Outcome<'a>, Error> {
         let Some(item) = singleton(&input.items)? else {
             return Ok(Outcome {
                 items: vec![],
@@ -1603,9 +1611,9 @@ impl Ctx<'_> {
     fn boundaries(
         &self,
         name: &str,
-        input: &Outcome,
-        args: &[Vec<Value>],
-    ) -> Result<Outcome, Error> {
+        input: &Outcome<'a>,
+        args: &[Vec<Value<'a>>],
+    ) -> Result<Outcome<'a>, Error> {
         let Some(item) = singleton(&input.items)? else {
             return Ok(Outcome {
                 items: vec![],
@@ -1632,7 +1640,7 @@ impl Ctx<'_> {
         boundary(item, name == "lowBoundary", precision)
     }
 
-    fn variable(&self, name: &str) -> Result<Value, Error> {
+    fn variable(&self, name: &str) -> Result<Value<'a>, Error> {
         let value = match name {
             "sct" => "http://snomed.info/sct",
             "loinc" => "http://loinc.org",
@@ -1640,7 +1648,7 @@ impl Ctx<'_> {
             "context" => return Ok(self.context.clone()),
             "resource" => {
                 return Ok(node_from_json(
-                    self.resource,
+                    Cow::Borrowed(self.resource),
                     resource_type(self.resource),
                     String::new(),
                     Vec::new(),
@@ -1648,7 +1656,7 @@ impl Ctx<'_> {
             }
             "rootResource" => {
                 return Ok(node_from_json(
-                    self.root_resource,
+                    Cow::Borrowed(self.root_resource),
                     resource_type(self.root_resource),
                     String::new(),
                     Vec::new(),
@@ -1671,7 +1679,7 @@ impl Ctx<'_> {
         Ok(Value::String(value.into()))
     }
 
-    fn singleton_int(&self, items: &[Value]) -> Result<Option<i64>, Error> {
+    fn singleton_int(&self, items: &[Value<'a>]) -> Result<Option<i64>, Error> {
         Ok(singleton_int_pure(items))
     }
 }
@@ -1683,7 +1691,7 @@ fn one(value: Value) -> Outcome {
     }
 }
 
-fn bool_outcome(value: Option<bool>) -> Outcome {
+fn bool_outcome(value: Option<bool>) -> Outcome<'static> {
     value
         .map(|value| one(Value::system_bool(value)))
         .unwrap_or(Outcome {
@@ -1692,7 +1700,7 @@ fn bool_outcome(value: Option<bool>) -> Outcome {
         })
 }
 
-fn cast_one(item: &Value, target: &str) -> Vec<Value> {
+fn cast_one<'a>(item: &Value<'a>, target: &str) -> Vec<Value<'a>> {
     let (want_namespace, target) = split_type(target);
     let (namespace, name) = item.type_name();
     if let Some(want_namespace) = want_namespace {
@@ -1715,7 +1723,7 @@ fn cast_one(item: &Value, target: &str) -> Vec<Value> {
     Vec::new()
 }
 
-fn singleton(items: &[Value]) -> Result<Option<&Value>, Error> {
+fn singleton<'v, 'a>(items: &'v [Value<'a>]) -> Result<Option<&'v Value<'a>>, Error> {
     match items {
         [] => Ok(None),
         [item] => Ok(Some(item)),
@@ -1796,15 +1804,13 @@ fn concat_text(value: &Value) -> Option<String> {
     match value {
         Value::String(value) => Some(value.clone()),
         Value::Node {
-            json: Json::String(value),
-            fhir_type,
-            ..
+            json, fhir_type, ..
         } => match fhir_type.as_deref() {
             Some(
                 "date" | "dateTime" | "instant" | "time" | "boolean" | "integer" | "decimal"
                 | "unsignedInt" | "positiveInt",
             ) => None,
-            _ => Some(value.clone()),
+            _ => json.as_str().map(str::to_string),
         },
         _ => None,
     }
@@ -1813,10 +1819,7 @@ fn concat_text(value: &Value) -> Option<String> {
 fn as_text(value: &Value) -> Option<String> {
     match value {
         Value::String(value) => Some(value.clone()),
-        Value::Node {
-            json: Json::String(value),
-            ..
-        } => Some(value.clone()),
+        Value::Node { json, .. } if json.is_string() => json.as_str().map(str::to_string),
         Value::Date(value) => Some(
             crate::value::Value::Date(value.clone())
                 .render()
@@ -1895,7 +1898,7 @@ fn number_of(value: &Value) -> Option<(Decimal, u32)> {
     crate::value::as_number(value)
 }
 
-fn number_value(value: Decimal, scale: u32, integer: bool) -> Value {
+fn number_value(value: Decimal, scale: u32, integer: bool) -> Value<'static> {
     if integer && scale == 0 {
         if let Ok(value) = i64::try_from(value) {
             return Value::Integer(value);
@@ -1908,7 +1911,7 @@ fn f64_of(value: Decimal) -> f64 {
     value.to_string().parse().unwrap_or(0.0)
 }
 
-fn union(left: &[Value], right: &[Value]) -> Vec<Value> {
+fn union<'a>(left: &[Value<'a>], right: &[Value<'a>]) -> Vec<Value<'a>> {
     let mut items = Vec::new();
     for item in left.iter().chain(right) {
         if !items.iter().any(|existing| {
@@ -1975,10 +1978,8 @@ fn temporal_of(value: &Value) -> Option<(Temporal, crate::value::TimeKind)> {
         Value::DateTime(value) => Some((value.clone(), crate::value::TimeKind::DateTime)),
         Value::Time(value) => Some((value.clone(), crate::value::TimeKind::Time)),
         Value::Node {
-            json: Json::String(text),
-            fhir_type,
-            ..
-        } => parse_temporal_text(text, fhir_type.as_deref()),
+            json, fhir_type, ..
+        } => parse_temporal_text(json.as_str()?, fhir_type.as_deref()),
         _ => None,
     }
 }
@@ -2087,7 +2088,7 @@ fn clear_zero_millis(value: &Temporal) -> Temporal {
     value
 }
 
-fn date_math(op: BinOp, left: &Value, right: &Value) -> Result<Option<Value>, Error> {
+fn date_math(op: BinOp, left: &Value, right: &Value) -> Result<Option<Value<'static>>, Error> {
     let (temporal, quantity, negate) = match op {
         BinOp::Add => match (temporal_of(left), measured(right)) {
             (Some(temporal), Some(quantity)) => (temporal, quantity, false),
@@ -2131,10 +2132,9 @@ fn temporal_kind_of(value: &Value) -> crate::value::TimeKind {
             fhir_type: Some(name),
             ..
         } if name == "dateTime" || name == "instant" => crate::value::TimeKind::DateTime,
-        Value::Node {
-            json: Json::String(text),
-            ..
-        } if text.contains('T') => crate::value::TimeKind::DateTime,
+        Value::Node { json, .. } if json.as_str().is_some_and(|text| text.contains('T')) => {
+            crate::value::TimeKind::DateTime
+        }
         _ => crate::value::TimeKind::Date,
     }
 }
@@ -2292,7 +2292,7 @@ fn quantity_math(
     right: &Measured,
     left_scale: u32,
     right_scale: u32,
-) -> Option<Value> {
+) -> Option<Value<'static>> {
     match op {
         BinOp::Mul => {
             let mut dim = left.unit.dim.clone();
@@ -2341,7 +2341,7 @@ fn quantity_math(
     }
 }
 
-fn convert_one(kind: &str, value: &Value) -> Option<Value> {
+fn convert_one<'a>(kind: &str, value: &Value<'a>) -> Option<Value<'a>> {
     let text = as_text(value)?;
     match kind {
         "String" | "string" => Some(Value::String(text)),
@@ -2465,13 +2465,7 @@ fn system_name(target: &str) -> Option<&'static str> {
 }
 
 fn is_null_node(value: &Value) -> bool {
-    matches!(
-        value,
-        Value::Node {
-            json: Json::Null,
-            ..
-        }
-    )
+    matches!(value, Value::Node { json, .. } if json.is_null())
 }
 
 fn resource_type(json: &Json) -> Option<String> {
@@ -2502,27 +2496,23 @@ pub fn member_values<'a>(expr: &Expr, root: &'a Json, model: &Model) -> Option<V
     if root.get("resourceType")?.as_str()? != root_name {
         return None;
     }
-    // Where the values read so far sit in the model, and a buffer for the path of the next element,
-    // so a step allocates nothing of its own.
-    let mut path = String::from(root_name);
-    let mut key = String::new();
+    // Where the values read so far sit in the model: the root, then each step's child path.
+    let mut step: Option<std::sync::Arc<crate::model::Step>> = None;
     let mut current = vec![root];
     for name in members {
         if name == "id" || name == "resourceType" {
             return None;
         }
         // The same steps `child` takes, in the same order.
-        if model.choice_path(&path, name).is_some() || !model.known_child(&path, name) {
+        let path = step
+            .as_ref()
+            .map_or(root_name, |step| step.child_path.as_str());
+        let next_step = model.step(path, name);
+        if next_step.choice.is_some() || !next_step.known {
             return None;
         }
-        key.clear();
-        key.push_str(&path);
-        key.push('.');
-        key.push_str(name);
-        let element_path = model.canonical(&key);
-        let fhir_type = model.element_types(element_path).first();
         let coerced = matches!(
-            fhir_type.map(String::as_str),
+            next_step.fhir_type.as_deref(),
             Some("boolean" | "integer" | "unsignedInt" | "positiveInt" | "decimal")
         );
         let mut next = Vec::new();
@@ -2536,93 +2526,163 @@ pub fn member_values<'a>(expr: &Expr, root: &'a Json, model: &Model) -> Option<V
         if coerced && next.iter().any(|value| value.is_string()) {
             return None;
         }
-        let child_path = match fhir_type {
-            Some(fhir_type)
-                if !model.has_descendants(element_path) && model.has_descendants(fhir_type) =>
-            {
-                fhir_type.as_str()
-            }
-            _ => element_path,
-        };
-        path.clear();
-        path.push_str(child_path);
+        step = Some(next_step);
         current = next;
     }
     Some(current)
 }
 
-fn node_from_json(
-    json: &Json,
+fn node_from_json<'a>(
+    json: Cow<'a, Json>,
     fhir_type: Option<String>,
     path: String,
-    extensions: Vec<Json>,
-) -> Value {
+    extensions: Vec<Cow<'a, Json>>,
+) -> Value<'a> {
     let path = if path.is_empty() {
         fhir_type.clone().unwrap_or_default()
     } else {
         path
     };
+    let fhir_type = fhir_type.or_else(|| resource_type(&json));
     Value::Node {
-        json: json.clone(),
-        fhir_type: fhir_type.or_else(|| resource_type(json)),
+        json,
+        fhir_type,
         path,
         extensions,
     }
 }
 
-fn extension_siblings(json: &Json, name: &str) -> Vec<Json> {
-    let underscore = json.get(format!("_{name}")).cloned().unwrap_or(Json::Null);
-    match underscore {
-        Json::Array(items) => items,
-        Json::Object(_) => vec![underscore],
-        _ => Vec::new(),
+/// Where the JSON of a node lives: in a resource being evaluated, which every value read from it
+/// may point into for `'a`, or in a value of its own (a resource the host resolved), which what is
+/// read from it must copy, as it lives only as long as the value that holds it (`'p`).
+#[derive(Clone, Copy)]
+enum Base<'a, 'p> {
+    Shared(&'a Json),
+    Local(&'p Json),
+}
+
+impl<'a: 'p, 'p> Base<'a, 'p> {
+    fn of(json: &'p Cow<'a, Json>) -> Self {
+        match json {
+            Cow::Borrowed(json) => Self::Shared(json),
+            Cow::Owned(json) => Self::Local(json),
+        }
+    }
+
+    fn json(self) -> &'p Json {
+        match self {
+            Self::Shared(json) => json,
+            Self::Local(json) => json,
+        }
+    }
+
+    fn get(self, key: &str) -> Option<Self> {
+        match self {
+            Self::Shared(json) => json.get(key).map(Self::Shared),
+            Self::Local(json) => json.get(key).map(Self::Local),
+        }
+    }
+
+    /// The node as a value's JSON: a pointer into the resource, or a copy of a local node.
+    fn cow(self) -> Cow<'a, Json> {
+        match self {
+            Self::Shared(json) => Cow::Borrowed(json),
+            Self::Local(json) => Cow::Owned(json.clone()),
+        }
+    }
+
+    /// The items of an array, or the node itself when it is not one.
+    fn items(self) -> impl Iterator<Item = Self> {
+        let (shared, local, single) = match self {
+            Self::Shared(Json::Array(items)) => (Some(items), None, None),
+            Self::Local(Json::Array(items)) => (None, Some(items), None),
+            other => (None, None, Some(other)),
+        };
+        shared
+            .into_iter()
+            .flatten()
+            .map(Self::Shared)
+            .chain(local.into_iter().flatten().map(Self::Local))
+            .chain(single)
+    }
+
+    /// The members of an object, none when it is not one.
+    fn entries(self) -> impl Iterator<Item = (&'p str, Self)> {
+        let (shared, local) = match self {
+            Self::Shared(json) => (json.as_object(), None),
+            Self::Local(json) => (None, json.as_object()),
+        };
+        shared
+            .into_iter()
+            .flatten()
+            .map(|(key, value)| (key.as_str(), Self::Shared(value)))
+            .chain(
+                local
+                    .into_iter()
+                    .flatten()
+                    .map(|(key, value)| (key.as_str(), Self::Local(value))),
+            )
     }
 }
 
-fn materialize_list(
-    value: &Json,
-    extensions: &[Json],
-    fhir_type: Option<&str>,
-    path: &str,
-) -> Vec<Value> {
-    match value {
-        Json::Array(items) => items
-            .iter()
-            .enumerate()
-            .map(|(index, item)| materialize_one(item, extensions.get(index), fhir_type, path))
-            .collect(),
-        other => vec![materialize_one(other, extensions.first(), fhir_type, path)],
-    }
+/// The `_name` sibling that holds the ids and extensions of a primitive element.
+fn extension_siblings<'a: 'p, 'p>(json: Base<'a, 'p>, name: &str) -> Option<Base<'a, 'p>> {
+    let mut key = String::with_capacity(name.len() + 1);
+    key.push('_');
+    key.push_str(name);
+    json.get(&key)
+        .filter(|sibling| sibling.json().is_array() || sibling.json().is_object())
 }
 
-fn materialize_one(
-    value: &Json,
-    extension: Option<&Json>,
+fn materialize_list<'a: 'p, 'p>(
+    value: Base<'a, 'p>,
+    extensions: Option<Base<'a, 'p>>,
     fhir_type: Option<&str>,
     path: &str,
-) -> Value {
+) -> Vec<Value<'a>> {
+    // An array of `_name` pairs with the array of values by position; an object goes with the
+    // first value.
+    let extension = |index: usize| match extensions {
+        Some(Base::Shared(Json::Array(items))) => items.get(index).map(Base::Shared),
+        Some(Base::Local(Json::Array(items))) => items.get(index).map(Base::Local),
+        Some(object) if index == 0 => Some(object),
+        _ => None,
+    };
+    value
+        .items()
+        .enumerate()
+        .map(|(index, item)| materialize_one(item, extension(index), fhir_type, path))
+        .collect()
+}
+
+fn materialize_one<'a: 'p, 'p>(
+    value: Base<'a, 'p>,
+    extension: Option<Base<'a, 'p>>,
+    fhir_type: Option<&str>,
+    path: &str,
+) -> Value<'a> {
     let extensions = extension
         .and_then(|value| value.get("extension"))
-        .and_then(|value| value.as_array())
-        .cloned()
+        .filter(|value| value.json().is_array())
+        .map(|value| value.items().map(Base::cow).collect())
         .unwrap_or_default();
     // An element that holds a resource (`contained`, `Bundle.entry.resource`) is typed by the
     // abstract `Resource`, which has none of the elements of the resource in it: the resource is of
     // the type it names, and is read as one, so `contained.contained` (dom-2) finds what is there.
     if matches!(fhir_type, Some("Resource" | "DomainResource")) {
-        if let Some(name) = resource_type(value) {
+        if let Some(name) = resource_type(value.json()) {
             return Value::Node {
-                json: value.clone(),
+                json: value.cow(),
                 path: name.clone(),
                 fhir_type: Some(name),
                 extensions,
             };
         }
     }
-    let mut json = value.clone();
-    if let Some(fhir_type) = fhir_type {
-        json = coerce_primitive(&json, fhir_type);
-    }
+    let json = match fhir_type {
+        Some(fhir_type) => coerce_primitive(value, fhir_type),
+        None => value.cow(),
+    };
     Value::Node {
         json,
         fhir_type: fhir_type.map(|value| value.to_string()),
@@ -2631,29 +2691,34 @@ fn materialize_one(
     }
 }
 
-fn coerce_primitive(value: &Json, fhir_type: &str) -> Json {
-    let Some(text) = value.as_str() else {
-        return value.clone();
+/// A boolean or a number written as a string is read as the boolean or the number.
+fn coerce_primitive<'a: 'p, 'p>(value: Base<'a, 'p>, fhir_type: &str) -> Cow<'a, Json> {
+    let Some(text) = value.json().as_str() else {
+        return value.cow();
     };
-    match fhir_type {
-        "boolean" => Json::Bool(text == "true"),
+    let coerced = match fhir_type {
+        "boolean" => Some(Json::Bool(text == "true")),
         "integer" | "unsignedInt" | "positiveInt" => text
             .parse::<i64>()
-            .map(|number| Json::Number(number.into()))
-            .unwrap_or_else(|_| value.clone()),
-        "decimal" => serde_json::Number::from_f64(text.parse().unwrap_or(0.0))
-            .map(Json::Number)
-            .unwrap_or_else(|| value.clone()),
-        _ => value.clone(),
+            .ok()
+            .map(|number| Json::Number(number.into())),
+        "decimal" => serde_json::Number::from_f64(text.parse().unwrap_or(0.0)).map(Json::Number),
+        _ => None,
+    };
+    match coerced {
+        Some(json) => Cow::Owned(json),
+        None => value.cow(),
     }
 }
 
-fn choice_values(json: &Json, _choice_path: &str, path: &str, name: &str) -> Vec<Value> {
-    let Some(object) = json.as_object() else {
-        return vec![];
-    };
+fn choice_values<'a: 'p, 'p>(
+    json: Base<'a, 'p>,
+    _choice_path: &str,
+    path: &str,
+    name: &str,
+) -> Vec<Value<'a>> {
     let mut items = Vec::new();
-    for (key, value) in object {
+    for (key, value) in json.entries() {
         let Some(suffix) = key.strip_prefix(name) else {
             continue;
         };
@@ -2668,7 +2733,7 @@ fn choice_values(json: &Json, _choice_path: &str, path: &str, name: &str) -> Vec
         } else {
             format!("{path}.{name}")
         };
-        items.extend(materialize_list(value, &[], Some(&fhir_type), &child_path));
+        items.extend(materialize_list(value, None, Some(&fhir_type), &child_path));
     }
     items
 }
@@ -2717,21 +2782,23 @@ fn suffix_is_primitive(name: &str) -> bool {
     )
 }
 
-fn extensions_of(value: &Value, url: &str) -> Vec<Value> {
-    let extensions = match value {
-        Value::Node {
-            extensions, json, ..
-        } => {
-            let mut all = extensions.clone();
-            if let Some(extra) = json.get("extension").and_then(|value| value.as_array()) {
-                all.extend(extra.clone());
-            }
-            all
-        }
-        _ => return vec![],
+fn extensions_of<'a>(value: &Value<'a>, url: &str) -> Vec<Value<'a>> {
+    let Value::Node {
+        extensions, json, ..
+    } = value
+    else {
+        return vec![];
     };
-    extensions
+    let own = Base::of(json)
+        .get("extension")
+        .filter(|value| value.json().is_array())
         .into_iter()
+        .flat_map(Base::items)
+        .map(Base::cow);
+    extensions
+        .iter()
+        .cloned()
+        .chain(own)
         .filter(|item| item.get("url").and_then(|value| value.as_str()) == Some(url))
         .map(|json| Value::Node {
             fhir_type: Some("Extension".into()),
@@ -2742,51 +2809,31 @@ fn extensions_of(value: &Value, url: &str) -> Vec<Value> {
         .collect()
 }
 
-impl Ctx<'_> {
-    fn children_of(&self, items: &[Value]) -> Vec<Value> {
+impl<'c, 'a> Ctx<'c, 'a> {
+    fn children_of(&self, items: &[Value<'a>]) -> Vec<Value<'a>> {
         let mut children = Vec::new();
         for item in items {
             let Value::Node { json, path, .. } = item else {
                 continue;
             };
-            let Some(object) = json.as_object() else {
-                continue;
-            };
-            for (key, value) in object {
+            let json = Base::of(json);
+            for (key, value) in json.entries() {
                 if key.starts_with('_') || key == "resourceType" {
                     continue;
                 }
-                let element_path = self
-                    .model
-                    .canonical(&if path.is_empty() {
-                        key.clone()
-                    } else {
-                        format!("{path}.{key}")
-                    })
-                    .to_string();
-                let types = self.model.element_types(&element_path);
-                let fhir_type = types.first().cloned();
-                let child_path = match fhir_type.as_deref() {
-                    Some(fhir_type)
-                        if !self.model.has_descendants(&element_path)
-                            && self.model.has_descendants(fhir_type) =>
-                    {
-                        fhir_type.to_string()
-                    }
-                    _ => element_path,
-                };
+                let step = self.model.step(path, key);
                 children.extend(materialize_list(
                     value,
-                    &extension_siblings(json, key),
-                    fhir_type.as_deref(),
-                    &child_path,
+                    extension_siblings(json, key),
+                    step.fhir_type.as_deref(),
+                    &step.child_path,
                 ));
             }
         }
         children
     }
 
-    fn descendants_of(&self, items: &[Value]) -> Vec<Value> {
+    fn descendants_of(&self, items: &[Value<'a>]) -> Vec<Value<'a>> {
         let mut all = Vec::new();
         let mut pending = self.children_of(items);
         let mut guard = 0;
@@ -2812,12 +2859,11 @@ fn reference_text(value: &Value) -> Option<String> {
     }
 }
 
-fn contained(root: &Json, id: &str) -> Option<Json> {
+fn contained<'a>(root: &'a Json, id: &str) -> Option<&'a Json> {
     root.get("contained")?
         .as_array()?
         .iter()
         .find(|item| item.get("id").and_then(|value| value.as_str()) == Some(id))
-        .cloned()
 }
 
 fn code_of(value: &Value) -> (Option<String>, String) {
@@ -2853,15 +2899,13 @@ fn precision_of(value: &Value) -> Option<i64> {
     }
 }
 
-fn temporal_value(value: &Value) -> Option<Value> {
+fn temporal_value<'a>(value: &Value<'a>) -> Option<Value<'a>> {
     match value {
         Value::Date(_) | Value::DateTime(_) | Value::Time(_) => Some(value.clone()),
         Value::Node {
-            json: Json::String(text),
-            fhir_type,
-            ..
+            json, fhir_type, ..
         } => {
-            let (temporal, kind) = parse_temporal_text(text, fhir_type.as_deref())?;
+            let (temporal, kind) = parse_temporal_text(json.as_str()?, fhir_type.as_deref())?;
             Some(match kind {
                 crate::value::TimeKind::Date => Value::Date(temporal),
                 crate::value::TimeKind::DateTime => Value::DateTime(temporal),
@@ -2872,7 +2916,11 @@ fn temporal_value(value: &Value) -> Option<Value> {
     }
 }
 
-fn boundary(value: &Value, low: bool, precision: Option<i64>) -> Result<Outcome, Error> {
+fn boundary<'a>(
+    value: &Value<'a>,
+    low: bool,
+    precision: Option<i64>,
+) -> Result<Outcome<'a>, Error> {
     let owned;
     let value = if let Some(temporal) = temporal_value(value) {
         owned = temporal;
@@ -2935,7 +2983,7 @@ fn boundary(value: &Value, low: bool, precision: Option<i64>) -> Result<Outcome,
     }
 }
 
-fn decimal_from_boundary(text: &str) -> Value {
+fn decimal_from_boundary(text: &str) -> Value<'static> {
     let scale = text
         .split_once('.')
         .map(|(_, fraction)| fraction.len() as u32)
@@ -3076,7 +3124,7 @@ fn temporal_boundary(
     kind: crate::value::TimeKind,
     low: bool,
     precision: u32,
-) -> Option<Outcome> {
+) -> Option<Outcome<'static>> {
     let allowed: &[u32] = match kind {
         crate::value::TimeKind::Time => &[2, 4, 6, 9],
         crate::value::TimeKind::Date | crate::value::TimeKind::DateTime => {

@@ -1,4 +1,5 @@
-use std::sync::OnceLock;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use regex::Regex;
 use serde_json::Value as Json;
@@ -197,10 +198,37 @@ fn builtin(code: &str) -> Option<&'static str> {
         .map(|pattern| pattern.regex)
 }
 
+/// Whether `text` matches `pattern`; a pattern that does not compile lets anything through.
+///
+/// A pattern is compiled once and kept: there is one for each primitive type, and compiling them
+/// for every value was most of what validating a resource cost (a bundle of a thousand Slots
+/// spent seconds in it).
 fn regex_match(pattern: &str, text: &str) -> bool {
-    Regex::new(pattern)
-        .map(|regex| regex.is_match(text))
-        .unwrap_or(true)
+    /// More distinct patterns than this is a catalog with many of its own; they are compiled again.
+    const KEPT: usize = 256;
+    // Kept behind an `Arc`: a clone of a `Regex` starts with no matching caches of its own.
+    static COMPILED: OnceLock<Mutex<HashMap<String, Option<Arc<Regex>>>>> = OnceLock::new();
+    let compiled = COMPILED.get_or_init(Mutex::default);
+    let known = compiled
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(pattern)
+        .cloned();
+    let regex = match known {
+        Some(regex) => regex,
+        None => {
+            let regex = Regex::new(pattern).ok().map(Arc::new);
+            let mut kept = compiled
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if kept.len() >= KEPT {
+                kept.clear();
+            }
+            kept.insert(pattern.to_string(), regex.clone());
+            regex
+        }
+    };
+    regex.is_none_or(|regex| regex.is_match(text))
 }
 
 pub fn compiled_regex_ok(pattern: &str) -> bool {

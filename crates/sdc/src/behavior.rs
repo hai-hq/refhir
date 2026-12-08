@@ -134,7 +134,7 @@ fn bind_launch(
     chart: &mut dyn Chart,
     questionnaire: &Json,
     response: &Json,
-    vars: &mut BTreeMap<String, Vec<Value>>,
+    vars: &mut BTreeMap<String, Vec<Value<'static>>>,
 ) -> Result<(), String> {
     for ext in crate::ext::extensions(questionnaire, LAUNCH) {
         let name = crate::ext::nested(ext, "name")
@@ -176,7 +176,7 @@ fn item_enabled(
     chart: &mut dyn Chart,
     item: &Json,
     response: &Json,
-    vars: &BTreeMap<String, Vec<Value>>,
+    vars: &BTreeMap<String, Vec<Value<'static>>>,
 ) -> Result<bool, String> {
     if let Some(ext) = crate::ext::first_ext(item, ENABLE_EXPR) {
         if let Some((language, expression)) = crate::ext::expression_of(ext) {
