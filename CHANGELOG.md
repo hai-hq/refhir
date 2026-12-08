@@ -10,6 +10,24 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
 
 ## [Unreleased]
 
+## [0.0.13] - 2026-12-08
+
+### Changed
+
+- **Large transaction bundles are much faster.** On PostgreSQL a transaction cost 20 to 25 ms for
+  each entry, so a bundle of about 1,450 `PUT Slot` entries took half a minute and a client that
+  waited 30 seconds gave up before it was answered. A transaction of a thousand `PUT` or `POST`
+  entries now takes about half a millisecond an entry. Its rows are written in a few statements
+  instead of one for each row, every resource its entries write or refer to is read in one request,
+  and three steps that grew with the square of the number of entries no longer do. What a bundle
+  writes, the versions and history it makes, the errors it answers, and what `/sync` and
+  subscriptions see are as they were: a transaction is still one commit, made before it is
+  answered.
+- **Validating and indexing a resource are faster,** for every write. Validation no longer compiles
+  a pattern for each value it checks, and FHIRPath reads a resource where it is instead of copying
+  it for each expression. A `batch` is faster with it, from about 45 to about 5 ms an entry; it is
+  still committed one entry at a time, so it waits on the database for each.
+
 ## [0.0.12] - 2026-11-27
 
 ### Changed
@@ -1074,7 +1092,8 @@ The first release. Everything below is new.
   Docker Compose cluster behind HAProxy, and an Inferno profile for SMART conformance runs.
 - `refhir --version`.
 
-[Unreleased]: https://github.com/hai-hq/refhir/compare/v0.0.12...HEAD
+[Unreleased]: https://github.com/hai-hq/refhir/compare/v0.0.13...HEAD
+[0.0.13]: https://github.com/hai-hq/refhir/compare/v0.0.12...v0.0.13
 [0.0.12]: https://github.com/hai-hq/refhir/compare/v0.0.11...v0.0.12
 [0.0.11]: https://github.com/hai-hq/refhir/compare/v0.0.10...v0.0.11
 [0.0.10]: https://github.com/hai-hq/refhir/compare/v0.0.9...v0.0.10
