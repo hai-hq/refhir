@@ -73,6 +73,7 @@ fn unprocessable<T: std::fmt::Debug>(result: Result<T, RunError>) -> Value {
     }
 }
 
+mod bundle_if_match;
 mod bundle_reads;
 mod date_search;
 
@@ -3377,6 +3378,25 @@ fn search_modifiers_prefixes_paging_include_chain_has_and_compartment() {
     let summary = apply(&harness, "Patient/search", json!({"_summary": "count"}));
     assert_eq!(summary["total"], 2);
     assert!(summary["entry"].as_array().unwrap().is_empty());
+    // A count has nothing to page (R4): only a `self` link, also when the matches exceed a page,
+    // whether the page was asked for or is the server's default.
+    for args in [
+        json!({"_summary": "count", "_count": "1"}),
+        json!({"_summary": "count", crate::search::DEFAULT_COUNT: "1"}),
+    ] {
+        let count = apply(&harness, "Patient/search", args.clone());
+        assert_eq!(count["total"], 2, "{args}");
+        assert!(count["entry"].as_array().unwrap().is_empty(), "{args}");
+        let links = count["link"].as_array().unwrap();
+        assert_eq!(links.len(), 1, "{args}: {links:?}");
+        assert_eq!(links[0]["relation"], "self", "{args}");
+    }
+    let defaulted = apply(
+        &harness,
+        "Patient/search",
+        json!({"_summary": "count", crate::search::DEFAULT_COUNT: "1"}),
+    );
+    assert_eq!(defaulted["link"][0]["url"], "Patient?_summary=count");
 
     let included = apply(
         &harness,

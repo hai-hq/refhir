@@ -803,11 +803,19 @@ fn controls_from(params: &BTreeMap<String, String>) -> Result<Controls, FhirErro
             limit: true,
         });
     }
+    let summary = params.get("_summary").cloned();
+    // `_summary=count` returns how many match, not the matches (R4): its page is empty, whatever
+    // `_count` says, so it has no next page to link to.
+    let count = if summary.as_deref() == Some("count") {
+        Some(0)
+    } else {
+        count
+    };
     Ok(Controls {
         count,
         offset,
         sort,
-        summary: params.get("_summary").cloned(),
+        summary,
         elements,
         total: params
             .get("_total")

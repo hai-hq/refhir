@@ -182,13 +182,17 @@ pub fn update_status(
     Ok((resource, 200))
 }
 
+/// The delete interaction. `if_match` is the version the caller last read (`W/"<versionId>"`): a
+/// resource that has changed since is not deleted (412).
 pub fn delete(
     tx: &mut Transaction,
     catalog: &Catalog,
     model: &ResourceModel,
     id: &str,
+    if_match: Option<&str>,
 ) -> Result<Value, FhirError> {
     let current = load(tx, model, id)?;
+    check_version(current.ts, if_match, &Value::Null)?;
     let old_keys = {
         let host = TxHost::new(tx, catalog);
         index_keys(catalog.path_model(), model, &current.json, &host)?
@@ -542,8 +546,9 @@ fn check_version(
     };
     if let Some(tag) = if_match {
         let expected = parse_if_match(tag)?;
+        // R4: a version-aware write whose If-Match no longer matches is 412 Precondition Failed.
         if expected != current {
-            return Err(FhirError::Conflict(format!(
+            return Err(FhirError::Precondition(format!(
                 "If-Match {tag} does not match version {current}"
             )));
         }
@@ -682,7 +687,7 @@ pub fn conditional_delete(
             "{} conditional delete matched nothing",
             model.name
         ))),
-        1 => delete(tx, catalog, model, &found[0]),
+        1 => delete(tx, catalog, model, &found[0], None),
         _ => Err(FhirError::Precondition(format!(
             "{} conditional delete matched {} resources",
             model.name,

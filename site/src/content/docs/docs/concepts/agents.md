@@ -64,7 +64,7 @@ write refused: If-Match 12 does not match version 13
 ```
 
 `latest()` is the newest result the client has received. It is synchronous and never throws, so it
-is cheap to call right before every action. The refusal is a `409` with an `OperationOutcome`,
+is cheap to call right before every action. The refusal is a `412` with an `OperationOutcome`,
 raised as an `OutcomeError` whose `outcome` property holds it.
 
 :::note
@@ -78,7 +78,7 @@ is comparing positions in the server's commit order.
 - **Live working context.** A query result that keeps itself current, instead of a copy from a
   minute ago.
 - **Versions you can check.** Every resource carries `meta.versionId`, and an `If-Match` that does
-  not match is refused with a `409`.
+  not match is refused with a `412`.
 - **Consistent steps.** A transaction Bundle moves live results from one snapshot to the next as a
   unit, so an agent never sees half of a change it needs both halves of.
 - **Scopes that apply to live queries.** SMART scopes are enforced on `/sync` as on REST, so a

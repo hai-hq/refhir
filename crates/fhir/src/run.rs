@@ -274,7 +274,13 @@ pub fn dispatch(
             }
             Ok(value)
         }
-        "delete" => ops::delete(tx, catalog, model, &id_arg(args)?),
+        "delete" => ops::delete(
+            tx,
+            catalog,
+            model,
+            &id_arg(args)?,
+            args.get("ifMatch").and_then(|value| value.as_str()),
+        ),
         "patch" => {
             catalog.deny_response_read(type_name)?;
             let id = id_arg(args)?;
@@ -476,6 +482,10 @@ fn page_by_default(params: &mut BTreeMap<String, String>, args: &Value) -> Resul
     let Some(size) = args.get(search::DEFAULT_COUNT) else {
         return Ok(());
     };
+    // `_summary=count` returns no matches, so there is no page to size.
+    if params.get("_summary").map(String::as_str) == Some("count") {
+        return Ok(());
+    }
     let size = size
         .as_str()
         .and_then(|text| text.parse::<usize>().ok())

@@ -10,6 +10,29 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
 
 ## [Unreleased]
 
+### Changed
+
+- **An `If-Match` that no longer matches is a `412 Precondition Failed`,** as FHIR R4 says. It was
+  a `409 Conflict`. The `OperationOutcome` code is still `conflict`, so `/sync` clients see no
+  change. A `meta.versionId` in the body that does not match is still a `409`, and so is a write
+  the server gave up retrying.
+
+### Fixed
+
+- **A Bundle entry's `request.ifMatch` is checked.** It was ignored, so a `PUT` or `DELETE` with a
+  stale version was saved: two clients that each read a Slot and booked it in a transaction both
+  succeeded. Now a stale `ifMatch` fails the entry with `412`. In a `transaction` that fails the
+  whole bundle and nothing is written; in a `batch` only that entry fails, with a `412` response
+  entry. This holds for bundles sent over `/sync` as well. `PATCH` entries in a `batch` are checked
+  the same way. The check uses the version the transaction has already read, so it adds no round
+  trip to storage.
+- **A plain `DELETE` honours `If-Match`** (and `{Type}/delete` over `/sync` takes `ifMatch`), as a
+  `PUT` and `PATCH` already did.
+- **`_summary=count` returns no `next` link.** A count has no matches to page through, but a count
+  search over more matches than one page answered with a `next` link, and following it gave another
+  empty page with another `next` link. Now the answer has the `total`, no entries and only a `self`
+  link, and the server's default page size is no longer added to it.
+
 ## [0.0.13] - 2026-12-08
 
 ### Changed

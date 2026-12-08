@@ -340,7 +340,34 @@ async fn http_crud_search_history_and_bundle() {
         Some("W/\"1\""),
     )
     .await;
-    assert_eq!(wrong.status, StatusCode::CONFLICT);
+    // R4: a version that no longer matches is 412 Precondition Failed, for a PUT, a DELETE and a
+    // transaction entry alike, and the transaction writes nothing.
+    assert_eq!(wrong.status, StatusCode::PRECONDITION_FAILED);
+    assert_eq!(wrong.body["resourceType"], "OperationOutcome");
+    let stale_delete = send(&app, "DELETE", "/Patient/p1", None, Some("W/\"1\"")).await;
+    assert_eq!(stale_delete.status, StatusCode::PRECONDITION_FAILED);
+    let stale_entry = send(
+        &app,
+        "POST",
+        "/",
+        Some(json!({
+            "resourceType": "Bundle",
+            "type": "transaction",
+            "entry": [
+                {
+                    "request": {"method": "PUT", "url": "Patient/p1", "ifMatch": "W/\"1\""},
+                    "resource": patient("p1")
+                },
+                {"request": {"method": "POST", "url": "Patient"}, "resource": patient("p9")}
+            ]
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(stale_entry.status, StatusCode::PRECONDITION_FAILED);
+    assert_eq!(stale_entry.body["resourceType"], "OperationOutcome");
+    let unchanged = send(&app, "GET", "/Patient/p1", None, None).await;
+    assert_eq!(unchanged.body["meta"]["versionId"], "2");
 
     let search = send(&app, "GET", "/Patient?name=ann", None, None).await;
     assert_eq!(search.status, StatusCode::OK);

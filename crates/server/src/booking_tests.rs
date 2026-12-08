@@ -514,6 +514,15 @@ async fn a_search_without_a_count_is_a_page_of_a_hundred_with_a_next_link() {
     assert_eq!((entry_count(&none), &none["total"]), (0, &json!(230)));
     let summary = get(&app, "/Patient?_summary=count").await;
     assert_eq!((entry_count(&summary), &summary["total"]), (0, &json!(230)));
+    // A count has nothing to page: no `next` link, and no default page in its `self` link.
+    assert!(link(&summary, "next").is_none(), "{summary}");
+    assert_eq!(
+        link(&summary, "self").as_deref(),
+        Some("Patient?_summary=count")
+    );
+    let asked = get(&app, "/Patient?_summary=count&_count=7").await;
+    assert_eq!((entry_count(&asked), &asked["total"]), (0, &json!(230)));
+    assert!(link(&asked, "next").is_none(), "{asked}");
     // The same for a search on a compartment, and with other parameters.
     assert_eq!(entry_count(&get(&app, "/Patient?active=true").await), 100);
     let named = get(&app, "/Patient?name=Fam").await;

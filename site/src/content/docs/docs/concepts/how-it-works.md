@@ -82,7 +82,7 @@ subscriber can see a batch half applied.
 
 If you need to know which version of a resource you are looking at, every resource carries
 `meta.versionId`, the commit timestamp of the write that produced it, and an `If-Match` that no
-longer matches is refused with a `409`. [Live queries for AI agents](/docs/concepts/agents/) builds
+longer matches is refused with a `412`. [Live queries for AI agents](/docs/concepts/agents/) builds
 on that.
 
 ## Next

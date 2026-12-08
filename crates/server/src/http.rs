@@ -1699,13 +1699,21 @@ async fn update(
 async fn remove(
     State(app): State<AppState>,
     Path((resource_type, id)): Path<(String, String)>,
+    headers: HeaderMap,
 ) -> Response {
+    let mut args = json!({"id": id});
+    if let Some(tag) = headers
+        .get(header::IF_MATCH)
+        .and_then(|value| value.to_str().ok())
+    {
+        args["ifMatch"] = json!(tag);
+    }
     match execute(
         &app.db,
         &app.catalog,
         &app.store,
         &format!("{resource_type}/delete"),
-        json!({"id": id}),
+        args,
     )
     .await
     {

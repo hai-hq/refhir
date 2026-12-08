@@ -22,9 +22,10 @@ Every resource type gets the same set:
 
 Every resource is versioned, and the server sets `meta.versionId` to the commit timestamp of the
 write, and `meta.lastUpdated` to the time it received it (see [When a resource was
-written](#when-a-resource-was-written)). A version conflict (`If-Match`) is a `409`, after the server has retried optimistic
-concurrency conflicts. A `transaction` Bundle is one atomic commit, which is what lets
-[live queries](sync-protocol.md) move from one consistent snapshot to the next.
+written](#when-a-resource-was-written)). An `If-Match` that no longer matches, on a `PUT`, `PATCH`
+or `DELETE` or as a Bundle entry's `request.ifMatch`, is a `412`; a write that keeps conflicting
+with others is a `409` once the server has retried it. A `transaction` Bundle is one atomic commit,
+which is what lets [live queries](sync-protocol.md) move from one consistent snapshot to the next.
 
 `PUT` does not create a resource under an id the client chooses unless you opt in; see
 [Resource ids](#resource-ids).

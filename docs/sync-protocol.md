@@ -162,7 +162,7 @@ Names you may send as a `Mutation`:
 |-----------|-----------|
 | `{Type}/create` | `resource`. The server assigns the id and ignores one in the body. |
 | `{Type}/update` | `id`, `resource`, optional `ifMatch` |
-| `{Type}/delete` | `id` |
+| `{Type}/delete` | `id`, optional `ifMatch` |
 | `{Type}/patch` | `id`, `patch`, optional `ifMatch` |
 | `{Type}/conditional-create`, `conditional-update`, `conditional-delete` | Respectively: `resource` with `ifNoneExist`; `resource` with `query`; `query` |
 | `{Type}/$meta-add`, `$meta-delete` | `id`, `resource` |
