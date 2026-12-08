@@ -98,6 +98,24 @@ fn bundle_speed_on_postgres() {
         .enable_all()
         .build()
         .unwrap();
+    // The catalog reads a type's definitions and search parameters when first used; a small
+    // bundle first keeps that out of the first measurement.
+    let mut warm = bundle("transaction", "PUT", "warm-up");
+    warm["entry"].as_array_mut().unwrap().truncate(3);
+    let warm = json!({ "resource": warm });
+    let (db2, catalog2, store2) = (db.clone(), catalog.clone(), store.clone());
+    runtime
+        .block_on(runtime.spawn_blocking(move || {
+            commit_operation(
+                store2.as_ref(),
+                &db2,
+                &catalog2,
+                "Bundle/transaction",
+                &warm,
+            )
+        }))
+        .unwrap()
+        .expect("warm-up");
     let runs = [
         ("transaction PUT", "transaction", "PUT", "tput"),
         ("transaction POST", "transaction", "POST", "tpost"),
