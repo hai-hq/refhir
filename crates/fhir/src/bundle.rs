@@ -30,8 +30,13 @@ pub fn transaction(
         .cloned()
         .unwrap_or_default();
     assign_ids(&mut entries);
+    let references: Vec<Vec<(String, String)>> = entries
+        .iter()
+        .map(|entry| referenced_resources(catalog, entry))
+        .collect();
+    prefetch(tx, catalog, &entries, &references)?;
     let mut response_entries = vec![Value::Null; entries.len()];
-    for index in apply_order(catalog, &entries) {
+    for index in apply_order(&entries, &references) {
         let response =
             apply_entry(tx, catalog, args, &entries[index]).map_err(|err| annotate(index, err))?;
         // A conditional entry that matched an existing resource did not create the id it was
@@ -50,14 +55,40 @@ pub fn transaction(
     }))
 }
 
+/// Reads every resource the entries write or name by id, in one request to storage, as each entry
+/// will read it: whether the id a PUT names is in use, whether a reference resolves. A bundle of a
+/// thousand entries otherwise made a round trip or two to storage for each before its commit. What
+/// the entries go on to read is recorded as they read it, as before.
+fn prefetch(
+    tx: &mut Transaction,
+    catalog: &Catalog,
+    entries: &[Value],
+    references: &[Vec<(String, String)>],
+) -> Result<(), FhirError> {
+    let named = entries
+        .iter()
+        .filter_map(written_resource)
+        .chain(references.iter().flatten().cloned());
+    let mut ids = Vec::new();
+    for (type_name, id) in named {
+        // An entry of a type the server does not know fails when it is applied.
+        if let Ok(model) = catalog.get(&type_name) {
+            ids.push((model.tablet(), id));
+        }
+    }
+    tx.prefetch(&ids)?;
+    Ok(())
+}
+
 /// Writes come before entries that reference them. Every other entry keeps its place.
-fn apply_order(catalog: &Catalog, entries: &[Value]) -> Vec<usize> {
+/// `references` holds what each entry refers to, as `referenced_resources` reads it.
+fn apply_order(entries: &[Value], references: &[Vec<(String, String)>]) -> Vec<usize> {
     let writers = resource_writers(entries);
     let mut waiting = vec![0usize; entries.len()];
     let mut after: Vec<Vec<usize>> = vec![Vec::new(); entries.len()];
-    for (index, entry) in entries.iter().enumerate() {
-        for dependency in referenced_resources(catalog, entry) {
-            let Some(&writer) = writers.get(&dependency) else {
+    for (index, dependencies) in references.iter().enumerate() {
+        for dependency in dependencies {
+            let Some(&writer) = writers.get(dependency) else {
                 continue;
             };
             if writer == index {

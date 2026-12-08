@@ -3,7 +3,7 @@
 //! A transaction has a `begin_ts`, a `ReadSet` and buffered writes. Reads see `begin_ts`
 //! plus this transaction's own buffer.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use refhir_persistence::{
@@ -109,6 +109,11 @@ pub struct Transaction {
     begin_ts: Timestamp,
     reads: ReadSet,
     writes: BTreeMap<(TabletId, String), BufferedWrite>,
+    /// The documents this transaction has read by id from storage, at `begin_ts`, and `None` for
+    /// an id that was not there. A snapshot does not change, so neither does what it answered: a
+    /// second read of the same id (an update that turns into a create, many entries that refer to
+    /// one resource) is answered from here, and `prefetch` fills it for many ids at once.
+    known: HashMap<(TabletId, String), Option<DocumentLogEntry>>,
     reader: Arc<dyn PersistenceReader>,
 }
 
@@ -118,6 +123,7 @@ impl Transaction {
             begin_ts,
             reads: ReadSet::default(),
             writes: BTreeMap::new(),
+            known: HashMap::new(),
             reader,
         }
     }
@@ -203,21 +209,62 @@ impl Transaction {
                 };
             }
         }
-        let Some(entry) = self.reader.latest_document(
-            &DocumentId::new(tablet.clone(), id.as_bytes()),
-            self.begin_ts,
-        )?
-        else {
+        if !self.known.contains_key(&map_key) {
+            let entry = self.reader.latest_document(
+                &DocumentId::new(tablet.clone(), id.as_bytes()),
+                self.begin_ts,
+            )?;
+            self.known.insert(map_key.clone(), entry);
+        }
+        let Some(Some(entry)) = self.known.get(&map_key) else {
             return Ok(None);
         };
-        let Some(text) = entry.value else {
+        let Some(text) = &entry.value else {
             return Ok(None);
         };
         Ok(Some(Stored {
             ts: Some(entry.ts),
             prev_ts: entry.prev_ts,
-            json: parse_json(&text)?,
+            json: parse_json(text)?,
         }))
+    }
+
+    /// Reads the documents of `ids` at this transaction's snapshot in one request to storage, so
+    /// that the `get`s that follow are answered without one each. What a bundle of a thousand
+    /// entries reads by id is then one round trip, not a thousand or two.
+    ///
+    /// It records no read: a `get` records its own, so the read set is still what the transaction
+    /// went on to read, and a concurrent write of an id it read still fails it. Ids it has read or
+    /// staged already are skipped.
+    pub fn prefetch(&mut self, ids: &[(TabletId, String)]) -> Result<(), PersistError> {
+        let mut wanted: Vec<(TabletId, String)> = Vec::new();
+        let mut asked = BTreeSet::new();
+        for key in ids {
+            if self.known.contains_key(key) || self.writes.contains_key(key) {
+                continue;
+            }
+            if asked.insert(key) {
+                wanted.push(key.clone());
+            }
+        }
+        if wanted.is_empty() {
+            return Ok(());
+        }
+        let documents: Vec<DocumentId> = wanted
+            .iter()
+            .map(|(tablet, id)| DocumentId::new(tablet.clone(), id.as_bytes()))
+            .collect();
+        let found = self.reader.latest_documents(&documents, self.begin_ts)?;
+        // A list too short would leave ids looking absent that are not.
+        if found.len() != wanted.len() {
+            return Err(PersistError::Definite(format!(
+                "a read of {} documents came back with {} answers",
+                wanted.len(),
+                found.len()
+            )));
+        }
+        self.known.extend(wanted.into_iter().zip(found));
+        Ok(())
     }
 
     pub fn index_range(
