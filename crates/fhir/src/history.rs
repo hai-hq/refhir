@@ -122,11 +122,7 @@ fn log_bundle(
                 .as_deref()
                 .and_then(|text| serde_json::from_str(text).ok()),
         };
-        let placeholder = ResourceModel {
-            name: type_name.to_string(),
-            references: Vec::new(),
-            params: Vec::new(),
-        };
+        let placeholder = ResourceModel::new(type_name.to_string());
         let model = model.unwrap_or(&placeholder);
         entries.push(history_entry(model, id, rev));
     }

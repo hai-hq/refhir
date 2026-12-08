@@ -2173,7 +2173,7 @@ fn nodes_at<'a>(root: &'a Value, path: &[String]) -> Vec<&'a Value> {
 
 /// The JSON files of the R4 package in `fixtures/r4` whose names start with `prefix`.
 #[cfg(test)]
-fn r4_fixtures(prefix: &str) -> Vec<Value> {
+pub(crate) fn r4_fixtures(prefix: &str) -> Vec<Value> {
     let dir = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/r4"));
     let mut found = Vec::new();
     for entry in std::fs::read_dir(dir).unwrap() {
