@@ -133,10 +133,11 @@ a relative `Type/id`. Create the target first. Inside a transaction Bundle, an e
 another by `fullUrl`. To allow absolute URLs and targets that are not on this server, set
 `--references fhir`.
 
-### `409` on `PUT`: `If-Match "999" does not match version 2`
+### `412` on `PUT`: `If-Match "999" does not match version 2`
 
 Another write changed the resource after you read it. This is what `If-Match` is for. Read the
-current version and decide again. A `409` with `OCC retries exhausted` means the server retried a
+current version and decide again. In a `transaction` Bundle the whole bundle is refused and nothing
+is written. A `409` with `OCC retries exhausted` means the server retried a
 conflicting commit and gave up; send the request again.
 
 ## Authorization

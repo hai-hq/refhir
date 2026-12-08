@@ -274,7 +274,13 @@ pub fn dispatch(
             }
             Ok(value)
         }
-        "delete" => ops::delete(tx, catalog, model, &id_arg(args)?),
+        "delete" => ops::delete(
+            tx,
+            catalog,
+            model,
+            &id_arg(args)?,
+            args.get("ifMatch").and_then(|value| value.as_str()),
+        ),
         "patch" => {
             catalog.deny_response_read(type_name)?;
             let id = id_arg(args)?;

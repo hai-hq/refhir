@@ -198,6 +198,14 @@ fn request_url(entry: &Value) -> Option<&str> {
         .and_then(|value| value.as_str())
 }
 
+/// `entry.request.ifMatch`: the entry's If-Match, which a version-aware PUT, PATCH or DELETE
+/// checks against the version the resource has now.
+fn request_if_match(entry: &Value) -> Option<&str> {
+    entry
+        .pointer("/request/ifMatch")
+        .and_then(|value| value.as_str())
+}
+
 fn apply_entry(
     tx: &mut Transaction,
     catalog: &Catalog,
@@ -280,7 +288,8 @@ fn apply_entry(
                 .cloned()
                 .ok_or_else(|| FhirError::Invalid("PUT entry requires a resource".into()))?;
             let resource = crate::sdc::prepare_store(tx, catalog, args, resource)?;
-            let (updated, status) = ops::update_status(tx, catalog, model, &id, resource, None)?;
+            let (updated, status) =
+                ops::update_status(tx, catalog, model, &id, resource, request_if_match(entry))?;
             Ok(json!({
                 "response": {
                     "status": if status == 201 { "201 Created" } else { "200 OK" },
@@ -292,7 +301,7 @@ fn apply_entry(
         }
         "DELETE" => {
             let id = id.ok_or_else(|| FhirError::Invalid("DELETE url requires an id".into()))?;
-            ops::delete(tx, catalog, model, &id)?;
+            ops::delete(tx, catalog, model, &id, request_if_match(entry))?;
             Ok(json!({
                 "response": {"status": "204 No Content"}
             }))
@@ -658,6 +667,8 @@ fn batch_call(method: &str, url: &str, entry: &Value) -> Result<(String, Value),
     let (path, query) = url.split_once('?').unwrap_or((url, ""));
     let (type_name, id) = parse_url(path)?;
     let resource = entry.get("resource").cloned();
+    // As the If-Match header is passed on for a plain PUT, PATCH or DELETE; null when absent.
+    let if_match = request_if_match(entry);
     match method {
         "POST" if !query.is_empty() || entry.pointer("/request/ifNoneExist").is_some() => {
             let query = if query.is_empty() {
@@ -686,7 +697,11 @@ fn batch_call(method: &str, url: &str, entry: &Value) -> Result<(String, Value),
         )),
         "PUT" => Ok((
             format!("{type_name}/update"),
-            json!({"id": id.unwrap_or_default(), "resource": resource.unwrap_or(Value::Null)}),
+            json!({
+                "id": id.unwrap_or_default(),
+                "resource": resource.unwrap_or(Value::Null),
+                "ifMatch": if_match
+            }),
         )),
         "DELETE" if !query.is_empty() => Ok((
             format!("{type_name}/conditional-delete"),
@@ -694,7 +709,7 @@ fn batch_call(method: &str, url: &str, entry: &Value) -> Result<(String, Value),
         )),
         "DELETE" => Ok((
             format!("{type_name}/delete"),
-            json!({"id": id.unwrap_or_default()}),
+            json!({"id": id.unwrap_or_default(), "ifMatch": if_match}),
         )),
         "GET" if id.is_some() => Ok((
             format!("{type_name}/read"),
@@ -711,7 +726,8 @@ fn batch_call(method: &str, url: &str, entry: &Value) -> Result<(String, Value),
             format!("{type_name}/patch"),
             json!({
                 "id": id.unwrap_or_default(),
-                "patch": resource.unwrap_or(Value::Null)
+                "patch": resource.unwrap_or(Value::Null),
+                "ifMatch": if_match
             }),
         )),
         other => Err(FhirError::Unsupported(format!(
