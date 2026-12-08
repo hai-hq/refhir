@@ -2,6 +2,7 @@
 //! can follow the spec's collection and equality rules.
 
 use std::borrow::Cow;
+use std::sync::Arc;
 
 use rust_decimal::Decimal;
 use serde_json::Value as Json;
@@ -34,10 +35,12 @@ pub enum Value<'a> {
         unit: String,
     },
     /// A FHIR JSON node. `fhir_type` is the concrete type name (`code`, `HumanName`, `Age`).
+    /// The names are shared, not owned: every member read makes a node, and the model hands out
+    /// the same few names for all of them, so a copy of one is a count, not an allocation.
     Node {
         json: Cow<'a, Json>,
-        fhir_type: Option<String>,
-        path: String,
+        fhir_type: Option<Arc<str>>,
+        path: Arc<str>,
         extensions: Vec<Cow<'a, Json>>,
     },
     TypeInfo {

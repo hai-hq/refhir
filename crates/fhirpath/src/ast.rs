@@ -152,6 +152,98 @@ impl Expr {
         (name == "where" && resolves).then_some((focus.as_ref(), type_name.as_str()))
     }
 
+    /// Whether evaluating this can never fail when the host is not strict, and gives at most one
+    /// item. Conservative: only shapes whose every step is known not to fail answer yes (member
+    /// paths, literals, `count()`, `empty()`, `exists()`, `hasValue()`, `children()`, and
+    /// comparisons and boolean operators of such operands). It lets `and`, `or` and `implies` skip
+    /// a right operand whose value cannot change the answer, without hiding an error evaluating it
+    /// would have raised: ele-1's `hasValue() or (children().count() > id.count())` runs on every
+    /// element of every resource, and its right half is wasted on every primitive.
+    pub(crate) fn lenient_single(&self) -> bool {
+        self.lenient_total() && self.at_most_one()
+    }
+
+    /// Never fails when the host is not strict (a strict host refuses an unknown member).
+    fn lenient_total(&self) -> bool {
+        match self {
+            Self::Empty
+            | Self::Bool(_)
+            | Self::Int(_)
+            | Self::Decimal(..)
+            | Self::Str(_)
+            | Self::Date(_)
+            | Self::DateTime(_)
+            | Self::Time(_)
+            | Self::Quantity(..)
+            | Self::This
+            | Self::IndexVar
+            | Self::Total
+            | Self::Ident(_) => true,
+            Self::Member(focus, _) => focus.lenient_total(),
+            Self::Call { focus, name, args } => {
+                args.is_empty()
+                    && matches!(
+                        name.as_str(),
+                        "count" | "empty" | "exists" | "hasValue" | "children"
+                    )
+                    && focus.as_ref().is_none_or(|focus| focus.lenient_total())
+            }
+            Self::Binary(op, left, right) => {
+                let operands = left.lenient_total() && right.lenient_total();
+                match op {
+                    BinOp::Eq | BinOp::NotEq | BinOp::Equiv | BinOp::NotEquiv => operands,
+                    // Each side must be one item or none: more is an error.
+                    BinOp::Lt
+                    | BinOp::Gt
+                    | BinOp::LtEq
+                    | BinOp::GtEq
+                    | BinOp::And
+                    | BinOp::Or
+                    | BinOp::Xor
+                    | BinOp::Implies => operands && left.at_most_one() && right.at_most_one(),
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// Gives at most one item, whatever it is evaluated against.
+    fn at_most_one(&self) -> bool {
+        match self {
+            Self::Empty
+            | Self::Bool(_)
+            | Self::Int(_)
+            | Self::Decimal(..)
+            | Self::Str(_)
+            | Self::Date(_)
+            | Self::DateTime(_)
+            | Self::Time(_)
+            | Self::Quantity(..)
+            | Self::IndexVar => true,
+            Self::Call { name, args, .. } => {
+                args.is_empty()
+                    && matches!(name.as_str(), "count" | "empty" | "exists" | "hasValue")
+            }
+            Self::Binary(op, ..) => matches!(
+                op,
+                BinOp::Eq
+                    | BinOp::NotEq
+                    | BinOp::Equiv
+                    | BinOp::NotEquiv
+                    | BinOp::Lt
+                    | BinOp::Gt
+                    | BinOp::LtEq
+                    | BinOp::GtEq
+                    | BinOp::And
+                    | BinOp::Or
+                    | BinOp::Xor
+                    | BinOp::Implies
+            ),
+            _ => false,
+        }
+    }
+
     pub fn calls(&self, name: &str) -> bool {
         match self {
             Self::Call {
