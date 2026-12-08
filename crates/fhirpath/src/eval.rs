@@ -2496,27 +2496,23 @@ pub fn member_values<'a>(expr: &Expr, root: &'a Json, model: &Model) -> Option<V
     if root.get("resourceType")?.as_str()? != root_name {
         return None;
     }
-    // Where the values read so far sit in the model, and a buffer for the path of the next element,
-    // so a step allocates nothing of its own.
-    let mut path = String::from(root_name);
-    let mut key = String::new();
+    // Where the values read so far sit in the model: the root, then each step's child path.
+    let mut step: Option<std::sync::Arc<crate::model::Step>> = None;
     let mut current = vec![root];
     for name in members {
         if name == "id" || name == "resourceType" {
             return None;
         }
         // The same steps `child` takes, in the same order.
-        if model.choice_path(&path, name).is_some() || !model.known_child(&path, name) {
+        let path = step
+            .as_ref()
+            .map_or(root_name, |step| step.child_path.as_str());
+        let next_step = model.step(path, name);
+        if next_step.choice.is_some() || !next_step.known {
             return None;
         }
-        key.clear();
-        key.push_str(&path);
-        key.push('.');
-        key.push_str(name);
-        let element_path = model.canonical(&key);
-        let fhir_type = model.element_types(element_path).first();
         let coerced = matches!(
-            fhir_type.map(String::as_str),
+            next_step.fhir_type.as_deref(),
             Some("boolean" | "integer" | "unsignedInt" | "positiveInt" | "decimal")
         );
         let mut next = Vec::new();
@@ -2530,16 +2526,7 @@ pub fn member_values<'a>(expr: &Expr, root: &'a Json, model: &Model) -> Option<V
         if coerced && next.iter().any(|value| value.is_string()) {
             return None;
         }
-        let child_path = match fhir_type {
-            Some(fhir_type)
-                if !model.has_descendants(element_path) && model.has_descendants(fhir_type) =>
-            {
-                fhir_type.as_str()
-            }
-            _ => element_path,
-        };
-        path.clear();
-        path.push_str(child_path);
+        step = Some(next_step);
         current = next;
     }
     Some(current)
