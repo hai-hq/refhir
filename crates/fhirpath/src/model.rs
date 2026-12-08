@@ -1,8 +1,8 @@
 //! Element types and the FHIR type hierarchy, built from StructureDefinition snapshots.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Bound;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use serde_json::Value;
 
@@ -20,6 +20,50 @@ struct ModelInner {
     /// Concrete type -> parent type. `code` -> `string`, `Age` -> `Quantity`.
     parents: BTreeMap<String, String>,
     types: BTreeSet<String>,
+    steps: Steps,
+}
+
+/// What reading the member `name` of a node at `path` takes from the model. Evaluating does this
+/// for every member of every expression on every resource, and each answer is several lookups
+/// in maps of long keys built for the purpose, so the model works each pair out once.
+#[derive(Debug)]
+pub(crate) struct Step {
+    /// `path.name[x]` when `name` is a choice element there.
+    pub choice: Option<String>,
+    /// Whether the model knows `path` at all; where it does, a member it does not know is not one.
+    pub loaded: bool,
+    /// Whether `name` is an element of `path`, or the base of a choice.
+    pub known: bool,
+    /// The element's type, the first where it has several.
+    pub fhir_type: Option<String>,
+    /// Where the element's own members are looked up: the element's path, or its type's name when
+    /// the element is a type that has its members there.
+    pub child_path: String,
+}
+
+/// The steps worked out so far, by path and then by name, so a lookup needs no key built for it.
+#[derive(Debug, Default)]
+struct Steps {
+    known: RwLock<Known>,
+}
+
+#[derive(Debug, Default)]
+struct Known {
+    by_path: HashMap<String, HashMap<String, Arc<Step>>>,
+    count: usize,
+}
+
+impl Steps {
+    /// More pairs than this are names no model holds, from expressions it was not built for; their
+    /// steps are worked out each time rather than kept.
+    const KEPT: usize = 200_000;
+}
+
+// A model is cloned as a whole only while it is built; the steps are worked out again after.
+impl Clone for Steps {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
 }
 
 /// Builds a [`Model`] from StructureDefinitions handed over one at a time, so a caller that
@@ -187,6 +231,57 @@ impl Model {
         self.inner.elements.contains_key(key.as_str())
     }
 
+    /// What reading the member `name` of a node at `path` takes from the model; see [`Step`].
+    pub(crate) fn step(&self, path: &str, name: &str) -> Arc<Step> {
+        let steps = &self.inner.steps.known;
+        if let Some(step) = steps
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .by_path
+            .get(path)
+            .and_then(|names| names.get(name))
+        {
+            return step.clone();
+        }
+        let step = Arc::new(self.work_out_step(path, name));
+        let mut known = steps
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if known.count < Steps::KEPT {
+            let names = known.by_path.entry(path.to_string()).or_default();
+            if names.insert(name.to_string(), step.clone()).is_none() {
+                known.count += 1;
+            }
+        }
+        step
+    }
+
+    fn work_out_step(&self, path: &str, name: &str) -> Step {
+        let element_path = self
+            .canonical(&if path.is_empty() {
+                name.to_string()
+            } else {
+                format!("{path}.{name}")
+            })
+            .to_string();
+        let fhir_type = self.element_types(&element_path).first().cloned();
+        let child_path = match fhir_type.as_deref() {
+            Some(fhir_type)
+                if !self.has_descendants(&element_path) && self.has_descendants(fhir_type) =>
+            {
+                fhir_type.to_string()
+            }
+            _ => element_path,
+        };
+        Step {
+            choice: self.choice_path(path, name),
+            loaded: !self.element_types(path).is_empty() || self.is_type(path),
+            known: self.known_child(path, name),
+            fhir_type,
+            child_path,
+        }
+    }
+
     /// `code` is a `string`. `boolean` is not a `Boolean`.
     pub fn is_a(&self, concrete: &str, target: &str) -> bool {
         let concrete = simple_name(concrete);
@@ -313,6 +408,65 @@ mod tests {
         );
         assert!(!model.has_descendants("Pat"));
         assert!(!model.has_descendants("Zebra"));
+    }
+
+    fn paths_and_names(model: &Model) -> (Vec<String>, Vec<String>) {
+        let keys: Vec<String> = model.inner.elements.keys().cloned().collect();
+        let mut paths: Vec<String> = vec![String::new(), "Zebra".into(), "Patient.gend".into()];
+        let mut names: Vec<String> = vec!["".into(), "x".into(), "value".into(), "family".into()];
+        for key in &keys {
+            paths.push(key.clone());
+            paths.push(key.trim_end_matches("[x]").to_string());
+            if let Some((parent, leaf)) = key.rsplit_once('.') {
+                paths.push(parent.to_string());
+                names.push(leaf.trim_end_matches("[x]").to_string());
+                names.push(leaf.to_string());
+            }
+        }
+        (paths, names)
+    }
+
+    #[test]
+    fn a_kept_step_answers_as_the_lookups_do() {
+        let model = model();
+        let (paths, names) = paths_and_names(&model);
+        for path in &paths {
+            for name in &names {
+                let step = model.step(path, name);
+                assert!(Arc::ptr_eq(&step, &model.step(path, name)), "kept");
+                let element_path = model
+                    .canonical(&if path.is_empty() {
+                        name.to_string()
+                    } else {
+                        format!("{path}.{name}")
+                    })
+                    .to_string();
+                let fhir_type = model.element_types(&element_path).first().cloned();
+                let child_path = match fhir_type.as_deref() {
+                    Some(fhir_type)
+                        if !model.has_descendants(&element_path)
+                            && model.has_descendants(fhir_type) =>
+                    {
+                        fhir_type.to_string()
+                    }
+                    _ => element_path,
+                };
+                let at = format!("step({path:?}, {name:?})");
+                assert_eq!(step.choice, model.choice_path(path, name), "{at}");
+                assert_eq!(step.known, model.known_child(path, name), "{at}");
+                let loaded = !model.element_types(path).is_empty() || model.is_type(path);
+                assert_eq!(step.loaded, loaded, "{at}");
+                assert_eq!(step.fhir_type, fhir_type, "{at}");
+                assert_eq!(step.child_path, child_path, "{at}");
+            }
+        }
+        // A copy of the model keeps none of them and works them out the same.
+        let copy = Model {
+            inner: Arc::new((*model.inner).clone()),
+        };
+        let step = copy.step("Patient", "contact");
+        assert_eq!(step.child_path, "Patient.contact");
+        assert!(!Arc::ptr_eq(&step, &model.step("Patient", "contact")));
     }
 
     #[test]

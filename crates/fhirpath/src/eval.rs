@@ -308,14 +308,11 @@ impl<'c, 'a> Ctx<'c, 'a> {
             return Ok(vec![]);
         };
         let json = Base::of(json);
-        if let Some(choice) = self.model.choice_path(path, name) {
-            return Ok(choice_values(json, &choice, path, name));
+        let step = self.model.step(path, name);
+        if let Some(choice) = &step.choice {
+            return Ok(choice_values(json, choice, path, name));
         }
-        if self.model_loaded_path(path)
-            && !self.model.known_child(path, name)
-            && name != "id"
-            && name != "resourceType"
-        {
+        if step.loaded && !step.known && name != "id" && name != "resourceType" {
             if self.host.strict() {
                 return Err(Error::eval(format!("unknown element {name}")));
             }
@@ -325,30 +322,11 @@ impl<'c, 'a> Ctx<'c, 'a> {
             return Ok(vec![]);
         };
         let extensions = extension_siblings(json, name);
-        let element_path = self
-            .model
-            .canonical(&if path.is_empty() {
-                name.to_string()
-            } else {
-                format!("{path}.{name}")
-            })
-            .to_string();
-        let types = self.model.element_types(&element_path);
-        let fhir_type = types.first().cloned();
-        let child_path = match fhir_type.as_deref() {
-            Some(fhir_type)
-                if !self.model.has_descendants(&element_path)
-                    && self.model.has_descendants(fhir_type) =>
-            {
-                fhir_type.to_string()
-            }
-            _ => element_path,
-        };
         Ok(materialize_list(
             value,
             extensions,
-            fhir_type.as_deref(),
-            &child_path,
+            step.fhir_type.as_deref(),
+            &step.child_path,
         ))
     }
 
@@ -356,7 +334,8 @@ impl<'c, 'a> Ctx<'c, 'a> {
         let Value::Node { path, .. } = item else {
             return false;
         };
-        self.model.known_child(path, name) || self.model.choice_path(path, name).is_some()
+        let step = self.model.step(path, name);
+        step.known || step.choice.is_some()
     }
 
     fn model_loaded(&self, focus: &[Value<'a>]) -> bool {
@@ -2855,30 +2834,12 @@ impl<'c, 'a> Ctx<'c, 'a> {
                 if key.starts_with('_') || key == "resourceType" {
                     continue;
                 }
-                let element_path = self
-                    .model
-                    .canonical(&if path.is_empty() {
-                        key.to_string()
-                    } else {
-                        format!("{path}.{key}")
-                    })
-                    .to_string();
-                let types = self.model.element_types(&element_path);
-                let fhir_type = types.first().cloned();
-                let child_path = match fhir_type.as_deref() {
-                    Some(fhir_type)
-                        if !self.model.has_descendants(&element_path)
-                            && self.model.has_descendants(fhir_type) =>
-                    {
-                        fhir_type.to_string()
-                    }
-                    _ => element_path,
-                };
+                let step = self.model.step(path, key);
                 children.extend(materialize_list(
                     value,
                     extension_siblings(json, key),
-                    fhir_type.as_deref(),
-                    &child_path,
+                    step.fhir_type.as_deref(),
+                    &step.child_path,
                 ));
             }
         }
