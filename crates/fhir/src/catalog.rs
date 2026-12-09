@@ -4,7 +4,7 @@
 //! package: which types exist, which references they enforce, and which search
 //! parameters writers and search may use.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, RwLock};
 
 use refhir_fhirpath::{Host, Model, ModelBuilder};
@@ -98,6 +98,8 @@ pub struct SearchParam {
     pub kind: SearchKind,
     pub status: ParamStatus,
     pub extractor: Extractor,
+    /// `<Type>/<name>`, the index its rows go to, made once (see [`ResourceModel::search_index`]).
+    pub index: IndexId,
 }
 
 #[derive(Clone, Debug)]
@@ -105,15 +107,30 @@ pub struct ResourceModel {
     pub name: String,
     pub references: Vec<ReferenceElement>,
     pub params: Vec<SearchParam>,
+    /// The table and the by-id index, made once: every read and write of the type names them.
+    ids: (TabletId, IndexId),
 }
 
 impl ResourceModel {
+    pub fn new(name: String) -> Self {
+        let ids = (
+            TabletId::new(name.clone()),
+            IndexId::new(format!("{name}/by_id")),
+        );
+        Self {
+            name,
+            references: Vec::new(),
+            params: Vec::new(),
+            ids,
+        }
+    }
+
     pub fn tablet(&self) -> TabletId {
-        TabletId::new(self.name.clone())
+        self.ids.0.clone()
     }
 
     pub fn by_id(&self) -> IndexId {
-        IndexId::new(format!("{}/by_id", self.name))
+        self.ids.1.clone()
     }
 
     pub fn search_index(&self, name: &str) -> IndexId {
@@ -428,9 +445,8 @@ impl Catalog {
             .iter()
             .map(|(name, model)| {
                 let bare = ResourceModel {
-                    name: model.name.clone(),
                     references: model.references.clone(),
-                    params: Vec::new(),
+                    ..ResourceModel::new(model.name.clone())
                 };
                 (name.clone(), bare)
             })
@@ -1004,8 +1020,11 @@ pub fn index_keys(
     let id = resource_id(resource)?;
     let mut keys = vec![(model.by_id(), exact_key(id))];
     for param in model.writer_params() {
-        let index = model.search_index(&param.name);
-        keys.extend(param.extractor.keys(resource, id, &index, path_model, host));
+        keys.extend(
+            param
+                .extractor
+                .keys(resource, id, &param.index, path_model, host),
+        );
     }
     Ok(dedup_keys(keys))
 }
@@ -1019,8 +1038,11 @@ pub fn pending_index_keys(
     let id = resource_id(resource)?;
     let mut keys = Vec::new();
     for param in model.pending_params() {
-        let index = model.search_index(&param.name);
-        keys.extend(param.extractor.keys(resource, id, &index, path_model, host));
+        keys.extend(
+            param
+                .extractor
+                .keys(resource, id, &param.index, path_model, host),
+        );
     }
     Ok(dedup_keys(keys))
 }
@@ -1036,9 +1058,14 @@ fn resource_id(resource: &Value) -> Result<&str, FhirError> {
     Ok(id)
 }
 
+/// The keys, each once, in the order they first came.
 fn dedup_keys(mut keys: Vec<(IndexId, Vec<u8>)>) -> Vec<(IndexId, Vec<u8>)> {
-    let mut seen = BTreeSet::new();
-    keys.retain(|key| seen.insert(key.clone()));
+    let keep: Vec<bool> = {
+        let mut seen = HashSet::with_capacity(keys.len());
+        keys.iter().map(|key| seen.insert(key)).collect()
+    };
+    let mut keep = keep.into_iter();
+    keys.retain(|_| keep.next().unwrap_or(true));
     keys
 }
 
@@ -1128,11 +1155,7 @@ impl DefinitionsCompiler {
                 let model = self
                     .types
                     .entry(definition.type_name.clone())
-                    .or_insert_with(|| ResourceModel {
-                        name: definition.type_name.clone(),
-                        references: Vec::new(),
-                        params: Vec::new(),
-                    });
+                    .or_insert_with(|| ResourceModel::new(definition.type_name.clone()));
                 for reference in references_from(&definition.type_name, json) {
                     if !model
                         .references
@@ -1195,11 +1218,13 @@ fn add_parameters(
         {
             continue;
         }
+        let index = model.search_index(&parameter.code);
         model.params.push(SearchParam {
             name: parameter.code.clone(),
             kind: extractor.kind(),
             status: parameter.status,
             extractor,
+            index,
         });
     }
     for model in types.values_mut() {

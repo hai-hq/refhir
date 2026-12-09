@@ -35,10 +35,10 @@ pub(crate) struct Step {
     /// Whether `name` is an element of `path`, or the base of a choice.
     pub known: bool,
     /// The element's type, the first where it has several.
-    pub fhir_type: Option<String>,
+    pub fhir_type: Option<Arc<str>>,
     /// Where the element's own members are looked up: the element's path, or its type's name when
     /// the element is a type that has its members there.
-    pub child_path: String,
+    pub child_path: Arc<str>,
 }
 
 /// The steps worked out so far, by path and then by name, so a lookup needs no key built for it.
@@ -277,8 +277,8 @@ impl Model {
             choice: self.choice_path(path, name),
             loaded: !self.element_types(path).is_empty() || self.is_type(path),
             known: self.known_child(path, name),
-            fhir_type,
-            child_path,
+            fhir_type: fhir_type.map(Arc::from),
+            child_path: child_path.into(),
         }
     }
 
@@ -456,8 +456,8 @@ mod tests {
                 assert_eq!(step.known, model.known_child(path, name), "{at}");
                 let loaded = !model.element_types(path).is_empty() || model.is_type(path);
                 assert_eq!(step.loaded, loaded, "{at}");
-                assert_eq!(step.fhir_type, fhir_type, "{at}");
-                assert_eq!(step.child_path, child_path, "{at}");
+                assert_eq!(step.fhir_type.as_deref(), fhir_type.as_deref(), "{at}");
+                assert_eq!(&*step.child_path, child_path, "{at}");
             }
         }
         // A copy of the model keeps none of them and works them out the same.
@@ -465,7 +465,7 @@ mod tests {
             inner: Arc::new((*model.inner).clone()),
         };
         let step = copy.step("Patient", "contact");
-        assert_eq!(step.child_path, "Patient.contact");
+        assert_eq!(&*step.child_path, "Patient.contact");
         assert!(!Arc::ptr_eq(&step, &model.step("Patient", "contact")));
     }
 

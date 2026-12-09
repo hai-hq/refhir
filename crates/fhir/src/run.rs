@@ -222,11 +222,8 @@ pub fn dispatch(
     args: &Value,
 ) -> Result<Value, FhirError> {
     if path == "Bundle/transaction" {
-        let bundle = args
-            .get("resource")
-            .cloned()
-            .unwrap_or_else(|| args.clone());
-        return bundle::transaction(tx, catalog, &bundle, args);
+        let bundle = args.get("resource").unwrap_or(args);
+        return bundle::transaction(tx, catalog, bundle, args);
     }
     let (type_name, op) = path
         .split_once('/')

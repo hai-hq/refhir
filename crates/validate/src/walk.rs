@@ -1,5 +1,6 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use refhir_fhirpath::{Error, ErrorKind, Host, Value};
 use serde_json::{Map, Value as Json};
@@ -52,7 +53,7 @@ struct State<'a> {
     frames: RefCell<Vec<Frame>>,
     /// An invariant is copied into the snapshot of every element of its type, so the element
     /// and the datatype it is walked as both carry it. Evaluated once per node.
-    evaluated: RefCell<HashSet<(String, String)>>,
+    evaluated: RefCell<HashSet<(String, Arc<str>)>>,
 }
 
 const CORE_STRUCTURE: &str = "http://hl7.org/fhir/StructureDefinition/";
@@ -206,23 +207,19 @@ impl State<'_> {
             self.issue(Severity::Error, "structure", "expected an object", path);
             return;
         };
-        if let Some(element) = structure.base_element(path).cloned() {
-            self.constraints(&element, value, path, root, resource);
+        if let Some(element) = structure.base_element(path) {
+            self.constraints(element, value, path, root, resource);
         }
-        let children: Vec<ElementDef> = structure
-            .direct_children(path)
-            .into_iter()
-            .cloned()
-            .collect();
-        let mut used = Vec::new();
-        for element in &children {
+        let children = structure.direct_children(path);
+        let mut used: Vec<&str> = Vec::new();
+        for &element in &children {
             let name = child_name(&element.path);
             if name == "contained" {
-                used.push("contained".to_string());
+                used.push("contained");
                 self.contained(object.get("contained"), element, root);
                 continue;
             }
-            self.child(object, element, &name, structure, root, resource, &mut used);
+            self.child(object, element, name, structure, root, resource, &mut used);
         }
         let closed = !children.is_empty();
         for key in object.keys() {
@@ -240,15 +237,13 @@ impl State<'_> {
                 format!("{path}.{key}"),
             );
         }
-        if object.contains_key("extension") && !used.iter().any(|name| name == "extension") {
+        if object.contains_key("extension") && !used.contains(&"extension") {
             self.extensions(object.get("extension"), path, false, root, resource);
         }
-        if object.contains_key("modifierExtension")
-            && !used.iter().any(|name| name == "modifierExtension")
-        {
+        if object.contains_key("modifierExtension") && !used.contains(&"modifierExtension") {
             self.extensions(object.get("modifierExtension"), path, true, root, resource);
         }
-        if object.contains_key("contained") && !used.iter().any(|name| name == "contained") {
+        if object.contains_key("contained") && !used.contains(&"contained") {
             self.contained(object.get("contained"), &bare_contained(path), root);
         }
     }
@@ -258,20 +253,20 @@ impl State<'_> {
     /// the caller can tell which keys of the object no element accounts for.
     // Part of the validator's recursive walk: the arguments are the state it carries down.
     #[allow(clippy::too_many_arguments)]
-    fn child(
+    fn child<'o>(
         &self,
-        object: &serde_json::Map<String, Json>,
+        object: &'o serde_json::Map<String, Json>,
         element: &ElementDef,
-        name: &str,
+        name: &'o str,
         structure: &Structure,
         root: &Json,
         resource: &Json,
-        used: &mut Vec<String>,
+        used: &mut Vec<&'o str>,
     ) {
         if element.path.ends_with("[x]") {
-            let base = name.trim_end_matches("[x]").to_string();
-            let matches = choice_entries(object, &base, element);
-            used.extend(matches.iter().map(|(key, _)| key.clone()));
+            let base = name.trim_end_matches("[x]");
+            let matches = choice_entries(object, base, element);
+            used.extend(matches.iter().map(|(key, _)| *key));
             self.cardinality(element, matches.len(), &element.path);
             if matches.len() > 1 {
                 self.issue(
@@ -281,24 +276,24 @@ impl State<'_> {
                     &element.path,
                 );
             }
-            for (key, type_code) in &matches {
+            for &(key, type_code) in &matches {
                 if let Some(item) = object.get(key) {
-                    let underscore = object.get(&format!("_{key}"));
+                    let underscore = underscored(object, key);
                     self.repetitions(
                         item,
                         element,
                         structure,
                         root,
                         resource,
-                        Some(type_code.clone()),
+                        Some(type_code),
                         underscore,
                     );
                 }
             }
             return;
         }
-        used.push(name.to_string());
-        let underscore = object.get(&format!("_{name}"));
+        used.push(name);
+        let underscore = underscored(object, name);
         match object.get(name) {
             Some(item) => {
                 self.repetitions(item, element, structure, root, resource, None, underscore)
@@ -329,7 +324,7 @@ impl State<'_> {
         structure: &Structure,
         root: &Json,
         resource: &Json,
-        choice_type: Option<String>,
+        choice_type: Option<&str>,
         underscore: Option<&Json>,
     ) {
         let items = match value {
@@ -364,9 +359,9 @@ impl State<'_> {
         // How many items each slice took, by its index in the structure.
         let mut taken: HashMap<usize, usize> = HashMap::new();
         let name = child_name(&element.path);
-        let key = match &choice_type {
+        let key = match choice_type {
             Some(code) => format!("{}{}", name.trim_end_matches("[x]"), type_suffix(code)),
-            None => name,
+            None => name.to_string(),
         };
         let indexed = value.is_array() || underscore.is_some_and(|extra| extra.is_array());
         for (index, item) in items.iter().enumerate() {
@@ -399,14 +394,9 @@ impl State<'_> {
                         }
                         seen_order = Some(index);
                     }
-                    let slice = slice.clone();
-                    self.one(item, &slice, structure, root, resource, choice_type.clone());
+                    self.one(item, slice, structure, root, resource, choice_type);
                     self.primitive_extensions(extra, &slice.path, root, resource);
-                    let children: Vec<ElementDef> = structure
-                        .slice_children(index)
-                        .into_iter()
-                        .cloned()
-                        .collect();
+                    let children = structure.slice_children(index);
                     if !children.is_empty() {
                         self.apply_children(item, structure, &children, root, resource);
                     }
@@ -422,14 +412,7 @@ impl State<'_> {
                     continue;
                 }
             }
-            self.one(
-                item,
-                element,
-                structure,
-                root,
-                resource,
-                choice_type.clone(),
-            );
+            self.one(item, element, structure, root, resource, choice_type);
             self.primitive_extensions(extra, &element.path, root, resource);
         }
         self.slice_cardinalities(element, structure, &taken);
@@ -544,22 +527,22 @@ impl State<'_> {
         &self,
         item: &Json,
         structure: &Structure,
-        children: &[ElementDef],
+        children: &[&ElementDef],
         root: &Json,
         resource: &Json,
     ) {
         let Some(object) = item.as_object() else {
             return;
         };
-        let mut used = Vec::new();
-        for element in children {
+        let mut used: Vec<&str> = Vec::new();
+        for &element in children {
             // A slice of a child is held to what its own slicing says of the child's values,
             // not applied to all of them as if it were another child.
             if element.slice_name.is_some() {
                 continue;
             }
             let name = child_name(&element.path);
-            self.child(object, element, &name, structure, root, resource, &mut used);
+            self.child(object, element, name, structure, root, resource, &mut used);
         }
     }
 
@@ -570,7 +553,7 @@ impl State<'_> {
         structure: &Structure,
         root: &Json,
         resource: &Json,
-        choice_type: Option<String>,
+        choice_type: Option<&str>,
     ) {
         self.constraints(element, value, &element.path, root, resource);
         if let Some(fixed) = &element.fixed {
@@ -594,9 +577,13 @@ impl State<'_> {
             }
         }
         self.bounds(element, value);
-        let type_codes: Vec<String> = match &choice_type {
-            Some(code) => vec![code.clone()],
-            None => element.types.iter().map(|item| item.code.clone()).collect(),
+        let type_codes: Vec<&str> = match choice_type {
+            Some(code) => vec![code],
+            None => element
+                .types
+                .iter()
+                .map(|item| item.code.as_str())
+                .collect(),
         };
         if type_codes.is_empty() {
             if value.is_object() {
@@ -610,7 +597,7 @@ impl State<'_> {
         }
         if type_codes.iter().all(|code| is_primitive(code)) {
             let mut failure = None;
-            for code in &type_codes {
+            for &code in &type_codes {
                 match check_primitive(self.schema, code, value) {
                     None => {
                         failure = None;
@@ -627,13 +614,13 @@ impl State<'_> {
                     &element.path,
                 );
             }
-            self.binding(element, value, type_codes.first().map(String::as_str));
+            self.binding(element, value, type_codes.first().copied());
             return;
         }
-        if type_codes.iter().any(|code| code == "Reference") {
+        if type_codes.contains(&"Reference") {
             self.reference(value, element);
         }
-        self.binding(element, value, type_codes.first().map(String::as_str));
+        self.binding(element, value, type_codes.first().copied());
         if !value.is_object() {
             self.issue(
                 Severity::Error,
@@ -649,7 +636,7 @@ impl State<'_> {
         let inline = type_codes.is_empty()
             || type_codes
                 .iter()
-                .all(|code| code == "Element" || code == "BackboneElement");
+                .all(|&code| code == "Element" || code == "BackboneElement");
         if inline {
             self.referenced_constraints(element, structure, value, root, resource);
             self.descend(value, structure, &element.path, root, resource);
@@ -657,7 +644,7 @@ impl State<'_> {
         }
         if let Some(code) = type_codes
             .iter()
-            .find(|code| !is_primitive(code) && code.as_str() != "Reference")
+            .find(|&&code| !is_primitive(code) && code != "Reference")
         {
             let nested_info = self
                 .schema
@@ -686,10 +673,10 @@ impl State<'_> {
         let Some(target_id) = &element.content_reference else {
             return;
         };
-        let Some(target) = structure.element_by_id(target_id).cloned() else {
+        let Some(target) = structure.element_by_id(target_id) else {
             return;
         };
-        self.constraints(&target, value, &element.path, root, resource);
+        self.constraints(target, value, &element.path, root, resource);
     }
 
     fn descend(
@@ -1000,14 +987,14 @@ impl State<'_> {
         root: &Json,
         resource: &Json,
     ) {
+        if element.constraints.is_empty() {
+            return;
+        }
         let node = self.locate(path.to_string());
         for constraint in &element.constraints {
             // The key alone is not the rule: a profile can redefine an inherited key with another
             // severity or wording, and that one still has to run.
-            let rule = format!(
-                "{}|{:?}|{}",
-                constraint.key, constraint.severity, constraint.human
-            );
+            let rule = constraint.rule.clone();
             if !self.evaluated.borrow_mut().insert((node.clone(), rule)) {
                 continue;
             }
@@ -1098,8 +1085,21 @@ fn profile_urls(instance: &Json) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn child_name(path: &str) -> String {
-    path.rsplit('.').next().unwrap_or(path).to_string()
+fn child_name(path: &str) -> &str {
+    path.rsplit('.').next().unwrap_or(path)
+}
+
+/// The `_name` member of an object, which holds the id and extensions of the primitive `name`.
+/// Looked up for every element an object could have, so the key is put together on the stack.
+fn underscored<'o>(object: &'o Map<String, Json>, name: &str) -> Option<&'o Json> {
+    let mut buffer = [0u8; 64];
+    let Some(key) = buffer.get_mut(..name.len() + 1) else {
+        return object.get(&format!("_{name}"));
+    };
+    key[0] = b'_';
+    key[1..].copy_from_slice(name.as_bytes());
+    // An underscore followed by valid UTF-8 is valid UTF-8.
+    object.get(std::str::from_utf8(key).ok()?)
 }
 
 fn sibling_at(underscore: Option<&Json>, index: usize) -> Option<&Json> {
@@ -1111,16 +1111,16 @@ fn sibling_at(underscore: Option<&Json>, index: usize) -> Option<&Json> {
     }
 }
 
-fn choice_entries(
-    object: &Map<String, Json>,
+fn choice_entries<'o, 'e>(
+    object: &'o Map<String, Json>,
     base: &str,
-    element: &ElementDef,
-) -> Vec<(String, String)> {
+    element: &'e ElementDef,
+) -> Vec<(&'o str, &'e str)> {
     let mut matches = Vec::new();
     for type_ref in &element.types {
         let key = format!("{base}{}", type_suffix(&type_ref.code));
-        if object.contains_key(&key) {
-            matches.push((key, type_ref.code.clone()));
+        if let Some((key, _)) = object.get_key_value(&key) {
+            matches.push((key.as_str(), type_ref.code.as_str()));
         }
     }
     matches

@@ -1,6 +1,7 @@
 //! Identifiers and timestamps shared by the engine.
 
 use std::fmt;
+use std::sync::Arc;
 
 /// A value that does not fit the type it was meant for: a timestamp the database cannot store, or
 /// bytes that are not a valid name.
@@ -64,13 +65,14 @@ impl fmt::Display for Timestamp {
     }
 }
 
-/// FHIR resource type, stored as the `table_id` of a document.
+/// FHIR resource type, stored as the `table_id` of a document. The name is shared: a write
+/// carries it on every document and index row, and a copy is a count, not an allocation.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct TabletId(String);
+pub struct TabletId(Arc<str>);
 
 impl TabletId {
     pub fn new(name: impl Into<String>) -> Self {
-        Self(name.into())
+        Self(Arc::from(name.into()))
     }
 
     pub fn as_str(&self) -> &str {
@@ -93,13 +95,14 @@ impl fmt::Display for TabletId {
     }
 }
 
-/// Index identity: a declared name such as `Patient/by_id`.
+/// Index identity: a declared name such as `Patient/by_id`. Shared, as [`TabletId`] is: every
+/// index row a write makes names its index.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct IndexId(String);
+pub struct IndexId(Arc<str>);
 
 impl IndexId {
     pub fn new(name: impl Into<String>) -> Self {
-        Self(name.into())
+        Self(Arc::from(name.into()))
     }
 
     pub fn as_str(&self) -> &str {

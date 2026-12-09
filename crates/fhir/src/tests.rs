@@ -75,6 +75,7 @@ fn unprocessable<T: std::fmt::Debug>(result: Result<T, RunError>) -> Value {
 
 mod bundle_if_match;
 mod bundle_reads;
+mod cached_rows;
 mod date_search;
 
 fn patient(id: &str, active: bool, family: &str) -> Value {

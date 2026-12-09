@@ -61,8 +61,8 @@ pub fn json_value(value: &Json) -> Value<'static> {
         fhir_type: value
             .get("resourceType")
             .and_then(|item| item.as_str())
-            .map(|item| item.to_string()),
-        path: String::new(),
+            .map(std::sync::Arc::from),
+        path: "".into(),
         extensions: Vec::new(),
     }
 }

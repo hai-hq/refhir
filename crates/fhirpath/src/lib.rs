@@ -187,6 +187,99 @@ mod context_tests {
         assert_eq!(answer(within, true), Some(true));
     }
 
+    /// Strict about unknown members, which an empty model has none of: so the same as
+    /// `EmptyHost` but that `and`, `or` and `implies` never skip their right operand.
+    struct NoShortcut;
+
+    impl Host for NoShortcut {
+        fn strict(&self) -> bool {
+            true
+        }
+    }
+
+    /// `and`, `or` and `implies` skip a right operand that cannot change the answer only where
+    /// evaluating it could not fail either, so the answer, or the error, is the one evaluating
+    /// both operands gives. ele-1, on every element, is the case this is for.
+    #[test]
+    fn a_decided_logic_operator_answers_as_if_both_operands_ran() {
+        let resource = json!({
+            "resourceType": "Patient", "id": "p1", "active": true,
+            "name": [{"family": "A", "given": ["X"]}, {"family": "B"}],
+            "birthDate": "1980-01-01"
+        });
+        let lefts = [
+            "true",
+            "false",
+            "{}",
+            "active",
+            "birthDate.hasValue()",
+            "gender.exists()",
+            "name.family",
+            "name.count() > 1",
+            "(1 | 2) > 0",
+        ];
+        let rights = [
+            "true",
+            "false",
+            "{}",
+            "hasValue()",
+            "children().count() > id.count()",
+            "name.family = 'A'",
+            "name.count() > 1",
+            "name.exists() and birthDate.exists()",
+            "active",
+            "name.family",
+            "name.family > 'A'",
+            "(1 | 2) > 0",
+            "birthDate is System.Date",
+            "name.where(family = 'A').exists()",
+            "%resource.id = 'p1'",
+            "1 / 0 = 1",
+            "'a'.length() > 0",
+        ];
+        let mut shortcuts = 0;
+        for op in ["and", "or", "implies", "xor"] {
+            for left in lefts {
+                for right in rights {
+                    let text = format!("({left}) {op} ({right})");
+                    let expr = parse(&text).unwrap();
+                    for invariant in [false, true] {
+                        let run = |host: &dyn Host| {
+                            let model = Model::new();
+                            if invariant {
+                                evaluate_invariant(
+                                    &expr, &resource, "", &resource, &resource, &model, host,
+                                )
+                            } else {
+                                evaluate(&expr, &resource, &model, host)
+                            }
+                            .map(|items| items.iter().map(Value::render).collect::<Vec<_>>())
+                            .map_err(|error| error.message)
+                        };
+                        assert_eq!(run(&EmptyHost), run(&NoShortcut), "{text}");
+                    }
+                    if parse(right).unwrap().lenient_single() {
+                        shortcuts += 1;
+                    }
+                }
+            }
+        }
+        assert!(shortcuts > 100, "{shortcuts}");
+        // What ele-1 needs, and what must not be skipped.
+        assert!(parse("children().count() > id.count()")
+            .unwrap()
+            .lenient_single());
+        for fallible in [
+            "name.family > 'A'",
+            "name.family",
+            "1 / 0 = 1",
+            "%resource.id = 'p1'",
+            "name.where(family = 'A').exists()",
+        ] {
+            assert!(!parse(fallible).unwrap().lenient_single(), "{fallible}");
+        }
+    }
+
     #[test]
     fn membership_is_false_when_the_collection_is_empty() {
         let root = json!({});

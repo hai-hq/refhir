@@ -4,7 +4,8 @@
 //! `PUT Slot/<id>` entries, with update-as-create on, so every id is new. This writes 1,000 entries
 //! three ways (a transaction of PUTs, a transaction of POSTs, a batch of PUTs) on a database of its
 //! own on the server `REFHIR_TEST_POSTGRES_URL` names, and prints the milliseconds per entry and how
-//! the commit's time split. It runs the operations on a blocking thread of a Tokio runtime, as the
+//! the commit's time split. A fourth run is a hospital's first setup: Schedules, Patients and
+//! Slots in one transaction. It runs the operations on a blocking thread of a Tokio runtime, as the
 //! HTTP server does. Run with:
 //! `cargo test --release -p refhir-fhir --test bundle_speed_postgres -- --ignored --nocapture`
 
@@ -41,6 +42,67 @@ fn slot(id: &str, minute: usize) -> Value {
     })
 }
 
+/// A Patient as an EHR import sends one: identifiers, a name, contacts, an address.
+fn patient(id: &str, n: usize) -> Value {
+    json!({
+        "resourceType": "Patient", "id": id, "active": true,
+        "identifier": [
+            {"use": "usual", "system": "http://example.org/mrn", "value": format!("MRN-{n:06}")},
+            {"system": "http://example.org/national-id", "value": format!("NID{n:09}")}
+        ],
+        "name": [{"use": "official", "family": format!("Family{n}"), "given": ["Ada", "Ngozi"]}],
+        "telecom": [
+            {"system": "phone", "value": format!("+234800{n:07}"), "use": "mobile"},
+            {"system": "email", "value": format!("patient{n}@example.org")}
+        ],
+        "gender": if n % 2 == 0 { "female" } else { "male" },
+        "birthDate": format!("19{:02}-{:02}-{:02}", 40 + n % 60, 1 + n % 12, 1 + n % 28),
+        "address": [{"use": "home", "line": [format!("{n} Marina Road")], "city": "Lagos",
+                     "state": "Lagos", "country": "NG"}],
+        "managingOrganization": {"reference": "Organization/bench-organization"}
+    })
+}
+
+/// What a hospital's first setup writes in one transaction: its Organization, a Location, ten
+/// Schedules, then Patients and Slots (one Patient to two Slots) up to `ENTRIES` entries in all.
+fn mixed_bundle(prefix: &str) -> Value {
+    let mut entries = vec![
+        json!({"resource": {"resourceType": "Organization", "id": "bench-organization",
+                            "name": "Hospital"},
+               "request": {"method": "PUT", "url": "Organization/bench-organization"}}),
+        json!({"resource": {"resourceType": "Location", "id": "bench-location", "name": "Clinic"},
+               "request": {"method": "PUT", "url": "Location/bench-location"}}),
+    ];
+    for n in 0..10 {
+        let id = format!("{prefix}-schedule-{n}");
+        entries.push(json!({
+            "resource": {"resourceType": "Schedule", "id": id, "active": true,
+                         "serviceType": [{"coding": [{"system": "http://example.org/service",
+                                                      "code": "gp"}]}],
+                         "actor": [{"reference": "Location/bench-location"}],
+                         "planningHorizon": {"start": "2026-12-01T00:00:00Z",
+                                             "end": "2026-12-31T23:59:59Z"}},
+            "request": {"method": "PUT", "url": format!("Schedule/{id}")}
+        }));
+    }
+    let mut n = 0;
+    while entries.len() < ENTRIES {
+        let (resource, url) = if n % 3 == 0 {
+            let id = format!("{prefix}-patient-{n}");
+            (patient(&id, n), format!("Patient/{id}"))
+        } else {
+            let id = format!("{prefix}-slot-{n}");
+            let mut slot = slot(&id, n);
+            slot["schedule"] =
+                json!({"reference": format!("Schedule/{prefix}-schedule-{}", n % 10)});
+            (slot, format!("Slot/{id}"))
+        };
+        entries.push(json!({"resource": resource, "request": {"method": "PUT", "url": url}}));
+        n += 1;
+    }
+    json!({"resourceType": "Bundle", "type": "transaction", "entry": entries})
+}
+
 /// A Location and a Schedule, then Slots up to `ENTRIES` entries in all.
 fn bundle(kind: &str, method: &str, prefix: &str) -> Value {
     let mut entries = vec![
@@ -65,6 +127,26 @@ fn bundle(kind: &str, method: &str, prefix: &str) -> Value {
         entries.push(entry);
     }
     json!({"resourceType": "Bundle", "type": kind, "entry": entries})
+}
+
+/// CPU time this process has used, in nanoseconds. Postgres runs in a process of its own, so this
+/// is the server's work alone, and it says much less about how busy the machine is than the wall
+/// clock does.
+#[cfg(unix)]
+fn cpu_ns() -> u64 {
+    let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
+    // SAFETY: `getrusage` fills the struct it is given; `RUSAGE_SELF` is always valid.
+    let usage = unsafe {
+        libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr());
+        usage.assume_init()
+    };
+    let ns = |time: libc::timeval| time.tv_sec as u64 * 1_000_000_000 + time.tv_usec as u64 * 1_000;
+    ns(usage.ru_utime) + ns(usage.ru_stime)
+}
+
+#[cfg(not(unix))]
+fn cpu_ns() -> u64 {
+    0
 }
 
 fn uuid_like(n: usize) -> String {
@@ -100,8 +182,8 @@ fn bundle_speed_on_postgres() {
         .unwrap();
     // The catalog reads a type's definitions and search parameters when first used; a small
     // bundle first keeps that out of the first measurement.
-    let mut warm = bundle("transaction", "PUT", "warm-up");
-    warm["entry"].as_array_mut().unwrap().truncate(3);
+    let mut warm = mixed_bundle("warm-up");
+    warm["entry"].as_array_mut().unwrap().truncate(15);
     let warm = json!({ "resource": warm });
     let (db2, catalog2, store2) = (db.clone(), catalog.clone(), store.clone());
     runtime
@@ -119,24 +201,45 @@ fn bundle_speed_on_postgres() {
     let runs = [
         ("transaction PUT", "transaction", "PUT", "tput"),
         ("transaction POST", "transaction", "POST", "tpost"),
+        ("transaction mixed", "transaction", "mixed", "tmix"),
         ("batch PUT", "batch", "PUT", "bput"),
     ];
+    // `REFHIR_BENCH_ROUNDS` repeats the transactions (not the batch, which is commit-bound), each
+    // round with new ids, to give a profiler something to sample.
+    let rounds: usize = std::env::var("REFHIR_BENCH_ROUNDS")
+        .ok()
+        .and_then(|text| text.parse().ok())
+        .unwrap_or(1);
+    let runs = (0..rounds).flat_map(|round| {
+        runs.iter()
+            .filter(move |run| round == 0 || run.1 == "transaction")
+            .map(move |&(label, kind, method, prefix)| {
+                (label, kind, method, format!("{prefix}{round}"))
+            })
+    });
     for (label, kind, method, prefix) in runs {
         let path = if kind == "batch" {
             "Bundle/batch"
         } else {
             "Bundle/transaction"
         };
-        let args = json!({"resource": bundle(kind, method, prefix)});
+        let body = if method == "mixed" {
+            mixed_bundle(&prefix)
+        } else {
+            bundle(kind, method, &prefix)
+        };
+        let args = json!({ "resource": body });
         let before = db.stats();
         let (db2, catalog2, store2) = (db.clone(), catalog.clone(), store.clone());
         let started = Instant::now();
+        let cpu_before = cpu_ns();
         let result = runtime
             .block_on(runtime.spawn_blocking(move || {
                 commit_operation(store2.as_ref(), &db2, &catalog2, path, &args)
             }))
             .unwrap();
         let elapsed = started.elapsed();
+        let cpu = cpu_ns() - cpu_before;
         let value = result
             .unwrap_or_else(|err| panic!("{label}: {err:?}"))
             .value;
@@ -149,10 +252,11 @@ fn bundle_speed_on_postgres() {
         let after = db.stats();
         let ms = |ns: u64| ns as f64 / 1e6;
         println!(
-            "{label:>17}: {ENTRIES} entries in {:>8.1} ms = {:.3} ms/entry \
+            "{label:>17}: {ENTRIES} entries in {:>8.1} ms = {:.3} ms/entry, CPU {:.3} ms/entry \
              (commits {}, persist {:.1} ms, occ-validate {:.1} ms, watermark {:.1} ms)",
             elapsed.as_secs_f64() * 1e3,
             elapsed.as_secs_f64() * 1e3 / ENTRIES as f64,
+            ms(cpu) / ENTRIES as f64,
             after.commits - before.commits,
             ms(after.persist_ns - before.persist_ns),
             ms(after.validate_ns - before.validate_ns),

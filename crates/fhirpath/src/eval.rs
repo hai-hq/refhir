@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use regex::Regex;
 use rust_decimal::Decimal;
@@ -110,7 +111,7 @@ fn evaluate_focused<'a>(
     let focus_node = node_from_json(
         Cow::Borrowed(focus),
         focus_type(focus, focus_path, model),
-        focus_path.to_string(),
+        focus_path,
         Vec::new(),
     );
     let ctx = Ctx {
@@ -128,14 +129,14 @@ fn evaluate_focused<'a>(
     Ok(outcome.items)
 }
 
-fn focus_type(focus: &Json, focus_path: &str, model: &Model) -> Option<String> {
+fn focus_type(focus: &Json, focus_path: &str, model: &Model) -> Option<Arc<str>> {
     if focus_path.is_empty() {
         return resource_type(focus);
     }
     model
         .element_types(focus_path)
         .first()
-        .cloned()
+        .map(|name| Arc::from(name.as_str()))
         .or_else(|| resource_type(focus))
 }
 
@@ -325,7 +326,7 @@ impl<'c, 'a> Ctx<'c, 'a> {
         Ok(materialize_list(
             value,
             extensions,
-            step.fhir_type.as_deref(),
+            step.fhir_type.as_ref(),
             &step.child_path,
         ))
     }
@@ -590,6 +591,19 @@ impl<'c, 'a> Ctx<'c, 'a> {
         ordered: bool,
     ) -> Result<Outcome<'a>, Error> {
         let left = self.logic_operand(left, focus, ordered)?;
+        // Where the left operand decides the answer, the right one is evaluated only if it could
+        // fail: an error it raises is the answer, as it was before this shortcut.
+        let decided = match (op, left) {
+            (BinOp::Or, Some(true)) => Some(true),
+            (BinOp::And, Some(false)) => Some(false),
+            (BinOp::Implies, Some(false)) => Some(true),
+            _ => None,
+        };
+        if let Some(value) = decided {
+            if !self.host.strict() && right.lenient_single() {
+                return Ok(one(Value::system_bool(value)));
+            }
+        }
         let right = self.logic_operand(right, focus, ordered)?;
         let value = match op {
             BinOp::And => match (left, right) {
@@ -1233,8 +1247,8 @@ impl<'c, 'a> Ctx<'c, 'a> {
                     });
                 }
                 let expected = url.rsplit('/').next().unwrap_or("");
-                let actual = resource_type(json).unwrap_or_default();
-                Ok(one(Value::system_bool(actual == expected)))
+                let actual = json.get("resourceType").and_then(|value| value.as_str());
+                Ok(one(Value::system_bool(actual.unwrap_or("") == expected)))
             }
             "length" | "upper" | "lower" | "toChars" | "indexOf" | "substring" | "startsWith"
             | "endsWith" | "contains" | "replace" | "matches" | "matchesFull"
@@ -1301,7 +1315,7 @@ impl<'c, 'a> Ctx<'c, 'a> {
                     items.push(node_from_json(
                         Cow::Borrowed(resource),
                         resource_type(resource),
-                        String::new(),
+                        "",
                         Vec::new(),
                     ));
                 }
@@ -1315,7 +1329,7 @@ impl<'c, 'a> Ctx<'c, 'a> {
                 items.push(node_from_json(
                     Cow::Owned(resource),
                     fhir_type,
-                    String::new(),
+                    "",
                     Vec::new(),
                 ));
             }
@@ -1650,7 +1664,7 @@ impl<'c, 'a> Ctx<'c, 'a> {
                 return Ok(node_from_json(
                     Cow::Borrowed(self.resource),
                     resource_type(self.resource),
-                    String::new(),
+                    "",
                     Vec::new(),
                 ))
             }
@@ -1658,7 +1672,7 @@ impl<'c, 'a> Ctx<'c, 'a> {
                 return Ok(node_from_json(
                     Cow::Borrowed(self.root_resource),
                     resource_type(self.root_resource),
-                    String::new(),
+                    "",
                     Vec::new(),
                 ))
             }
@@ -1716,7 +1730,7 @@ fn cast_one<'a>(item: &Value<'a>, target: &str) -> Vec<Value<'a>> {
         ..
     } = item
     {
-        if fhir_type == target {
+        if &**fhir_type == target {
             return vec![item.clone()];
         }
     }
@@ -2131,7 +2145,7 @@ fn temporal_kind_of(value: &Value) -> crate::value::TimeKind {
         Value::Node {
             fhir_type: Some(name),
             ..
-        } if name == "dateTime" || name == "instant" => crate::value::TimeKind::DateTime,
+        } if &**name == "dateTime" || &**name == "instant" => crate::value::TimeKind::DateTime,
         Value::Node { json, .. } if json.as_str().is_some_and(|text| text.contains('T')) => {
             crate::value::TimeKind::DateTime
         }
@@ -2468,10 +2482,10 @@ fn is_null_node(value: &Value) -> bool {
     matches!(value, Value::Node { json, .. } if json.is_null())
 }
 
-fn resource_type(json: &Json) -> Option<String> {
+fn resource_type(json: &Json) -> Option<Arc<str>> {
     json.get("resourceType")
         .and_then(|value| value.as_str())
-        .map(|value| value.to_string())
+        .map(Arc::from)
 }
 
 /// The values a plain path of members (`Slot.start`, `Appointment.participant.actor`) reads out of
@@ -2504,9 +2518,7 @@ pub fn member_values<'a>(expr: &Expr, root: &'a Json, model: &Model) -> Option<V
             return None;
         }
         // The same steps `child` takes, in the same order.
-        let path = step
-            .as_ref()
-            .map_or(root_name, |step| step.child_path.as_str());
+        let path = step.as_ref().map_or(root_name, |step| &*step.child_path);
         let next_step = model.step(path, name);
         if next_step.choice.is_some() || !next_step.known {
             return None;
@@ -2534,14 +2546,14 @@ pub fn member_values<'a>(expr: &Expr, root: &'a Json, model: &Model) -> Option<V
 
 fn node_from_json<'a>(
     json: Cow<'a, Json>,
-    fhir_type: Option<String>,
-    path: String,
+    fhir_type: Option<Arc<str>>,
+    path: &str,
     extensions: Vec<Cow<'a, Json>>,
 ) -> Value<'a> {
     let path = if path.is_empty() {
-        fhir_type.clone().unwrap_or_default()
+        fhir_type.clone().unwrap_or_else(|| Arc::from(""))
     } else {
-        path
+        Arc::from(path)
     };
     let fhir_type = fhir_type.or_else(|| resource_type(&json));
     Value::Node {
@@ -2637,8 +2649,8 @@ fn extension_siblings<'a: 'p, 'p>(json: Base<'a, 'p>, name: &str) -> Option<Base
 fn materialize_list<'a: 'p, 'p>(
     value: Base<'a, 'p>,
     extensions: Option<Base<'a, 'p>>,
-    fhir_type: Option<&str>,
-    path: &str,
+    fhir_type: Option<&Arc<str>>,
+    path: &Arc<str>,
 ) -> Vec<Value<'a>> {
     // An array of `_name` pairs with the array of values by position; an object goes with the
     // first value.
@@ -2658,8 +2670,8 @@ fn materialize_list<'a: 'p, 'p>(
 fn materialize_one<'a: 'p, 'p>(
     value: Base<'a, 'p>,
     extension: Option<Base<'a, 'p>>,
-    fhir_type: Option<&str>,
-    path: &str,
+    fhir_type: Option<&Arc<str>>,
+    path: &Arc<str>,
 ) -> Value<'a> {
     let extensions = extension
         .and_then(|value| value.get("extension"))
@@ -2669,7 +2681,10 @@ fn materialize_one<'a: 'p, 'p>(
     // An element that holds a resource (`contained`, `Bundle.entry.resource`) is typed by the
     // abstract `Resource`, which has none of the elements of the resource in it: the resource is of
     // the type it names, and is read as one, so `contained.contained` (dom-2) finds what is there.
-    if matches!(fhir_type, Some("Resource" | "DomainResource")) {
+    if matches!(
+        fhir_type.map(|name| &**name),
+        Some("Resource" | "DomainResource")
+    ) {
         if let Some(name) = resource_type(value.json()) {
             return Value::Node {
                 json: value.cow(),
@@ -2685,8 +2700,8 @@ fn materialize_one<'a: 'p, 'p>(
     };
     Value::Node {
         json,
-        fhir_type: fhir_type.map(|value| value.to_string()),
-        path: path.to_string(),
+        fhir_type: fhir_type.cloned(),
+        path: path.clone(),
         extensions,
     }
 }
@@ -2733,6 +2748,8 @@ fn choice_values<'a: 'p, 'p>(
         } else {
             format!("{path}.{name}")
         };
+        let fhir_type: Arc<str> = fhir_type.into();
+        let child_path: Arc<str> = child_path.into();
         items.extend(materialize_list(value, None, Some(&fhir_type), &child_path));
     }
     items
@@ -2825,7 +2842,7 @@ impl<'c, 'a> Ctx<'c, 'a> {
                 children.extend(materialize_list(
                     value,
                     extension_siblings(json, key),
-                    step.fhir_type.as_deref(),
+                    step.fhir_type.as_ref(),
                     &step.child_path,
                 ));
             }

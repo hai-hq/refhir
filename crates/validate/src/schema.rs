@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::Hash;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use refhir_fhirpath::{parse, Expr, Model, ModelBuilder};
 use serde_json::Value as Json;
@@ -96,6 +96,9 @@ pub struct Constraint {
     pub severity: Severity,
     pub human: String,
     pub parsed: Option<Expr>,
+    /// What makes this the rule it is (key, severity and wording), which the validator runs once
+    /// per node however many times the snapshot repeats it. Made once here, not per node.
+    pub rule: Arc<str>,
 }
 
 #[derive(Clone, Debug)]
@@ -125,6 +128,49 @@ pub struct Structure {
     pub kind: String,
     pub derivation: String,
     pub elements: Vec<ElementDef>,
+    /// Where each element is, by id, by path and by parent, built when first asked. The validator
+    /// asks at every node of every resource, and a scan of a snapshot of hundreds of elements at
+    /// each was a large part of what validating a resource cost.
+    index: OnceLock<StructureIndex>,
+}
+
+/// Positions in [`Structure::elements`], each the first that the scan it replaces would find.
+#[derive(Clone, Debug, Default)]
+struct StructureIndex {
+    /// The element with this id.
+    by_id: HashMap<String, usize>,
+    /// The element with this path that is not a slice.
+    base: HashMap<String, usize>,
+    /// The elements one level below this path, slices left out, one per path, in order.
+    children: HashMap<String, Vec<usize>>,
+}
+
+impl StructureIndex {
+    fn of(elements: &[ElementDef]) -> Self {
+        let mut index = Self::default();
+        let mut seen = HashSet::new();
+        for (position, element) in elements.iter().enumerate() {
+            index.by_id.entry(element.id.clone()).or_insert(position);
+            if element.slice_name.is_some() {
+                continue;
+            }
+            index.base.entry(element.path.clone()).or_insert(position);
+            // `is_direct_child(parent, path)` holds for exactly one parent: the path up to its
+            // last dot, when something follows the dot.
+            let Some((parent, name)) = element.path.rsplit_once('.') else {
+                continue;
+            };
+            if name.is_empty() || !seen.insert(element.path.as_str()) {
+                continue;
+            }
+            index
+                .children
+                .entry(parent.to_string())
+                .or_default()
+                .push(position);
+        }
+        index
+    }
 }
 
 /// Bytes a parsed JSON value takes, roughly: enough to weigh what a cache holds.
@@ -181,25 +227,34 @@ impl Structure {
             .unwrap_or(self.type_name.as_str())
     }
 
+    fn index(&self) -> &StructureIndex {
+        self.index
+            .get_or_init(|| StructureIndex::of(&self.elements))
+    }
+
     pub fn base_element(&self, path: &str) -> Option<&ElementDef> {
-        self.elements
-            .iter()
-            .find(|element| element.path == path && element.slice_name.is_none())
+        let position = *self.index().base.get(path)?;
+        Some(&self.elements[position])
     }
 
     pub fn element_by_id(&self, id: &str) -> Option<&ElementDef> {
-        self.elements.iter().find(|element| element.id == id)
+        let position = *self.index().by_id.get(id)?;
+        Some(&self.elements[position])
     }
 
     /// Follow `contentReference` so a nested backbone uses the original element's children.
     pub fn canonical_path(&self, path: &str) -> String {
-        let mut current = path.to_string();
+        self.canonical_path_ref(path).to_string()
+    }
+
+    fn canonical_path_ref<'s>(&'s self, path: &'s str) -> &'s str {
+        let mut current = path;
         for _ in 0..8 {
-            let Some(element) = self.element_by_id(&current) else {
+            let Some(element) = self.element_by_id(current) else {
                 break;
             };
             match &element.content_reference {
-                Some(target) => current = target.clone(),
+                Some(target) => current = target,
                 None => break,
             }
         }
@@ -207,20 +262,17 @@ impl Structure {
     }
 
     pub fn direct_children(&self, parent: &str) -> Vec<&ElementDef> {
-        let parent = self.canonical_path(parent);
-        let mut seen = Vec::new();
-        let mut children = Vec::new();
-        for element in &self.elements {
-            if element.slice_name.is_some() || !is_direct_child(&parent, &element.path) {
-                continue;
-            }
-            if seen.iter().any(|path| path == &element.path) {
-                continue;
-            }
-            seen.push(element.path.clone());
-            children.push(element);
-        }
-        children
+        let parent = self.canonical_path_ref(parent);
+        self.index()
+            .children
+            .get(parent)
+            .map(|positions| {
+                positions
+                    .iter()
+                    .map(|&position| &self.elements[position])
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     pub fn slices(&self, path: &str) -> Vec<(usize, &ElementDef)> {
@@ -646,6 +698,7 @@ fn compile_structure(definition: &Json, shared: &mut Shared) -> Option<Structure
         kind: head.kind,
         derivation: head.derivation,
         elements,
+        index: OnceLock::new(),
     })
 }
 
@@ -775,24 +828,29 @@ fn shared_constraint(
 fn compile_constraint(value: &Json) -> Option<Constraint> {
     let expression = value.get("expression").and_then(|item| item.as_str())?;
     let parsed = parse(expression).ok();
+    let key = value
+        .get("key")
+        .and_then(|item| item.as_str())
+        .unwrap_or("")
+        .to_string();
+    let severity = Severity::parse(
+        value
+            .get("severity")
+            .and_then(|item| item.as_str())
+            .unwrap_or("error"),
+    );
+    let human = value
+        .get("human")
+        .and_then(|item| item.as_str())
+        .unwrap_or(expression)
+        .to_string();
+    let rule = format!("{key}|{severity:?}|{human}").into();
     Some(Constraint {
-        key: value
-            .get("key")
-            .and_then(|item| item.as_str())
-            .unwrap_or("")
-            .to_string(),
-        severity: Severity::parse(
-            value
-                .get("severity")
-                .and_then(|item| item.as_str())
-                .unwrap_or("error"),
-        ),
-        human: value
-            .get("human")
-            .and_then(|item| item.as_str())
-            .unwrap_or(expression)
-            .to_string(),
+        key,
+        severity,
+        human,
         parsed,
+        rule,
     })
 }
 
@@ -903,6 +961,96 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    /// The R4 core definitions, as a package holds them.
+    fn r4_definitions() -> Vec<Json> {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../fhir/fixtures/r4");
+        let mut definitions = Vec::new();
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("");
+            if name.starts_with("StructureDefinition-") {
+                let text = std::fs::read_to_string(&path).unwrap();
+                definitions.push(serde_json::from_str(&text).unwrap());
+            }
+        }
+        definitions
+    }
+
+    /// `direct_children` as it was before the index: a scan of every element.
+    fn scanned_children<'s>(structure: &'s Structure, parent: &str) -> Vec<&'s ElementDef> {
+        let parent = structure.canonical_path(parent);
+        let mut seen: Vec<&str> = Vec::new();
+        let mut children = Vec::new();
+        for element in &structure.elements {
+            if element.slice_name.is_some() || !is_direct_child(&parent, &element.path) {
+                continue;
+            }
+            if seen.contains(&element.path.as_str()) {
+                continue;
+            }
+            seen.push(&element.path);
+            children.push(element);
+        }
+        children
+    }
+
+    /// The index finds, for every path and id in every R4 structure (profiles with slices among
+    /// them), the element a scan of the snapshot finds; and for a path no element has, nothing.
+    #[test]
+    fn indexed_lookups_find_what_a_scan_finds() {
+        let mut shared = Shared::default();
+        let mut compared = 0;
+        let same = |left: Option<&ElementDef>, right: Option<&ElementDef>| match (left, right) {
+            (Some(left), Some(right)) => std::ptr::eq(left, right),
+            (None, None) => true,
+            _ => false,
+        };
+        for definition in r4_definitions() {
+            let Some(structure) = compile_structure(&definition, &mut shared) else {
+                continue;
+            };
+            let mut paths: Vec<String> = Vec::new();
+            for element in &structure.elements {
+                paths.push(element.path.clone());
+                paths.push(element.id.clone());
+                paths.push(format!("{}.nothing", element.path));
+                if let Some(target) = &element.content_reference {
+                    paths.push(target.clone());
+                }
+            }
+            paths.push(String::new());
+            paths.push("Nothing".into());
+            for path in &paths {
+                let scanned = structure
+                    .elements
+                    .iter()
+                    .find(|element| &element.path == path && element.slice_name.is_none());
+                assert!(same(structure.base_element(path), scanned), "{path}");
+                let by_id = structure
+                    .elements
+                    .iter()
+                    .find(|element| &element.id == path);
+                assert!(same(structure.element_by_id(path), by_id), "{path}");
+                let indexed = structure.direct_children(path);
+                let scanned = scanned_children(&structure, path);
+                assert_eq!(indexed.len(), scanned.len(), "{} {path}", structure.url);
+                assert!(
+                    indexed
+                        .iter()
+                        .zip(&scanned)
+                        .all(|(left, right)| std::ptr::eq(*left, *right)),
+                    "{} {path}",
+                    structure.url
+                );
+                compared += 1;
+            }
+        }
+        assert!(compared > 40_000, "{compared}");
+    }
 
     /// The definitions of some packages, by package id, as a store would hold them.
     struct Packages(Vec<(i64, Json)>);

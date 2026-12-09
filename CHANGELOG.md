@@ -10,6 +10,14 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
 
 ## [Unreleased]
 
+### Changed
+
+- **Large transaction bundles are faster again.** A 1,000-entry transaction of Schedules, Patients
+  and Slots on PostgreSQL takes about 0.64 ms per entry, from 0.88, and one of `PUT Slot` about
+  0.38 ms, from 0.55. Validating and indexing each resource copies much less: element definitions
+  are no longer copied for every node, and index and type names are made once and shared.
+  Validation answers and index rows are unchanged.
+
 ## [0.0.14] - 2026-12-08
 
 ### Changed
