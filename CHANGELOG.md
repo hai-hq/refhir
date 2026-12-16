@@ -18,6 +18,16 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   are no longer copied for every node, and index and type names are made once and shared.
   Validation answers and index rows are unchanged.
 
+### Fixed
+
+- **A versioned canonical finds that version.** A QuestionnaireResponse whose `questionnaire` is
+  `url|version` was refused on write with "questionnaire … was not found", and so were `$extract`,
+  `$populate`, `$assemble` and `$next-question` given one. Now `url|version` is the Questionnaire
+  with that url and that version (FHIR R4 canonical references), and a completed response is
+  checked against that version. A canonical with no version means the latest: versions made of
+  numbers order as numbers (`10` after `2`), others by when they were written. An unknown version
+  is still not found. `$populate` now names the form it filled as `url|version` when it has one.
+
 ## [0.0.14] - 2026-12-08
 
 ### Changed

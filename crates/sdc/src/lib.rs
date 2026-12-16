@@ -526,6 +526,45 @@ mod tests {
     }
 
     #[test]
+    fn a_versioned_canonical_names_that_version_and_a_bare_one_the_latest() {
+        let url = "http://example.org/Questionnaire/versions";
+        let version = |version: &str| {
+            json!({"resourceType": "Questionnaire", "id": format!("v{version}"), "url": url,
+                   "version": version, "status": "active"})
+        };
+        let other = json!({"resourceType": "Questionnaire", "id": "other",
+                           "url": format!("{url}-other"), "version": "99", "status": "active"});
+        let mut chart = MemoryChart::new(vec![version("2"), version("10"), version("1"), other]);
+        let found = |chart: &mut MemoryChart, canonical: &str| {
+            find_canonical(chart, "Questionnaire", canonical)
+                .unwrap()
+                .map(|row| row["id"].as_str().unwrap().to_string())
+        };
+        assert_eq!(
+            found(&mut chart, &format!("{url}|2")).as_deref(),
+            Some("v2")
+        );
+        assert_eq!(
+            found(&mut chart, &format!("{url}|1")).as_deref(),
+            Some("v1")
+        );
+        assert_eq!(
+            found(&mut chart, url).as_deref(),
+            Some("v10"),
+            "10 is after 2"
+        );
+        assert_eq!(found(&mut chart, &format!("{url}|3")), None);
+
+        let response = json!({
+            "resourceType": "QuestionnaireResponse",
+            "questionnaire": format!("{url}|3"),
+            "status": "completed"
+        });
+        let error = extract(&mut chart, &response).unwrap_err();
+        assert!(error.contains("was not found"), "{error}");
+    }
+
+    #[test]
     fn structure_map_population_ignores_observation_items() {
         let map = json!({
             "resourceType": "StructureMap",

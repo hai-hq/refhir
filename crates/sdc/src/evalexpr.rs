@@ -1,6 +1,7 @@
 //! FHIRPath and CQL evaluation in a questionnaire variable scope.
 
 use std::cell::RefCell;
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
 use refhir_cql::{run, DataSource};
@@ -214,8 +215,59 @@ pub fn find_canonical(
             return chart.read_type(type_name, id);
         }
     }
-    let rows = chart.search_type(type_name, &[("url", canonical.to_string())])?;
-    Ok(rows.into_iter().next())
+    // A canonical may name a version: `url|version` is the resource with that url and that
+    // version (FHIR R4 2.24.0.4.1). The url search matches the url alone, so the version is
+    // chosen here; with none named, the latest version is the one meant.
+    let (url, version) = match canonical.split_once('|') {
+        Some((url, version)) => (url, Some(version)),
+        None => (canonical, None),
+    };
+    let rows = chart.search_type(type_name, &[("url", url.to_string())])?;
+    let mut rows = rows
+        .into_iter()
+        .filter(|row| row.get("url").and_then(|value| value.as_str()) == Some(url));
+    Ok(match version {
+        Some(version) => {
+            rows.find(|row| row.get("version").and_then(|value| value.as_str()) == Some(version))
+        }
+        None => rows.max_by(newer),
+    })
+}
+
+/// Order two versions of one canonical resource, older first. Versions that are all numbers
+/// (`1`, `1.2`, `2.0.1`) order by number; otherwise the one written last is the newer, then the
+/// version text decides.
+fn newer(left: &Json, right: &Json) -> Ordering {
+    let version = |row: &Json| {
+        row.get("version")
+            .and_then(|value| value.as_str())
+            .map(str::to_string)
+    };
+    let numbers = |version: &Option<String>| -> Option<Vec<u64>> {
+        version
+            .as_deref()?
+            .split('.')
+            .map(|part| part.parse().ok())
+            .collect()
+    };
+    let updated = |row: &Json| {
+        row.pointer("/meta/lastUpdated")
+            .and_then(|value| value.as_str())
+            .map(str::to_string)
+    };
+    let (left_version, right_version) = (version(left), version(right));
+    let by_number = match (numbers(&left_version), numbers(&right_version)) {
+        (Some(mut a), Some(mut b)) => {
+            let len = a.len().max(b.len());
+            a.resize(len, 0);
+            b.resize(len, 0);
+            a.cmp(&b)
+        }
+        _ => Ordering::Equal,
+    };
+    by_number
+        .then_with(|| updated(left).cmp(&updated(right)))
+        .then_with(|| left_version.cmp(&right_version))
 }
 
 fn substitute(
