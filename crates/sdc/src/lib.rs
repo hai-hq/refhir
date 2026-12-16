@@ -526,6 +526,219 @@ mod tests {
     }
 
     #[test]
+    fn a_versioned_canonical_names_that_version_and_a_bare_one_the_latest() {
+        let url = "http://example.org/Questionnaire/versions";
+        let version = |version: &str| {
+            json!({"resourceType": "Questionnaire", "id": format!("v{version}"), "url": url,
+                   "version": version, "status": "active"})
+        };
+        let other = json!({"resourceType": "Questionnaire", "id": "other",
+                           "url": format!("{url}-other"), "version": "99", "status": "active"});
+        let mut chart = MemoryChart::new(vec![version("2"), version("10"), version("1"), other]);
+        let found = |chart: &mut MemoryChart, canonical: &str| {
+            find_canonical(chart, "Questionnaire", canonical)
+                .unwrap()
+                .map(|row| row["id"].as_str().unwrap().to_string())
+        };
+        assert_eq!(
+            found(&mut chart, &format!("{url}|2")).as_deref(),
+            Some("v2")
+        );
+        assert_eq!(
+            found(&mut chart, &format!("{url}|1")).as_deref(),
+            Some("v1")
+        );
+        assert_eq!(
+            found(&mut chart, url).as_deref(),
+            Some("v10"),
+            "10 is after 2"
+        );
+        assert_eq!(found(&mut chart, &format!("{url}|3")), None);
+
+        let response = json!({
+            "resourceType": "QuestionnaireResponse",
+            "questionnaire": format!("{url}|3"),
+            "status": "completed"
+        });
+        let error = extract(&mut chart, &response).unwrap_err();
+        assert!(error.contains("was not found"), "{error}");
+    }
+
+    fn patient_model() -> refhir_fhirpath::Model {
+        let element = |path: &str, code: &str| json!({"path": path, "type": [{"code": code}]});
+        refhir_fhirpath::Model::from_definitions(&[
+            json!({"name": "Patient", "snapshot": {"element": [
+                {"path": "Patient"},
+                element("Patient.name", "HumanName"),
+                element("Patient.telecom", "ContactPoint"),
+                element("Patient.birthDate", "date"),
+            ]}}),
+            json!({"name": "HumanName", "snapshot": {"element": [
+                element("HumanName.family", "string"),
+                element("HumanName.given", "string"),
+            ]}}),
+            json!({"name": "ContactPoint", "snapshot": {"element": [
+                element("ContactPoint.system", "code"),
+                element("ContactPoint.value", "string"),
+            ]}}),
+        ])
+    }
+
+    #[test]
+    fn definition_extraction_writes_repeating_elements_as_arrays() {
+        let patient = "http://hl7.org/fhir/StructureDefinition/Patient";
+        let system = |code: &str| {
+            json!([{
+                "url": "http://hl7.org/fhir/uv/sdc/StructureDefinition/sdc-questionnaire-definitionExtractValue",
+                "extension": [
+                    {"url": "definition", "valueCanonical": format!("{patient}#Patient.telecom.system")},
+                    {"url": "expression", "valueExpression": {"language": "text/fhirpath", "expression": format!("'{code}'")}}
+                ]
+            }])
+        };
+        let questionnaire = json!({
+            "resourceType": "Questionnaire",
+            "url": "http://example.org/Questionnaire/registration",
+            "version": "1",
+            "status": "active",
+            "item": [{
+                "linkId": "who",
+                "type": "group",
+                "extension": [{
+                    "url": "http://hl7.org/fhir/uv/sdc/StructureDefinition/sdc-questionnaire-definitionExtract",
+                    "extension": [{"url": "definition", "valueCanonical": patient}]
+                }],
+                "item": [
+                    {"linkId": "first", "type": "string", "definition": format!("{patient}#Patient.name.given")},
+                    {"linkId": "middle", "type": "string", "definition": format!("{patient}#Patient.name.given")},
+                    {"linkId": "family", "type": "string", "definition": format!("{patient}#Patient.name.family")},
+                    {"linkId": "born", "type": "date", "definition": format!("{patient}#Patient.birthDate")},
+                    {"linkId": "phone", "type": "string", "definition": format!("{patient}#Patient.telecom.value"),
+                     "extension": system("phone")},
+                    {"linkId": "email", "type": "string", "definition": format!("{patient}#Patient.telecom.value"),
+                     "extension": system("email")}
+                ]
+            }]
+        });
+        let response = json!({
+            "resourceType": "QuestionnaireResponse",
+            "questionnaire": "http://example.org/Questionnaire/registration|1",
+            "status": "completed",
+            "item": [{"linkId": "who", "item": [
+                {"linkId": "first", "answer": [{"valueString": "Ada"}]},
+                {"linkId": "middle", "answer": [{"valueString": "King"}]},
+                {"linkId": "family", "answer": [{"valueString": "Lovelace"}]},
+                {"linkId": "born", "answer": [{"valueDate": "1815-12-10"}]},
+                {"linkId": "phone", "answer": [{"valueString": "+44 20 0000 0000"}]},
+                {"linkId": "email", "answer": [{"valueString": "ada@example.org"}]}
+            ]}]
+        });
+        let mut chart = MemoryChart::new(vec![questionnaire]).with_model(
+            patient_model(),
+            &["Patient.name", "Patient.telecom", "HumanName.given"],
+        );
+        let bundle = extract(&mut chart, &response).unwrap();
+        assert_eq!(bundle["entry"].as_array().unwrap().len(), 1, "{bundle}");
+        assert_eq!(
+            bundle["entry"][0]["resource"],
+            json!({
+                "resourceType": "Patient",
+                "name": [{"given": ["Ada", "King"], "family": "Lovelace"}],
+                "birthDate": "1815-12-10",
+                "telecom": [
+                    {"value": "+44 20 0000 0000", "system": "phone"},
+                    {"value": "ada@example.org", "system": "email"}
+                ]
+            })
+        );
+    }
+
+    fn response_model() -> refhir_fhirpath::Model {
+        let element = |path: &str, codes: &[&str]| json!({"path": path, "type": codes.iter().map(|code| json!({"code": code})).collect::<Vec<_>>()});
+        refhir_fhirpath::Model::from_definitions(&[json!({
+            "name": "QuestionnaireResponse",
+            "snapshot": {"element": [
+                {"path": "QuestionnaireResponse"},
+                element("QuestionnaireResponse.item", &["BackboneElement"]),
+                element("QuestionnaireResponse.item.linkId", &["string"]),
+                element("QuestionnaireResponse.item.answer", &["BackboneElement"]),
+                element(
+                    "QuestionnaireResponse.item.answer.value[x]",
+                    &["boolean", "decimal", "integer", "string", "Coding"]
+                ),
+                {"path": "QuestionnaireResponse.item.item", "contentReference": "#QuestionnaireResponse.item"}
+            ]}
+        })])
+    }
+
+    /// A PHQ-9-like total: choice answers coded "0" to "3", added up by calculatedExpression.
+    /// `answer.value` is the choice element `value[x]` (FHIRPath on FHIR), on `%resource` as on
+    /// the response itself, with the model and without it (the WebAssembly export has none).
+    #[test]
+    fn calculated_totals_read_answer_value_and_weight() {
+        let option = |code: &str, weight: i64| {
+            json!({
+                "valueCoding": {"system": "http://example.org/phq", "code": code},
+                "extension": [{"url": "http://hl7.org/fhir/StructureDefinition/ordinalValue", "valueDecimal": weight}]
+            })
+        };
+        let options = json!([
+            option("0", 0),
+            option("1", 10),
+            option("2", 20),
+            option("3", 30)
+        ]);
+        let calculated = |link_id: &str, expression: &str| {
+            json!({
+                "linkId": link_id,
+                "type": "integer",
+                "extension": [{
+                    "url": "http://hl7.org/fhir/uv/sdc/StructureDefinition/sdc-questionnaire-calculatedExpression",
+                    "valueExpression": {"language": "text/fhirpath", "expression": expression}
+                }]
+            })
+        };
+        let questionnaire = json!({
+            "resourceType": "Questionnaire",
+            "status": "active",
+            "item": [
+                {"linkId": "q1", "type": "choice", "answerOption": options},
+                {"linkId": "q2", "type": "choice", "answerOption": options},
+                calculated("count", "%resource.item.where(linkId.startsWith('q')).answer.value.code.count()"),
+                calculated("plus", "%resource.item.where(linkId='q1').answer.value.code.toInteger() + %resource.item.where(linkId='q2').answer.value.code.toInteger()"),
+                calculated("aggregate", "%resource.item.where(linkId.startsWith('q')).answer.value.select(code.toInteger()).aggregate($this + $total, 0)"),
+                calculated("focus", "item.where(linkId.startsWith('q')).answer.value.select(code.toInteger()).sum()"),
+                calculated("weight", "%resource.item.where(linkId.startsWith('q')).answer.value.weight().sum()"),
+                calculated("ordinal", "%resource.item.answer.value.where(code = '3').ordinal()")
+            ]
+        });
+        let response = json!({
+            "resourceType": "QuestionnaireResponse",
+            "status": "in-progress",
+            "item": [
+                {"linkId": "q1", "answer": [{"valueCoding": {"system": "http://example.org/phq", "code": "2"}}]},
+                {"linkId": "q2", "answer": [{"valueCoding": {"system": "http://example.org/phq", "code": "3"}}]}
+            ]
+        });
+        for (label, model) in [("typed", response_model()), ("untyped", Default::default())] {
+            let mut chart = MemoryChart::new(Vec::new()).with_model(model, &[]);
+            let view = behavior_document(&mut chart, &questionnaire, &response).unwrap();
+            let answer = |link_id: &str| {
+                crate::items::answer_values(&view["response"], link_id)
+                    .first()
+                    .cloned()
+                    .unwrap_or(Json::Null)
+            };
+            assert_eq!(answer("count"), json!(2), "{label}");
+            assert_eq!(answer("plus"), json!(5), "{label}");
+            assert_eq!(answer("aggregate"), json!(5), "{label}");
+            assert_eq!(answer("focus"), json!(5), "{label}");
+            assert_eq!(answer("weight"), json!(50), "{label}");
+            assert_eq!(answer("ordinal"), json!(30), "{label}");
+        }
+    }
+
+    #[test]
     fn structure_map_population_ignores_observation_items() {
         let map = json!({
             "resourceType": "StructureMap",

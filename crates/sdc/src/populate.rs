@@ -28,8 +28,8 @@ pub fn populate(chart: &mut dyn Chart, questionnaire: &Json, args: &Json) -> Res
     if response.get("resourceType").is_none() {
         response["resourceType"] = json!("QuestionnaireResponse");
     }
-    if let Some(url) = questionnaire.get("url").and_then(|value| value.as_str()) {
-        response["questionnaire"] = json!(url);
+    if let Some(canonical) = versioned_canonical(questionnaire) {
+        response["questionnaire"] = json!(canonical);
     }
     if let Some(subject) = &subject {
         response["subject"] = json!({"reference": subject});
@@ -54,6 +54,21 @@ pub fn populate(chart: &mut dyn Chart, questionnaire: &Json, args: &Json) -> Res
     Ok(response)
 }
 
+/// The canonical a response names its form by: `url|version` when the form has a version, so the
+/// response is later checked against the version it was filled from, not whichever is latest.
+fn versioned_canonical(questionnaire: &Json) -> Option<String> {
+    let url = questionnaire.get("url").and_then(|value| value.as_str())?;
+    Some(
+        match questionnaire
+            .get("version")
+            .and_then(|value| value.as_str())
+        {
+            Some(version) => format!("{url}|{version}"),
+            None => url.to_string(),
+        },
+    )
+}
+
 fn populate_map(
     chart: &mut dyn Chart,
     questionnaire: &Json,
@@ -75,8 +90,8 @@ fn populate_map(
         translated["status"] = json!("in-progress");
     }
     if translated.get("questionnaire").is_none() {
-        if let Some(url) = questionnaire.get("url").and_then(|value| value.as_str()) {
-            translated["questionnaire"] = json!(url);
+        if let Some(canonical) = versioned_canonical(questionnaire) {
+            translated["questionnaire"] = json!(canonical);
         }
     }
     if response.get("subject").is_some() && translated.get("subject").is_none() {

@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 
+use refhir_fhirpath::Model;
 use refhir_map::apply;
 use serde_json::{json, Value as Json};
 
@@ -354,6 +355,7 @@ fn fill_definition(
     canonical: &str,
     ids: &BTreeMap<String, String>,
 ) -> Result<(), String> {
+    let model = chart.path_model();
     let mut items = Vec::new();
     each_item(questionnaire, &mut |item| items.push(item.clone()));
     for item in items {
@@ -368,7 +370,7 @@ fn fill_definition(
                     .unwrap_or("");
                 let values = answer_values(response, link_id);
                 for value in values {
-                    set_fhir_path(resource, path, value);
+                    set_fhir_path(chart, &model, resource, path, value);
                 }
             }
         }
@@ -391,7 +393,7 @@ fn fill_definition(
             let values =
                 eval_text(chart, language, expression, response, &vars).unwrap_or_default();
             for value in values {
-                set_fhir_path(resource, path, value);
+                set_fhir_path(chart, &model, resource, path, value);
             }
         }
     }
@@ -535,11 +537,24 @@ fn same_profile(definition: &str, canonical: &str) -> bool {
     left == right || resource_type_from(left) == resource_type_from(right)
 }
 
-fn set_fhir_path(resource: &mut Json, path: &str, value: Json) {
+/// Write `value` at the element `path` (`Patient.name.given`) of `resource`. Elements go where
+/// their definition says (SDC definition-based extraction): one that repeats is an array in JSON,
+/// and each further value for it is added to that array. One that does not repeat takes one value;
+/// a second value for it starts a new instance of the nearest repeating element above it, so two
+/// items naming `Patient.telecom.value` give two ContactPoints. Where the model does not know an
+/// element, a second value turns it into an array.
+fn set_fhir_path(
+    chart: &mut dyn Chart,
+    model: &Model,
+    resource: &mut Json,
+    path: &str,
+    value: Json,
+) {
     let type_name = resource
         .get("resourceType")
         .and_then(|item| item.as_str())
-        .unwrap_or("");
+        .unwrap_or("")
+        .to_string();
     let relative = path.strip_prefix(&format!("{type_name}.")).unwrap_or(path);
     let segments: Vec<&str> = relative
         .split('.')
@@ -548,42 +563,75 @@ fn set_fhir_path(resource: &mut Json, path: &str, value: Json) {
     if segments.is_empty() {
         return;
     }
-    write_segments(resource, &segments, value);
+    write_segments(chart, model, &type_name, resource, &segments, value);
 }
 
-fn write_segments(node: &mut Json, segments: &[&str], value: Json) {
+/// Write `value` at `segments` below `node`, whose members the model looks up at `at`. False
+/// when the element there does not repeat and already holds a value.
+fn write_segments(
+    chart: &mut dyn Chart,
+    model: &Model,
+    at: &str,
+    node: &mut Json,
+    segments: &[&str],
+    value: Json,
+) -> bool {
     if !node.is_object() {
         *node = json!({});
     }
     let key = segments[0];
+    let repeats = if at.is_empty() {
+        None
+    } else {
+        chart.repeats(&format!("{at}.{key}"))
+    };
+    let object = node.as_object_mut().expect("object");
     if segments.len() == 1 {
-        let object = node.as_object_mut().expect("object");
-        match object.get_mut(key) {
-            None => {
+        match (repeats, object.get_mut(key)) {
+            (Some(false), Some(_)) => return false,
+            (Some(true), None) => {
+                object.insert(key.to_string(), json!([value]));
+            }
+            (_, None) => {
                 object.insert(key.to_string(), value);
             }
-            Some(Json::Array(items)) => items.push(value),
-            Some(existing) => {
-                let prior = existing.clone();
+            (_, Some(Json::Array(items))) => items.push(value),
+            (_, Some(existing)) => {
+                let prior = existing.take();
                 *existing = json!([prior, value]);
             }
         }
-        return;
+        return true;
     }
-    let object = node.as_object_mut().expect("object");
+    let next = if at.is_empty() {
+        key.to_string()
+    } else {
+        model.child_path(at, key).to_string()
+    };
     let child = object.entry(key.to_string()).or_insert_with(|| json!({}));
+    if repeats == Some(true) && !child.is_array() {
+        let prior = child.take();
+        *child = if prior.is_object() && prior.as_object().is_some_and(|map| !map.is_empty()) {
+            json!([prior])
+        } else {
+            json!([])
+        };
+    }
     if !child.is_object() && !child.is_array() {
         *child = json!({});
     }
-    if child.is_array() {
-        let list = child.as_array_mut().unwrap();
-        if list.is_empty() || !list.last().unwrap().is_object() {
-            list.push(json!({}));
+    let Some(list) = child.as_array_mut() else {
+        return write_segments(chart, model, &next, child, &segments[1..], value);
+    };
+    if list.last().is_some_and(|last| last.is_object()) {
+        let last = list.last_mut().expect("last");
+        if write_segments(chart, model, &next, last, &segments[1..], value.clone()) {
+            return true;
         }
-        write_segments(list.last_mut().unwrap(), &segments[1..], value);
-    } else {
-        write_segments(child, &segments[1..], value);
     }
+    list.push(json!({}));
+    let last = list.last_mut().expect("last");
+    write_segments(chart, model, &next, last, &segments[1..], value)
 }
 
 fn response_reference(response: &Json) -> String {

@@ -10,6 +10,15 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
 
 ## [Unreleased]
 
+## [0.0.15] - 2026-12-16
+
+### Added
+
+- **SDC `weight()` and the FHIRPath aggregates `sum()`, `min()`, `max()` and `avg()`.**
+  `answer.value.weight()` (also `ordinal()`, its name before SDC 3.0) gives an answer's score: the
+  Coding's own `itemWeight` or R4 `ordinalValue` extension, or that of the matching `answerOption`
+  in `%questionnaire`. So `%resource.item.answer.value.weight().sum()` totals a PHQ-9 or GAD-7.
+
 ### Changed
 
 - **Large transaction bundles are faster again.** A 1,000-entry transaction of Schedules, Patients
@@ -17,6 +26,32 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   0.38 ms, from 0.55. Validating and indexing each resource copies much less: element definitions
   are no longer copied for every node, and index and type names are made once and shared.
   Validation answers and index rows are unchanged.
+
+### Fixed
+
+- **A versioned canonical finds that version.** A QuestionnaireResponse whose `questionnaire` is
+  `url|version` was refused on write with "questionnaire … was not found", and so were `$extract`,
+  `$populate`, `$assemble` and `$next-question` given one. Now `url|version` is the Questionnaire
+  with that url and that version (FHIR R4 canonical references), and a completed response is
+  checked against that version. A canonical with no version means the latest: versions made of
+  numbers order as numbers (`10` after `2`), others by when they were written. An unknown version
+  is still not found. `$populate` now names the form it filled as `url|version` when it has one.
+- **Definition-based `$extract` writes repeating elements as arrays.** `Patient.name`,
+  `HumanName.given`, `Patient.telecom` and any other element whose definition allows more than one
+  were written as single values, so ReFHIR refused the Patient it had just extracted. Now
+  extraction follows each element's cardinality: several items naming `Patient.name.given` add to
+  one array, and a second item naming a single element such as `Patient.telecom.value` starts a
+  new ContactPoint.
+- **`answer.value` reads a QuestionnaireResponse answer in SDC expressions.** In a
+  `calculatedExpression` (and every other SDC expression), `%resource.item.answer.value` found
+  nothing, so a form's score added up to 0. `%resource` and `%questionnaire` are now typed as the
+  resources they are, so `value` is the choice element `value[x]` (`valueCoding`, `valueInteger`,
+  ...) with its type for `ofType()` and `is`, as FHIRPath on FHIR says. Where no model is loaded
+  (the WebAssembly behavior export), a choice element is found by its FHIR JSON name.
+- **FHIRPath `|`, `union()`, `distinct()`, `isDistinct()`, `subsetOf()` and `supersetOf()` compare
+  with `=`.** They compared with `~`, so items that are equivalent but not equal counted as the
+  same: `(1.5 | 2)` was `1.5` alone, because equivalence rounds to the less precise decimal,
+  `'a' | 'A'` was one string, and `(1.5).subsetOf(2)` was true.
 
 ## [0.0.14] - 2026-12-08
 
@@ -1132,7 +1167,8 @@ The first release. Everything below is new.
   Docker Compose cluster behind HAProxy, and an Inferno profile for SMART conformance runs.
 - `refhir --version`.
 
-[Unreleased]: https://github.com/hai-hq/refhir/compare/v0.0.14...HEAD
+[Unreleased]: https://github.com/hai-hq/refhir/compare/v0.0.15...HEAD
+[0.0.15]: https://github.com/hai-hq/refhir/compare/v0.0.14...v0.0.15
 [0.0.14]: https://github.com/hai-hq/refhir/compare/v0.0.13...v0.0.14
 [0.0.13]: https://github.com/hai-hq/refhir/compare/v0.0.12...v0.0.13
 [0.0.12]: https://github.com/hai-hq/refhir/compare/v0.0.11...v0.0.12

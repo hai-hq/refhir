@@ -76,6 +76,15 @@ impl Chart for Bridge<'_> {
         self.catalog.path_model().clone()
     }
 
+    fn repeats(&mut self, path: &str) -> Option<bool> {
+        // The base type's element, as the validator reads it: a profile may narrow `max`, but
+        // whether the element is an array in JSON follows the base definition.
+        let type_name = path.split('.').next()?;
+        let structure = self.catalog.schema().base_type(type_name)?;
+        let element = structure.base_element(path)?;
+        Some(element.max.allows(2))
+    }
+
     fn translate(&mut self, map_url: &str, system: Option<&str>, code: &str) -> Option<Value> {
         self.catalog.terms().translate_coding(map_url, system, code)
     }

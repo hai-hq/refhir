@@ -12,8 +12,7 @@ use crate::host::{civil_from_days, days_from_civil, Host};
 use crate::model::{simple_name, Model};
 use crate::ucum::{self, Measured};
 use crate::value::{
-    collections_equal, collections_equivalent, equal_pair, equivalent_pair, format_decimal,
-    Temporal, Value,
+    collections_equal, collections_equivalent, equal_pair, format_decimal, Temporal, Value,
 };
 
 /// `'a` is the life of the resources evaluated against, which every value read from them borrows;
@@ -320,6 +319,16 @@ impl<'c, 'a> Ctx<'c, 'a> {
             return Ok(vec![]);
         }
         let Some(value) = json.get(name) else {
+            // Where the model does not know the node, a choice element is found by how FHIR JSON
+            // names it (`value[x]` is `valueCoding`, `valueInteger`, ...).
+            if !step.loaded {
+                let mut found = choice_values(json, "", path, name);
+                found.retain(|value| {
+                    let type_name = value.type_name().1;
+                    suffix_is_primitive(type_name) || CHOICE_TYPES.contains(&type_name)
+                });
+                return Ok(found);
+            }
             return Ok(vec![]);
         };
         let extensions = extension_siblings(json, name);
@@ -1107,9 +1116,12 @@ impl<'c, 'a> Ctx<'c, 'a> {
                 } else {
                     (right, input.items.as_slice())
                 };
-                let value = left
-                    .iter()
-                    .all(|item| right.iter().any(|other| equivalent_pair(item, other)));
+                // Membership is by `=` (FHIRPath 6.3.4), as for `in`: `1.5` is not in `(2)`.
+                let value = left.iter().all(|item| {
+                    right
+                        .iter()
+                        .any(|other| equal_pair(item, other) == Some(true))
+                });
                 Ok(one(Value::system_bool(value)))
             }
             "allTrue" => Ok(one(Value::system_bool(
@@ -1181,6 +1193,53 @@ impl<'c, 'a> Ctx<'c, 'a> {
             }
             "resolve" => self.resolve(input),
             "memberOf" => self.member_of(input, args),
+            "weight" | "ordinal" => self.weight(input),
+            "sum" => self.sum(input),
+            "avg" => {
+                if input.items.is_empty() {
+                    return Ok(Outcome {
+                        items: vec![],
+                        ordered: true,
+                    });
+                }
+                let total = self.sum(input)?.items;
+                let count = [Value::Integer(input.items.len() as i64)];
+                match total.first() {
+                    Some(total) => Ok(self
+                        .arithmetic(BinOp::Div, total, &count[0])?
+                        .map(one)
+                        .unwrap_or(Outcome {
+                            items: vec![],
+                            ordered: true,
+                        })),
+                    None => Ok(Outcome {
+                        items: vec![],
+                        ordered: true,
+                    }),
+                }
+            }
+            "min" | "max" => {
+                let wanted = if name == "min" { BinOp::Lt } else { BinOp::Gt };
+                let mut best: Option<&Value<'a>> = None;
+                for item in &input.items {
+                    best = match best {
+                        None => Some(item),
+                        Some(current) => match compare(item, current, wanted) {
+                            Some(true) => Some(item),
+                            Some(false) => Some(current),
+                            None => {
+                                return Err(Error::eval(format!(
+                                    "{name}() found values that do not compare"
+                                )))
+                            }
+                        },
+                    };
+                }
+                Ok(best.cloned().map(one).unwrap_or(Outcome {
+                    items: vec![],
+                    ordered: true,
+                }))
+            }
             "type" => {
                 let item = singleton(&input.items)?
                     .ok_or_else(|| Error::eval("type() expected one item"))?;
@@ -1359,6 +1418,62 @@ impl<'c, 'a> Ctx<'c, 'a> {
                 "memberOf() requires a terminology service",
             )),
         }
+    }
+
+    /// `sum()` (FHIRPath 3.0 aggregates): the input added up with `+`, as
+    /// `aggregate($total + $this, 0)`; the sum of nothing is 0.
+    fn sum(&self, input: &Outcome<'a>) -> Result<Outcome<'a>, Error> {
+        let mut total: Option<Value<'a>> = None;
+        for item in &input.items {
+            total = Some(match total {
+                None => item.clone(),
+                Some(total) => self
+                    .arithmetic(BinOp::Add, &total, item)?
+                    .ok_or_else(|| Error::eval(format!("sum() cannot add {}", item.render())))?,
+            });
+        }
+        Ok(one(total.unwrap_or(Value::Integer(0))))
+    }
+
+    /// SDC `weight()` (`ordinal()` before SDC 3.0): the score of each Coding or answer option in
+    /// the input. A Coding's own `itemWeight` (or R4 `ordinalValue`) extension gives it; otherwise
+    /// the answer option of `%questionnaire` with the same code and system does. Items with no
+    /// weight give nothing.
+    fn weight(&self, input: &Outcome<'a>) -> Result<Outcome<'a>, Error> {
+        let mut forms = None;
+        let mut items = Vec::new();
+        for item in &input.items {
+            let Some(json) = item.node_json() else {
+                continue;
+            };
+            if let Some(weight) = weight_extension(json) {
+                items.push(weight);
+                continue;
+            }
+            let Some(code) = json.get("code").and_then(|value| value.as_str()) else {
+                continue;
+            };
+            let system = json.get("system").and_then(|value| value.as_str());
+            let forms = match &forms {
+                Some(forms) => forms,
+                None => forms.insert(
+                    self.host
+                        .lookup_variable("questionnaire")?
+                        .unwrap_or_default(),
+                ),
+            };
+            if let Some(weight) = forms
+                .iter()
+                .filter_map(Value::node_json)
+                .find_map(|form| option_weight(form, system, code))
+            {
+                items.push(weight);
+            }
+        }
+        Ok(Outcome {
+            items,
+            ordered: input.ordered,
+        })
     }
 
     fn convert(&self, name: &str, input: &Outcome<'a>) -> Result<Outcome<'a>, Error> {
@@ -1925,12 +2040,16 @@ fn f64_of(value: Decimal) -> f64 {
     value.to_string().parse().unwrap_or(0.0)
 }
 
+/// `left | right`, `union()` and `distinct()`: each item once, where "once" is by `=` (FHIRPath
+/// 6.5.1), not `~`. Equivalence would merge `1.5` with `2` (it rounds to the less precise) and
+/// `'a'` with `'A'`.
 fn union<'a>(left: &[Value<'a>], right: &[Value<'a>]) -> Vec<Value<'a>> {
     let mut items = Vec::new();
     for item in left.iter().chain(right) {
-        if !items.iter().any(|existing| {
-            equal_pair(existing, item) == Some(true) || equivalent_pair(existing, item)
-        }) {
+        if !items
+            .iter()
+            .any(|existing| equal_pair(existing, item) == Some(true))
+        {
             items.push(item.clone());
         }
     }
@@ -2726,6 +2845,56 @@ fn coerce_primitive<'a: 'p, 'p>(value: Base<'a, 'p>, fhir_type: &str) -> Cow<'a,
     }
 }
 
+/// The extensions a score is recorded in: `itemWeight` (SDC, R5), `ordinalValue` (R4) and
+/// `iso21090-CO-value` (STU3).
+const WEIGHT_EXTENSIONS: &[&str] = &[
+    "http://hl7.org/fhir/StructureDefinition/itemWeight",
+    "http://hl7.org/fhir/StructureDefinition/ordinalValue",
+    "http://hl7.org/fhir/StructureDefinition/iso21090-CO-value",
+];
+
+fn weight_extension(json: &Json) -> Option<Value<'static>> {
+    json.get("extension")?.as_array()?.iter().find_map(|ext| {
+        let url = ext.get("url")?.as_str()?;
+        if !WEIGHT_EXTENSIONS.contains(&url) {
+            return None;
+        }
+        let (fhir_type, value) = [("decimal", "valueDecimal"), ("integer", "valueInteger")]
+            .into_iter()
+            .find_map(|(fhir_type, key)| Some((fhir_type, ext.get(key)?)))?;
+        value.is_number().then(|| Value::Node {
+            json: Cow::Owned(value.clone()),
+            fhir_type: Some(Arc::from(fhir_type)),
+            path: Arc::from(fhir_type),
+            extensions: Vec::new(),
+        })
+    })
+}
+
+/// The weight of the first answer option of `form` (at any depth) whose Coding has `code`, and
+/// `system` where both name one.
+fn option_weight(form: &Json, system: Option<&str>, code: &str) -> Option<Value<'static>> {
+    form.get("item")?.as_array()?.iter().find_map(|item| {
+        let found = item
+            .get("answerOption")
+            .and_then(|value| value.as_array())
+            .into_iter()
+            .flatten()
+            .find_map(|option| {
+                let coding = option.get("valueCoding")?;
+                if coding.get("code").and_then(|value| value.as_str()) != Some(code) {
+                    return None;
+                }
+                let option_system = coding.get("system").and_then(|value| value.as_str());
+                if system.is_some() && option_system.is_some() && system != option_system {
+                    return None;
+                }
+                weight_extension(option).or_else(|| weight_extension(coding))
+            });
+        found.or_else(|| option_weight(item, system, code))
+    })
+}
+
 fn choice_values<'a: 'p, 'p>(
     json: Base<'a, 'p>,
     _choice_path: &str,
@@ -2772,6 +2941,41 @@ fn choice_type_name(suffix: &str) -> String {
         None => suffix.to_string(),
     }
 }
+
+/// The complex data types an R4 choice element (`[x]`) may take, besides the primitives.
+const CHOICE_TYPES: &[&str] = &[
+    "Address",
+    "Age",
+    "Annotation",
+    "Attachment",
+    "CodeableConcept",
+    "Coding",
+    "ContactDetail",
+    "ContactPoint",
+    "Contributor",
+    "Count",
+    "DataRequirement",
+    "Distance",
+    "Dosage",
+    "Duration",
+    "Expression",
+    "HumanName",
+    "Identifier",
+    "Meta",
+    "Money",
+    "ParameterDefinition",
+    "Period",
+    "Quantity",
+    "Range",
+    "Ratio",
+    "Reference",
+    "RelatedArtifact",
+    "SampledData",
+    "Signature",
+    "Timing",
+    "TriggerDefinition",
+    "UsageContext",
+];
 
 fn suffix_is_primitive(name: &str) -> bool {
     matches!(
