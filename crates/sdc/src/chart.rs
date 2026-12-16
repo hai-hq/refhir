@@ -15,6 +15,13 @@ pub trait Chart {
     ) -> Result<Vec<Json>, String>;
     fn allows(&self, type_name: &str) -> bool;
     fn path_model(&self) -> Model;
+
+    /// Whether the element at `path` (`Patient.name`, `HumanName.given`) may repeat, by its
+    /// definition's max cardinality, so it is an array in JSON. `None` where it is not known.
+    fn repeats(&mut self, path: &str) -> Option<bool> {
+        let _ = path;
+        None
+    }
     fn in_valueset(&mut self, system: Option<&str>, code: &str, value_set: &str) -> Option<bool> {
         let _ = (system, code, value_set);
         None
@@ -55,6 +62,7 @@ pub struct MemoryChart {
     pub rows: Vec<Json>,
     pub scopes: Option<Vec<String>>,
     model: Model,
+    repeating: Vec<String>,
     translations: Vec<(String, Option<String>, String, Json)>,
 }
 
@@ -64,8 +72,17 @@ impl MemoryChart {
             rows,
             scopes: None,
             model: Model::new(),
+            repeating: Vec::new(),
             translations: Vec::new(),
         }
+    }
+
+    /// The type model `path_model` answers with, and the elements of it that repeat; the others
+    /// it knows do not.
+    pub fn with_model(mut self, model: Model, repeating: &[&str]) -> Self {
+        self.model = model;
+        self.repeating = repeating.iter().map(|path| path.to_string()).collect();
+        self
     }
 
     pub fn translate_as(
@@ -127,6 +144,13 @@ impl Chart for MemoryChart {
 
     fn path_model(&self) -> Model {
         self.model.clone()
+    }
+
+    fn repeats(&mut self, path: &str) -> Option<bool> {
+        if self.repeating.iter().any(|item| item == path) {
+            return Some(true);
+        }
+        (!self.model.element_types(path).is_empty()).then_some(false)
     }
 
     fn translate(&mut self, map_url: &str, system: Option<&str>, code: &str) -> Option<Json> {

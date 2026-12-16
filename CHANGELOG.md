@@ -27,6 +27,12 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   checked against that version. A canonical with no version means the latest: versions made of
   numbers order as numbers (`10` after `2`), others by when they were written. An unknown version
   is still not found. `$populate` now names the form it filled as `url|version` when it has one.
+- **Definition-based `$extract` writes repeating elements as arrays.** `Patient.name`,
+  `HumanName.given`, `Patient.telecom` and any other element whose definition allows more than one
+  were written as single values, so ReFHIR refused the Patient it had just extracted. Now
+  extraction follows each element's cardinality: several items naming `Patient.name.given` add to
+  one array, and a second item naming a single element such as `Patient.telecom.value` starts a
+  new ContactPoint.
 
 ## [0.0.14] - 2026-12-08
 

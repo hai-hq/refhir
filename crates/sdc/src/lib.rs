@@ -564,6 +564,95 @@ mod tests {
         assert!(error.contains("was not found"), "{error}");
     }
 
+    fn patient_model() -> refhir_fhirpath::Model {
+        let element = |path: &str, code: &str| json!({"path": path, "type": [{"code": code}]});
+        refhir_fhirpath::Model::from_definitions(&[
+            json!({"name": "Patient", "snapshot": {"element": [
+                {"path": "Patient"},
+                element("Patient.name", "HumanName"),
+                element("Patient.telecom", "ContactPoint"),
+                element("Patient.birthDate", "date"),
+            ]}}),
+            json!({"name": "HumanName", "snapshot": {"element": [
+                element("HumanName.family", "string"),
+                element("HumanName.given", "string"),
+            ]}}),
+            json!({"name": "ContactPoint", "snapshot": {"element": [
+                element("ContactPoint.system", "code"),
+                element("ContactPoint.value", "string"),
+            ]}}),
+        ])
+    }
+
+    #[test]
+    fn definition_extraction_writes_repeating_elements_as_arrays() {
+        let patient = "http://hl7.org/fhir/StructureDefinition/Patient";
+        let system = |code: &str| {
+            json!([{
+                "url": "http://hl7.org/fhir/uv/sdc/StructureDefinition/sdc-questionnaire-definitionExtractValue",
+                "extension": [
+                    {"url": "definition", "valueCanonical": format!("{patient}#Patient.telecom.system")},
+                    {"url": "expression", "valueExpression": {"language": "text/fhirpath", "expression": format!("'{code}'")}}
+                ]
+            }])
+        };
+        let questionnaire = json!({
+            "resourceType": "Questionnaire",
+            "url": "http://example.org/Questionnaire/registration",
+            "version": "1",
+            "status": "active",
+            "item": [{
+                "linkId": "who",
+                "type": "group",
+                "extension": [{
+                    "url": "http://hl7.org/fhir/uv/sdc/StructureDefinition/sdc-questionnaire-definitionExtract",
+                    "extension": [{"url": "definition", "valueCanonical": patient}]
+                }],
+                "item": [
+                    {"linkId": "first", "type": "string", "definition": format!("{patient}#Patient.name.given")},
+                    {"linkId": "middle", "type": "string", "definition": format!("{patient}#Patient.name.given")},
+                    {"linkId": "family", "type": "string", "definition": format!("{patient}#Patient.name.family")},
+                    {"linkId": "born", "type": "date", "definition": format!("{patient}#Patient.birthDate")},
+                    {"linkId": "phone", "type": "string", "definition": format!("{patient}#Patient.telecom.value"),
+                     "extension": system("phone")},
+                    {"linkId": "email", "type": "string", "definition": format!("{patient}#Patient.telecom.value"),
+                     "extension": system("email")}
+                ]
+            }]
+        });
+        let response = json!({
+            "resourceType": "QuestionnaireResponse",
+            "questionnaire": "http://example.org/Questionnaire/registration|1",
+            "status": "completed",
+            "item": [{"linkId": "who", "item": [
+                {"linkId": "first", "answer": [{"valueString": "Ada"}]},
+                {"linkId": "middle", "answer": [{"valueString": "King"}]},
+                {"linkId": "family", "answer": [{"valueString": "Lovelace"}]},
+                {"linkId": "born", "answer": [{"valueDate": "1815-12-10"}]},
+                {"linkId": "phone", "answer": [{"valueString": "+44 20 0000 0000"}]},
+                {"linkId": "email", "answer": [{"valueString": "ada@example.org"}]}
+            ]}]
+        });
+        let mut chart = MemoryChart::new(vec![questionnaire]).with_model(
+            patient_model(),
+            &["Patient.name", "Patient.telecom", "HumanName.given"],
+        );
+        let bundle = extract(&mut chart, &response).unwrap();
+        assert_eq!(bundle["entry"].as_array().unwrap().len(), 1, "{bundle}");
+        assert_eq!(
+            bundle["entry"][0]["resource"],
+            json!({
+                "resourceType": "Patient",
+                "name": [{"given": ["Ada", "King"], "family": "Lovelace"}],
+                "birthDate": "1815-12-10",
+                "telecom": [
+                    {"value": "+44 20 0000 0000", "system": "phone"},
+                    {"value": "ada@example.org", "system": "email"}
+                ]
+            })
+        );
+    }
+
     #[test]
     fn structure_map_population_ignores_observation_items() {
         let map = json!({

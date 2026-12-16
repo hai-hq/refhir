@@ -231,6 +231,13 @@ impl Model {
         self.inner.elements.contains_key(key.as_str())
     }
 
+    /// Where the members of the element `name` of a node at `path` are looked up: the element's
+    /// own path, or its type's name when the type has the members (`Patient`, `name` ->
+    /// `HumanName`), so a path can be walked one member at a time.
+    pub fn child_path(&self, path: &str, name: &str) -> Arc<str> {
+        self.step(path, name).child_path.clone()
+    }
+
     /// What reading the member `name` of a node at `path` takes from the model; see [`Step`].
     pub(crate) fn step(&self, path: &str, name: &str) -> Arc<Step> {
         let steps = &self.inner.steps.known;
@@ -372,6 +379,17 @@ mod tests {
                 .elements
                 .keys()
                 .any(|key| key == &format!("{name}[x]"))
+    }
+
+    #[test]
+    fn child_path_walks_into_types_and_follows_content_references() {
+        let model = model();
+        assert_eq!(&*model.child_path("Patient", "name"), "HumanName");
+        assert_eq!(&*model.child_path("Patient", "contact"), "Patient.contact");
+        assert_eq!(
+            &*model.child_path("Observation.component", "component"),
+            "Observation.component"
+        );
     }
 
     #[test]

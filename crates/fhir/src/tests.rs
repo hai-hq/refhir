@@ -4334,6 +4334,191 @@ fn launch_bundle() -> Value {
     })
 }
 
+/// A QuestionnaireResponse names its form as `url|version` (FHIR R4 canonical). That version,
+/// not the latest, is the one its answers are checked against on write, and the one `$extract`,
+/// `$populate`, `$assemble` and `$next-question` use. Definition-based `$extract` writes repeating
+/// elements as arrays, so the Patient it gives can be written with the response in one transaction.
+#[test]
+fn sdc_resolves_versioned_canonicals_and_extracts_repeating_elements() {
+    let harness = empty();
+    install_package_dir(&harness.store, &harness.db, &harness.catalog, r4_dir()).unwrap();
+    install_package_dir(&harness.store, &harness.db, &harness.catalog, sdc_dir()).unwrap();
+    let url = "https://forms.example.org/Questionnaire/registration";
+    let patient = "http://hl7.org/fhir/StructureDefinition/Patient";
+    let system = |code: &str| {
+        json!([{
+            "url": "http://hl7.org/fhir/uv/sdc/StructureDefinition/sdc-questionnaire-definitionExtractValue",
+            "extension": [
+                {"url": "definition", "valueCanonical": format!("{patient}#Patient.telecom.system")},
+                {"url": "expression", "valueExpression": {"language": "text/fhirpath", "expression": format!("'{code}'")}}
+            ]
+        }])
+    };
+    apply(
+        &harness,
+        "Questionnaire/create",
+        json!({"resource": {
+            "resourceType": "Questionnaire",
+            "url": url,
+            "version": "1",
+            "status": "active",
+            "item": [{"linkId": "nickname", "type": "string", "required": true}]
+        }}),
+    );
+    apply(
+        &harness,
+        "Questionnaire/create",
+        json!({"resource": {
+            "resourceType": "Questionnaire",
+            "url": url,
+            "version": "2",
+            "status": "active",
+            "item": [{
+                "linkId": "who",
+                "type": "group",
+                "extension": [{
+                    "url": "http://hl7.org/fhir/uv/sdc/StructureDefinition/sdc-questionnaire-definitionExtract",
+                    "extension": [{"url": "definition", "valueCanonical": patient}]
+                }],
+                "item": [
+                    {"linkId": "first", "type": "string", "required": true,
+                     "definition": format!("{patient}#Patient.name.given")},
+                    {"linkId": "middle", "type": "string", "definition": format!("{patient}#Patient.name.given")},
+                    {"linkId": "family", "type": "string", "definition": format!("{patient}#Patient.name.family")},
+                    {"linkId": "born", "type": "date", "definition": format!("{patient}#Patient.birthDate")},
+                    {"linkId": "phone", "type": "string", "definition": format!("{patient}#Patient.telecom.value"),
+                     "extension": system("phone")},
+                    {"linkId": "email", "type": "string", "definition": format!("{patient}#Patient.telecom.value"),
+                     "extension": system("email")}
+                ]
+            }]
+        }}),
+    );
+    let response = |version: &str| {
+        json!({
+            "resourceType": "QuestionnaireResponse",
+            "questionnaire": format!("{url}|{version}"),
+            "status": "completed",
+            "item": [{"linkId": "who", "item": [
+                {"linkId": "first", "answer": [{"valueString": "Ada"}]},
+                {"linkId": "middle", "answer": [{"valueString": "King"}]},
+                {"linkId": "family", "answer": [{"valueString": "Lovelace"}]},
+                {"linkId": "born", "answer": [{"valueDate": "1815-12-10"}]},
+                {"linkId": "phone", "answer": [{"valueString": "+44 20 0000 0000"}]},
+                {"linkId": "email", "answer": [{"valueString": "ada@example.org"}]}
+            ]}]
+        })
+    };
+
+    // On write, the response is checked against the version it names.
+    apply(
+        &harness,
+        "QuestionnaireResponse/create",
+        json!({"resource": response("2")}),
+    );
+    let older = run_op(
+        &harness,
+        "QuestionnaireResponse/create",
+        &json!({"resource": response("1")}),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(older, RunError::Fhir(FhirError::Outcome(_))),
+        "version 1 asks for a nickname and has no item who: {older}"
+    );
+    let unknown = run_op(
+        &harness,
+        "QuestionnaireResponse/create",
+        &json!({"resource": response("3")}),
+    )
+    .unwrap_err();
+    assert!(unknown.to_string().contains("was not found"), "{unknown}");
+
+    // $populate, $assemble and $next-question take the version named, or the latest.
+    let populated = apply(
+        &harness,
+        "Questionnaire/$populate",
+        json!({"questionnaire": format!("{url}|1")}),
+    );
+    assert_eq!(populated["questionnaire"], format!("{url}|1"));
+    let latest = apply(
+        &harness,
+        "Questionnaire/$populate",
+        json!({"questionnaire": url}),
+    );
+    assert_eq!(latest["questionnaire"], format!("{url}|2"));
+    let assembled = apply(
+        &harness,
+        "Questionnaire/$assemble",
+        json!({"questionnaire": format!("{url}|1")}),
+    );
+    assert_eq!(assembled["version"], "1", "{assembled}");
+    let missing = run_op(
+        &harness,
+        "Questionnaire/$assemble",
+        &json!({"questionnaire": format!("{url}|3")}),
+    )
+    .unwrap_err();
+    assert!(missing.to_string().contains("not found"), "{missing}");
+    let next = apply(
+        &harness,
+        "Questionnaire/$next-question",
+        json!({"resource": {
+            "resourceType": "QuestionnaireResponse",
+            "questionnaire": format!("{url}|1"),
+            "status": "in-progress"
+        }}),
+    );
+    assert_eq!(
+        next["contained"][0]["item"][0]["linkId"], "nickname",
+        "{next}"
+    );
+
+    // $extract reads version 2 and writes name, given and telecom as arrays.
+    let extracted = apply(
+        &harness,
+        "QuestionnaireResponse/$extract",
+        json!({"resource": response("2")}),
+    );
+    assert_eq!(extracted["type"], "transaction", "{extracted}");
+    let entries = extracted["entry"].as_array().unwrap();
+    assert_eq!(entries.len(), 1, "{extracted}");
+    assert_eq!(
+        entries[0]["resource"],
+        json!({
+            "resourceType": "Patient",
+            "name": [{"given": ["Ada", "King"], "family": "Lovelace"}],
+            "birthDate": "1815-12-10",
+            "telecom": [
+                {"value": "+44 20 0000 0000", "system": "phone"},
+                {"value": "ada@example.org", "system": "email"}
+            ]
+        })
+    );
+
+    // The response and what it gave are written in one transaction, which validates both.
+    let mut entries = entries.clone();
+    entries.push(json!({
+        "resource": response("2"),
+        "request": {"method": "POST", "url": "QuestionnaireResponse"}
+    }));
+    let written = apply(
+        &harness,
+        "Bundle/transaction",
+        json!({"resource": {"resourceType": "Bundle", "type": "transaction", "entry": entries}}),
+    );
+    let location = written["entry"][0]["response"]["location"]
+        .as_str()
+        .expect("location");
+    assert!(location.starts_with("Patient/"), "{written}");
+    let found = apply(
+        &harness,
+        "Patient/search",
+        json!({"given": "King", "family": "Lovelace"}),
+    );
+    assert_eq!(found["total"], 1, "{found}");
+}
+
 #[test]
 fn sdc_package_installs_on_r4() {
     let harness = empty();
