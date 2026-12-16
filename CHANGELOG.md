@@ -10,6 +10,8 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
 
 ## [Unreleased]
 
+## [0.0.15] - 2026-12-16
+
 ### Added
 
 - **SDC `weight()` and the FHIRPath aggregates `sum()`, `min()`, `max()` and `avg()`.**
@@ -1165,7 +1167,8 @@ The first release. Everything below is new.
   Docker Compose cluster behind HAProxy, and an Inferno profile for SMART conformance runs.
 - `refhir --version`.
 
-[Unreleased]: https://github.com/hai-hq/refhir/compare/v0.0.14...HEAD
+[Unreleased]: https://github.com/hai-hq/refhir/compare/v0.0.15...HEAD
+[0.0.15]: https://github.com/hai-hq/refhir/compare/v0.0.14...v0.0.15
 [0.0.14]: https://github.com/hai-hq/refhir/compare/v0.0.13...v0.0.14
 [0.0.13]: https://github.com/hai-hq/refhir/compare/v0.0.12...v0.0.13
 [0.0.12]: https://github.com/hai-hq/refhir/compare/v0.0.11...v0.0.12
