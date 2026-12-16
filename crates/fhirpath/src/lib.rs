@@ -86,6 +86,104 @@ mod context_tests {
     use super::*;
     use serde_json::json;
 
+    fn render(expression: &str, root: &Json) -> Vec<String> {
+        evaluate_owned(expression, root)
+            .unwrap_or_else(|err| panic!("{expression}: {err}"))
+            .iter()
+            .map(Value::render)
+            .collect()
+    }
+
+    #[test]
+    fn sum_min_max_and_avg_follow_the_fhirpath_aggregates() {
+        let root = json!({});
+        assert_eq!(render("(2 | 3 | 4).sum()", &root), ["9"]);
+        assert_eq!(render("(1.5 | 2).sum()", &root), ["3.5"]);
+        assert_eq!(
+            render("{}.sum()", &root),
+            ["0"],
+            "aggregate($total + $this, 0)"
+        );
+        assert_eq!(render("(4 | 2 | 9).min()", &root), ["2"]);
+        assert_eq!(render("(4 | 2 | 9).max()", &root), ["9"]);
+        assert_eq!(render("('b' | 'a').min()", &root), ["a"]);
+        assert!(render("{}.max()", &root).is_empty());
+        assert_eq!(render("(1 | 2).avg()", &root), ["1.5"]);
+        assert!(render("{}.avg()", &root).is_empty());
+    }
+
+    #[test]
+    fn union_and_distinct_keep_items_that_are_not_equal() {
+        let root = json!({});
+        // Equivalent but not equal: `~` rounds to the less precise decimal and ignores case.
+        assert_eq!(render("(1.5 | 2)", &root), ["1.5", "2"]);
+        assert_eq!(render("('a' | 'A').count()", &root), ["2"]);
+        assert_eq!(render("(1.5).union(2).count()", &root), ["2"]);
+        assert_eq!(render("(1.5).combine(2).distinct().count()", &root), ["2"]);
+        assert_eq!(render("(1.5).combine(2).isDistinct()", &root), ["true"]);
+        // Equal items are still kept once.
+        assert_eq!(render("(1 | 1.0 | 2)", &root), ["1", "2"]);
+        assert_eq!(render("('a' | 'a').count()", &root), ["1"]);
+        assert_eq!(render("(1).combine(1).isDistinct()", &root), ["false"]);
+    }
+
+    #[test]
+    fn subset_of_and_superset_of_compare_members_with_equals() {
+        let root = json!({});
+        assert_eq!(render("(1.5).subsetOf(2)", &root), ["false"]);
+        assert_eq!(render("(2).supersetOf(1.5)", &root), ["false"]);
+        assert_eq!(render("('a').subsetOf('A' | 'b')", &root), ["false"]);
+        assert_eq!(render("(1 | 2).subsetOf(1.0 | 2 | 3)", &root), ["true"]);
+        assert_eq!(render("(1 | 2 | 3).supersetOf(2 | 3)", &root), ["true"]);
+        assert_eq!(render("{}.subsetOf(1)", &root), ["true"]);
+    }
+
+    #[test]
+    fn a_choice_element_is_found_by_its_json_name_where_the_model_knows_nothing() {
+        let response = json!({
+            "resourceType": "QuestionnaireResponse",
+            "item": [
+                {"linkId": "q1", "answer": [{"valueCoding": {"code": "2"}}]},
+                {"linkId": "q2", "answer": [{"valueInteger": 3}]},
+                {"linkId": "q3", "answer": [{"valueDecimal": 1.5}]},
+                {"linkId": "q4", "answer": [{"valueBoolean": true}]}
+            ]
+        });
+        assert_eq!(render("item.answer.value.count()", &response), ["4"]);
+        assert_eq!(render("item.answer.value.code", &response), ["2"]);
+        assert_eq!(
+            render("item.where(linkId = 'q2').answer.value + 1", &response),
+            ["4"]
+        );
+        assert_eq!(
+            render("item.where(linkId = 'q3').answer.value * 2", &response),
+            ["3.0"]
+        );
+        assert_eq!(
+            render("item.where(linkId = 'q4').answer.value", &response),
+            ["true"]
+        );
+        // Only names FHIR gives a choice element: `codeFilter` is not a `code[x]`.
+        let requirement = json!({"resourceType": "Library", "codeFilter": [{"path": "code"}]});
+        assert!(render("code", &requirement).is_empty());
+    }
+
+    #[test]
+    fn weight_reads_a_codings_own_ordinal_value() {
+        let coding = json!({
+            "resourceType": "Parameters",
+            "parameter": [{"valueCoding": {"code": "a", "extension": [{
+                "url": "http://hl7.org/fhir/StructureDefinition/ordinalValue",
+                "valueDecimal": 2.5
+            }]}}, {"valueCoding": {"code": "b", "extension": [{
+                "url": "http://hl7.org/fhir/StructureDefinition/itemWeight",
+                "valueDecimal": 1
+            }]}}, {"valueCoding": {"code": "c"}}]
+        });
+        assert_eq!(render("parameter.value.weight()", &coding), ["2.5", "1"]);
+        assert_eq!(render("parameter.value.ordinal().sum()", &coding), ["3.5"]);
+    }
+
     #[test]
     fn evaluate_at_keeps_resource_distinct_from_focus() {
         let resource = json!({

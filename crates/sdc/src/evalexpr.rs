@@ -56,14 +56,18 @@ impl DataSource for ChartSource<'_> {
     }
 }
 
+/// A resource bound to a `%variable` (`%resource`, `%questionnaire`), typed as the evaluator types
+/// the resource it starts from: its path is its resource type, so `%resource.item.answer.value`
+/// is read through the model and finds the choice element `value[x]`.
 pub fn json_value(value: &Json) -> Value<'static> {
+    let fhir_type: Option<std::sync::Arc<str>> = value
+        .get("resourceType")
+        .and_then(|item| item.as_str())
+        .map(std::sync::Arc::from);
     Value::Node {
         json: std::borrow::Cow::Owned(value.clone()),
-        fhir_type: value
-            .get("resourceType")
-            .and_then(|item| item.as_str())
-            .map(std::sync::Arc::from),
-        path: "".into(),
+        path: fhir_type.clone().unwrap_or_else(|| "".into()),
+        fhir_type,
         extensions: Vec::new(),
     }
 }

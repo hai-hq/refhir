@@ -4519,6 +4519,76 @@ fn sdc_resolves_versioned_canonicals_and_extracts_repeating_elements() {
     assert_eq!(found["total"], 1, "{found}");
 }
 
+/// `$behavior` on the R4 model: a calculatedExpression reads `answer.value` as the choice element
+/// `value[x]`, through `%resource` as well as from the response, and SDC `weight()` reads each
+/// answer option's R4 `ordinalValue`.
+#[test]
+fn sdc_behavior_totals_read_answer_value_and_weight_on_r4() {
+    let harness = empty();
+    install_package_dir(&harness.store, &harness.db, &harness.catalog, r4_dir()).unwrap();
+    install_package_dir(&harness.store, &harness.db, &harness.catalog, sdc_dir()).unwrap();
+    let option = |code: &str, weight: i64| {
+        json!({
+            "valueCoding": {"system": "http://example.org/phq", "code": code, "display": code},
+            "extension": [{"url": "http://hl7.org/fhir/StructureDefinition/ordinalValue", "valueDecimal": weight}]
+        })
+    };
+    let options = json!([
+        option("0", 0),
+        option("1", 1),
+        option("2", 2),
+        option("3", 3)
+    ]);
+    let calculated = |link_id: &str, expression: &str| {
+        json!({
+            "linkId": link_id,
+            "type": "integer",
+            "extension": [{
+                "url": "http://hl7.org/fhir/uv/sdc/StructureDefinition/sdc-questionnaire-calculatedExpression",
+                "valueExpression": {"language": "text/fhirpath", "expression": expression}
+            }]
+        })
+    };
+    let questionnaire = json!({
+        "resourceType": "Questionnaire",
+        "status": "active",
+        "item": [
+            {"linkId": "q1", "type": "choice", "answerOption": options},
+            {"linkId": "q2", "type": "choice", "answerOption": options},
+            calculated("codes", "%resource.item.where(linkId.startsWith('q')).answer.value.code.count()"),
+            calculated("total", "%resource.item.where(linkId.startsWith('q')).answer.value.select(code.toInteger()).aggregate($this + $total, 0)"),
+            calculated("coded", "%resource.item.where(linkId.startsWith('q')).answer.value.ofType(Coding).count()"),
+            calculated("score", "%resource.item.where(linkId.startsWith('q')).answer.value.weight().sum()")
+        ]
+    });
+    let response = json!({
+        "resourceType": "QuestionnaireResponse",
+        "status": "in-progress",
+        "item": [
+            {"linkId": "q1", "answer": [{"valueCoding": {"system": "http://example.org/phq", "code": "2"}}]},
+            {"linkId": "q2", "answer": [{"valueCoding": {"system": "http://example.org/phq", "code": "3"}}]}
+        ]
+    });
+    let view = apply(
+        &harness,
+        "Questionnaire/$behavior",
+        json!({"questionnaire": questionnaire, "response": response}),
+    );
+    let answer = |link_id: &str| {
+        view["response"]["item"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["linkId"] == link_id)
+            .map(|item| item["answer"][0]["valueInteger"].clone())
+            .unwrap_or(Value::Null)
+    };
+    assert_eq!(answer("codes"), 2, "{view}");
+    assert_eq!(answer("total"), 5, "{view}");
+    assert_eq!(answer("coded"), 2, "{view}");
+    assert_eq!(answer("score"), 5, "{view}");
+}
+
 #[test]
 fn sdc_package_installs_on_r4() {
     let harness = empty();

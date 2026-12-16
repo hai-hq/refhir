@@ -10,6 +10,13 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
 
 ## [Unreleased]
 
+### Added
+
+- **SDC `weight()` and the FHIRPath aggregates `sum()`, `min()`, `max()` and `avg()`.**
+  `answer.value.weight()` (also `ordinal()`, its name before SDC 3.0) gives an answer's score: the
+  Coding's own `itemWeight` or R4 `ordinalValue` extension, or that of the matching `answerOption`
+  in `%questionnaire`. So `%resource.item.answer.value.weight().sum()` totals a PHQ-9 or GAD-7.
+
 ### Changed
 
 - **Large transaction bundles are faster again.** A 1,000-entry transaction of Schedules, Patients
@@ -33,6 +40,16 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   extraction follows each element's cardinality: several items naming `Patient.name.given` add to
   one array, and a second item naming a single element such as `Patient.telecom.value` starts a
   new ContactPoint.
+- **`answer.value` reads a QuestionnaireResponse answer in SDC expressions.** In a
+  `calculatedExpression` (and every other SDC expression), `%resource.item.answer.value` found
+  nothing, so a form's score added up to 0. `%resource` and `%questionnaire` are now typed as the
+  resources they are, so `value` is the choice element `value[x]` (`valueCoding`, `valueInteger`,
+  ...) with its type for `ofType()` and `is`, as FHIRPath on FHIR says. Where no model is loaded
+  (the WebAssembly behavior export), a choice element is found by its FHIR JSON name.
+- **FHIRPath `|`, `union()`, `distinct()`, `isDistinct()`, `subsetOf()` and `supersetOf()` compare
+  with `=`.** They compared with `~`, so items that are equivalent but not equal counted as the
+  same: `(1.5 | 2)` was `1.5` alone, because equivalence rounds to the less precise decimal,
+  `'a' | 'A'` was one string, and `(1.5).subsetOf(2)` was true.
 
 ## [0.0.14] - 2026-12-08
 

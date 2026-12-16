@@ -56,6 +56,8 @@ pub const HOST_FUNCTIONS: &[&str] = &[
     "resolve",
     "conformsTo",
     "memberOf",
+    "weight",
+    "ordinal",
     "now",
     "today",
     "timeOfDay",

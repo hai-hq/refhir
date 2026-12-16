@@ -653,6 +653,91 @@ mod tests {
         );
     }
 
+    fn response_model() -> refhir_fhirpath::Model {
+        let element = |path: &str, codes: &[&str]| json!({"path": path, "type": codes.iter().map(|code| json!({"code": code})).collect::<Vec<_>>()});
+        refhir_fhirpath::Model::from_definitions(&[json!({
+            "name": "QuestionnaireResponse",
+            "snapshot": {"element": [
+                {"path": "QuestionnaireResponse"},
+                element("QuestionnaireResponse.item", &["BackboneElement"]),
+                element("QuestionnaireResponse.item.linkId", &["string"]),
+                element("QuestionnaireResponse.item.answer", &["BackboneElement"]),
+                element(
+                    "QuestionnaireResponse.item.answer.value[x]",
+                    &["boolean", "decimal", "integer", "string", "Coding"]
+                ),
+                {"path": "QuestionnaireResponse.item.item", "contentReference": "#QuestionnaireResponse.item"}
+            ]}
+        })])
+    }
+
+    /// A PHQ-9-like total: choice answers coded "0" to "3", added up by calculatedExpression.
+    /// `answer.value` is the choice element `value[x]` (FHIRPath on FHIR), on `%resource` as on
+    /// the response itself, with the model and without it (the WebAssembly export has none).
+    #[test]
+    fn calculated_totals_read_answer_value_and_weight() {
+        let option = |code: &str, weight: i64| {
+            json!({
+                "valueCoding": {"system": "http://example.org/phq", "code": code},
+                "extension": [{"url": "http://hl7.org/fhir/StructureDefinition/ordinalValue", "valueDecimal": weight}]
+            })
+        };
+        let options = json!([
+            option("0", 0),
+            option("1", 10),
+            option("2", 20),
+            option("3", 30)
+        ]);
+        let calculated = |link_id: &str, expression: &str| {
+            json!({
+                "linkId": link_id,
+                "type": "integer",
+                "extension": [{
+                    "url": "http://hl7.org/fhir/uv/sdc/StructureDefinition/sdc-questionnaire-calculatedExpression",
+                    "valueExpression": {"language": "text/fhirpath", "expression": expression}
+                }]
+            })
+        };
+        let questionnaire = json!({
+            "resourceType": "Questionnaire",
+            "status": "active",
+            "item": [
+                {"linkId": "q1", "type": "choice", "answerOption": options},
+                {"linkId": "q2", "type": "choice", "answerOption": options},
+                calculated("count", "%resource.item.where(linkId.startsWith('q')).answer.value.code.count()"),
+                calculated("plus", "%resource.item.where(linkId='q1').answer.value.code.toInteger() + %resource.item.where(linkId='q2').answer.value.code.toInteger()"),
+                calculated("aggregate", "%resource.item.where(linkId.startsWith('q')).answer.value.select(code.toInteger()).aggregate($this + $total, 0)"),
+                calculated("focus", "item.where(linkId.startsWith('q')).answer.value.select(code.toInteger()).sum()"),
+                calculated("weight", "%resource.item.where(linkId.startsWith('q')).answer.value.weight().sum()"),
+                calculated("ordinal", "%resource.item.answer.value.where(code = '3').ordinal()")
+            ]
+        });
+        let response = json!({
+            "resourceType": "QuestionnaireResponse",
+            "status": "in-progress",
+            "item": [
+                {"linkId": "q1", "answer": [{"valueCoding": {"system": "http://example.org/phq", "code": "2"}}]},
+                {"linkId": "q2", "answer": [{"valueCoding": {"system": "http://example.org/phq", "code": "3"}}]}
+            ]
+        });
+        for (label, model) in [("typed", response_model()), ("untyped", Default::default())] {
+            let mut chart = MemoryChart::new(Vec::new()).with_model(model, &[]);
+            let view = behavior_document(&mut chart, &questionnaire, &response).unwrap();
+            let answer = |link_id: &str| {
+                crate::items::answer_values(&view["response"], link_id)
+                    .first()
+                    .cloned()
+                    .unwrap_or(Json::Null)
+            };
+            assert_eq!(answer("count"), json!(2), "{label}");
+            assert_eq!(answer("plus"), json!(5), "{label}");
+            assert_eq!(answer("aggregate"), json!(5), "{label}");
+            assert_eq!(answer("focus"), json!(5), "{label}");
+            assert_eq!(answer("weight"), json!(50), "{label}");
+            assert_eq!(answer("ordinal"), json!(30), "{label}");
+        }
+    }
+
     #[test]
     fn structure_map_population_ignores_observation_items() {
         let map = json!({
