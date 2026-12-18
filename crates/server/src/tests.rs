@@ -9371,3 +9371,201 @@ async fn a_required_reference_may_be_display_only() {
         "{outcome}"
     );
 }
+
+/// A token is held to what a request does, not to the URL it came in on: a Bundle's entries,
+/// GraphQL fields, the type a compartment search reads, what a search includes or reaches
+/// through `_has`, and the search a conditional create runs.
+#[tokio::test]
+async fn scopes_hold_for_what_a_request_runs_not_its_url() {
+    let (db, catalog, store) = memory();
+    let app = crate::app_with(
+        db,
+        catalog,
+        store,
+        crate::ServerConfig {
+            auth: true,
+            smart_demo_login: true,
+            export_dir: "export".into(),
+            terminology_urls: Vec::new(),
+            sdc_archiver: false,
+            ..Default::default()
+        },
+    );
+    let send = |token: String, method: &'static str, path: String, body: String| {
+        let app = app.clone();
+        async move {
+            send_text(
+                &app,
+                method,
+                &path,
+                &body,
+                &[
+                    ("authorization", &format!("Bearer {token}")),
+                    ("content-type", "application/fhir+json"),
+                ],
+            )
+            .await
+        }
+    };
+    let admin = token(&app, "user/*.*").await;
+    for (path, resource) in [
+        (
+            "/Patient/p1",
+            json!({"resourceType": "Patient", "id": "p1", "name": [{"family": "Ada"}]}),
+        ),
+        (
+            "/Observation/o1",
+            json!({"resourceType": "Observation", "id": "o1", "status": "preliminary",
+                   "code": {"coding": [{"system": "http://loinc.org", "code": "hiv"}], "text": "HIV test"}, "subject": {"reference": "Patient/p1"}}),
+        ),
+        (
+            "/Observation/o2",
+            json!({"resourceType": "Observation", "id": "o2", "status": "final",
+                   "code": {"coding": [{"system": "http://loinc.org", "code": "hr"}], "text": "Heart rate"}, "subject": {"reference": "Patient/p1"}}),
+        ),
+    ] {
+        let put = send(admin.clone(), "PUT", path.into(), resource.to_string()).await;
+        assert!(put.0.is_success(), "{}", put.1);
+    }
+
+    let create_only = token(&app, "user/*.c").await;
+    let batch = json!({"resourceType": "Bundle", "type": "batch", "entry": [
+        {"request": {"method": "GET", "url": "Observation/o1"}},
+        {"request": {"method": "DELETE", "url": "Observation/o1"}}]});
+    let (status, body) = send(create_only.clone(), "POST", "/".into(), batch.to_string()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        !body.contains("HIV test"),
+        "a batch read past the scopes: {body}"
+    );
+    let answer: Value = serde_json::from_str(&body).unwrap();
+    for entry in answer["entry"].as_array().unwrap() {
+        assert_eq!(entry["response"]["status"], "403 Forbidden", "{body}");
+    }
+    let transaction = json!({"resourceType": "Bundle", "type": "transaction", "entry": [
+        {"request": {"method": "GET", "url": "Observation/o1"}}]});
+    let (status, body) = send(
+        create_only.clone(),
+        "POST",
+        "/".into(),
+        transaction.to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+
+    let (status, body) = send(
+        create_only.clone(),
+        "POST",
+        "/graphql".into(),
+        json!({"query": "{ ObservationList { id code { text } } }"}).to_string(),
+    )
+    .await;
+    assert!(
+        !body.contains("HIV test") && !body.contains("o1"),
+        "{status} {body}"
+    );
+
+    let patients_only = token(&app, "user/Patient.read").await;
+    let (status, body) = send(
+        patients_only.clone(),
+        "GET",
+        "/Patient/p1/Observation".into(),
+        String::new(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let (status, body) = send(
+        patients_only.clone(),
+        "GET",
+        "/Patient?_revinclude=Observation:subject".into(),
+        String::new(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        !body.contains("HIV test"),
+        "an include read past the scopes: {body}"
+    );
+    assert!(body.contains("\"p1\""), "{body}");
+    let (status, body) = send(
+        patients_only.clone(),
+        "GET",
+        "/Patient?_has:Observation:subject:code=hiv".into(),
+        String::new(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+
+    // Whether a match exists is an answer to a search.
+    let (status, body) = send_text(
+        &app,
+        "POST",
+        "/Observation",
+        &json!({"resourceType": "Observation", "status": "final", "code": {"text": "x"}})
+            .to_string(),
+        &[
+            ("authorization", &format!("Bearer {create_only}")),
+            ("content-type", "application/fhir+json"),
+            ("if-none-exist", "_id=o1"),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+
+    // A scope limited by a search reaches only what that search finds.
+    let vitals = token(&app, "user/Observation.rs?code=http://loinc.org|hr").await;
+    let (status, body) = send(vitals.clone(), "GET", "/Observation".into(), String::new()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        body.contains("Heart rate") && !body.contains("HIV test"),
+        "{body}"
+    );
+    let (status, body) = send(
+        vitals.clone(),
+        "GET",
+        "/Observation?code=hiv".into(),
+        String::new(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(!body.contains("HIV test"), "{body}");
+    let (status, _) = send(
+        vitals.clone(),
+        "GET",
+        "/Observation/o1".into(),
+        String::new(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, body) = send(vitals, "GET", "/Observation/o2".into(), String::new()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+/// An Observation that was `p2`'s before it was moved to `p1` keeps `p2`'s version in its
+/// history, which a token bound to `p1` does not read.
+#[tokio::test]
+async fn a_patient_token_does_not_read_another_patients_old_version() {
+    let app = two_patients_app();
+    let moved = send_text(
+        &app,
+        "PUT",
+        "/Observation/o2",
+        &json!({"resourceType": "Observation", "id": "o2",
+                "subject": {"reference": "Patient/p1"},
+                "code": {"coding": [{"code": "8462-4"}]}})
+        .to_string(),
+        &[
+            ("authorization", "Bearer admin"),
+            ("content-type", "application/fhir+json"),
+        ],
+    )
+    .await;
+    assert!(moved.0.is_success(), "{}", moved.1);
+    let (status, body) = get_as(&app, "p1-reader", "/Observation/o2").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = get_as(&app, "p1-reader", "/Observation/o2/_history").await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    // One that was always p1's reads as before.
+    let (status, body) = get_as(&app, "p1-reader", "/Observation/o1/_history").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}

@@ -4245,13 +4245,26 @@ fn bundle_store_uses_caller_read_scopes() {
         &harness,
         "Bundle/transaction",
         json!({
-            "_readScopes": ["user/Patient.read"],
+            "_readScopes": ["user/Patient.read", "user/QuestionnaireResponse.write"],
             "resource": launch_bundle()
         }),
     );
     assert_eq!(
         allowed["entry"][0]["resource"]["item"][0]["answer"][0]["valueString"],
         "secret"
+    );
+    // A token that may read patients but not store responses does not store one.
+    let read_only = run_op(
+        &harness,
+        "Bundle/transaction",
+        &json!({"_readScopes": ["user/Patient.read"], "resource": launch_bundle()}),
+    )
+    .unwrap_err();
+    assert!(
+        read_only
+            .to_string()
+            .contains("scope does not allow create"),
+        "{read_only}"
     );
 }
 

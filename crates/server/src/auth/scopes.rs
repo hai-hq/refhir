@@ -33,6 +33,11 @@ pub(crate) fn http_interaction(method: &str, path: &str) -> &'static str {
         ) {
             return "read";
         }
+        // Adding or removing tags and security labels changes a resource that exists: an update,
+        // however it is sent.
+        if matches!(op, "$meta-add" | "$meta-delete") || (op == "$meta" && method == "POST") {
+            return "update";
+        }
         // `$apply` works out a price and stores nothing. Only a POST is the operation; any other
         // method on the path is not one, and is judged as what the method is.
         if op == "$apply" && method == "POST" {
@@ -133,94 +138,8 @@ pub(crate) fn interaction_for(op: &str, subscribe: bool) -> Result<&'static str,
     Ok(interaction)
 }
 
-pub(crate) fn scope_allows(scope: &str, resource_type: &str, interaction: &str) -> bool {
-    if interaction == "install" {
-        return install_scope_allows(scope, resource_type);
-    }
-    let scope = scope.split_once('?').map(|(head, _)| head).unwrap_or(scope);
-    let mut parts = scope.split('/');
-    let context = parts.next().unwrap_or("");
-    if !matches!(context, "patient" | "user" | "system") {
-        return false;
-    }
-    let Some(rest) = parts.next() else {
-        return false;
-    };
-    if parts.next().is_some() {
-        return false;
-    }
-    let (type_name, permission) = rest.split_once('.').unwrap_or((rest, "*"));
-    if type_name != "*" && type_name != resource_type {
-        return false;
-    }
-    letters_allow(&v2_letters(permission), interaction)
-}
-
-fn install_scope_allows(scope: &str, resource_type: &str) -> bool {
-    if resource_type != "ImplementationGuide" {
-        return false;
-    }
-    let scope = scope.split_once('?').map(|(head, _)| head).unwrap_or(scope);
-    let mut parts = scope.split('/');
-    let context = parts.next().unwrap_or("");
-    if context != "system" {
-        return false;
-    }
-    let Some(rest) = parts.next() else {
-        return false;
-    };
-    if parts.next().is_some() {
-        return false;
-    }
-    let (type_name, permission) = rest.split_once('.').unwrap_or((rest, "*"));
-    if type_name != "*" && type_name != "ImplementationGuide" {
-        return false;
-    }
-    letters_allow(&v2_letters(permission), "create")
-}
-
-fn v2_letters(permission: &str) -> String {
-    match permission {
-        "read" => "rs".into(),
-        "write" => "cud".into(),
-        "*" => "cruds".into(),
-        letters if is_cruds(letters) => letters.to_string(),
-        _ => String::new(),
-    }
-}
-
-fn is_cruds(letters: &str) -> bool {
-    if letters.is_empty() {
-        return false;
-    }
-    let mut last = 0usize;
-    for ch in letters.chars() {
-        let Some(index) = "cruds".find(ch) else {
-            return false;
-        };
-        if index < last {
-            return false;
-        }
-        last = index + 1;
-    }
-    true
-}
-
-fn letters_allow(letters: &str, interaction: &str) -> bool {
-    let needed = match interaction {
-        "create" => "c",
-        "read" | "vread" => "r",
-        "update" | "write" | "patch" => "u",
-        "delete" => "d",
-        "search" => "s",
-        "*" => "cruds",
-        _ => return false,
-    };
-    if interaction == "write" {
-        return letters.contains('c') || letters.contains('u') || letters.contains('d');
-    }
-    needed.chars().all(|letter| letters.contains(letter))
-}
+/// One copy of the rules, which the engine applies to each interaction it performs.
+pub(crate) use refhir_fhir::scope_allows;
 
 #[cfg(test)]
 mod tests {
@@ -243,6 +162,17 @@ mod tests {
     fn a_submit_and_an_apply_are_not_operations_a_live_query_can_run() {
         assert!(interaction_for("$submit", false).is_err());
         assert!(interaction_for("$apply", false).is_err());
+    }
+
+    #[test]
+    fn changing_meta_is_an_update() {
+        assert_eq!(http_interaction("POST", "/Patient/p/$meta"), "update");
+        assert_eq!(http_interaction("POST", "/Patient/p/$meta-add"), "update");
+        assert_eq!(
+            http_interaction("POST", "/Patient/p/$meta-delete"),
+            "update"
+        );
+        assert_eq!(http_interaction("GET", "/Patient/p/$meta"), "read");
     }
 
     #[test]

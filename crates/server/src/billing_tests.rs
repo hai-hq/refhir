@@ -666,6 +666,17 @@ fn guarded() -> axum::Router {
                 ],
                 None,
             );
+            // As the biller, and may search patients too, as a conditional write does.
+            smart.install_token(
+                "biller-who-searches",
+                &[
+                    "user/Claim.write",
+                    "user/ClaimResponse.write",
+                    "user/Patient.write",
+                    "user/Patient.s",
+                ],
+                None,
+            );
             smart.install_token("no-response", &["user/Claim.write"], None);
             smart.install_token(
                 "pricer",
@@ -1565,8 +1576,18 @@ async fn a_conditional_put_creates_and_so_needs_the_scope_to_create() {
     let (status, body) = submit_as("updater", "Claim", parameters(conditional("one"))).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
     assert!(issues(&body).contains("create of Patient"), "{body}");
-    // A token that may create is let through, and the Patient is made.
+    // Which patients the query finds is an answer to a search, so a token that may write
+    // patients but not search them is refused too.
     let (status, body) = submit_as("biller", "Claim", parameters(conditional("one"))).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(issues(&body).contains("search of Patient"), "{body}");
+    // A token that may create and search is let through, and the Patient is made.
+    let (status, body) = submit_as(
+        "biller-who-searches",
+        "Claim",
+        parameters(conditional("one")),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["entry"][0]["resource"]["outcome"], "queued");
 }

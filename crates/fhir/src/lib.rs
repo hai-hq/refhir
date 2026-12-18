@@ -26,6 +26,7 @@ mod prepared;
 mod resolve;
 mod run;
 mod s3;
+mod scopes;
 mod sdc;
 mod search;
 mod spatial;
@@ -64,6 +65,7 @@ pub use run::{
     dispatch, import_resource, run, stamp_stored_json, RunError, RunResult, CONTROL_ARGS,
     MAX_OCC_FAILURES,
 };
+pub use scopes::scope_allows;
 pub use search::{
     add_param, join_repeated, resource_in_compartment, AND, DEFAULT_COUNT, HANDLING,
     PATIENT_COMPARTMENT,

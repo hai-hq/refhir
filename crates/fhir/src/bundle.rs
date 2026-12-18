@@ -223,6 +223,9 @@ fn apply_entry(
         .get("url")
         .and_then(|value| value.as_str())
         .ok_or_else(|| FhirError::Invalid("entry.request.url is required".into()))?;
+    if let Some(scopes) = crate::scopes::caller_scopes(args) {
+        authorize_entry(catalog, &scopes, entry, method, url)?;
+    }
     if let Some((path, query)) = url.split_once('?') {
         return conditional_entry(tx, catalog, args, entry, method, path, query);
     }
@@ -326,6 +329,42 @@ fn apply_entry(
             "bundle method {other} is not supported"
         ))),
     }
+}
+
+/// Refuse a transaction entry the caller's scopes do not allow. The type is the one the URL
+/// names, which is what the entry acts on; a scope limited by a search does not let an entry
+/// through, since an entry is not checked against one.
+fn authorize_entry(
+    catalog: &Catalog,
+    scopes: &[String],
+    entry: &Value,
+    method: &str,
+    url: &str,
+) -> Result<(), FhirError> {
+    let (path, query) = match url.split_once('?') {
+        Some((path, query)) => (path, Some(query)),
+        None => (url, None),
+    };
+    let (type_name, id) = parse_url(path)?;
+    let if_none_exist = entry
+        .pointer("/request/ifNoneExist")
+        .and_then(|value| value.as_str())
+        .is_some_and(|query| !query.trim().is_empty());
+    for interaction in crate::scopes::entry_interactions(
+        method,
+        query,
+        if_none_exist,
+        id.is_some(),
+        catalog.update_create(),
+    ) {
+        if crate::scopes::reach(scopes, &type_name, interaction)? != crate::scopes::Reach::All {
+            return Err(FhirError::Forbidden(format!(
+                "scope allows {interaction} of only some {type_name} resources, which a \
+                 transaction entry is not checked against"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn parse_url(url: &str) -> Result<(String, Option<String>), FhirError> {

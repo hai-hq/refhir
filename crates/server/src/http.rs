@@ -546,6 +546,15 @@ async fn run_engine(
     path: &str,
     args: Value,
 ) -> Result<RunResult, RunError> {
+    // A request made with a token runs only what the token allows: the engine checks each
+    // interaction against these, whatever the request said it would do. What the client put
+    // under the name is not the server's word, so it is replaced.
+    let mut args = args;
+    if let Ok(scopes) = crate::auth::CALLER_SCOPES.try_with(|scopes| scopes.clone()) {
+        if let Some(object) = args.as_object_mut() {
+            object.insert("_readScopes".into(), json!(*scopes));
+        }
+    }
     // Whoever is running this is attributed in the audit trail by what the engine reports it
     // did, not by what the request said it would.
     let audit = crate::governance::begin_audit(path, &args);
@@ -786,6 +795,7 @@ async fn smart_guard(
     mut request: Request<axum::body::Body>,
     next: Next,
 ) -> Response {
+    let mut caller = None;
     if app.config.auth {
         let path = request.uri().path().to_string();
         // `/healthz` stays open for a load balancer. Its `verbose` form shows commit counts,
@@ -871,6 +881,8 @@ async fn smart_guard(
                     Ok(patient) => patient,
                     Err(response) => return response,
                 };
+                caller = crate::auth::token_scopes(&app, request.headers(), query.as_deref())
+                    .map(std::sync::Arc::new);
                 if let Some(patient) = patient {
                     // The body is read and parsed below, so the caller's limits come first: a
                     // refusal must not cost the work it is meant to spare.
@@ -889,7 +901,14 @@ async fn smart_guard(
             }
         }
     }
-    next.run(request).await
+    match caller {
+        Some(scopes) => {
+            crate::auth::CALLER_SCOPES
+                .scope(scopes, next.run(request))
+                .await
+        }
+        None => next.run(request).await,
+    }
 }
 
 /// Tell the request's governance scope who this token belongs to.

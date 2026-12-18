@@ -1943,6 +1943,62 @@ impl<'a> HasProbe<'a> {
     }
 }
 
+/// The types a search reads besides its own: the type of each `_has` and every type a chained
+/// parameter may lead to, at each step of a longer chain. A caller must be allowed to search
+/// each, since which resources match says what those types hold.
+pub(crate) fn reached_types(
+    catalog: &Catalog,
+    model: &ResourceModel,
+    params: &BTreeMap<String, String>,
+) -> BTreeSet<String> {
+    let mut types = BTreeSet::new();
+    for (name, value) in params {
+        collect_reached(catalog, model, name, value, &mut types, 0);
+    }
+    types
+}
+
+fn collect_reached(
+    catalog: &Catalog,
+    model: &ResourceModel,
+    name: &str,
+    value: &str,
+    types: &mut BTreeSet<String>,
+    depth: usize,
+) {
+    // A chain or `_has` longer than this is not followed by the search either, in practice; the
+    // limit only keeps a pathological name from recursing without end.
+    if depth > 16 {
+        return;
+    }
+    if let Some(rest) = name.strip_prefix("_has:") {
+        let mut parts = rest.splitn(3, ':');
+        let (Some(type_name), Some(_), Some(param)) = (parts.next(), parts.next(), parts.next())
+        else {
+            return;
+        };
+        types.insert(type_name.to_string());
+        if let Ok(target) = catalog.get(type_name) {
+            collect_reached(catalog, target, param, value, types, depth + 1);
+        }
+        return;
+    }
+    if let Some(Clause::Chain {
+        param,
+        target_type,
+        target_param,
+        ..
+    }) = parse_chain(name, value)
+    {
+        for type_name in target_types(catalog, model, &param, target_type.as_deref()) {
+            if let Ok(target) = catalog.get(&type_name) {
+                collect_reached(catalog, target, &target_param, value, types, depth + 1);
+            }
+            types.insert(type_name);
+        }
+    }
+}
+
 fn target_types(
     catalog: &Catalog,
     model: &ResourceModel,
