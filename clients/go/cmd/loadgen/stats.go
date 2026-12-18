@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"math"
 	"math/rand"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -35,7 +35,7 @@ func parseMix(s string) (mix, error) {
 		return m, fmt.Errorf("empty mix")
 	}
 	seen := map[string]bool{}
-	for _, part := range strings.Split(s, ",") {
+	for part := range strings.SplitSeq(s, ",") {
 		part = strings.TrimSpace(part)
 		if part == "" {
 			continue
@@ -111,10 +111,7 @@ func percentile(sorted []time.Duration, p float64) time.Duration {
 		return sorted[n-1]
 	}
 	// p*n first, then /100: exact for integer p, so no off-by-one from 0.07*100.
-	rank := int(math.Ceil(p * float64(n) / 100))
-	if rank < 1 {
-		rank = 1
-	}
+	rank := max(int(math.Ceil(p*float64(n)/100)), 1)
 	if rank > n {
 		rank = n
 	}
@@ -210,7 +207,7 @@ func ms(d time.Duration) float64 {
 }
 
 func buildOpReport(s *opStats, elapsed time.Duration, withClass bool) opReport {
-	sort.Slice(s.durs, func(i, j int) bool { return s.durs[i] < s.durs[j] })
+	slices.Sort(s.durs)
 	r := opReport{
 		Count:        s.count,
 		Errors:       s.errors,

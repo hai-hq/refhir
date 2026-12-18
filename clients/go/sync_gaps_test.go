@@ -164,7 +164,7 @@ func TestAnswerThatFollowsAPushIsAccepted(t *testing.T) {
 	t.Cleanup(func() { client.Close() })
 	// Three watches, one after another. Each is sent once the one before has been answered, so a
 	// session that never saw the answer to the second one never sends the third.
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		watch, err := client.Watch(ctx, "Patient/search", map[string]any{})
 		if err != nil {
 			t.Fatalf("watch %d: %v", i+1, err)

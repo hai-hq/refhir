@@ -221,9 +221,7 @@ func (rn *runner) seed(ctx context.Context, logf func(string, ...any)) error {
 	var wg sync.WaitGroup
 	workers := min(rn.cfg.Concurrency, 32)
 	for range workers {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			for ctx.Err() == nil {
 				i := int(next.Add(1) - 1)
 				if i >= n {
@@ -249,7 +247,7 @@ func (rn *runner) seed(ctx context.Context, logf func(string, ...any)) error {
 				out[i] = seedPatient{ID: id, Family: fam}
 				okFlags[i] = true
 			}
-		}()
+		})
 	}
 	wg.Wait()
 	if err := ctx.Err(); err != nil {
