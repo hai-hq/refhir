@@ -279,19 +279,24 @@ pub fn install_operation(
         Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
     };
     let (name, version) = npm_spec_from_args(args)?;
-    let spec = format!("{name}@{version}");
     let fetcher = NpmRegistry::from_env()?;
     let before = unexpandable_value_sets(catalog);
     let newer = newer_installed(store, &name, &version)?;
-    install_with(store, db, catalog, &spec, &fetcher, &fetcher.cache_dir)?;
+    // From the registry, always: written out as `name@version` and read again, a version such as
+    // `1.tgz` would name a file on this server.
+    let spec = PackageSpec::Npm {
+        name: name.clone(),
+        version: version.clone(),
+    };
+    install_tree(store, db, catalog, spec, &fetcher, &fetcher.cache_dir)?;
     let mut issues = vec![json!({
         "severity": "information",
         "code": "informational",
         "diagnostics": match &newer {
             Some(newer) => format!(
-                "{spec} was not installed: {name}@{newer}, a newer version of it, is installed"
+                "{name}@{version} was not installed: {name}@{newer}, a newer version of it, is installed"
             ),
-            None => format!("installed {spec}"),
+            None => format!("installed {name}@{version}"),
         }
     })];
     // A package can bring a ValueSet that includes content nothing here can supply. Say so now,
@@ -306,7 +311,7 @@ pub fn install_operation(
             "severity": "warning",
             "code": "not-supported",
             "diagnostics": format!(
-                "{} value set(s) from {spec} cannot be expanded: {}{}. Ask ValueSet/$expandability for the reasons.",
+                "{} value set(s) from {name}@{version} cannot be expanded: {}{}. Ask ValueSet/$expandability for the reasons.",
                 introduced.len(),
                 listed.join(", "),
                 if introduced.len() > listed.len() { ", ..." } else { "" }
@@ -1260,6 +1265,12 @@ mod tests {
         );
         assert!(npm_spec_from_args(&json!({"package": "/tmp/ig"})).is_err());
         assert!(npm_spec_from_args(&json!({"package": "pkg.tgz"})).is_err());
+        // Taken apart, it is a registry package whatever its version says; put back together it
+        // would read as a file (which is why `install_operation` never does that).
+        assert!(matches!(
+            parse_package_spec("pkg@1.tgz").unwrap(),
+            PackageSpec::Tarball(_)
+        ));
         assert!(npm_spec_from_args(&json!({
             "name": "hl7.fhir.us.core",
             "version": "6.1.0",

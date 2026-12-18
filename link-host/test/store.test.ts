@@ -272,6 +272,27 @@ describe.each(stores)('%s store', (_name, make) => {
       expect((await store.listLinks('ehr', { limit: 10 })).map((link) => link.id)).toEqual([ID('e')]);
       expect(await store.listLinks('nobody', { limit: 10 })).toEqual([]);
     }));
+
+  it("counts a client's live links and the bytes of their files, and nothing that has ended", () =>
+    using(async (store) => {
+      const now = 1_000_000;
+      const put = (id: string, name: string, bytes: number) =>
+        store.update(id, async (_link, tx) => tx.putFile({ id: name, contentType: 'x/y', bytes }, 'x'.repeat(bytes)));
+      await store.create(aLink(ID('a'), { clientId: 'cl_one', expiresAt: now + 100 }));
+      await store.create(aLink(ID('b'), { clientId: 'cl_one', expiresAt: now + 100 }));
+      await store.create(aLink(ID('c'), { clientId: 'cl_one', expiresAt: now - 1 })); // expired
+      await store.create(aLink(ID('d'), { clientId: 'cl_one', expiresAt: now + 100, active: false, endedAt: now - 5 })); // switched off
+      await store.create(aLink(ID('e'), { clientId: 'cl_two', expiresAt: now + 100 }));
+      await put(ID('a'), 'f0', 10);
+      await put(ID('a'), 'f1', 20);
+      await put(ID('b'), 'f0', 5);
+      await put(ID('c'), 'f0', 1000);
+      await put(ID('e'), 'f0', 7);
+      expect(await store.usage('cl_one', now)).toEqual({ links: 2, bytes: 35 });
+      expect(await store.usage('cl_two', now)).toEqual({ links: 1, bytes: 7 });
+      expect(await store.usage('nobody', now)).toEqual({ links: 0, bytes: 0 });
+      expect(await store.usage('cl_one', now + 100)).toEqual({ links: 0, bytes: 0 }); // all ended by then
+    }));
 });
 
 describe('sqlite store, as several processes would use it', () => {

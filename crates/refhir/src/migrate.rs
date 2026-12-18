@@ -1,5 +1,7 @@
-//! `refhir migrate --status | --dry-run`: what the database holds and what startup would do to
-//! it. Both only read; the server applies migrations itself when it starts.
+//! `refhir migrate --status | --dry-run | --apply`: what the database holds and what startup
+//! would do to it. The first two only read; the server applies migrations itself when it starts,
+//! and `--apply` does the same and exits, for a Postgres role that owns the schema when the
+//! server connects as another.
 
 use std::path::Path;
 
@@ -8,7 +10,7 @@ use std::process::ExitCode;
 use crate::config::{database_value, discover_config_path, load_file, ResolvedConfig};
 
 pub const HELP: &str = "\
-refhir migrate --status | --dry-run [--config path] [--sqlite path | --postgres url]
+refhir migrate --status | --dry-run | --apply [--config path] [--sqlite path | --postgres url]
 
 Reports the schema version of the database the server would open (the same file, environment
 and flags as `refhir`) and what starting this build would do to it. Nothing is changed, and a
@@ -16,6 +18,8 @@ SQLite file that does not exist is not created.
 
   --status    the versions recorded in the database, and which this build would apply
   --dry-run   the same, plus the SQL that would run
+  --apply     Postgres only: apply them, as startup would, and exit. Run it as the role that
+              owns the tables when the server connects as a role that may not change them
 
 The server applies pending migrations itself at startup, in one transaction. Migrations are
 not reversible: take a backup first.
@@ -30,6 +34,7 @@ const ONE_DATABASE: &str = "pass only one of --sqlite or --postgres";
 enum Mode {
     Status,
     DryRun,
+    Apply,
 }
 
 /// The value after a flag.
@@ -71,11 +76,12 @@ fn inspect(args: &[String]) -> Result<bool, Box<dyn std::error::Error>> {
                 println!("{HELP}");
                 return Ok(true);
             }
-            "--status" | "--dry-run" if mode.is_some() => {
-                return Err("pass only one of --status and --dry-run".into())
+            "--status" | "--dry-run" | "--apply" if mode.is_some() => {
+                return Err("pass only one of --status, --dry-run and --apply".into())
             }
             "--status" => mode = Some(Mode::Status),
             "--dry-run" => mode = Some(Mode::DryRun),
+            "--apply" => mode = Some(Mode::Apply),
             "--config" => {
                 config_path = Some(std::path::PathBuf::from(take(
                     args, &mut index, "--config",
@@ -102,7 +108,7 @@ fn inspect(args: &[String]) -> Result<bool, Box<dyn std::error::Error>> {
         index += 1;
     }
     let Some(mode) = mode else {
-        return Err("pass --status or --dry-run (see refhir migrate --help)".into());
+        return Err("pass --status, --dry-run or --apply (see refhir migrate --help)".into());
     };
     // Checked on the flags alone: applied below, each clears the other, so the last would win. One
     // named twice is as ambiguous as both.
@@ -140,6 +146,11 @@ fn inspect(args: &[String]) -> Result<bool, Box<dyn std::error::Error>> {
     if cfg.postgres.is_some() && (cfg.sqlite.is_some() || cfg.memory) {
         return Err(ONE_DATABASE.into());
     }
+    if mode == Mode::Apply && cfg.postgres.is_none() {
+        return Err(
+            "--apply is for Postgres: a SQLite file is migrated by the server that opens it".into(),
+        );
+    }
     if cfg.memory {
         return Err(
             "a --memory database is new at every start: there is nothing to migrate".into(),
@@ -167,5 +178,11 @@ fn inspect(args: &[String]) -> Result<bool, Box<dyn std::error::Error>> {
         }
     }
     print!("{}", report.render(mode == Mode::DryRun));
+    if mode == Mode::Apply && report.can_start() {
+        if let Some(url) = &cfg.postgres {
+            refhir_postgres::apply_migrations(url)?;
+            println!("applied: the database is at the schema this build knows");
+        }
+    }
     Ok(report.can_start())
 }

@@ -20,8 +20,10 @@ services:
       ADMIN_TOKEN: ${ADMIN_TOKEN:?set ADMIN_TOKEN in the .env file}
       PUBLIC_URL: https://${DOMAIN:?set DOMAIN in the .env file}
       DATABASE_URL: sqlite:///data/links.db
-      # Caddy is the one proxy, so the caller is the address it saw.
+      # Caddy is the one proxy, so the caller is the address it saw. Caddy reaches the host over the
+      # compose network, which has a private address, and X-Forwarded-For is believed from nowhere else.
       TRUST_PROXY: "1"
+      TRUSTED_PROXIES: "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
       # Time for Caddy to see that it is going before it stops listening.
       SHUTDOWN_DELAY_SECONDS: "3"
     volumes:

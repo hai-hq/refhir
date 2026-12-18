@@ -235,16 +235,29 @@ pub fn dispatch(
         let args = crate::terms::resolve_instance(tx, catalog, type_name, op, args)?;
         return crate::terms::operation(catalog, type_name, op, &args);
     }
+    let scopes = crate::scopes::caller_scopes(args);
     if path == "system/history" {
+        if let Some(scopes) = &scopes {
+            crate::scopes::require(scopes, "*", "search")?;
+        }
         return history::system_history(
             tx,
             catalog,
             since_arg(args)?,
-            optional_usize(args, "_count")?,
+            optional_usize(args, "_count")?.map(|count| count.min(MAX_PAGE)),
             optional_usize(args, "_offset")?.unwrap_or(0),
         );
     }
     let model = catalog.get(type_name)?;
+    let reach = match &scopes {
+        Some(scopes) => authorize_operation(scopes, catalog, type_name, op, args)?,
+        None => crate::scopes::Reach::All,
+    };
+    if type_name == "Binary" {
+        if let Some(scopes) = &scopes {
+            binary_change_within_scopes(tx, catalog, model, scopes, op, args)?;
+        }
+    }
     match op {
         "create" => {
             let resource = crate::sdc::prepare_store(tx, catalog, args, resource_arg(args)?)?;
@@ -254,7 +267,13 @@ pub fn dispatch(
         }
         "read" => {
             catalog.deny_response_read(type_name)?;
-            ops::read(tx, model, &id_arg(args)?)
+            let id = id_arg(args)?;
+            let value = ops::read(tx, model, &id)?;
+            within_reach(tx, catalog, model, &id, &reach)?;
+            if let Some(scopes) = &scopes {
+                context_within_scopes(tx, catalog, scopes, &value, "read")?;
+            }
+            Ok(value)
         }
         "update" => {
             let resource = crate::sdc::prepare_store(tx, catalog, args, resource_arg(args)?)?;
@@ -339,27 +358,75 @@ pub fn dispatch(
                 .get("versionId")
                 .and_then(|value| value.as_str())
                 .ok_or_else(|| FhirError::Invalid("versionId is required".into()))?;
-            history::vread(tx, model, &id_arg(args)?, version)
+            let id = id_arg(args)?;
+            let value = history::vread(tx, model, &id, version)?;
+            within_reach(tx, catalog, model, &id, &reach)?;
+            if let Some(scopes) = &scopes {
+                context_within_scopes(tx, catalog, scopes, &value, "read")?;
+            }
+            Ok(value)
         }
         "history" => {
             catalog.deny_response_read(type_name)?;
             if let Some(id) = args.get("id").and_then(|value| value.as_str()) {
                 if !id.is_empty() {
-                    return history::history(tx, model, id);
+                    within_reach(tx, catalog, model, id, &reach)?;
+                    let bundle = history::history(tx, model, id)?;
+                    if let Some(scopes) = &scopes {
+                        for entry in bundle
+                            .get("entry")
+                            .and_then(Value::as_array)
+                            .into_iter()
+                            .flatten()
+                        {
+                            if let Some(version) = entry.get("resource") {
+                                context_within_scopes(tx, catalog, scopes, version, "read")?;
+                            }
+                        }
+                    }
+                    return Ok(bundle);
                 }
+            }
+            if reach != crate::scopes::Reach::All {
+                return Err(FhirError::Forbidden(format!(
+                    "scope allows only some {type_name} resources, so their history is read one \
+                     resource at a time"
+                )));
             }
             history::type_history(
                 tx,
                 model,
                 since_arg(args)?,
-                optional_usize(args, "_count")?,
+                optional_usize(args, "_count")?.map(|count| count.min(MAX_PAGE)),
                 optional_usize(args, "_offset")?.unwrap_or(0),
             )
         }
         "search" => {
             let mut params = search_args(args)?;
             page_by_default(&mut params, args)?;
-            search::search_handling(tx, catalog, model, &params, handling_arg(args))
+            cap_page(&mut params);
+            let Some(scopes) = &scopes else {
+                return search::search_handling(tx, catalog, model, &params, handling_arg(args));
+            };
+            for reached in search::reached_types(catalog, model, &params) {
+                crate::scopes::require(scopes, &reached, "search")?;
+            }
+            // A scope limited by one search is that search added to the caller's; with several,
+            // what is found is checked against them one by one.
+            let filter_matches = match &reach {
+                crate::scopes::Reach::Matching(queries) if queries.len() == 1 => {
+                    for (name, value) in crate::patch::parse_query(&queries[0]) {
+                        search::add_param(&mut params, name, value);
+                    }
+                    false
+                }
+                crate::scopes::Reach::Matching(_) => true,
+                crate::scopes::Reach::All => false,
+            };
+            let mut bundle =
+                search::search_handling(tx, catalog, model, &params, handling_arg(args))?;
+            keep_within_scopes(tx, catalog, scopes, &reach, filter_matches, &mut bundle)?;
+            Ok(bundle)
         }
         "$populate" | "$assemble" | "$next-question" | "$behavior" | "$extract" => {
             crate::sdc::operation(tx, catalog, type_name, op, args)
@@ -406,6 +473,227 @@ pub fn dispatch(
             "unsupported operation {type_name}/{other}"
         ))),
     }
+}
+
+/// Refuse an operation the caller's scopes do not allow, and say how far they reach into its
+/// type for what it reads.
+fn authorize_operation(
+    scopes: &[String],
+    catalog: &Catalog,
+    type_name: &str,
+    op: &str,
+    args: &Value,
+) -> Result<crate::scopes::Reach, FhirError> {
+    let mut reach = crate::scopes::Reach::All;
+    for interaction in crate::scopes::operation_interactions(op, args, catalog.update_create()) {
+        let found = crate::scopes::reach(scopes, type_name, interaction)?;
+        if found == crate::scopes::Reach::All {
+            continue;
+        }
+        if !matches!(interaction, "read" | "search") {
+            // What a write would store is not checked against a scope's search, so a scope
+            // limited by one does not let it write.
+            return Err(FhirError::Forbidden(format!(
+                "scope allows {interaction} of only some {type_name} resources, which this \
+                 server does not check a write against"
+            )));
+        }
+        reach = found;
+    }
+    Ok(reach)
+}
+
+/// Refuse a resource of `model` that the caller's scopes reach only in part, unless it is in
+/// that part.
+fn within_reach(
+    tx: &mut refhir_database::Transaction,
+    catalog: &Catalog,
+    model: &crate::catalog::ResourceModel,
+    id: &str,
+    reach: &crate::scopes::Reach,
+) -> Result<(), FhirError> {
+    let crate::scopes::Reach::Matching(queries) = reach else {
+        return Ok(());
+    };
+    if matches_any(tx, catalog, model, id, queries)? {
+        Ok(())
+    } else {
+        Err(FhirError::Forbidden(format!(
+            "scope does not allow read of this {}",
+            model.name
+        )))
+    }
+}
+
+/// A Binary with a `securityContext` is reached as that resource is (R4 binary.html#security): a
+/// token that may not read (or change) the resource it names may not read (or change) the Binary.
+fn context_within_scopes(
+    tx: &mut refhir_database::Transaction,
+    catalog: &Catalog,
+    scopes: &[String],
+    resource: &Value,
+    interaction: &str,
+) -> Result<(), FhirError> {
+    if resource.get("resourceType").and_then(Value::as_str) != Some("Binary") {
+        return Ok(());
+    }
+    let Some(reference) = resource
+        .pointer("/securityContext/reference")
+        .and_then(Value::as_str)
+    else {
+        return Ok(());
+    };
+    // A relative `Type/id` (with or without `/_history/n`) names a resource here; anything else
+    // names one this server cannot judge, and only a token that may read every type passes it.
+    let mut parts = reference.split('/');
+    let (Some(type_name), Some(id)) = (parts.next(), parts.next()) else {
+        return crate::scopes::require(scopes, "*", interaction);
+    };
+    let Ok(model) = catalog.get(type_name) else {
+        return crate::scopes::require(scopes, "*", interaction);
+    };
+    let refused = || {
+        FhirError::Forbidden(format!(
+            "access to this Binary is access to {type_name}/{id}, and scope does not allow \
+             {interaction} of it"
+        ))
+    };
+    match crate::scopes::reach(scopes, type_name, interaction).map_err(|_| refused())? {
+        crate::scopes::Reach::All => Ok(()),
+        crate::scopes::Reach::Matching(queries) => {
+            if matches_any(tx, catalog, model, id, &queries)? {
+                Ok(())
+            } else {
+                Err(refused())
+            }
+        }
+    }
+}
+
+/// Changing a Binary with a `securityContext` needs leave to change the resource it names: the
+/// one it has now, and the one a new version would give it.
+pub(crate) fn binary_change_within_scopes(
+    tx: &mut refhir_database::Transaction,
+    catalog: &Catalog,
+    model: &crate::catalog::ResourceModel,
+    scopes: &[String],
+    op: &str,
+    args: &Value,
+) -> Result<(), FhirError> {
+    if !matches!(op, "create" | "update" | "patch" | "delete") {
+        return Ok(());
+    }
+    if op != "create" {
+        if let Some(id) = args.get("id").and_then(Value::as_str) {
+            match ops::read(tx, model, id) {
+                Ok(stored) => context_within_scopes(tx, catalog, scopes, &stored, "update")?,
+                Err(FhirError::NotFound(_) | FhirError::Gone(_)) => {}
+                Err(err) => return Err(err),
+            }
+        }
+    }
+    if let Some(resource) = args.get("resource") {
+        context_within_scopes(tx, catalog, scopes, resource, "update")?;
+    }
+    Ok(())
+}
+
+/// Whether the resource of `model` with `id` is found by one of `queries`.
+fn matches_any(
+    tx: &mut refhir_database::Transaction,
+    catalog: &Catalog,
+    model: &crate::catalog::ResourceModel,
+    id: &str,
+    queries: &[String],
+) -> Result<bool, FhirError> {
+    for query in queries {
+        let mut params = crate::patch::parse_query(query);
+        params.retain(|name, _| !name.starts_with("_include") && !name.starts_with("_revinclude"));
+        params.insert("_id".into(), id.to_string());
+        let bundle = search::search(tx, catalog, model, &params)?;
+        let found = bundle
+            .get("entry")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .any(|entry| {
+                entry.pointer("/search/mode").and_then(Value::as_str) != Some("include")
+                    && entry.pointer("/resource/id").and_then(Value::as_str) == Some(id)
+            });
+        if found {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Take out of a search's page what the caller may not read: included resources of a type their
+/// scopes do not reach (or outside the part they reach), and, where `filter_matches`, matches
+/// outside the part of the searched type they reach. A page that lost a match no longer says how
+/// many there are in all, since that count would tell of the ones taken out.
+fn keep_within_scopes(
+    tx: &mut refhir_database::Transaction,
+    catalog: &Catalog,
+    scopes: &[String],
+    reach: &crate::scopes::Reach,
+    filter_matches: bool,
+    bundle: &mut Value,
+) -> Result<(), FhirError> {
+    let Some(entries) = bundle.get_mut("entry").and_then(Value::as_array_mut) else {
+        return Ok(());
+    };
+    let mut kept = Vec::with_capacity(entries.len());
+    let mut dropped_match = false;
+    for entry in entries.drain(..) {
+        let included = entry.pointer("/search/mode").and_then(Value::as_str) == Some("include");
+        let type_name = entry
+            .pointer("/resource/resourceType")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let id = entry
+            .pointer("/resource/id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let entry_reach = if included {
+            match crate::scopes::reach(scopes, &type_name, "read") {
+                Ok(found) => found,
+                Err(_) => continue,
+            }
+        } else if filter_matches {
+            reach.clone()
+        } else {
+            crate::scopes::Reach::All
+        };
+        if let crate::scopes::Reach::Matching(queries) = &entry_reach {
+            let Ok(model) = catalog.get(&type_name) else {
+                continue;
+            };
+            if !matches_any(tx, catalog, model, &id, queries)? {
+                if !included {
+                    dropped_match = true;
+                }
+                continue;
+            }
+        }
+        if let Some(resource) = entry.get("resource") {
+            if context_within_scopes(tx, catalog, scopes, resource, "read").is_err() {
+                if !included {
+                    dropped_match = true;
+                }
+                continue;
+            }
+        }
+        kept.push(entry);
+    }
+    *entries = kept;
+    if dropped_match {
+        if let Some(object) = bundle.as_object_mut() {
+            object.remove("total");
+        }
+    }
+    Ok(())
 }
 
 fn resource_arg(args: &Value) -> Result<Value, FhirError> {
@@ -475,6 +763,19 @@ fn handling_arg(args: &Value) -> search::Handling {
 /// A search that names no `_count` gets the page size the server asked for (`_defaultCount`), if
 /// it did. Only the server puts that argument in a search, so this is its word, not a client's.
 /// The REST handlers say it (`ask_for_default_page` in the server crate); this is where it applies.
+/// The most matches one page of a search or history holds, whatever `_count` asks for. A larger
+/// `_count` gets this many and a `next` link, as FHIR lets a server do (search.html#count), so
+/// one request cannot make the server build a response of every resource at once.
+pub const MAX_PAGE: usize = 1000;
+
+fn cap_page(params: &mut BTreeMap<String, String>) {
+    if let Some(count) = params.get_mut("_count") {
+        if count.parse::<usize>().is_ok_and(|asked| asked > MAX_PAGE) {
+            *count = MAX_PAGE.to_string();
+        }
+    }
+}
+
 fn page_by_default(params: &mut BTreeMap<String, String>, args: &Value) -> Result<(), FhirError> {
     let Some(size) = args.get(search::DEFAULT_COUNT) else {
         return Ok(());

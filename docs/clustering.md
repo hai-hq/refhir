@@ -80,9 +80,13 @@ refhir --postgres $URL --tenant acme --role replica --primary-url http://acme:80
   only the rows of the tenant it serves and lets it write only its own, so a process cannot read or
   change another tenant's rows even if a statement asks for them. Superusers, and roles with
   `BYPASSRLS`, are never bound by policies, so run ReFHIR as an ordinary role that owns its
-  database (`CREATE ROLE refhir LOGIN PASSWORD '…'`, then `CREATE DATABASE refhir OWNER refhir`).
-  The policies bind the owner too. A process that connects as a role the policies do not bind
-  works, and logs a warning at start-up that the database is not keeping it to its tenant. Take
+  database (`CREATE ROLE refhir LOGIN PASSWORD '…'`, then `CREATE DATABASE refhir OWNER refhir`),
+  or better, as a role that does not own the tables at all, so that it cannot change the audit
+  trail either ([governance](governance.md)).
+  The policies bind the owner too. A process serving every tenant (`--all-tenants`) refuses to
+  start as a role the policies do not bind, unless `[tenants] allow_row_security_bypass = true`
+  (`REFHIR_ALLOW_ROW_SECURITY_BYPASS=1`); one serving a single tenant starts and logs a warning
+  that the database is not keeping it to its tenant. Take
   backups as a superuser or a role with `BYPASSRLS`: `pg_dump` run as the ordinary role refuses,
   because it would not see every tenant's rows, and `--enable-row-security` would let it run and
   dump none of them.
@@ -276,11 +280,14 @@ a `tenant` label.
 
 The admin API is authenticated apart from FHIR, with a bearer token of its own: `REFHIR_ADMIN_TOKEN`
 (or `[tenants] admin_token`). No SMART token stands in for it, and without a token the API refuses
-everything (`403`); a wrong or missing one is a `401`. Treat the token as a database password.
+everything (`403`); a wrong or missing one is a `401`. Treat the token as a database password: it
+must have 16 characters or more (`openssl rand -hex 32` makes a good one), and after 60 wrong tokens
+in a minute the API answers `429` to everyone for the rest of that minute.
 `--admin-bind host:port` (or `[tenants] admin_bind`) serves the admin API and the probes on a
-listener of their own, so that only the network that manages tenants reaches them; put a proxy that
-requires client certificates in front of that listener for mutual TLS, and leave `/admin` unrouted
-on the public one.
+listener of their own, so that only the network that manages tenants reaches them; the public
+listener then answers `404` for `/admin`. Put a proxy that requires client certificates in front of
+that listener for mutual TLS. The host's `/healthz` lists each tenant's state on the admin listener,
+or to a request with the admin token; anyone else gets only `status` and `role`.
 
 | Request | Does |
 |---------|------|

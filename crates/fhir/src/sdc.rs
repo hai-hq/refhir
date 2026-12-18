@@ -147,12 +147,65 @@ pub fn operation(
 
 /// Validate a completed QuestionnaireResponse before it is stored.
 /// An archiver stores the body unchanged.
+/// A Subscription sends whatever matches its criteria to its endpoint, so the token that writes
+/// one must be allowed to search all of what it matches: the type, and the types its criteria
+/// reach through `_has` and chains. A token limited to one patient, or to part of a type, may
+/// not write one, since what is sent is not limited the same way.
+fn subscription_within_scopes(
+    catalog: &Catalog,
+    args: &Value,
+    subscription: &Value,
+) -> Result<(), FhirError> {
+    let Some(scopes) = crate::scopes::caller_scopes(args) else {
+        return Ok(());
+    };
+    if args.get(crate::search::PATIENT_COMPARTMENT).is_some() {
+        return Err(FhirError::Forbidden(
+            "a token limited to one patient cannot write a Subscription".into(),
+        ));
+    }
+    let criteria = subscription
+        .get("criteria")
+        .and_then(|value| value.as_str())
+        .unwrap_or("");
+    let (type_name, query) = criteria.split_once('?').unwrap_or((criteria, ""));
+    let type_name = type_name.trim_start_matches('/');
+    if type_name.is_empty() {
+        return Ok(());
+    }
+    let mut types = std::collections::BTreeSet::from([type_name.to_string()]);
+    if let Ok(model) = catalog.get(type_name) {
+        types.extend(crate::search::reached_types(
+            catalog,
+            model,
+            &crate::patch::parse_query(query),
+        ));
+    }
+    for type_name in types {
+        if crate::scopes::reach(&scopes, &type_name, "search")? != crate::scopes::Reach::All {
+            return Err(FhirError::Forbidden(format!(
+                "scope allows search of only some {type_name} resources, and a Subscription \
+                 would be sent all of what it matches"
+            )));
+        }
+    }
+    Ok(())
+}
+
 pub fn prepare_store(
     tx: &mut Transaction,
     catalog: &Catalog,
     args: &Value,
     resource: Value,
 ) -> Result<Value, FhirError> {
+    if resource
+        .get("resourceType")
+        .and_then(|value| value.as_str())
+        == Some("Subscription")
+    {
+        subscription_within_scopes(catalog, args, &resource)?;
+        return Ok(resource);
+    }
     if resource
         .get("resourceType")
         .and_then(|value| value.as_str())

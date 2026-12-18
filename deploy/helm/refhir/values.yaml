@@ -14,6 +14,9 @@ persistence:
 
 server:
   bind: "0.0.0.0:8080"
+  # Without smart.enabled the server refuses to start on a pod address unless this says that a
+  # gateway in front decides who gets through: anyone who reaches it may change every resource.
+  allowUnauthenticated: false
   publicUrl: ""
   # Reverse proxies in front of the server. An ingress is 1. Without it every client looks like
   # the ingress, so per-address limits and the audit trail see one caller. See deploy/production.md.

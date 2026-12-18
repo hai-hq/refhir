@@ -106,6 +106,16 @@ export function memoryStore({ now = () => Date.now() }: { now?: () => number } =
         .slice(0, limit)
         .map(listed);
     },
+    async usage(clientId, moment) {
+      let count = 0;
+      let bytes = 0;
+      for (const link of links.values()) {
+        if (link.clientId !== clientId || endOf(link, moment) !== null) continue;
+        count += 1;
+        bytes += link.files.reduce((total, file) => total + file.bytes, 0);
+      }
+      return { links: count, bytes };
+    },
     async createClient(client) {
       if (nameTaken(client.name, client.id)) throw new NameTaken(client.name);
       clients.set(client.id, structuredClone(client));

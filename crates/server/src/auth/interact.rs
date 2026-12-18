@@ -91,11 +91,41 @@ fn browser_binder(headers: &HeaderMap, session_id: &str) -> Option<String> {
         .find_map(|cookies| cookie_value(cookies, &browser_cookie_name(session_id)))
 }
 
-fn clear_browser_cookie(session_id: &str) -> String {
+fn clear_browser_cookie(app: &AppState, headers: &HeaderMap, session_id: &str) -> String {
     format!(
-        "{}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0",
-        browser_cookie_name(session_id)
+        "{}=; Path={}; HttpOnly; SameSite=Lax; Max-Age=0",
+        browser_cookie_name(session_id),
+        cookie_path(app, headers)
     )
+}
+
+/// Where the binder cookie is sent: this server's `/oauth` routes, so that on a tenant host one
+/// tenant's sign-in cookie does not go with requests to another's. A callback configured
+/// somewhere else gets it at `/`, since it must be sent there.
+fn cookie_path(app: &AppState, headers: &HeaderMap) -> String {
+    fn path_of(url: &str) -> &str {
+        let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+        rest.find('/').map_or("", |slash| &rest[slash..])
+    }
+    let issuer = issuer(app, headers);
+    let oauth = format!("{}/oauth", path_of(&issuer).trim_end_matches('/'));
+    let callback_inside = match login_mode(app) {
+        Login::Oidc(oidc) => {
+            let callback = callback_uri(app, headers, oidc);
+            let path = path_of(&callback);
+            path == oauth || path.starts_with(&format!("{oauth}/"))
+        }
+        _ => true,
+    };
+    // A path with characters a cookie attribute cannot hold is not narrowed.
+    let safe = oauth
+        .bytes()
+        .all(|byte| byte.is_ascii_graphic() && byte != b';' && byte != b',');
+    if callback_inside && safe {
+        oauth
+    } else {
+        "/".to_string()
+    }
 }
 
 fn with_cookie(mut response: Response, cookie: String) -> Response {
@@ -132,9 +162,10 @@ fn begin_oidc(
     };
     // One cookie per session, so parallel logins in one browser do not overwrite each other.
     let cookie = format!(
-        "{}={}; Path=/; HttpOnly; SameSite=Lax; Max-Age={}{secure}",
+        "{}={}; Path={}; HttpOnly; SameSite=Lax; Max-Age={}{secure}",
         browser_cookie_name(session_id),
         flow.binder,
+        cookie_path(app, headers),
         launch_ttl()
     );
     session.oidc = Some(flow);
@@ -207,7 +238,7 @@ pub fn oidc_callback(app: &AppState, headers: &HeaderMap, raw_query: &str) -> Re
         return bad_state();
     };
     let flow = session.oidc.take().expect("checked above");
-    let clear = clear_browser_cookie(session_id);
+    let clear = clear_browser_cookie(app, headers, session_id);
     let (client_redirect, client_state) = (session.redirect_uri.clone(), session.state.clone());
     let refuse = |code: &str, description: &str| {
         with_cookie(
@@ -284,14 +315,18 @@ fn bind_identity(
     // Used here and nowhere after: it is not kept on the stored session.
     let lookup_key = identity.lookup_key.take();
     let wants_user = session.scopes.iter().any(|scope| scope == "fhirUser");
-    let wants_patient = cfg.patient_from_fhir_user && scopes_need_patient(&session.scopes);
+    let needs_patient = scopes_need_patient(&session.scopes);
+    // The setting decides whether a person is looked up to find their patient.
+    let wants_patient = cfg.patient_from_fhir_user && needs_patient;
     if identity.fhir_user.is_none() && session.fhir_user.is_none() && (wants_user || wants_patient)
     {
         if let (Some(lookup), Some(key)) = (&cfg.fhir_user_lookup, &lookup_key) {
             identity.fhir_user = lookup_fhir_user(app, lookup, key);
         }
     }
-    if !wants_patient {
+    // A person who is a patient is the launch patient whatever the setting says: the picker is
+    // for staff choosing whom to work on, and would let a patient open anyone's record.
+    if !needs_patient {
         return Ok(());
     }
     let iss = issuer(app, headers);
@@ -447,7 +482,7 @@ pub fn interact_post(
                     ("state", &session.state),
                 ],
             ),
-            clear_browser_cookie(session_id),
+            clear_browser_cookie(app, headers, session_id),
         );
     }
     // With OpenID Connect the identity is the one the provider verified, never form input.
@@ -585,7 +620,7 @@ pub fn interact_post(
             &session.redirect_uri,
             &[("code", &code), ("state", &session.state)],
         ),
-        clear_browser_cookie(session_id),
+        clear_browser_cookie(app, headers, session_id),
     )
 }
 

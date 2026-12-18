@@ -11,7 +11,7 @@ pub fn to_json(text: &str) -> Result<Value, String> {
         .and_then(|rest| rest.split_once("?>").map(|(_, rest)| rest))
         .unwrap_or(text)
         .trim();
-    let (value, rest) = parse_element(text)?;
+    let (value, rest) = parse_element(text, 0)?;
     if !rest.trim().is_empty() {
         return Err("trailing xml".into());
     }
@@ -80,7 +80,14 @@ fn escape(text: &str) -> String {
         .replace('<', "&lt;")
 }
 
-fn parse_element(input: &str) -> Result<(Value, &str), String> {
+/// How deep elements may nest: the same limit serde_json puts on a JSON body. Without one, a
+/// small body of nested elements would overflow the stack, which aborts the whole process.
+const MAX_DEPTH: usize = 128;
+
+fn parse_element(input: &str, depth: usize) -> Result<(Value, &str), String> {
+    if depth >= MAX_DEPTH {
+        return Err(format!("xml nests deeper than {MAX_DEPTH} elements"));
+    }
     let input = input.trim_start();
     let input = input
         .strip_prefix('<')
@@ -110,7 +117,7 @@ fn parse_element(input: &str) -> Result<(Value, &str), String> {
             return Ok((element_value(name, &attrs, &children), rest));
         }
         if trimmed.starts_with('<') {
-            let (child, rest) = parse_element(trimmed)?;
+            let (child, rest) = parse_element(trimmed, depth + 1)?;
             let child_name = child
                 .get("resourceType")
                 .and_then(|value| value.as_str())
@@ -228,5 +235,22 @@ fn take_attrs(input: &str) -> Result<(BTreeMap<String, String>, &str), String> {
             .ok_or_else(|| "unterminated attribute".to_string())?;
         attrs.insert(name.to_string(), rest[..end].to_string());
         input = &rest[end + 1..];
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn deep_nesting_is_refused_not_a_stack_overflow() {
+        let depth = 100_000;
+        let body = format!(
+            "<Patient xmlns=\"http://hl7.org/fhir\">{}{}</Patient>",
+            "<a>".repeat(depth),
+            "</a>".repeat(depth)
+        );
+        let error = super::to_json(&body).unwrap_err();
+        assert!(error.contains("deeper"), "{error}");
+        let fine = "<Patient xmlns=\"http://hl7.org/fhir\"><active value=\"true\"/></Patient>";
+        assert_eq!(super::to_json(fine).unwrap()["active"], true);
     }
 }

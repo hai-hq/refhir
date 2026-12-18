@@ -429,6 +429,19 @@ impl SmartStore {
 
     #[cfg(test)]
     pub fn install_token_exp(&self, token: &str, scopes: &[&str], patient: Option<&str>, exp: u64) {
+        self.install_client_token("test", token, scopes, patient, exp);
+    }
+
+    /// A token issued to `client`, for tests that tell one client's work from another's.
+    #[cfg(test)]
+    pub fn install_client_token(
+        &self,
+        client: &str,
+        token: &str,
+        scopes: &[&str],
+        patient: Option<&str>,
+        exp: u64,
+    ) {
         let _ = self.put_token(
             token.to_string(),
             Token {
@@ -436,7 +449,7 @@ impl SmartStore {
                 patient: patient.map(normalize_patient_id),
                 encounter: None,
                 fhir_user: None,
-                client_id: "test".into(),
+                client_id: client.into(),
                 exp,
                 sub: None,
                 iss: None,

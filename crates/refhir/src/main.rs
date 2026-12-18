@@ -415,6 +415,7 @@ fn serve(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     check_tenant(&cfg)?;
+    check_open_access(&cfg)?;
     if cfg.auth && !cfg.tenants.serve_all {
         // Settings that can be checked up front are, before any package install.
         let loopback = cfg.bind.parse::<SocketAddr>()?.ip().is_loopback();
@@ -469,6 +470,13 @@ fn serve(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     let bootstrap = refhir_server::serve_bootstrap(probe, role.name(), detail)?;
     let listener = TcpListener::from_std(std_listener)?;
     tracing::info!("{} listening on http://{addr}, not ready yet", role.name());
+    if open_to_anyone(&cfg, addr) {
+        tracing::warn!(
+            "SMART authorization is off and the server listens on {addr} (allow_unauthenticated): \
+             anyone who can reach it can read, change and delete every resource, so a gateway in \
+             front must decide who gets through"
+        );
+    }
     if cfg.tenants.serve_all {
         return host::run(cfg, &runtime, listener, bootstrap);
     }
@@ -682,6 +690,7 @@ fn serve(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
             sync_token_recheck: Duration::from_secs(30),
             default_page_size: cfg.default_page_size,
             max_request_bytes: cfg.max_request_bytes,
+            subscription_private_endpoints: cfg.subscription_private_endpoints,
             // Export jobs are rows in the same database, so they outlive a restart.
             jobs: Some(refhir_server::SharedJobStore::new(job_store)),
             // So are usage, the request log and the audit trail.
@@ -899,6 +908,29 @@ fn wait_for_signing_key(tables: &refhir_server::SmartStore) {
             }
         }
     }
+}
+
+/// Whether this process serves without SMART on an address other than loopback: every request
+/// may read and change everything. (A host of many tenants keeps SMART per tenant.)
+fn open_to_anyone(cfg: &ResolvedConfig, addr: SocketAddr) -> bool {
+    !cfg.auth && !cfg.tenants.serve_all && !addr.ip().is_loopback()
+}
+
+/// Without SMART, a server reachable from other machines lets anyone read, change and delete
+/// every resource. That is right only behind a gateway that decides who gets through, so it has
+/// to be said: `allow_unauthenticated`.
+fn check_open_access(cfg: &ResolvedConfig) -> Result<(), Box<dyn std::error::Error>> {
+    let addr = cfg.bind.parse::<SocketAddr>()?;
+    if open_to_anyone(cfg, addr) && !cfg.allow_unauthenticated {
+        return Err(format!(
+            "SMART authorization is off and --bind {addr} is reachable from other machines, so \
+             anyone could read, change and delete every resource. Turn SMART on (--smart, or \
+             [smart] enabled = true), bind 127.0.0.1, or, if a gateway in front decides who gets \
+             through, set [server] allow_unauthenticated = true (REFHIR_ALLOW_UNAUTHENTICATED=1)"
+        )
+        .into());
+    }
+    Ok(())
 }
 
 /// SMART needs a way to sign users in: an OpenID Connect provider, or explicit demo login.
@@ -1276,6 +1308,30 @@ mod tests {
         B1VwaWIKjbXLqwG/6mjKOnviptGhRANCAATOMOX15ky//N49Jep/p5N+1OTcOSdZ\n\
         OdtaYZL5LyQC3qalZKiV4khBioMtj0BBLf9o5CpB3hErTElWUbiUWeJn\n\
         -----END PRIVATE KEY-----\n";
+
+    #[test]
+    fn an_unauthenticated_server_reachable_from_elsewhere_must_be_allowed() {
+        let mut cfg = ResolvedConfig::defaults();
+        // The default bind is this machine only.
+        assert!(check_open_access(&cfg).is_ok());
+        cfg.bind = "0.0.0.0:8080".into();
+        let refused = check_open_access(&cfg).unwrap_err().to_string();
+        assert!(refused.contains("allow_unauthenticated"), "{refused}");
+        cfg.bind = "[::]:8080".into();
+        assert!(check_open_access(&cfg).is_err());
+        cfg.allow_unauthenticated = true;
+        assert!(check_open_access(&cfg).is_ok());
+        cfg.allow_unauthenticated = false;
+        cfg.auth = true;
+        assert!(check_open_access(&cfg).is_ok());
+        cfg.auth = false;
+        cfg.bind = "[::1]:8080".into();
+        assert!(check_open_access(&cfg).is_ok());
+        // A host of many tenants keeps SMART per tenant.
+        cfg.bind = "0.0.0.0:8080".into();
+        cfg.tenants.serve_all = true;
+        assert!(check_open_access(&cfg).is_ok());
+    }
 
     #[test]
     fn a_card_issuer_or_retired_key_that_cannot_be_used_stops_the_server_with_the_reason() {

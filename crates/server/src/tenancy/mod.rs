@@ -126,8 +126,16 @@ impl Routing {
     }
 
     /// The tenant a request names, and the path its server is to see.
+    ///
+    /// The host name and the path come first. Only a request that names no tenant by either is
+    /// sent where `x-refhir-tenant` says: what a replica forwards, at the path its tenant's server
+    /// saw. Otherwise a client whose proxy passes headers on could add the header and reach a
+    /// tenant the proxy would not send it to; as it is, a header that names another tenant than
+    /// the route reaches the route's tenant, which refuses it (`cluster::tenant_mismatch`).
     fn select(&self, headers: &HeaderMap, uri: &Uri) -> Option<(String, Option<Uri>)> {
-        // What a replica forwards is for the tenant it names, at the path its server saw.
+        if let Some(found) = self.select_by_route(headers, uri) {
+            return Some(found);
+        }
         if headers.contains_key(crate::cluster::FORWARDED) {
             if let Some(name) = headers
                 .get(crate::cluster::TENANT)
@@ -136,6 +144,11 @@ impl Routing {
                 return Some((name.to_string(), None));
             }
         }
+        None
+    }
+
+    /// The tenant the host name or the path names.
+    fn select_by_route(&self, headers: &HeaderMap, uri: &Uri) -> Option<(String, Option<Uri>)> {
         if let Some(domain) = &self.domain {
             let host = headers
                 .get(header::HOST)
@@ -315,6 +328,9 @@ pub struct HostConfig {
     pub primary_url: Option<String>,
     /// The limits of a tenant that sets none of its own.
     pub default_limits: TenantLimits,
+    /// Whether the admin API is served on a listener of its own (`admin_bind`). Then the public
+    /// listener does not serve it at all.
+    pub admin_separate: bool,
 }
 
 /// The tenants a process serves, and how a request finds its tenant. See the module docs.
@@ -327,6 +343,8 @@ pub struct TenantHost {
     /// Whether the process has loaded the registry and opened what it serves.
     ready: std::sync::atomic::AtomicBool,
     admin: RwLock<Option<Arc<dyn TenantAdmin>>>,
+    /// When the admin API was last sent a wrong token (see `admin::refuse_unauthenticated`).
+    admin_failures: std::sync::Mutex<Vec<Instant>>,
     /// Per tenant connection counters, from the process's shared pool.
     pool_stats: RwLock<Option<PoolStatsFn>>,
     /// The rate limiter's clock starts here.
@@ -347,6 +365,7 @@ impl TenantHost {
             storage: RwLock::new(HashMap::new()),
             ready: std::sync::atomic::AtomicBool::new(false),
             admin: RwLock::new(None),
+            admin_failures: std::sync::Mutex::new(Vec::new()),
             pool_stats: RwLock::new(None),
             epoch: Instant::now(),
         })
@@ -470,29 +489,47 @@ impl TenantHost {
             .map(|(bytes, at)| (*bytes, at.elapsed()))
     }
 
-    /// The router of the whole process: the probes, the admin API, and every tenant's server.
+    /// The router of the whole process: the probes, the admin API (unless it has a listener of
+    /// its own), and every tenant's server.
     pub fn router(self: &Arc<Self>) -> Router {
         Router::new().fallback(dispatch).with_state(self.clone())
     }
 
     /// Only the admin API and the probes, for a listener of their own.
     pub fn admin_router(self: &Arc<Self>) -> Router {
-        own_routes().with_state(self.clone())
+        own_routes(true).with_state(self.clone())
     }
 }
 
-/// What the process itself answers, outside every tenant.
-fn own_routes() -> Router<Arc<TenantHost>> {
-    Router::new()
+/// What the process itself answers, outside every tenant. `admin` is whether this is the admin
+/// API's own listener; on the public one the admin API is there only when it has none.
+fn own_routes(admin: bool) -> Router<Arc<TenantHost>> {
+    let routes = Router::new()
         .route("/livez", get(crate::health::livez))
-        .route("/readyz", get(host_readyz))
-        .route("/healthz", get(host_healthz))
-        .nest("/admin", admin::routes())
+        .route("/readyz", get(host_readyz));
+    if admin {
+        routes
+            .route("/healthz", get(host_healthz_full))
+            .nest("/admin", admin::routes())
+    } else {
+        routes
+            .route("/healthz", get(host_healthz))
+            .nest("/admin", admin::routes())
+    }
 }
 
 async fn dispatch(State(host): State<Arc<TenantHost>>, request: Request<Body>) -> Response {
     let Some((name, path)) = host.config.routing.select(request.headers(), request.uri()) else {
-        return match own_routes().with_state(host.clone()).oneshot(request).await {
+        if host.config.admin_separate
+            && (request.uri().path() == "/admin" || request.uri().path().starts_with("/admin/"))
+        {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        return match own_routes(false)
+            .with_state(host.clone())
+            .oneshot(request)
+            .await
+        {
             Ok(response) => response,
             Err(never) => match never {},
         };
@@ -646,8 +683,36 @@ async fn host_readyz(State(host): State<Arc<TenantHost>>) -> Response {
     }
 }
 
-/// `/healthz` of the process: its role and each tenant's state.
+/// `/healthz` of the process: its role, and each tenant's state for whoever holds the admin
+/// token. Anyone else learns only whether the process can take traffic: the tenants' names say
+/// who uses the server, and why one cannot open says how it is set up.
 async fn host_healthz(
+    State(host): State<Arc<TenantHost>>,
+    headers: HeaderMap,
+    query: Query<HashMap<String, String>>,
+) -> Response {
+    if admin::holds_admin_token(&host, &headers) {
+        return host_healthz_full(State(host), query).await;
+    }
+    let ready = host.is_ready();
+    let body = json!({
+        "status": if ready { "ok" } else { "starting" },
+        "role": host.role(),
+    });
+    (
+        if ready {
+            StatusCode::OK
+        } else {
+            StatusCode::SERVICE_UNAVAILABLE
+        },
+        [(header::CONTENT_TYPE, "application/json")],
+        body.to_string(),
+    )
+        .into_response()
+}
+
+/// `/healthz` with each tenant's state: on the admin listener, or for the admin token.
+async fn host_healthz_full(
     State(host): State<Arc<TenantHost>>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {

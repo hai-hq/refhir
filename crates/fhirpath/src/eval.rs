@@ -486,6 +486,7 @@ impl<'c, 'a> Ctx<'c, 'a> {
             }
             let left = singleton_string(&left_out.items)?.unwrap_or_default();
             let right = singleton_string(&right_out.items)?.unwrap_or_default();
+            check_string_growth(left.len() + right.len(), left.len().max(right.len()))?;
             return Ok(one(Value::String(format!("{left}{right}"))));
         }
         if matches!(op, BinOp::Union) {
@@ -657,6 +658,7 @@ impl<'c, 'a> Ctx<'c, 'a> {
         }
         if matches!(op, BinOp::Add) {
             if let (Some(left), Some(right)) = (concat_text(left), concat_text(right)) {
+                check_string_growth(left.len() + right.len(), left.len().max(right.len()))?;
                 return Ok(Some(Value::String(format!("{left}{right}"))));
             }
         }
@@ -1596,12 +1598,27 @@ impl<'c, 'a> Ctx<'c, 'a> {
                     });
                 };
                 if pattern.is_empty() {
+                    let inserts = text.chars().count() + 1;
+                    check_string_growth(
+                        text.len()
+                            .saturating_add(inserts.saturating_mul(substitution.len())),
+                        text.len(),
+                    )?;
                     let mut replaced = substitution.clone();
                     for ch in text.chars() {
                         replaced.push(ch);
                         replaced.push_str(&substitution);
                     }
                     return Ok(one(Value::String(replaced)));
+                }
+                if substitution.len() > pattern.len() {
+                    let found = text.matches(pattern.as_str()).count();
+                    check_string_growth(
+                        text.len().saturating_add(
+                            found.saturating_mul(substitution.len() - pattern.len()),
+                        ),
+                        text.len(),
+                    )?;
                 }
                 Ok(one(Value::String(text.replace(&pattern, &substitution))))
             }
@@ -1639,9 +1656,30 @@ impl<'c, 'a> Ctx<'c, 'a> {
                 }
                 let regex = Regex::new(&format!("(?s){pattern}"))
                     .map_err(|err| Error::eval(err.to_string()))?;
-                Ok(one(Value::String(
-                    regex.replace_all(&text, substitution.as_str()).into_owned(),
-                )))
+                // Built a match at a time so that a substitution repeating groups (`$1$1…`) stops
+                // at the limit instead of after it.
+                // Each `$` group is part of its match, so one expansion is at most the
+                // substitution plus the match once per `$`.
+                let groups = substitution.matches('$').count();
+                let mut replaced = String::with_capacity(text.len());
+                let mut last = 0;
+                for captures in regex.captures_iter(&text) {
+                    let whole = captures.get(0).expect("group 0 is the match");
+                    replaced.push_str(&text[last..whole.start()]);
+                    check_string_growth(
+                        replaced
+                            .len()
+                            .saturating_add(substitution.len())
+                            .saturating_add(groups.saturating_mul(whole.len())),
+                        text.len(),
+                    )?;
+                    captures.expand(&substitution, &mut replaced);
+                    last = whole.end();
+                    check_string_growth(replaced.len(), text.len())?;
+                }
+                replaced.push_str(&text[last..]);
+                check_string_growth(replaced.len(), text.len())?;
+                Ok(one(Value::String(replaced)))
             }
             _ => Err(Error::eval(name)),
         }
@@ -1811,6 +1849,20 @@ impl<'c, 'a> Ctx<'c, 'a> {
     fn singleton_int(&self, items: &[Value<'a>]) -> Result<Option<i64>, Error> {
         Ok(singleton_int_pure(items))
     }
+}
+
+/// The longest string an expression may build, as FHIR limits a string to 1 MB. Without it a
+/// short expression (`replace('', s)` chained, or `&` of a string with itself nested) asks for
+/// gigabytes. A result no longer than the input it came from is always allowed.
+const MAX_STRING_BYTES: usize = 1024 * 1024;
+
+fn check_string_growth(length: usize, longest_input: usize) -> Result<(), Error> {
+    if length > MAX_STRING_BYTES && length > longest_input {
+        return Err(Error::eval(format!(
+            "the expression builds a string longer than {MAX_STRING_BYTES} bytes"
+        )));
+    }
+    Ok(())
 }
 
 fn one(value: Value) -> Outcome {

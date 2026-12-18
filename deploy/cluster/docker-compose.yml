@@ -12,13 +12,19 @@ x-refhir: &refhir
   # or a replica.
   restart: unless-stopped
   depends_on:
-    postgres:
-      condition: service_healthy
+    migrate:
+      condition: service_completed_successfully
   environment: &refhir-env
     # The same database for every process. The environment wins over the config file in the
     # image, which names a SQLite file.
-    REFHIR_POSTGRES_URL: postgres://refhir:refhir@postgres:5432/refhir
+    # An ordinary role that does not own the tables (made by initdb/01-roles.sql): it cannot
+    # change the schema or the audit trail. The `migrate` service brings the schema up to date.
+    REFHIR_POSTGRES_URL: postgres://refhir_app:refhir_app@postgres:5432/refhir
     REFHIR_DB_POOL: "8"
+    # SMART is off below, so serving on the container's network has to be allowed in so many
+    # words. Turn SMART on, or keep the load balancer's port on this machine, before anyone else
+    # can reach it.
+    REFHIR_ALLOW_UNAUTHENTICATED: "1"
     # With SMART enabled every process must be given the same two values, or it refuses to
     # start. Generate your own; these are placeholders.
     # REFHIR_SMART_DCR_TOKEN: change-me
@@ -34,11 +40,28 @@ services:
       POSTGRES_DB: refhir
     volumes:
       - pgdata:/var/lib/postgresql/data
+      - ./initdb:/docker-entrypoint-initdb.d:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U refhir -d refhir"]
       interval: 2s
       timeout: 3s
       retries: 30
+
+  # Brings the schema up to date as the role that owns it, then exits; the servers start after.
+  migrate:
+    image: refhir:cluster
+    # One service builds the image; the others use it. (Several parallel builds of the same tag
+    # race each other.)
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+    command: ["migrate", "--apply"]
+    restart: "no"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      REFHIR_POSTGRES_URL: postgres://refhir_owner:refhir_owner@postgres:5432/refhir
 
   # Two writers. Both start as standbys; whichever takes the writer lease first serves as the
   # primary, and the other waits and takes over within seconds if it goes away. Neither is
@@ -46,11 +69,6 @@ services:
   # is restarted after a failure simply comes back as the standby.
   writer1:
     <<: *refhir
-    # One service builds the image; the others use it. (Several parallel builds of the same tag
-    # race each other.)
-    build:
-      context: ../..
-      dockerfile: Dockerfile
     environment:
       <<: *refhir-env
       REFHIR_ROLE: standby

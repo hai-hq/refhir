@@ -295,6 +295,29 @@ pub(super) fn routes() -> Router<Arc<TenantHost>> {
         .route("/metrics", get(metrics))
 }
 
+/// Whether the request carries the admin token, compared in constant time.
+pub(super) fn holds_admin_token(host: &TenantHost, headers: &HeaderMap) -> bool {
+    let Some(expected) = host
+        .config
+        .admin_token
+        .as_deref()
+        .filter(|token| !token.is_empty())
+    else {
+        return false;
+    };
+    token_matches(headers, expected)
+}
+
+/// How many wrong admin tokens the process takes in a minute. Past that, every admin request is
+/// refused with 429 until the minute is over, the right token too, so guessing it gets nowhere.
+const ADMIN_FAILURES_PER_MINUTE: usize = 60;
+
+fn admin_failures_recent(host: &TenantHost) -> usize {
+    let mut failures = host.admin_failures.lock().expect("admin failures");
+    failures.retain(|at| at.elapsed() < std::time::Duration::from_secs(60));
+    failures.len()
+}
+
 /// The admin token, compared in constant time; `None` when the request may go on.
 fn refuse_unauthenticated(host: &TenantHost, headers: &HeaderMap) -> Option<Response> {
     let Some(expected) = host
@@ -309,6 +332,35 @@ fn refuse_unauthenticated(host: &TenantHost, headers: &HeaderMap) -> Option<Resp
              REFHIR_ADMIN_TOKEN)",
         )));
     };
+    if admin_failures_recent(host) >= ADMIN_FAILURES_PER_MINUTE {
+        let mut response = error(&AdminError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many wrong admin tokens; try again in a minute",
+        ));
+        response
+            .headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from_static("60"));
+        return Some(response);
+    }
+    if token_matches(headers, expected) {
+        return None;
+    }
+    host.admin_failures
+        .lock()
+        .expect("admin failures")
+        .push(std::time::Instant::now());
+    tracing::warn!("admin API request with a missing or wrong token");
+    let mut response = error(&AdminError::new(
+        StatusCode::UNAUTHORIZED,
+        "the admin API needs the admin token as a bearer token",
+    ));
+    response
+        .headers_mut()
+        .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+    Some(response)
+}
+
+fn token_matches(headers: &HeaderMap, expected: &str) -> bool {
     let given = headers
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
@@ -326,17 +378,7 @@ fn refuse_unauthenticated(host: &TenantHost, headers: &HeaderMap) -> Option<Resp
             .fold(0u8, |acc, (a, b)| acc | (a ^ b))
             == 0
     });
-    if matches {
-        return None;
-    }
-    let mut response = error(&AdminError::new(
-        StatusCode::UNAUTHORIZED,
-        "the admin API needs the admin token as a bearer token",
-    ));
-    response
-        .headers_mut()
-        .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
-    Some(response)
+    matches
 }
 
 fn admin(host: &TenantHost) -> Result<Arc<dyn TenantAdmin>, Response> {

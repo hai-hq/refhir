@@ -57,6 +57,19 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[test]
+    fn deep_nesting_is_refused_not_a_stack_overflow() {
+        for deep in [
+            format!("{}1{}", "(".repeat(5_000), ")".repeat(5_000)),
+            format!("{}true", "not ".repeat(5_000)),
+            format!("{}1", "-".repeat(5_000)),
+        ] {
+            let error = compile::compile(&deep).unwrap_err();
+            assert!(error.contains("nests deeper"), "{error}");
+        }
+        assert!(compile::compile(&format!("{}1{}", "(".repeat(20), ")".repeat(20))).is_ok());
+    }
+
     struct Rows(Vec<Json>);
 
     impl DataSource for Rows {

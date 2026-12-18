@@ -112,7 +112,7 @@ wait_for "postgres" 180 "${K[@]}" wait --for=condition=Ready pod -l app=pg --tim
 echo "installing the chart (cluster mode, 2 writers, 2 replicas)"
 helm --kube-context "$CTX" -n "$NS" install "$RELEASE" "$ROOT/deploy/helm/refhir" \
   --set image.repository="${IMAGE%%:*}" --set image.tag="${IMAGE##*:}" --set image.pullPolicy=Never \
-  --set cluster.enabled=true --set database.kind=postgres \
+  --set cluster.enabled=true --set database.kind=postgres --set server.allowUnauthenticated=true \
   --set database.postgresUrl=postgres://refhir:refhir@pg:5432/refhir >/dev/null
 # The main Service is exposed on a fixed node port so the host reaches it through kube-proxy,
 # which spreads requests over the ready pods only, as a real client would see it.

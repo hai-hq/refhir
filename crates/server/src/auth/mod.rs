@@ -33,6 +33,14 @@ pub(crate) use oauth::{
     parse_authorize_form, register, revoke, security_extension, style,
 };
 pub(crate) use scopes::http_interaction;
+
+tokio::task_local! {
+    /// The scopes of the token a REST request came with, while that request is handled. The
+    /// engine is handed them with every operation the request runs (`_readScopes`), and checks
+    /// what each one does against them: the entries of a Bundle, the fields of a GraphQL query,
+    /// the type a compartment search reads, what a search includes.
+    pub(crate) static CALLER_SCOPES: std::sync::Arc<Vec<String>>;
+}
 pub(crate) use store::origin_allowed;
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -120,7 +128,33 @@ pub fn check(
             .iter()
             .any(|scope| scope_allows(scope, resource_type, interaction))
     };
-    if !allowed(interaction) || (creates && !allowed("create")) {
+    // An export holds only what the token may read (see `jobs::write_export`), and is polled and
+    // fetched only by whoever started it (see `jobs::export_job`), so any scope that reads some
+    // type lets one be started, polled and fetched.
+    let exports =
+        path.split('/').any(|segment| segment == "$export") || path.starts_with("/export/");
+    let reads_something = || {
+        record.scopes.iter().any(|scope| {
+            let head = scope.split('?').next().unwrap_or(scope);
+            let type_name = head
+                .split('/')
+                .nth(1)
+                .and_then(|rest| rest.split('.').next())
+                .unwrap_or("");
+            let type_name = if type_name == "*" {
+                "Patient"
+            } else {
+                type_name
+            };
+            scope_allows(scope, type_name, "read")
+        })
+    };
+    let allowed_here = if exports {
+        reads_something()
+    } else {
+        allowed(interaction) && (!creates || allowed("create"))
+    };
+    if !allowed_here {
         return Some(
             (
                 StatusCode::FORBIDDEN,
@@ -347,8 +381,7 @@ impl SyncSession {
             return Ok(());
         };
         for entry in entries {
-            let resource_type = entry_resource_type(entry)
-                .ok_or_else(|| "bundle entry is missing a resource type".to_string())?;
+            let resource_type = entry_resource_type(entry)?;
             let method = entry
                 .pointer("/request/method")
                 .and_then(|value| value.as_str())
@@ -536,6 +569,13 @@ pub fn guard_patient_operation(
                 Some(false) => return Err(OUTSIDE.into()),
                 None => {}
             }
+            // An older version may have been another patient's before it was moved, and history
+            // and vread return old versions: each one returned must be this patient's.
+            if matches!(op, "history" | "vread")
+                && !versions_in_patient(db, catalog, resource, op, args, patient_id)?
+            {
+                return Err(OUTSIDE.into());
+            }
         }
     }
     // Its body is parameters, which belong to no patient's compartment, as over REST: the
@@ -650,9 +690,49 @@ fn stored_in_patient(
         Err(FhirError::NotFound(_)) => return Ok(None),
         Err(err) => return Err(err.to_string()),
     };
-    Ok(Some(resource_in_compartment(
-        catalog, &mut tx, &resource, "Patient", patient_id,
-    )))
+    Ok(Some(in_patient(catalog, &mut tx, &resource, patient_id)))
+}
+
+/// Whether every version that a `history` or `vread` of a resource returns is in the patient's
+/// compartment.
+fn versions_in_patient(
+    db: &Database,
+    catalog: &Catalog,
+    resource_type: &str,
+    op: &str,
+    args: &Value,
+    patient_id: &str,
+) -> Result<bool, String> {
+    let mut tx = db.begin();
+    let mut call = json!({"id": args.get("id").cloned().unwrap_or(Value::Null)});
+    // A vread that does not say which version is checked over them all.
+    let op = match args.get("versionId") {
+        Some(version) if op == "vread" && version.is_string() => {
+            call["versionId"] = version.clone();
+            "vread"
+        }
+        _ => "history",
+    };
+    let answer =
+        match refhir_fhir::dispatch(&mut tx, catalog, &format!("{resource_type}/{op}"), &call) {
+            Ok(answer) => answer,
+            Err(FhirError::NotFound(_) | FhirError::Gone(_)) => return Ok(true),
+            Err(err) => return Err(err.to_string()),
+        };
+    let versions: Vec<Value> = if op == "vread" {
+        vec![answer]
+    } else {
+        answer
+            .get("entry")
+            .and_then(|value| value.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| entry.get("resource").cloned())
+            .collect()
+    };
+    Ok(versions
+        .iter()
+        .all(|version| in_patient(catalog, &mut tx, version, patient_id)))
 }
 
 fn body_in_patient(
@@ -662,28 +742,70 @@ fn body_in_patient(
     patient_id: &str,
 ) -> Result<bool, String> {
     let mut tx = db.begin();
-    Ok(resource_in_compartment(
-        catalog, &mut tx, resource, "Patient", patient_id,
-    ))
+    Ok(in_patient(catalog, &mut tx, resource, patient_id))
 }
 
-fn entry_resource_type(entry: &Value) -> Option<&str> {
-    if let Some(resource_type) = entry
-        .pointer("/resource/resourceType")
-        .and_then(|value| value.as_str())
-    {
-        if !resource_type.is_empty() {
-            return Some(resource_type);
+/// Whether `resource` is the patient's: in their compartment, or, for a Binary with a
+/// `securityContext`, when the resource that names is (R4 binary.html#security). A Binary
+/// without one is in no patient's compartment, as before.
+fn in_patient(
+    catalog: &Catalog,
+    tx: &mut refhir_database::Transaction,
+    resource: &Value,
+    patient_id: &str,
+) -> bool {
+    if resource.get("resourceType").and_then(Value::as_str) == Some("Binary") {
+        let Some((type_name, id)) = resource
+            .pointer("/securityContext/reference")
+            .and_then(Value::as_str)
+            .and_then(|reference| {
+                let mut parts = reference.split('/');
+                Some((parts.next()?, parts.next()?))
+            })
+        else {
+            return false;
+        };
+        // A Binary's context is never another Binary: that would chain without end.
+        if type_name == "Binary" {
+            return false;
         }
+        return match refhir_fhir::dispatch(
+            tx,
+            catalog,
+            &format!("{type_name}/read"),
+            &json!({"id": id}),
+        ) {
+            Ok(context) => resource_in_compartment(catalog, tx, &context, "Patient", patient_id),
+            Err(_) => false,
+        };
     }
+    resource_in_compartment(catalog, tx, resource, "Patient", patient_id)
+}
+
+/// The type a Bundle entry acts on: the one its URL names. A `resource` of another type does not
+/// change what the URL does, so it is refused rather than believed.
+fn entry_resource_type(entry: &Value) -> Result<&str, String> {
     let url = entry
         .pointer("/request/url")
-        .and_then(|value| value.as_str())?;
-    let resource_type = url.split(['/', '?']).next().unwrap_or("");
-    if resource_type.is_empty() {
-        None
-    } else {
-        Some(resource_type)
+        .and_then(|value| value.as_str())
+        .unwrap_or("");
+    let from_url = url
+        .trim_start_matches('/')
+        .split(['/', '?'])
+        .next()
+        .unwrap_or("");
+    let from_resource = entry
+        .pointer("/resource/resourceType")
+        .and_then(|value| value.as_str())
+        .unwrap_or("");
+    match (from_url.is_empty(), from_resource.is_empty()) {
+        (true, true) => Err("bundle entry is missing a resource type".into()),
+        // A transaction entry may leave the URL to the resource it creates.
+        (true, false) => Ok(from_resource),
+        (false, false) if from_url != from_resource => Err(format!(
+            "bundle entry url names {from_url} but its resource is a {from_resource}"
+        )),
+        _ => Ok(from_url),
     }
 }
 

@@ -447,21 +447,38 @@ impl GovernanceStore for PostgresPersistence {
                 // From the start of the trail only, so that no gap is left in the chain: see
                 // `GovernanceStore::prune`. Under the chain lock, so that nothing is appended
                 // between the deletion's reads and its writes.
-                lock_chain(&mut tx, self.scope)?;
+                // In a savepoint of its own: a role that is not the table's owner may not delete
+                // audit rows (migration audit_append_only), and the request log is still pruned.
+                let mut audit = tx.transaction().map_err(definite)?;
+                lock_chain(&mut audit, self.scope)?;
                 // The tenant is in the deletion and in the subselect that finds the first row to
                 // keep: scoped only outside, another tenant's newer rows would hold that row
                 // back; scoped only inside, the deletion would take other tenants' rows.
                 let scoped = self.scope.and();
-                pruned.audit = tx
-                    .execute(
-                        &format!(
-                            "DELETE FROM audit_log WHERE {scoped}ts < $1 AND id < \
-                             COALESCE((SELECT min(id) FROM audit_log WHERE {scoped}ts >= $1), \
-                                      9223372036854775807)"
-                        ),
-                        &[&sql_int(before)],
-                    )
-                    .map_err(definite)?;
+                match audit.execute(
+                    &format!(
+                        "DELETE FROM audit_log WHERE {scoped}ts < $1 AND id < \
+                         COALESCE((SELECT min(id) FROM audit_log WHERE {scoped}ts >= $1), \
+                                  9223372036854775807)"
+                    ),
+                    &[&sql_int(before)],
+                ) {
+                    Ok(deleted) => {
+                        audit.commit().map_err(definite)?;
+                        pruned.audit = deleted;
+                    }
+                    Err(err)
+                        if err.code()
+                            == Some(&postgres::error::SqlState::INSUFFICIENT_PRIVILEGE) =>
+                    {
+                        audit.rollback().map_err(definite)?;
+                        tracing::warn!(
+                            "audit rows past their retention are kept: this database role may \
+                             not delete them, so delete them as the owner of audit_log"
+                        );
+                    }
+                    Err(err) => return Err(definite(err)),
+                }
             }
             tx.commit().map_err(definite)?;
             Ok(pruned)

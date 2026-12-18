@@ -10,6 +10,8 @@ Configuration file search order: `./refhir.toml`, `/etc/refhir/refhir.toml`, or 
 
 `[server].default_page_size` (or `REFHIR_DEFAULT_PAGE_SIZE`, and it has no CLI flag) is how many matches a search `GET` returns on a page when it names no `_count`: 100 by default, and `0` returns every match in one response. See [FHIR API](fhir-api.md#search).
 
+`[server].allow_unauthenticated` (or `REFHIR_ALLOW_UNAUTHENTICATED=1`, and it has no CLI flag) lets the server start without SMART on a bind other than loopback. Without SMART every request may read, change and delete every resource, so the server refuses to start that way unless this says a gateway in front decides who gets through; it then warns at start-up. Off by default. The container image listens on `0.0.0.0`, so running it without SMART needs this too: publish the port on `127.0.0.1` (`-p 127.0.0.1:8080:8080`) unless something in front authenticates. A host that serves every tenant keeps SMART per tenant and is not checked.
+
 `[server].max_request_bytes` (or `REFHIR_MAX_REQUEST_BYTES`, and it has no CLI flag) is the largest request the server takes, in bytes: a REST request's body, or one `/sync` message. It is 33554432 (32 MiB) by default, room for a 10 MB file sent as a `Binary` in JSON. A larger request is refused with `413` and an `OperationOutcome` (`too-costly`); a `/sync` message more than twice as large closes the socket (close code 1009). A replica holds a request to the same limit before it sends it to the primary, and a host that serves every tenant (`--all-tenants`) applies it to each tenant. A `/sync` client must read messages as large as the limit for a reply that carries a large `Binary`.
 
 ## Upgrading a package
@@ -83,8 +85,9 @@ Read when the process is started with `--all-tenants`. See
 | `path_prefix` | `"/t"` | Tenants are at `{path_prefix}/{tenant}/…`. `""` turns it off |
 | `domain` | none | Tenants are at `{tenant}.{domain}` |
 | `public_url` | `--public-url` | Each tenant's address: `https://{tenant}.fhir.example.com`, or `https://fhir.example.com/t/{tenant}`, or a base the path prefix is added to. Required unless the bind is loopback. A tenant given an address of its own over the admin API is reached at that instead ([a tenant's own address](clustering.md#a-tenants-own-address)); Health Cards a tenant issued before its address changed still name the old one as `iss` |
-| `admin_token` | none | Bearer token of the admin API; prefer `REFHIR_ADMIN_TOKEN`. Without one the admin API refuses everything |
-| `admin_bind` | none | A listener of its own for `/admin` and the probes |
+| `admin_token` | none | Bearer token of the admin API, 16 characters or more; prefer `REFHIR_ADMIN_TOKEN`. Without one the admin API refuses everything |
+| `admin_bind` | none | A listener of its own for `/admin` and the probes; `/admin` is then not served on the public listener |
+| `allow_row_security_bypass` | `false` | Let an all-tenants host run as a superuser or `BYPASSRLS` role, which row-level security does not bind (`REFHIR_ALLOW_ROW_SECURITY_BYPASS`) |
 | `connections_per_tenant` | half of `--db-pool` | Pool connections one tenant may hold at once |
 | `warm_up` | `true` | A primary makes what a new tenant starts from when it starts (see [How long a new tenant takes](clustering.md#how-long-a-new-tenant-takes)); `REFHIR_TENANTS_WARM_UP=0` turns it off |
 | `delete_grace` | `"7d"` | How long a deleted tenant's rows are kept (`30s`, `15m`, `24h`, `7d`) |

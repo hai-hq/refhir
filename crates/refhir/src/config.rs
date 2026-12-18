@@ -62,6 +62,7 @@ pub struct TenantsSection {
     pub delete_hook: Option<String>,
     pub storage_check_interval: Option<String>,
     pub limits: Option<refhir_server::tenancy::TenantLimits>,
+    pub allow_row_security_bypass: Option<bool>,
 }
 
 /// How a process that serves every tenant of a shared database is set up (`--all-tenants`).
@@ -95,6 +96,9 @@ pub struct TenantsConfig {
     pub storage_check_interval: std::time::Duration,
     /// The limits of a tenant that sets none of its own.
     pub limits: refhir_server::tenancy::TenantLimits,
+    /// Whether to serve every tenant as a role that row-level security does not bind (a
+    /// superuser, or one with BYPASSRLS). Off, such a host refuses to start.
+    pub allow_row_security_bypass: bool,
 }
 
 impl Default for TenantsConfig {
@@ -113,6 +117,7 @@ impl Default for TenantsConfig {
             delete_hook: None,
             storage_check_interval: std::time::Duration::from_secs(300),
             limits: Default::default(),
+            allow_row_security_bypass: false,
         }
     }
 }
@@ -147,6 +152,9 @@ impl TenantsConfig {
         }
         if let Some(on) = file.warm_up {
             self.warm_up = on;
+        }
+        if let Some(on) = file.allow_row_security_bypass {
+            self.allow_row_security_bypass = on;
         }
         if let Some(grace) = &file.delete_grace {
             self.delete_grace =
@@ -236,6 +244,9 @@ pub struct ServerSection {
     /// The largest request body (or `/sync` message) the server takes, in bytes. See
     /// `[server] max_request_bytes` in `refhir.toml.example`.
     pub max_request_bytes: Option<usize>,
+    /// Serve without SMART on an address other than loopback. See `[server]
+    /// allow_unauthenticated` in `refhir.toml.example`.
+    pub allow_unauthenticated: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -347,6 +358,8 @@ pub struct TerminologySection {
 pub struct FeaturesSection {
     pub trace_engine: Option<bool>,
     pub sdc_archiver: Option<bool>,
+    /// `[features] subscription_private_endpoints` in `refhir.toml.example`.
+    pub subscription_private_endpoints: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -493,10 +506,15 @@ pub struct ResolvedConfig {
     pub terminology_urls: Vec<String>,
     pub trace_engine: bool,
     pub sdc_archiver: bool,
+    /// Whether a Subscription's rest-hook may send to a loopback or private address.
+    pub subscription_private_endpoints: bool,
     /// Matches on the page of a search that names no `_count`; 0 is every match.
     pub default_page_size: usize,
     /// The largest request body, or `/sync` message, in bytes; above it the answer is a 413.
     pub max_request_bytes: usize,
+    /// Start without SMART on an address other than loopback, where a gateway in front decides
+    /// who gets through.
+    pub allow_unauthenticated: bool,
     /// Observing by default: usage, the request log and the audit trail are on, and nothing is
     /// limited until an operator sizes a limit for their traffic.
     pub governance: GovernanceConfig,
@@ -537,8 +555,10 @@ impl ResolvedConfig {
             terminology_urls: Vec::new(),
             trace_engine: false,
             sdc_archiver: false,
+            subscription_private_endpoints: false,
             default_page_size: refhir_server::DEFAULT_PAGE_SIZE,
             max_request_bytes: refhir_server::DEFAULT_MAX_REQUEST_BYTES,
+            allow_unauthenticated: false,
             governance: GovernanceConfig::observing(),
             role: Role::Primary,
             primary_url: None,
@@ -569,6 +589,9 @@ impl ResolvedConfig {
         }
         if let Some(size) = file.server.default_page_size {
             self.default_page_size = size;
+        }
+        if let Some(allow) = file.server.allow_unauthenticated {
+            self.allow_unauthenticated = allow;
         }
         if let Some(bytes) = file.server.max_request_bytes {
             if bytes == 0 {
@@ -739,6 +762,9 @@ impl ResolvedConfig {
         }
         if let Some(v) = file.features.sdc_archiver {
             self.sdc_archiver = v;
+        }
+        if let Some(v) = file.features.subscription_private_endpoints {
+            self.subscription_private_endpoints = v;
         }
         self.apply_governance(file)
     }
@@ -1044,6 +1070,9 @@ pub fn apply_env(cfg: &mut ResolvedConfig) -> Result<(), String> {
     if let Some(token) = env_value("REFHIR_ADMIN_TOKEN") {
         cfg.tenants.admin_token = Some(token);
     }
+    if let Some(on) = env_value("REFHIR_ALLOW_ROW_SECURITY_BYPASS") {
+        cfg.tenants.allow_row_security_bypass = on == "1" || on.eq_ignore_ascii_case("true");
+    }
     if let Some(size) = env_value("REFHIR_DB_POOL") {
         cfg.db_pool = Some(
             size.parse::<usize>()
@@ -1059,6 +1088,10 @@ pub fn apply_env(cfg: &mut ResolvedConfig) -> Result<(), String> {
     }
     if let Some(url) = env_value("REFHIR_PUBLIC_URL") {
         cfg.public_url = Some(url);
+    }
+    if let Some(value) = env_value("REFHIR_ALLOW_UNAUTHENTICATED") {
+        cfg.allow_unauthenticated =
+            matches!(value.to_ascii_lowercase().as_str(), "1" | "true" | "yes");
     }
     if let Some(size) = env_value("REFHIR_DEFAULT_PAGE_SIZE") {
         cfg.default_page_size = size.parse::<usize>().map_err(|_| {
@@ -1386,6 +1419,22 @@ mod tests {
             ..FileConfig::default()
         };
         assert!(cfg.apply_file(&no_url).is_err());
+    }
+
+    #[test]
+    fn serving_without_smart_elsewhere_is_allowed_by_the_file_or_the_environment() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::remove_var("REFHIR_ALLOW_UNAUTHENTICATED");
+        assert!(!ResolvedConfig::defaults().allow_unauthenticated);
+        assert!(resolved("[server]\nallow_unauthenticated = true\n").allow_unauthenticated);
+        let mut cfg = ResolvedConfig::defaults();
+        std::env::set_var("REFHIR_ALLOW_UNAUTHENTICATED", "1");
+        apply_env(&mut cfg).unwrap();
+        assert!(cfg.allow_unauthenticated);
+        std::env::set_var("REFHIR_ALLOW_UNAUTHENTICATED", "false");
+        apply_env(&mut cfg).unwrap();
+        assert!(!cfg.allow_unauthenticated);
+        std::env::remove_var("REFHIR_ALLOW_UNAUTHENTICATED");
     }
 
     #[test]

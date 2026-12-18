@@ -1,8 +1,12 @@
 // How many requests a caller may make in a window of time.
 //
 // Counts are kept in this process, so with several processes behind one address each allows its own
-// share. The count of keys is bounded: a caller who makes a new key for every request (a new address
-// each time) makes the oldest ones forgotten and cannot make the memory grow.
+// share. The count of keys is bounded, so a caller who makes a new key for every request (a new
+// address each time) cannot make the memory grow. What happens when it is full is the limiter's
+// choice: one that counts requests forgets its oldest windows, and one that shuts a caller out
+// (`evict: false`) forgets none before its window is over, and counts every new key together in one
+// window of their own until there is room, so that a flood of new addresses neither wipes out a
+// shut-out nor goes uncounted.
 
 export interface Verdict {
   ok: boolean;
@@ -25,28 +29,48 @@ export function rateLimiter({
   windowSeconds = 60,
   now = () => Date.now(),
   maxKeys = 10_000,
+  evict = true,
 }: {
   limit: number;
   windowSeconds?: number;
   now?: () => number;
   maxKeys?: number;
+  /** When it is full, forget the oldest windows (the default), or forget none before it is over. */
+  evict?: boolean;
 }): RateLimiter {
-  const windows = new Map<string, { count: number; resetAt: number }>();
+  type Window = { count: number; resetAt: number };
+  // Every window is as long as every other, and one that is started again is put at the end, so the
+  // map is in the order the windows end in.
+  const windows = new Map<string, Window>();
+  let overflow: Window | null = null;
   const windowMs = windowSeconds * 1000;
 
-  function current(key: string) {
+  // The window a key is counted in now; with `make`, one is started when there is none.
+  function current(key: string, make: boolean): Window | undefined {
     const moment = now();
     const found = windows.get(key);
     if (found && found.resetAt > moment) return found;
     if (found) windows.delete(key);
     if (windows.size >= maxKeys) {
-      for (const [other, entry] of windows) if (entry.resetAt <= moment) windows.delete(other);
-      // Still full: the oldest windows, which are the ones nearest to being over, go first.
+      for (const [other, entry] of windows) {
+        if (entry.resetAt > moment) break;
+        windows.delete(other);
+      }
+    }
+    if (windows.size >= maxKeys) {
+      if (!evict) {
+        if (overflow && overflow.resetAt > moment) return overflow;
+        if (!make) return undefined;
+        overflow = { count: 0, resetAt: moment + windowMs };
+        return overflow;
+      }
+      // The oldest windows, which are the ones nearest to being over, go first.
       for (const other of windows.keys()) {
         if (windows.size < maxKeys) break;
         windows.delete(other);
       }
     }
+    if (!make) return undefined;
     const fresh = { count: 0, resetAt: moment + windowMs };
     windows.set(key, fresh);
     return fresh;
@@ -56,14 +80,14 @@ export function rateLimiter({
   return {
     hit(key) {
       if (!limit) return { ok: true, retryAfter: 0 };
-      const entry = current(key);
+      const entry = current(key, true)!;
       entry.count += 1;
       return { ok: entry.count <= limit, retryAfter: retryAfter(entry) };
     },
     blocked(key) {
       if (!limit) return { ok: true, retryAfter: 0 };
-      const entry = windows.get(key);
-      if (!entry || entry.resetAt <= now()) return { ok: true, retryAfter: 0 };
+      const entry = current(key, false);
+      if (!entry) return { ok: true, retryAfter: 0 };
       return { ok: entry.count < limit, retryAfter: retryAfter(entry) };
     },
     get size() {

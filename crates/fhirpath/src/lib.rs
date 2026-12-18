@@ -95,6 +95,46 @@ mod context_tests {
     }
 
     #[test]
+    fn deep_nesting_is_refused_not_a_stack_overflow() {
+        let root = json!({});
+        for deep in [
+            format!("{}1{}", "(".repeat(5_000), ")".repeat(5_000)),
+            format!("{}1", "-".repeat(5_000)),
+            format!("{}1{}", "f(".repeat(5_000), ")".repeat(5_000)),
+            format!("1{}", " implies 1".repeat(5_000)),
+        ] {
+            let error = evaluate_owned(&deep, &root).unwrap_err().to_string();
+            assert!(error.contains("nests deeper"), "{error}");
+        }
+        assert_eq!(
+            render(&format!("{}1{}", "(".repeat(30), ")".repeat(30)), &root),
+            ["1"]
+        );
+    }
+
+    #[test]
+    fn strings_cannot_grow_past_the_limit() {
+        let root = json!({"text": "a".repeat(4_000)});
+        let sub = "b".repeat(4_000);
+        for expression in [
+            format!("text.replace('', '{sub}')"),
+            format!("text.replace('a', '{sub}')"),
+            format!("text.replaceMatches('a', '{sub}')"),
+            format!("text.replaceMatches('(a+)', '{}')", "$1".repeat(400)),
+            "((((((((text & text) & (text & text)) & ((text & text) & (text & text))) & (((text & text) & (text & text)) & ((text & text) & (text & text)))) & 'x') & text) & text) & text) & ((((text & text) & (text & text)) & ((text & text) & (text & text))) & (((text & text) & (text & text)) & ((text & text) & (text & text))))".replace("text", "(text & text & text & text & text & text & text & text)"),
+        ] {
+            let error = evaluate_owned(&expression, &root).unwrap_err().to_string();
+            assert!(error.contains("longer than"), "{expression}: {error}");
+        }
+        assert_eq!(render("'abc'.replace('', '-')", &root), ["-a-b-c-"]);
+        assert_eq!(
+            render("'abc'.replaceMatches('(b)', '$1$1')", &root),
+            ["abbc"]
+        );
+        assert_eq!(render("'a' & 'b' + 'c'", &root), ["abc"]);
+    }
+
+    #[test]
     fn sum_min_max_and_avg_follow_the_fhirpath_aggregates() {
         let root = json!({});
         assert_eq!(render("(2 | 3 | 4).sum()", &root), ["9"]);

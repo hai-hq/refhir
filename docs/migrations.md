@@ -23,6 +23,9 @@ the way back is to restore the backup.
   | records a version the binary does not know | **refuses to start** (see below) |
   | records a checksum that differs from the binary's | **refuses to start**: the migration was changed after it was applied |
 
+- On Postgres, `refhir migrate --apply` does what startup would and exits. Run it as the role that
+  owns the tables when the servers connect as a role that may not change them
+  ([governance](governance.md)): such a server finds the schema current and has nothing to do.
 - Two processes starting together cannot both migrate. On Postgres the migration runs behind a
   transaction-scoped advisory lock; on SQLite it runs in a `BEGIN IMMEDIATE` transaction. The
   second process waits, then finds nothing to do.

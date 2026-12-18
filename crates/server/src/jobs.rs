@@ -28,7 +28,6 @@ use refhir_persistence::{
 };
 use refhir_types::{rfc3339, Order, Timestamp};
 use serde_json::{json, Value};
-use tokio::sync::mpsc::UnboundedSender;
 use uuid::Uuid;
 
 use crate::http::{fhir_json_public, AppState, ServerConfig};
@@ -398,6 +397,7 @@ pub fn attach(
         store,
         sockets,
         pending: Mutex::new(Vec::new()),
+        hooks: hook_agent(config.subscription_private_endpoints),
     });
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(Duration::from_secs(2));
@@ -427,8 +427,21 @@ pub fn attach(
     });
 }
 
+/// Who asks for an export (see `http::export_caller`).
+pub struct ExportCaller {
+    /// The client and user of the token, as text; `None` where authorization is off.
+    pub owner: Option<String>,
+    /// The token's scopes; `None` where authorization is off.
+    pub scopes: Option<Vec<String>>,
+}
+
+/// How long a finished export's file is kept. Files older than this are removed when the next
+/// export is asked for, so repeated exports do not fill the disk.
+const EXPORT_RETENTION: Duration = Duration::from_secs(24 * 60 * 60);
+
 pub async fn accept_export(
     app: &AppState,
+    caller: &ExportCaller,
     type_name: Option<String>,
     id: Option<String>,
     body: &[u8],
@@ -438,8 +451,27 @@ pub async fn accept_export(
     if app.db.is_read_only() {
         return crate::cluster::read_only_response(crate::cluster::READ_ONLY_MESSAGE);
     }
-    // The job is in the database before the 202 goes out, so the id always resolves later.
-    let request = json!({"type": type_name, "id": id});
+    if !export_allowed(app.config.tenant.as_deref(), caller.owner.as_deref()) {
+        let mut response = fhir_json_public(
+            StatusCode::TOO_MANY_REQUESTS,
+            json!({"resourceType": "OperationOutcome", "issue": [{"severity": "error", "code": "throttled", "diagnostics": format!("no more than {EXPORTS_PER_HOUR} exports an hour")}]}),
+        );
+        response.headers_mut().insert(
+            header::RETRY_AFTER,
+            axum::http::HeaderValue::from_static("600"),
+        );
+        return response;
+    }
+    let dir = PathBuf::from(&app.config.export_dir);
+    let _ = tokio::task::spawn_blocking(move || remove_old_exports(&dir, EXPORT_RETENTION)).await;
+    // The job is in the database before the 202 goes out, so the id always resolves later. It
+    // records who asked and what they may read, so that it holds only that, and only they see it.
+    let request = json!({
+        "type": type_name,
+        "id": id,
+        "owner": caller.owner,
+        "scopes": caller.scopes,
+    });
     let job_id = match app.jobs.submit(EXPORT_KIND, request).await {
         Ok(job_id) => job_id,
         Err(err) => {
@@ -467,23 +499,73 @@ pub async fn accept_export(
     response
 }
 
-pub async fn status(app: &AppState, job: &str) -> Response {
+/// How many exports one caller may start in an hour. Each reads the whole store and writes a file,
+/// so without a limit a client could keep the server busy and fill its disk.
+const EXPORTS_PER_HOUR: usize = 20;
+
+/// Whether the caller (the client and user, in this tenant) may start another export now, and
+/// if so, counts this one. Kept in memory: a restart forgets it.
+fn export_allowed(tenant: Option<&str>, owner: Option<&str>) -> bool {
+    static STARTED: std::sync::OnceLock<Mutex<BTreeMap<String, Vec<std::time::Instant>>>> =
+        std::sync::OnceLock::new();
+    let key = format!("{}\u{0}{}", tenant.unwrap_or(""), owner.unwrap_or(""));
+    let hour = Duration::from_secs(60 * 60);
+    let now = std::time::Instant::now();
+    let mut started = STARTED
+        .get_or_init(Default::default)
+        .lock()
+        .expect("exports");
+    started.retain(|_, times| {
+        times.retain(|time| now.duration_since(*time) < hour);
+        !times.is_empty()
+    });
+    let times = started.entry(key).or_default();
+    if times.len() >= EXPORTS_PER_HOUR {
+        return false;
+    }
+    times.push(now);
+    true
+}
+
+/// Removes the finished export files in `dir` that are older than `age`.
+fn remove_old_exports(dir: &Path, age: Duration) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("ndjson") {
+            continue;
+        }
+        let old = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|elapsed| elapsed > age);
+        if old {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+pub async fn status(app: &AppState, caller: &ExportCaller, job: &str) -> Response {
     // Export jobs are run, and their files kept, by the primary: a replica sends all of it there.
     if app.db.is_read_only() {
         return crate::cluster::read_only_response(crate::cluster::READ_ONLY_MESSAGE);
     }
-    match export_job(app, job).await {
+    match export_job(app, caller, job).await {
         Ok(job) => (StatusCode::OK, Json(status_body(&job))).into_response(),
         Err(response) => response,
     }
 }
 
-pub async fn file(app: &AppState, job: &str) -> Response {
+pub async fn file(app: &AppState, caller: &ExportCaller, job: &str) -> Response {
     // Export jobs are run, and their files kept, by the primary: a replica sends all of it there.
     if app.db.is_read_only() {
         return crate::cluster::read_only_response(crate::cluster::READ_ONLY_MESSAGE);
     }
-    let Ok(job) = export_job(app, job).await else {
+    let Ok(job) = export_job(app, caller, job).await else {
         return StatusCode::NOT_FOUND.into_response();
     };
     // Only a completed job has a finished file, and its result names it. The directory is the
@@ -499,27 +581,53 @@ pub async fn file(app: &AppState, job: &str) -> Response {
         return StatusCode::NOT_FOUND.into_response();
     };
     let path = PathBuf::from(&app.config.export_dir).join(name);
-    match tokio::task::spawn_blocking(move || fs::read(path)).await {
-        Ok(Ok(bytes)) => (
-            StatusCode::OK,
-            [(header::CONTENT_TYPE, "application/fhir+ndjson")],
-            bytes,
-        )
-            .into_response(),
-        _ => StatusCode::NOT_FOUND.into_response(),
-    }
+    // Sent as it is read, so a large export is not held in memory whole.
+    let Ok(file) = tokio::fs::File::open(path).await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let chunks = futures_util::stream::unfold(file, |mut file| async move {
+        let mut buffer = vec![0_u8; 64 * 1024];
+        match tokio::io::AsyncReadExt::read(&mut file, &mut buffer).await {
+            Ok(0) => None,
+            Ok(read) => {
+                buffer.truncate(read);
+                Some((
+                    Ok::<_, std::io::Error>(axum::body::Bytes::from(buffer)),
+                    file,
+                ))
+            }
+            Err(err) => Some((Err(err), file)),
+        }
+    });
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/fhir+ndjson")],
+        axum::body::Body::from_stream(chunks),
+    )
+        .into_response()
 }
 
-/// The export job with this id, or the response to send when there is none.
-async fn export_job(app: &AppState, id: &str) -> Result<StoredJob, Response> {
+/// The export job with this id, or the response to send when there is none. A job someone else
+/// asked for is not there, as far as the caller can tell.
+async fn export_job(
+    app: &AppState,
+    caller: &ExportCaller,
+    id: &str,
+) -> Result<StoredJob, Response> {
     let runner = app.jobs.clone();
     let id = id.to_string();
     let found = tokio::task::spawn_blocking(move || runner.store().job_get(&id))
         .await
         .map_err(|_| PersistError::Definite("job store worker stopped".into()))
         .and_then(|found| found);
+    let owner = |job: &StoredJob| {
+        job.request
+            .get("owner")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    };
     match found {
-        Ok(Some(job)) if job.kind == EXPORT_KIND => Ok(job),
+        Ok(Some(job)) if job.kind == EXPORT_KIND && owner(&job) == caller.owner => Ok(job),
         Ok(_) => Err(fhir_json_public(
             StatusCode::NOT_FOUND,
             json!({"resourceType": "OperationOutcome", "issue": [{"severity": "error", "code": "not-found", "diagnostics": "export job was not found"}]}),
@@ -563,14 +671,31 @@ impl JobHandler for ExportHandler {
     fn run(&self, job: &StoredJob) -> Result<Value, String> {
         let type_name = job.request.get("type").and_then(Value::as_str);
         let id = job.request.get("id").and_then(Value::as_str);
+        let scopes: Option<Vec<String>> =
+            job.request
+                .get("scopes")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|item| item.as_str().map(str::to_string))
+                        .collect()
+                });
         fs::create_dir_all(&self.dir).map_err(|err| err.to_string())?;
         let file = format!("{}.ndjson", job.id);
         // Each attempt writes a file of its own and moves it into place when it is whole, so an
         // attempt that lost its lease cannot interleave with the one that took over, and a
         // reader never sees a half-written export.
         let part = self.dir.join(format!("{}.{}.part", job.id, job.attempts));
-        let written = write_export(&self.db, &self.catalog, type_name, id, &part)
-            .and_then(|()| fs::rename(&part, self.dir.join(&file)).map_err(|err| err.to_string()));
+        let written = write_export(
+            &self.db,
+            &self.catalog,
+            type_name,
+            id,
+            scopes.as_deref(),
+            &part,
+        )
+        .and_then(|()| fs::rename(&part, self.dir.join(&file)).map_err(|err| err.to_string()));
         if written.is_err() {
             let _ = fs::remove_file(&part);
         }
@@ -586,7 +711,7 @@ pub fn export_everything(
     catalog: &std::sync::RwLock<Catalog>,
     path: &Path,
 ) -> Result<(), String> {
-    write_export(db, catalog, None, None, &path.to_path_buf())
+    write_export(db, catalog, None, None, None, &path.to_path_buf())
 }
 
 fn write_export(
@@ -594,6 +719,7 @@ fn write_export(
     catalog: &std::sync::RwLock<Catalog>,
     type_name: Option<&str>,
     id: Option<&str>,
+    scopes: Option<&[String]>,
     path: &PathBuf,
 ) -> Result<(), String> {
     let snapshot = db.latest_ts();
@@ -634,6 +760,15 @@ fn write_export(
         let Some(text) = value.as_deref() else {
             continue;
         };
+        // Only the types the caller may read all of: a scope limited by a search is not
+        // applied to an export, so it does not let one hold that type.
+        if let Some(scopes) = scopes {
+            if !scopes.iter().any(|scope| {
+                !scope.contains('?') && refhir_fhir::scope_allows(scope, tablet, "read")
+            }) {
+                continue;
+            }
+        }
         if !export_keeps(
             &catalog,
             tablet,
@@ -865,20 +1000,46 @@ fn deliver_subscriptions(relay: &Relay, ts: Timestamp) {
         }
     }
     drop(catalog);
+    // Each Subscription's notifications go out in order, and Subscriptions side by side, so an
+    // endpoint that is slow or does not answer holds up only its own.
+    let mut by_target = BTreeMap::<String, (Arc<Target>, Vec<String>)>::new();
+    for (target, body) in deliveries {
+        by_target
+            .entry(target.id.clone())
+            .or_insert_with(|| (target.clone(), Vec::new()))
+            .1
+            .push(body);
+    }
+    let queue = Mutex::new(by_target.into_values().collect::<Vec<_>>());
     // How each Subscription's delivery ended, where that is already known: recorded once all
     // are sent, and once for each.
-    let mut outcomes = BTreeMap::<String, (Arc<Target>, Outcome)>::new();
-    for (target, body) in deliveries {
-        if let Some(outcome) = post_hook(relay, &target, &body) {
-            outcomes
-                .entry(target.id.clone())
-                .or_insert((target, outcome));
+    let outcomes = Mutex::new(BTreeMap::<String, (Arc<Target>, Outcome)>::new());
+    let workers = HOOK_WORKERS.min(queue.lock().expect("hooks").len());
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| loop {
+                let Some((target, bodies)) = queue.lock().expect("hooks").pop() else {
+                    break;
+                };
+                for body in bodies {
+                    if let Some(outcome) = post_hook(relay, &target, &body) {
+                        outcomes
+                            .lock()
+                            .expect("hooks")
+                            .entry(target.id.clone())
+                            .or_insert((target.clone(), outcome));
+                    }
+                }
+            });
         }
-    }
-    for (target, outcome) in outcomes.into_values() {
+    });
+    for (target, outcome) in outcomes.into_inner().expect("hooks").into_values() {
         relay.record(&target, outcome);
     }
 }
+
+/// How many Subscriptions' notifications are sent at once.
+const HOOK_WORKERS: usize = 8;
 
 /// The text a notification carries for `resource`, which is the stored text unless the resource
 /// is a Subscription. Its `channel.header` entries are credentials for its own receiver, so they
@@ -937,18 +1098,28 @@ fn criteria_matches(
 /// (each tenant of a process that serves many) has its own, so a Subscription is only ever told
 /// about the commits of the server it belongs to, whatever id another tenant gives its own.
 #[derive(Default)]
-pub struct Sockets(Mutex<BTreeMap<String, UnboundedSender<String>>>);
+pub struct Sockets(Mutex<BTreeMap<String, tokio::sync::mpsc::Sender<String>>>);
+
+/// How many notifications wait for a `$websocket` client that is slow to read them. A client
+/// that falls this far behind is let go: its socket closes, and it may open another.
+const SOCKET_QUEUE: usize = 1024;
 
 impl Sockets {
-    pub fn register(&self, id: String) -> tokio::sync::mpsc::UnboundedReceiver<String> {
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    pub fn register(&self, id: String) -> tokio::sync::mpsc::Receiver<String> {
+        let (tx, rx) = tokio::sync::mpsc::channel(SOCKET_QUEUE);
         self.0.lock().expect("sockets").insert(id, tx);
         rx
     }
 
     fn notify(&self, id: &str, payload: &str) {
-        if let Some(sender) = self.0.lock().expect("sockets").get(id) {
-            let _ = sender.send(payload.to_string());
+        let mut sockets = self.0.lock().expect("sockets");
+        let Some(sender) = sockets.get(id) else {
+            return;
+        };
+        if sender.try_send(payload.to_string()).is_err() {
+            // Full (the client stopped reading) or closed: either way it is not listening, and
+            // what would wait for it must not grow without end.
+            sockets.remove(id);
         }
     }
 }
@@ -1049,6 +1220,8 @@ struct Relay {
     /// Notifications that failed and wait for another attempt. They are held in memory only: a
     /// restart loses them.
     pending: Mutex<Vec<PendingHook>>,
+    /// What sends the notifications (see [`hook_agent`]).
+    hooks: ureq::Agent,
 }
 
 /// The Subscription a rest-hook notification is for, as it was when the notification was sent.
@@ -1264,7 +1437,7 @@ fn post_hook(relay: &Relay, target: &Arc<Target>, body: &str) -> Option<Outcome>
         Err(message) => return Some(failure(message)),
     };
     for attempt in 1..=HOOK_QUICK_ATTEMPTS {
-        if http_post(&target.endpoint, headers, body).is_ok() {
+        if http_post(&relay.hooks, &target.endpoint, headers, body).is_ok() {
             return Some(Outcome::Delivered);
         }
         if attempt < HOOK_QUICK_ATTEMPTS {
@@ -1302,7 +1475,7 @@ fn drain_hooks(relay: &Relay) {
             }
         };
         hook.attempts = hook.attempts.saturating_add(1);
-        match http_post(&hook.target.endpoint, headers, &hook.body) {
+        match http_post(&relay.hooks, &hook.target.endpoint, headers, &hook.body) {
             Ok(()) => relay.record(&hook.target, Outcome::Delivered),
             Err(error) if hook.attempts >= HOOK_ATTEMPTS => {
                 tracing::warn!(subscription = %hook.target.id, attempts = hook.attempts, "rest-hook notification given up on");
@@ -1339,13 +1512,94 @@ fn http_agent() -> &'static ureq::Agent {
 /// The agent for notifications. It does not follow redirects: a notification that is redirected
 /// has not been delivered, a 301, 302 or 303 would turn the POST into a GET the receiver never
 /// sees as one, and the headers (which can hold a credential) must not follow it to another host.
-fn hook_agent() -> &'static ureq::Agent {
-    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
-    AGENT.get_or_init(|| agent(0))
+///
+/// Unless `private` is set, it connects only to public addresses. The check is made on the
+/// addresses the name resolves to as it connects, so a name that resolves to a private address
+/// (or to a public one when it is written and a private one later) is refused all the same.
+fn hook_agent(private: bool) -> ureq::Agent {
+    let builder = ureq::AgentBuilder::new().timeout(HTTP_TIMEOUT).redirects(0);
+    if private {
+        builder.build()
+    } else {
+        builder.resolver(PublicOnly).build()
+    }
 }
 
-fn http_post(url: &str, headers: &[(String, String)], body: &str) -> Result<(), String> {
-    let mut request = hook_agent().post(url);
+/// Resolves a name to its public addresses only, and fails where it has none.
+struct PublicOnly;
+
+impl ureq::Resolver for PublicOnly {
+    fn resolve(&self, netloc: &str) -> std::io::Result<Vec<std::net::SocketAddr>> {
+        let addresses: Vec<std::net::SocketAddr> =
+            std::net::ToSocketAddrs::to_socket_addrs(netloc)?
+                .filter(|address| is_public(address.ip()))
+                .collect();
+        if addresses.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                NOT_PUBLIC,
+            ));
+        }
+        Ok(addresses)
+    }
+}
+
+const NOT_PUBLIC: &str = "the endpoint is not a public address";
+
+/// Whether `ip` is an address on the public internet: not loopback, private, link-local, shared,
+/// reserved, multicast, documentation or unspecified, and not one of those inside an IPv6 form.
+pub(crate) fn is_public(ip: std::net::IpAddr) -> bool {
+    use std::net::IpAddr;
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, c, _] = v4.octets();
+            !(v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || a == 0
+                || a >= 240
+                || (a == 100 && (64..128).contains(&b))
+                || (a == 192 && b == 0 && c == 0)
+                || (a == 198 && (18..20).contains(&b)))
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_public(IpAddr::V4(v4));
+            }
+            let segments = v6.segments();
+            // NAT64 (64:ff9b::/96) carries an IPv4 address in its last 32 bits.
+            if segments[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
+                let [_, _, _, _, _, _, high, low] = segments;
+                let v4 = std::net::Ipv4Addr::new(
+                    (high >> 8) as u8,
+                    high as u8,
+                    (low >> 8) as u8,
+                    low as u8,
+                );
+                return is_public(IpAddr::V4(v4));
+            }
+            !(v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (segments[0] & 0xfe00) == 0xfc00
+                || (segments[0] & 0xffc0) == 0xfe80
+                || (segments[0] == 0x2001 && segments[1] == 0x0db8)
+                || segments[..6] == [0, 0, 0, 0, 0, 0])
+        }
+    }
+}
+
+fn http_post(
+    agent: &ureq::Agent,
+    url: &str,
+    headers: &[(String, String)],
+    body: &str,
+) -> Result<(), String> {
+    let mut request = agent.post(url);
     // The client compares header names case-sensitively, so a `content-type` entry would not
     // replace this one and both would be sent.
     if !headers
@@ -1357,13 +1611,23 @@ fn http_post(url: &str, headers: &[(String, String)], body: &str) -> Result<(), 
     for (name, value) in headers {
         request = request.set(name, value);
     }
-    let response = request.send_string(body).map_err(|err| {
+    let response = request.send_string(body).map_err(|err| match err.kind() {
         // The text of this one repeats the header line, and the line is a credential.
-        if err.kind() == ureq::ErrorKind::BadHeader {
+        ureq::ErrorKind::BadHeader => {
             "a channel.header entry is not a valid HTTP header".to_string()
-        } else {
-            err.to_string()
         }
+        ureq::ErrorKind::HTTP => match err {
+            ureq::Error::Status(status, _) => format!("hook status {status}"),
+            _ => "the endpoint did not answer as HTTP".to_string(),
+        },
+        ureq::ErrorKind::InvalidUrl | ureq::ErrorKind::UnknownScheme => {
+            "the endpoint is not an http or https URL".to_string()
+        }
+        // What the client says of a connection that failed (refused, timed out, reset, no such
+        // name) tells whoever reads the Subscription what is listening where, so it says only
+        // that the endpoint was not reached.
+        _ if format!("{err:?}").contains(NOT_PUBLIC) => NOT_PUBLIC.to_string(),
+        _ => "the endpoint could not be reached".to_string(),
     })?;
     if (200..300).contains(&response.status()) {
         Ok(())
@@ -1389,8 +1653,59 @@ mod tests {
 
     #[test]
     fn https_endpoints_are_attempted() {
-        let err = http_post("https://127.0.0.1:1/hook", &[], "{}").unwrap_err();
+        let err = http_post(&hook_agent(true), "https://127.0.0.1:1/hook", &[], "{}").unwrap_err();
         assert!(!err.contains("only http"), "{err}");
+    }
+
+    #[test]
+    fn a_hook_does_not_reach_a_private_address_and_says_little() {
+        for url in [
+            "http://127.0.0.1:1/hook",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://10.0.0.1/",
+            "http://[::1]:1/",
+            "http://[::ffff:127.0.0.1]:1/",
+            "http://localhost:1/",
+        ] {
+            let err = http_post(&hook_agent(false), url, &[], "{}").unwrap_err();
+            assert_eq!(err, NOT_PUBLIC, "{url}");
+        }
+        // Where private addresses are allowed, a port nobody listens on is only "not reached".
+        let err = http_post(&hook_agent(true), "http://127.0.0.1:1/hook", &[], "{}").unwrap_err();
+        assert_eq!(err, "the endpoint could not be reached");
+    }
+
+    #[test]
+    fn public_addresses_are_told_from_the_rest() {
+        for public in [
+            "8.8.8.8",
+            "1.1.1.1",
+            "2606:4700:4700::1111",
+            "64:ff9b::808:808",
+        ] {
+            assert!(is_public(public.parse().unwrap()), "{public}");
+        }
+        for private in [
+            "127.0.0.1",
+            "10.1.2.3",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "0.0.0.0",
+            "224.0.0.1",
+            "255.255.255.255",
+            "198.18.0.1",
+            "::1",
+            "::",
+            "fd00::1",
+            "fe80::1",
+            "::ffff:10.0.0.1",
+            "64:ff9b::a00:1",
+            "2001:db8::1",
+        ] {
+            assert!(!is_public(private.parse().unwrap()), "{private}");
+        }
     }
 
     fn headers_of(entries: Value) -> Result<Vec<(String, String)>, String> {
@@ -1468,7 +1783,7 @@ mod tests {
             }
         });
         let headers = [("X-Api-Key".to_string(), "secret".to_string())];
-        let err = http_post(&url, &headers, "{}").unwrap_err();
+        let err = http_post(&hook_agent(true), &url, &headers, "{}").unwrap_err();
         assert!(err.contains("302"), "{err}");
     }
 

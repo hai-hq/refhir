@@ -59,6 +59,9 @@ const RETRY_LONGEST: Duration = Duration::from_secs(300);
 
 /// A standby or replica that serves every tenant must be given the two SMART secrets the tenants'
 /// own are made from, since a process that makes them up would disagree with the others.
+/// The fewest characters an admin token may have.
+const MIN_ADMIN_TOKEN_CHARS: usize = 16;
+
 fn check_secrets_pinned(
     role: Role,
     dcr: &Option<String>,
@@ -242,19 +245,40 @@ pub(crate) fn run(
         },
     )?;
     if !shared.row_security_applies() {
+        if !cfg.tenants.allow_row_security_bypass {
+            return Err(
+                "the database role is a superuser or bypasses row-level security, so the database \
+                 would not keep tenants apart: only this process's own statements would. Connect \
+                 as an ordinary role that owns the database (see docs/clustering.md), or set \
+                 [tenants] allow_row_security_bypass = true (REFHIR_ALLOW_ROW_SECURITY_BYPASS=1) to \
+                 run like this anyway"
+                    .into(),
+            );
+        }
         tracing::warn!(
             "the database role is a superuser or bypasses row-level security, so the database does \
-             not keep tenants apart: only this process's own statements do. Connect as an ordinary \
-             role that owns the database (see docs/clustering.md)"
+             not keep tenants apart: only this process's own statements do \
+             (allow_row_security_bypass is set)"
         );
     }
     refhir_fhir::retain_shared_catalogs(CATALOG_RETENTION);
+    // The admin API makes and deletes tenants: a short token could be guessed.
+    if let Some(token) = &cfg.tenants.admin_token {
+        if !token.is_empty() && token.chars().count() < MIN_ADMIN_TOKEN_CHARS {
+            return Err(format!(
+                "the admin token ([tenants] admin_token or REFHIR_ADMIN_TOKEN) is shorter than \
+                 {MIN_ADMIN_TOKEN_CHARS} characters; make one with `openssl rand -hex 32`"
+            )
+            .into());
+        }
+    }
     let host = TenantHost::new(HostConfig {
         routing: routing.clone(),
         admin_token: cfg.tenants.admin_token.clone(),
         role: role.name().to_string(),
         primary_url: cfg.primary_url.clone(),
         default_limits: cfg.tenants.limits.clone(),
+        admin_separate: cfg.tenants.admin_bind.is_some(),
     });
     let manager = Arc::new_cyclic(|me| Manager {
         me: me.clone(),
@@ -971,6 +995,7 @@ impl Manager {
             sync_token_recheck: Duration::from_secs(30),
             default_page_size: self.cfg.default_page_size,
             max_request_bytes: self.cfg.max_request_bytes,
+            subscription_private_endpoints: self.cfg.subscription_private_endpoints,
             jobs: Some(refhir_server::SharedJobStore::new(Arc::new(
                 persistence.clone(),
             ))),

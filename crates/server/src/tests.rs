@@ -4310,7 +4310,16 @@ async fn rest_hook_retries_after_a_failure() {
 /// headers) and the ones the server writes back (`status` and `error`), as R4's does.
 fn subscription_app() -> axum::Router {
     let (db, catalog, store) = subscription_parts();
-    app(db, catalog, store)
+    // Its receivers listen on this machine.
+    crate::app_with(
+        db,
+        catalog,
+        store,
+        crate::ServerConfig {
+            subscription_private_endpoints: true,
+            ..Default::default()
+        },
+    )
 }
 
 /// What [`subscription_app`] serves.
@@ -6266,17 +6275,19 @@ mod oidc {
 
     const PATIENT_SCOPE: &str = "openid fhirUser patient/Patient.rs";
 
+    /// A person who is a patient never gets the picker, so cannot open another patient's record,
+    /// even with `patient_from_fhir_user` off (which only decides whether to look them up).
     #[tokio::test]
-    async fn the_picker_stays_open_to_every_patient_unless_binding_is_turned_on() {
+    async fn a_patient_is_never_offered_another_patient() {
         let idp = start_idp().await;
         idp.mock.lock().unwrap().claims = json!({"fhirUser": "Patient/p1"});
         let app = app_with_oidc(&idp, &[patient("p1"), patient("p2")], |_| {});
         let (session, cookie) = to_consent(&app, &idp, PATIENT_SCOPE).await;
         let page = consent_page(&app, &session).await;
-        assert!(page.contains("name=\"patient_id\""), "{page}");
+        assert!(!page.contains("name=\"patient_id\""), "{page}");
         let (_, headers, _) = approve(&app, &session, &cookie, "&patient_id=p2").await;
         let tokens = redeem(&app, &location(&headers)).await;
-        assert_eq!(tokens["patient"], "p2");
+        assert_eq!(tokens["patient"], "p1");
     }
 
     #[tokio::test]
@@ -7795,7 +7806,11 @@ mod durable_jobs {
         // The row exists by the time the 202 is back, before anything has been polled.
         let row = first.persistence.job_get(&job).unwrap().expect("job row");
         assert_eq!(row.kind, "export");
-        assert_eq!(row.request, json!({"type": null, "id": null}));
+        // Without authorization there is no caller to hold the export to.
+        assert_eq!(
+            row.request,
+            json!({"type": null, "id": null, "owner": null, "scopes": null})
+        );
 
         let before = finished(&first.app, &job).await;
         assert_eq!(before["status"], "completed", "{before}");
@@ -9370,4 +9385,441 @@ async fn a_required_reference_may_be_display_only() {
         diagnostics(&outcome).contains("Composition.author"),
         "{outcome}"
     );
+}
+
+/// A token is held to what a request does, not to the URL it came in on: a Bundle's entries,
+/// GraphQL fields, the type a compartment search reads, what a search includes or reaches
+/// through `_has`, and the search a conditional create runs.
+#[tokio::test]
+async fn scopes_hold_for_what_a_request_runs_not_its_url() {
+    let (db, catalog, store) = memory();
+    let app = crate::app_with(
+        db,
+        catalog,
+        store,
+        crate::ServerConfig {
+            auth: true,
+            smart_demo_login: true,
+            export_dir: "export".into(),
+            terminology_urls: Vec::new(),
+            sdc_archiver: false,
+            ..Default::default()
+        },
+    );
+    let send = |token: String, method: &'static str, path: String, body: String| {
+        let app = app.clone();
+        async move {
+            send_text(
+                &app,
+                method,
+                &path,
+                &body,
+                &[
+                    ("authorization", &format!("Bearer {token}")),
+                    ("content-type", "application/fhir+json"),
+                ],
+            )
+            .await
+        }
+    };
+    let admin = token(&app, "user/*.*").await;
+    for (path, resource) in [
+        (
+            "/Patient/p1",
+            json!({"resourceType": "Patient", "id": "p1", "name": [{"family": "Ada"}]}),
+        ),
+        (
+            "/Observation/o1",
+            json!({"resourceType": "Observation", "id": "o1", "status": "preliminary",
+                   "code": {"coding": [{"system": "http://loinc.org", "code": "hiv"}], "text": "HIV test"}, "subject": {"reference": "Patient/p1"}}),
+        ),
+        (
+            "/Observation/o2",
+            json!({"resourceType": "Observation", "id": "o2", "status": "final",
+                   "code": {"coding": [{"system": "http://loinc.org", "code": "hr"}], "text": "Heart rate"}, "subject": {"reference": "Patient/p1"}}),
+        ),
+    ] {
+        let put = send(admin.clone(), "PUT", path.into(), resource.to_string()).await;
+        assert!(put.0.is_success(), "{}", put.1);
+    }
+
+    let create_only = token(&app, "user/*.c").await;
+    let batch = json!({"resourceType": "Bundle", "type": "batch", "entry": [
+        {"request": {"method": "GET", "url": "Observation/o1"}},
+        {"request": {"method": "DELETE", "url": "Observation/o1"}}]});
+    let (status, body) = send(create_only.clone(), "POST", "/".into(), batch.to_string()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        !body.contains("HIV test"),
+        "a batch read past the scopes: {body}"
+    );
+    let answer: Value = serde_json::from_str(&body).unwrap();
+    for entry in answer["entry"].as_array().unwrap() {
+        assert_eq!(entry["response"]["status"], "403 Forbidden", "{body}");
+    }
+    let transaction = json!({"resourceType": "Bundle", "type": "transaction", "entry": [
+        {"request": {"method": "GET", "url": "Observation/o1"}}]});
+    let (status, body) = send(
+        create_only.clone(),
+        "POST",
+        "/".into(),
+        transaction.to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+
+    let (status, body) = send(
+        create_only.clone(),
+        "POST",
+        "/graphql".into(),
+        json!({"query": "{ ObservationList { id code { text } } }"}).to_string(),
+    )
+    .await;
+    assert!(
+        !body.contains("HIV test") && !body.contains("o1"),
+        "{status} {body}"
+    );
+
+    let patients_only = token(&app, "user/Patient.read").await;
+    let (status, body) = send(
+        patients_only.clone(),
+        "GET",
+        "/Patient/p1/Observation".into(),
+        String::new(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let (status, body) = send(
+        patients_only.clone(),
+        "GET",
+        "/Patient?_revinclude=Observation:subject".into(),
+        String::new(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        !body.contains("HIV test"),
+        "an include read past the scopes: {body}"
+    );
+    assert!(body.contains("\"p1\""), "{body}");
+    let (status, body) = send(
+        patients_only.clone(),
+        "GET",
+        "/Patient?_has:Observation:subject:code=hiv".into(),
+        String::new(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+
+    // Whether a match exists is an answer to a search.
+    let (status, body) = send_text(
+        &app,
+        "POST",
+        "/Observation",
+        &json!({"resourceType": "Observation", "status": "final", "code": {"text": "x"}})
+            .to_string(),
+        &[
+            ("authorization", &format!("Bearer {create_only}")),
+            ("content-type", "application/fhir+json"),
+            ("if-none-exist", "_id=o1"),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+
+    // A scope limited by a search reaches only what that search finds.
+    let vitals = token(&app, "user/Observation.rs?code=http://loinc.org|hr").await;
+    let (status, body) = send(vitals.clone(), "GET", "/Observation".into(), String::new()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        body.contains("Heart rate") && !body.contains("HIV test"),
+        "{body}"
+    );
+    let (status, body) = send(
+        vitals.clone(),
+        "GET",
+        "/Observation?code=hiv".into(),
+        String::new(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(!body.contains("HIV test"), "{body}");
+    let (status, _) = send(
+        vitals.clone(),
+        "GET",
+        "/Observation/o1".into(),
+        String::new(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, body) = send(vitals, "GET", "/Observation/o2".into(), String::new()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+/// An Observation that was `p2`'s before it was moved to `p1` keeps `p2`'s version in its
+/// history, which a token bound to `p1` does not read.
+#[tokio::test]
+async fn a_patient_token_does_not_read_another_patients_old_version() {
+    let app = two_patients_app();
+    let moved = send_text(
+        &app,
+        "PUT",
+        "/Observation/o2",
+        &json!({"resourceType": "Observation", "id": "o2",
+                "subject": {"reference": "Patient/p1"},
+                "code": {"coding": [{"code": "8462-4"}]}})
+        .to_string(),
+        &[
+            ("authorization", "Bearer admin"),
+            ("content-type", "application/fhir+json"),
+        ],
+    )
+    .await;
+    assert!(moved.0.is_success(), "{}", moved.1);
+    let (status, body) = get_as(&app, "p1-reader", "/Observation/o2").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = get_as(&app, "p1-reader", "/Observation/o2/_history").await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    // One that was always p1's reads as before.
+    let (status, body) = get_as(&app, "p1-reader", "/Observation/o1/_history").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+/// Unless the server is told its receivers are on its own network, a rest-hook is not sent to a
+/// loopback address, and the Subscription says only that, not what answered there.
+#[tokio::test]
+async fn a_rest_hook_is_not_sent_to_a_private_address_by_default() {
+    let (port, requests) = hook_receiver("204 No Content");
+    let (db, catalog, store) = subscription_parts();
+    let app = app(db, catalog, store);
+    let created = put(
+        &app,
+        json!({
+            "resourceType": "Subscription",
+            "id": "sub-inside",
+            "status": "active",
+            "criteria": "Patient",
+            "channel": {"type": "rest-hook", "endpoint": format!("http://127.0.0.1:{port}/hook")}
+        }),
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    let patient = put(&app, patient("inside1")).await;
+    assert_eq!(patient.status, StatusCode::CREATED, "{}", patient.body);
+    let failed = subscription_where(&app, "sub-inside", 30, |sub| sub["status"] == "error").await;
+    let error = failed["error"].as_str().expect("the failure is recorded");
+    assert!(error.contains("not a public address"), "{error}");
+    assert!(bodies(&requests).is_empty());
+}
+
+/// A Subscription is sent all that matches its criteria, so the token that writes one must be
+/// allowed to search all of that.
+#[tokio::test]
+async fn a_subscription_needs_the_scope_to_search_what_it_sends() {
+    let (db, catalog, store) = subscription_parts();
+    let app = crate::app_with(
+        db,
+        catalog,
+        store,
+        crate::ServerConfig {
+            auth: true,
+            smart_demo_login: true,
+            export_dir: "export".into(),
+            terminology_urls: Vec::new(),
+            sdc_archiver: false,
+            ..Default::default()
+        },
+    );
+    let subscription = json!({
+        "resourceType": "Subscription", "status": "active",
+        "criteria": "Observation",
+        "channel": {"type": "rest-hook", "endpoint": "https://receiver.example.org/hook"}
+    })
+    .to_string();
+    let create = |token: String| {
+        let app = app.clone();
+        let subscription = subscription.clone();
+        async move {
+            send_text(
+                &app,
+                "POST",
+                "/Subscription",
+                &subscription,
+                &[
+                    ("authorization", &format!("Bearer {token}")),
+                    ("content-type", "application/fhir+json"),
+                ],
+            )
+            .await
+        }
+    };
+    let only_subscriptions = token(&app, "user/Subscription.c").await;
+    let (status, body) = create(only_subscriptions).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let part = token(&app, "user/Subscription.c user/Observation.rs?code=x").await;
+    let (status, body) = create(part).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let watcher = token(&app, "user/Subscription.c user/Observation.rs").await;
+    let (status, body) = create(watcher).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+}
+
+/// An export holds only what its caller's token may read, and only that caller polls it or
+/// fetches its file.
+#[tokio::test]
+async fn an_export_is_its_callers_and_holds_only_what_they_may_read() {
+    let (db, catalog, store) = memory();
+    let export_dir = std::env::temp_dir().join(format!(
+        "refhir-export-scopes-{}-{}",
+        std::process::id(),
+        now_ms_for_tests()
+    ));
+    let smart = std::sync::Arc::new(crate::auth::SmartStore::with_defaults());
+    // Two clients: a job belongs to the client that started it.
+    smart.install_client_token("other-app", "admin", &["user/*.*"], None, u64::MAX);
+    smart.install_token("patients", &["system/Patient.read"], None);
+    let app = crate::app_with(
+        db,
+        catalog,
+        store,
+        crate::ServerConfig {
+            auth: true,
+            smart: Some(smart),
+            export_dir: export_dir.display().to_string(),
+            terminology_urls: Vec::new(),
+            sdc_archiver: false,
+            ..Default::default()
+        },
+    );
+    let call = |token: String, method: &'static str, path: String| {
+        let app = app.clone();
+        async move {
+            let body = if method == "POST" { "{}" } else { "" };
+            let request = axum::http::Request::builder()
+                .method(method)
+                .uri(&path)
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/fhir+json")
+                .body(axum::body::Body::from(body))
+                .unwrap();
+            let response = tower::ServiceExt::oneshot(app, request).await.unwrap();
+            let status = response.status();
+            let location = response
+                .headers()
+                .get(axum::http::header::CONTENT_LOCATION)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_string);
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            (
+                status,
+                location,
+                String::from_utf8_lossy(&bytes).into_owned(),
+            )
+        }
+    };
+    let admin = "admin".to_string();
+    for (path, resource) in [
+        (
+            "/Patient/p1",
+            json!({"resourceType": "Patient", "id": "p1"}),
+        ),
+        (
+            "/Observation/o1",
+            json!({"resourceType": "Observation", "id": "o1", "status": "final",
+                   "code": {"text": "HIV test"}, "subject": {"reference": "Patient/p1"}}),
+        ),
+    ] {
+        let (status, _, body) = {
+            let (status, body) = send_text(
+                &app,
+                "PUT",
+                path,
+                &resource.to_string(),
+                &[
+                    ("authorization", &format!("Bearer {admin}")),
+                    ("content-type", "application/fhir+json"),
+                ],
+            )
+            .await;
+            (status, (), body)
+        };
+        assert!(status.is_success(), "{body}");
+    }
+    let patients = "patients".to_string();
+    let (status, location, body) = call(patients.clone(), "POST", "/$export".into()).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let job = location.expect("content-location");
+    let job = job.trim_start_matches("/export/").to_string();
+    let mut finished = false;
+    for _ in 0..200 {
+        let (_, _, body) = call(patients.clone(), "GET", format!("/export/{job}")).await;
+        if body.contains("\"completed\"") {
+            finished = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(finished, "the export never finished");
+    let (status, _, file) = call(patients.clone(), "GET", format!("/export/{job}/file")).await;
+    assert_eq!(status, StatusCode::OK, "{file}");
+    assert!(file.contains("\"p1\""), "{file}");
+    assert!(
+        !file.contains("HIV test"),
+        "the export holds what the token may not read: {file}"
+    );
+    // Another caller, even one that may read everything, does not see this job.
+    let (status, _, _) = call(admin.clone(), "GET", format!("/export/{job}")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _, _) = call(admin, "GET", format!("/export/{job}/file")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let _ = std::fs::remove_dir_all(&export_dir);
+}
+
+fn now_ms_for_tests() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos()
+}
+
+/// A bearer token lets its client introspect its own tokens, not another client's.
+#[tokio::test]
+async fn a_bearer_introspects_only_its_own_clients_tokens() {
+    let (db, catalog, store) = memory();
+    let smart = std::sync::Arc::new(crate::auth::SmartStore::with_defaults());
+    smart.install_client_token("app-a", "token-a", &["user/Patient.rs"], None, u64::MAX);
+    smart.install_client_token("app-a", "token-a2", &["user/Patient.rs"], None, u64::MAX);
+    smart.install_client_token("app-b", "token-b", &["user/Patient.rs"], None, u64::MAX);
+    let app = crate::app_with(
+        db,
+        catalog,
+        store,
+        crate::ServerConfig {
+            auth: true,
+            smart: Some(smart),
+            ..Default::default()
+        },
+    );
+    let introspect = |token: &'static str| {
+        let app = app.clone();
+        async move {
+            let (status, text) = send_text(
+                &app,
+                "POST",
+                "/oauth/introspect",
+                &format!("token={token}"),
+                &[
+                    ("authorization", "Bearer token-a"),
+                    ("content-type", "application/x-www-form-urlencoded"),
+                ],
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{text}");
+            serde_json::from_str::<Value>(&text).unwrap()
+        }
+    };
+    assert_eq!(introspect("token-a2").await["active"], true);
+    assert_eq!(introspect("token-b").await["active"], false);
 }

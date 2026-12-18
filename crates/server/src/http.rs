@@ -89,6 +89,12 @@ pub struct ServerConfig {
     /// replica buffers to forward, too), or one `/sync` message. Above it the answer is a 413 with
     /// an OperationOutcome (`too-costly`), and nothing is written.
     pub max_request_bytes: usize,
+    /// Whether a Subscription's rest-hook may send to a loopback, private, link-local or other
+    /// non-public address. Off, the address an endpoint's name resolves to is checked as it is
+    /// connected to, so a client that may write a Subscription cannot use the server to reach
+    /// what only it can reach (a cloud metadata service, an admin port, the database). Turn it on
+    /// only where every receiver is on your own network.
+    pub subscription_private_endpoints: bool,
 }
 
 /// The page a search `GET` that names no `_count` gets. FHIR leaves the page size to the server.
@@ -143,6 +149,7 @@ impl Default for ServerConfig {
             default_page_size: DEFAULT_PAGE_SIZE,
             tenant: None,
             max_request_bytes: DEFAULT_MAX_REQUEST_BYTES,
+            subscription_private_endpoints: false,
         }
     }
 }
@@ -546,6 +553,15 @@ async fn run_engine(
     path: &str,
     args: Value,
 ) -> Result<RunResult, RunError> {
+    // A request made with a token runs only what the token allows: the engine checks each
+    // interaction against these, whatever the request said it would do. What the client put
+    // under the name is not the server's word, so it is replaced.
+    let mut args = args;
+    if let Ok(scopes) = crate::auth::CALLER_SCOPES.try_with(|scopes| scopes.clone()) {
+        if let Some(object) = args.as_object_mut() {
+            object.insert("_readScopes".into(), json!(*scopes));
+        }
+    }
     // Whoever is running this is attributed in the audit trail by what the engine reports it
     // did, not by what the request said it would.
     let audit = crate::governance::begin_audit(path, &args);
@@ -786,6 +802,7 @@ async fn smart_guard(
     mut request: Request<axum::body::Body>,
     next: Next,
 ) -> Response {
+    let mut caller = None;
     if app.config.auth {
         let path = request.uri().path().to_string();
         // `/healthz` stays open for a load balancer. Its `verbose` form shows commit counts,
@@ -871,6 +888,8 @@ async fn smart_guard(
                     Ok(patient) => patient,
                     Err(response) => return response,
                 };
+                caller = crate::auth::token_scopes(&app, request.headers(), query.as_deref())
+                    .map(std::sync::Arc::new);
                 if let Some(patient) = patient {
                     // The body is read and parsed below, so the caller's limits come first: a
                     // refusal must not cost the work it is meant to spare.
@@ -889,7 +908,14 @@ async fn smart_guard(
             }
         }
     }
-    next.run(request).await
+    match caller {
+        Some(scopes) => {
+            crate::auth::CALLER_SCOPES
+                .scope(scopes, next.run(request))
+                .await
+        }
+        None => next.run(request).await,
+    }
 }
 
 /// Tell the request's governance scope who this token belongs to.
@@ -1961,7 +1987,9 @@ async fn patch_op(
 async fn subscription_socket(
     ws: WebSocketUpgrade,
     State(app): State<AppState>,
-    Path((_resource_type, id)): Path<(String, String)>,
+    Path((resource_type, id)): Path<(String, String)>,
+    headers: HeaderMap,
+    uri: axum::http::Uri,
 ) -> Response {
     // Notifications are delivered by the process that commits, so a socket opened on a replica
     // would never hear anything.
@@ -1971,6 +1999,55 @@ async fn subscription_socket(
             "subscription sockets are served by the primary",
         )
             .into_response();
+    }
+    if resource_type != "Subscription" {
+        return outcome(
+            StatusCode::NOT_FOUND,
+            "not-found",
+            "$websocket is an operation on a Subscription",
+        );
+    }
+    // The socket is sent whatever the Subscription matches, so the caller must be allowed to read
+    // the Subscription (which reading it as them checks) and to search all its criteria reach.
+    let subscription = match execute(
+        &app.db,
+        &app.catalog,
+        &app.store,
+        "Subscription/read",
+        json!({"id": id}),
+    )
+    .await
+    {
+        Ok(result) => result.value,
+        Err(err) => return error_response(err),
+    };
+    if app.config.auth {
+        let query = uri.query();
+        if crate::auth::patient_compartment(&app, &headers, query).is_some() {
+            return forbidden_response(
+                "a token limited to one patient cannot listen to a Subscription",
+            );
+        }
+        let criteria = subscription
+            .get("criteria")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let criteria_type = criteria
+            .split('?')
+            .next()
+            .unwrap_or("")
+            .trim_start_matches('/');
+        if !criteria_type.is_empty() {
+            let scopes = crate::auth::token_scopes(&app, &headers, query).unwrap_or_default();
+            let whole = scopes.iter().any(|scope| {
+                !scope.contains('?') && refhir_fhir::scope_allows(scope, criteria_type, "search")
+            });
+            if !whole {
+                return forbidden_response(&format!(
+                    "scope does not allow search of all {criteria_type}, which this Subscription sends"
+                ));
+            }
+        }
     }
     ws.on_upgrade(move |socket| async move {
         let mut rx = app.sockets.register(id);
@@ -2081,9 +2158,19 @@ async fn everything(
     State(app): State<AppState>,
     Path((resource_type, id)): Path<(String, String)>,
     headers: HeaderMap,
+    Query(params): Query<Vec<(String, String)>>,
 ) -> Response {
     // The caller's scopes ride with the request, so the answer holds only what they may read.
     let mut args = json!({"id": id});
+    // A page at a time, as a search: the page asked for, or the server's.
+    if let Some(object) = args.as_object_mut() {
+        for (name, value) in params {
+            if name == "_count" || name == "_offset" {
+                object.insert(name, Value::String(value));
+            }
+        }
+        ask_for_default_page(&app, object);
+    }
     stamp_sdc(&app, &headers, &mut args);
     run_read(&app, &format!("{resource_type}/$everything"), args).await
 }
@@ -2482,32 +2569,76 @@ async fn graphql_route(State(app): State<AppState>, headers: HeaderMap, body: By
     crate::graphql::handle(&app, &headers, &body).await
 }
 
-async fn export_system(State(app): State<AppState>, body: Bytes) -> Response {
-    crate::jobs::accept_export(&app, None, None, &body).await
+async fn export_system(
+    State(app): State<AppState>,
+    headers: HeaderMap,
+    uri: axum::http::Uri,
+    body: Bytes,
+) -> Response {
+    let caller = export_caller(&app, &headers, &uri);
+    crate::jobs::accept_export(&app, &caller, None, None, &body).await
 }
 
 async fn export_type(
     State(app): State<AppState>,
     Path(resource_type): Path<String>,
+    headers: HeaderMap,
+    uri: axum::http::Uri,
     body: Bytes,
 ) -> Response {
-    crate::jobs::accept_export(&app, Some(resource_type), None, &body).await
+    let caller = export_caller(&app, &headers, &uri);
+    crate::jobs::accept_export(&app, &caller, Some(resource_type), None, &body).await
 }
 
 async fn export_instance(
     State(app): State<AppState>,
     Path((resource_type, id)): Path<(String, String)>,
+    headers: HeaderMap,
+    uri: axum::http::Uri,
     body: Bytes,
 ) -> Response {
-    crate::jobs::accept_export(&app, Some(resource_type), Some(id), &body).await
+    let caller = export_caller(&app, &headers, &uri);
+    crate::jobs::accept_export(&app, &caller, Some(resource_type), Some(id), &body).await
 }
 
-async fn export_status(State(app): State<AppState>, Path(job): Path<String>) -> Response {
-    crate::jobs::status(&app, &job).await
+async fn export_status(
+    State(app): State<AppState>,
+    Path(job): Path<String>,
+    headers: HeaderMap,
+    uri: axum::http::Uri,
+) -> Response {
+    let caller = export_caller(&app, &headers, &uri);
+    crate::jobs::status(&app, &caller, &job).await
 }
 
-async fn export_file(State(app): State<AppState>, Path(job): Path<String>) -> Response {
-    crate::jobs::file(&app, &job).await
+async fn export_file(
+    State(app): State<AppState>,
+    Path(job): Path<String>,
+    headers: HeaderMap,
+    uri: axum::http::Uri,
+) -> Response {
+    let caller = export_caller(&app, &headers, &uri);
+    crate::jobs::file(&app, &caller, &job).await
+}
+
+/// Who asks for an export, and what their token may read: an export holds only what its caller
+/// may read, and is polled and fetched only by them. Empty where authorization is off.
+fn export_caller(
+    app: &AppState,
+    headers: &HeaderMap,
+    uri: &axum::http::Uri,
+) -> crate::jobs::ExportCaller {
+    let query = uri.query();
+    crate::jobs::ExportCaller {
+        owner: crate::auth::identity(app, headers, query).map(|identity| {
+            json!({"client": identity.client_id, "user": identity.user}).to_string()
+        }),
+        scopes: if app.config.auth {
+            Some(crate::auth::token_scopes(app, headers, query).unwrap_or_default())
+        } else {
+            None
+        },
+    }
 }
 
 async fn run_read(app: &AppState, path: &str, args: Value) -> Response {
@@ -2819,6 +2950,24 @@ fn binary_content(value: Value) -> Response {
         .unwrap_or_else(|| axum::http::HeaderValue::from_static("application/octet-stream"));
     let mut response = (StatusCode::OK, bytes).into_response();
     let headers = response.headers_mut();
+    // Whoever may write a Binary chooses its bytes and its type. Served from this origin, an
+    // HTML or SVG Binary would run its script with the reader's session, so content is never
+    // sniffed into something else, runs in a sandbox with nothing allowed, and a type a browser
+    // would render as a page is downloaded instead.
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        axum::http::HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        axum::http::HeaderValue::from_static("sandbox; default-src 'none'"),
+    );
+    if renders_as_page(content_type.to_str().unwrap_or("")) {
+        headers.insert(
+            header::CONTENT_DISPOSITION,
+            axum::http::HeaderValue::from_static("attachment"),
+        );
+    }
     headers.insert(header::CONTENT_TYPE, content_type);
     if let Some(etag) = value
         .pointer("/meta/versionId")
@@ -2835,6 +2984,24 @@ fn binary_content(value: Value) -> Response {
         headers.insert("x-security-context", context);
     }
     response
+}
+
+/// Whether a browser shown `content_type` would render it as a page that can run script.
+fn renders_as_page(content_type: &str) -> bool {
+    let media = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    media.is_empty()
+        || media.starts_with("text/html")
+        || media.contains("xml")
+        || media.contains("javascript")
+        || media.contains("ecmascript")
+        || media == "text/xsl"
+        || media == "multipart/x-mixed-replace"
+        || media == "application/pdf"
 }
 
 fn prefer_xml(headers: &HeaderMap, params: &[(String, String)]) -> bool {

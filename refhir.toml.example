@@ -31,6 +31,10 @@ bind = "0.0.0.0:8080"
 # (base64 makes it about 13.4 MB). It is the same on a tenant host, for every tenant.
 # REFHIR_MAX_REQUEST_BYTES.
 # max_request_bytes = 33554432
+# Without SMART, a bind other than loopback lets anyone who reaches the server read, change and
+# delete every resource, so the server refuses to start that way unless this says a gateway in
+# front decides who gets through. REFHIR_ALLOW_UNAUTHENTICATED.
+# allow_unauthenticated = false
 
 [database]
 kind = "sqlite" # sqlite | memory | postgres
@@ -55,8 +59,9 @@ sqlite_path = "/data/refhir.sqlite"
 # path_prefix = "/t"      # tenants are at /t/{tenant}/...; "" turns it off
 # domain = "fhir.example.com"   # tenants are also at {tenant}.fhir.example.com
 # public_url = "https://fhir.example.com"  # each tenant's address; {tenant} may be in it
-# admin_token = "..."     # prefer REFHIR_ADMIN_TOKEN; without one the admin API is off
-# admin_bind = "127.0.0.1:8081"  # serve /admin on a listener of its own
+# admin_token = "..."     # prefer REFHIR_ADMIN_TOKEN; 16 characters or more; without one the admin API is off
+# admin_bind = "127.0.0.1:8081"  # serve /admin only on a listener of its own, not the public one
+# allow_row_security_bypass = false  # true lets a superuser or BYPASSRLS role serve every tenant
 # connections_per_tenant = 8     # pool connections one tenant may hold (default: half of db_pool)
 # warm_up = true          # a primary gets ready for the first tenant when it starts
 # delete_grace = "7d"     # how long a deleted tenant can be restored
@@ -150,6 +155,11 @@ urls = []
 [features]
 trace_engine = false
 sdc_archiver = false
+# A Subscription's rest-hook sends only to public addresses: a name that resolves to a loopback,
+# private, link-local or other internal address is refused as it is connected to, so whoever may
+# write a Subscription cannot make the server call what only it can reach. Set this to true only
+# where every receiver is on your own network.
+subscription_private_endpoints = false
 
 # --- Rate limits, quotas, metering, request logs and the audit trail -----------------------
 # Metering, the request log and the audit trail are ON by default. Nothing is limited until you

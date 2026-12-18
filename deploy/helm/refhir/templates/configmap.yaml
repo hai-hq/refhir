@@ -12,6 +12,9 @@ data:
     {{- if .Values.server.publicUrl }}
     public_url = "{{ .Values.server.publicUrl }}"
     {{- end }}
+    {{- if .Values.server.allowUnauthenticated }}
+    allow_unauthenticated = true
+    {{- end }}
     {{- if .Values.server.trustedProxyHops }}
     trusted_proxy_hops = {{ .Values.server.trustedProxyHops }}
     {{- end }}

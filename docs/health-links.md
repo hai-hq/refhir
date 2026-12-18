@@ -14,7 +14,8 @@ holds the clinical record does not have to answer anyone who holds a link.
 
 This guide sets up a host, a sender and a link. The repository has a host to run, the
 [link host](../link-host/README.md), and a sender, [`share-summary.mjs`](examples/share-summary.mjs).
-Both are plain JavaScript that needs Node 20 or later and no packages.
+The sender is plain JavaScript that needs Node 20 or later and no packages. The host is a TypeScript
+server, with a few npm dependencies, that runs on Node 22.13 or later or as a container.
 
 ## How the pieces fit
 
@@ -44,7 +45,8 @@ The [link host](../link-host/README.md) stores the encrypted files and answers w
 It is a TypeScript server that keeps its links in Postgres, or in a SQLite file when it is one machine
 and wants no database server. The quickest way to run one that is ready for the internet is Docker
 Compose, which starts the host, a Postgres for it, and Caddy, which gets and renews an HTTPS
-certificate (`compose.sqlite.yaml` is the same without the Postgres). In the `link-host/deploy` directory, with a DNS name pointed at the
+certificate and keeps the admin API and `/metrics` off the internet (`compose.sqlite.yaml` is the same
+without the Postgres). In the `link-host/deploy` directory, with a DNS name pointed at the
 machine and ports 80 and 443 open:
 
 ```bash
@@ -57,7 +59,7 @@ The host is also a container of its own, to run against a Postgres you have:
 
 ```bash
 docker build -t refhir-link-host link-host
-docker run -d -p 8090:8090 \
+docker run -d -p 127.0.0.1:8090:8090 \
   -e DATABASE_URL=postgres://user:password@db.example:5432/links \
   -e ADMIN_TOKEN=<a secret of 16 characters or more> \
   -e PUBLIC_URL=https://links.example.org \
@@ -66,7 +68,10 @@ docker run -d -p 8090:8090 \
 ```
 
 `PUBLIC_URL` is the address the host is reached at, and is what the links it makes point to; it has to
-be `https`, so put the host behind a proxy that serves it. Its README lists the settings, every
+be `https`. The host does not serve HTTPS itself, so it has to sit behind a proxy that does (Caddy,
+nginx, a load balancer), and the port is published on `127.0.0.1` only, so that the proxy on the same
+machine reaches it and nothing else does. `TRUST_PROXY=1` says there is one proxy in front, and
+`TRUSTED_PROXIES` can name it. Its README lists the settings, every
 request it answers, and what it does for you: it limits how often it may be asked, shuts out a caller
 who keeps getting a token wrong, deletes the files of a link when it ends, logs without logging
 anything that opens a link, says whether it is ready, and can be tied to the addresses your senders
@@ -86,9 +91,11 @@ makes the link.
 // Make a SMART Health Link for one patient's summary.
 //
 //   FHIR_BASE=https://refhir.example.org/fhir ACCESS_TOKEN=... PATIENT_ID=p1 \
-//   MANIFEST_URL=https://links.example.org/shl/abc123/manifest node share-summary.mjs
+//   MANIFEST_URL=https://links.example.org/shl/<id> EXPIRES_AT=<expiresAt> node share-summary.mjs
 //
-// Set LINK_FLAGS to P for a link that asks for a passcode, or L for one that is meant to last.
+// MANIFEST_URL and EXPIRES_AT are the manifestUrl and expiresAt the link host answered when it made
+// the link, so that the link says it ends when the host ends it. Set LINK_FLAGS to P for a link that
+// asks for a passcode, or L for one that is meant to last.
 //
 // It asks ReFHIR for the summary, encrypts it with a key made here, writes the encrypted file to
 // summary.jwe for you to put on the link host, and prints the link. The key is in the link and
@@ -135,14 +142,21 @@ async function main() {
     headers: { authorization: `Bearer ${ACCESS_TOKEN}`, accept: 'application/fhir+json' },
   });
   if (!response.ok) throw new Error(`$summary answered ${response.status}`);
+  // The link ends when the host ends it. Without EXPIRES_AT it says a week from now, which is right
+  // only for a link the host was asked to keep for a week.
+  const week = 7 * 24 * 60 * 60;
+  const expiresAt = process.env.EXPIRES_AT ? Number(process.env.EXPIRES_AT) : Math.floor(Date.now() / 1000) + week;
+  if (!Number.isInteger(expiresAt)) {
+    console.error('EXPIRES_AT is the expiresAt the link host answered, in seconds since 1970.');
+    process.exit(1);
+  }
   const key = crypto.getRandomValues(new Uint8Array(32));
   await writeFile('summary.jwe', await encryptFile(await response.text(), key));
-  const week = 7 * 24 * 60 * 60;
   console.log(makeLink({
     manifestUrl: MANIFEST_URL,
     key,
     label: 'Patient summary',
-    expiresAt: Math.floor(Date.now() / 1000) + week,
+    expiresAt,
     flag: process.env.LINK_FLAGS ?? '',
   }));
 }
@@ -150,8 +164,9 @@ async function main() {
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) await main();
 ```
 
-It writes `summary.jwe`, which you give to the host, and prints the link. `MANIFEST_URL` is the
-address the host gave you for the link. Set `LINK_FLAGS` to `P` for a link that asks for a
+It writes `summary.jwe`, which you give to the host, and prints the link. `MANIFEST_URL` and
+`EXPIRES_AT` are the `manifestUrl` and `expiresAt` the host answered when it made the link, so the
+link's `exp` is when the host will stop answering for it. Set `LINK_FLAGS` to `P` for a link that asks for a
 passcode, `U` for one whose address is the file, or `L` for one that is meant to last. The
 encrypted file is a compact JWE (`alg` `dir`, `enc` `A256GCM`), as the specification asks of a
 file.
@@ -174,6 +189,11 @@ curl -s -X POST https://links.example.org/admin/clients \
 #    {"id": "cl_...", "name": "clinic-app", ..., "token": "..."}   the token is said once
 ```
 
+The admin API is for the operator, so the compose files' Caddy answers `404` for `/admin/*` from the
+internet. Call it from the machine, with `docker compose exec caddy wget -qO- --header
+"Authorization: Bearer $ADMIN_TOKEN" http://link-host:8090/admin/clients`, or open it to your own
+address as `deploy/Caddyfile` says. The `curl` above is for a host where it is open to you.
+
 A client's token makes links, and lists them (`GET /shl`). A client reads the access list of, and
 switches off, only the links it made, and sees nothing of another client's. Revoking a client
 (`DELETE /admin/clients/{id}`) refuses its token at once; add `?endLinks=true` to switch off its live
@@ -182,15 +202,15 @@ links too. The [link host's README](../link-host/README.md#who-may-make-links) h
 ## Put it together
 
 ```bash
-# 1. The host makes a link, with a passcode.
+# 1. The host makes a link that ends in a week, with a passcode.
 curl -s -X POST https://links.example.org/shl \
   -H "Authorization: Bearer $ADMIN_TOKEN" \
-  -d '{"passcode": "open sesame"}'
-#    {"id": "...", "manifestUrl": "https://links.example.org/shl/...", "manageToken": "...", ...}
+  -d "{\"passcode\": \"open sesame\", \"expiresAt\": $(( $(date +%s) + 7 * 24 * 60 * 60 ))}"
+#    {"id": "...", "manifestUrl": "https://links.example.org/shl/...", "manageToken": "...", "expiresAt": ..., ...}
 
-# 2. The sender fetches the summary, encrypts it, and prints the link.
+# 2. The sender fetches the summary, encrypts it, and prints the link, which ends when the host's does.
 FHIR_BASE=https://refhir.example.org/fhir ACCESS_TOKEN=$PATIENT_TOKEN PATIENT_ID=p1 \
-MANIFEST_URL=<the manifestUrl> LINK_FLAGS=P node share-summary.mjs
+MANIFEST_URL=<the manifestUrl> EXPIRES_AT=<the expiresAt> LINK_FLAGS=P node share-summary.mjs
 
 # 3. The encrypted file goes on the link.
 curl -s -X POST "https://links.example.org/shl/<id>/file?contentType=application%2Ffhir%2Bjson%3BfhirVersion%3D4.0.1" \
@@ -208,8 +228,8 @@ curl -s -X POST "<manifestUrl>" -d '{"recipient": "me", "passcode": "open sesame
 ## Keep it safe
 
 - **A link is a key.** Anyone who has it can read what it points at, until it expires or is
-  switched off. Give it an expiry, as the script does, and a passcode (flag `P`) when it will pass
-  through places you do not control.
+  switched off. Give it an expiry when the host makes it, and the same one in the link, as the
+  steps above do, and a passcode (flag `P`) when it will pass through places you do not control.
 - **Keep the host apart** from the FHIR server: another address, another credential, and no
   access to the database. A host that holds only ciphertext is a much smaller thing to lose.
 - **Limit what the summary holds.** The summary holds only what the sender's token may read, so

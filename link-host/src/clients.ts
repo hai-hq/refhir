@@ -11,6 +11,8 @@ export const SETTING_FIELDS = {
   maxAttempts: 'count',
   maxFileBytes: 'count',
   maxFilesPerLink: 'count',
+  maxLiveLinks: 'count',
+  maxStoredBytes: 'size',
   defaultLifetimeDays: 'days',
   maxLifetimeDays: 'days',
   requirePasscode: 'boolean',
@@ -51,6 +53,7 @@ export function checkFields(
       type === 'string' ? typeof value === 'string' && value !== '' :
       type === 'boolean' ? typeof value === 'boolean' :
       type === 'count' ? Number.isInteger(value) && (value as number) > 0 && (value as number) <= COUNT_MAX :
+      type === 'size' ? Number.isSafeInteger(value) && (value as number) > 0 :
       type === 'days' ? Number.isInteger(value) && (value as number) > 0 && (value as number) <= 36500 :
       type === 'addresses' || type === 'types' ? Array.isArray(value) && value.length > 0 && value.every((item) => typeof item === 'string') :
       false;
@@ -58,6 +61,7 @@ export function checkFields(
       const what = {
         days: 'whole number of days',
         count: `whole number above 0 and up to ${COUNT_MAX}`,
+        size: 'whole number of bytes above 0',
         addresses: 'list of addresses and ranges',
         types: 'list of media types, such as application/fhir+json',
       }[type as string] ?? type;

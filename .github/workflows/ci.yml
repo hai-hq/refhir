@@ -322,7 +322,9 @@ jobs:
       # killed for memory.
       - name: Start the image with no network and 512 MiB
         run: |
-          docker run -d --name refhir-ci --network none --memory 512m --memory-swap 512m refhir:ci
+          # Without SMART the image's 0.0.0.0 bind has to be allowed in so many words.
+          docker run -d --name refhir-ci --network none --memory 512m --memory-swap 512m \
+            -e REFHIR_ALLOW_UNAUTHENTICATED=1 refhir:ci
           # The server answers 503 while it installs packages, so wait for /readyz to say 200. The
           # image has no curl; bash can open the connection.
           ready=false

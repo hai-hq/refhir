@@ -30,18 +30,54 @@ export function addressList(entries: string[], what = 'an address list'): (ip: s
 
 const ADDRESS = /^[0-9a-fA-F:.]{2,45}$/;
 
+/** Where a proxy in front usually is, when the host is not told: loopback, and the private ranges a
+ * container network or a balancer in the same network has an address in. */
+export const PRIVATE_RANGES = Object.freeze(['127.0.0.0/8', '::1/128', '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', 'fc00::/7']);
+
+const unmapped = (address: string | undefined) => (address ?? '').trim().replace(/^::ffff:(?=\d+\.\d+\.\d+\.\d+$)/i, '');
+
 /**
- * The address a request came from. With `trustProxy` proxies in front, it is the one that many places
- * from the right of `X-Forwarded-For`, which is the part each proxy writes: what a caller wrote
- * before that is not believed, and nonsense is taken to be the proxy itself.
+ * The address a request came from. With `trustProxy` proxies in front, and a direct peer that
+ * `trusted` says is one of them, it is the one that many places from the right of
+ * `X-Forwarded-For`, which is the part each proxy writes: what a caller wrote before that is not
+ * believed, and nonsense is taken to be the proxy itself. A caller that reaches the host without
+ * going through a trusted proxy is the address it came from, whatever header it sent.
  */
-export function clientAddress(peer: string | undefined, forwarded: string | undefined, trustProxy: number): string {
-  const direct = (peer ?? '').replace(/^::ffff:/, '');
-  if (!trustProxy) return direct;
+export function clientAddress(peer: string | undefined, forwarded: string | undefined, trustProxy: number, trusted: (ip: string) => boolean): string {
+  const direct = unmapped(peer);
+  if (!trustProxy || !trusted(direct)) return direct;
   const chain = String(forwarded ?? '')
     .split(',')
     .map((part) => part.trim())
     .filter(Boolean);
-  const claimed = (chain[chain.length - trustProxy] ?? '').replace(/^::ffff:/, '');
-  return ADDRESS.test(claimed) ? claimed : direct;
+  const claimed = unmapped(chain[chain.length - trustProxy]);
+  return ADDRESS.test(claimed) && isIP(claimed) ? claimed : direct;
+}
+
+// The eight 16-bit groups of an IPv6 address that `isIP` has said is one.
+function groups(address: string): number[] {
+  let text = address.toLowerCase().replace(/%.*$/, '');
+  const dotted = /(\d+)\.(\d+)\.(\d+)\.(\d+)$/.exec(text);
+  if (dotted) {
+    const [a, b, c, d] = dotted.slice(1).map(Number) as [number, number, number, number];
+    text = `${text.slice(0, dotted.index)}${((a << 8) | b).toString(16)}:${((c << 8) | d).toString(16)}`;
+  }
+  const [left = '', right] = text.split('::');
+  const head = left ? left.split(':') : [];
+  const tail = right ? right.split(':') : [];
+  const fill = right === undefined ? 0 : 8 - head.length - tail.length;
+  return [...head, ...Array<string>(fill).fill('0'), ...tail].map((group) => parseInt(group, 16));
+}
+
+/**
+ * What a caller is counted by, for a rate limit or a shut-out: its address, or for IPv6 the /64 it
+ * is in, which is what one machine is usually given, so that walking through the addresses of one
+ * network is still one caller.
+ */
+export function callerKey(ip: string): string {
+  if (isIP(ip) !== 6) return ip;
+  return `${groups(ip)
+    .slice(0, 4)
+    .map((group) => group.toString(16))
+    .join(':')}::/64`;
 }

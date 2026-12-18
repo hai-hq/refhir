@@ -8,14 +8,35 @@ pub fn compile(source: &str) -> Result<Json, String> {
     parser.parse_library()
 }
 
+/// How deeply expressions may nest. CQL comes from a Questionnaire a client can send, and each
+/// level takes stack frames here and when evaluated, so without a limit a few kilobytes of `(`
+/// would overflow the stack and abort the process.
+const MAX_DEPTH: usize = 64;
+
 struct Parser<'a> {
     source: &'a str,
     index: usize,
+    depth: usize,
 }
 
 impl<'a> Parser<'a> {
     fn new(source: &'a str) -> Self {
-        Self { source, index: 0 }
+        Self {
+            source,
+            index: 0,
+            depth: 0,
+        }
+    }
+
+    /// Runs `parse` one level deeper, refusing to go past [`MAX_DEPTH`].
+    fn nested(&mut self, parse: fn(&mut Self) -> Result<Json, String>) -> Result<Json, String> {
+        if self.depth >= MAX_DEPTH {
+            return Err(format!("cql nests deeper than {MAX_DEPTH} levels"));
+        }
+        self.depth += 1;
+        let result = parse(self);
+        self.depth -= 1;
+        result
     }
 
     fn parse_library(&mut self) -> Result<Json, String> {
@@ -68,7 +89,7 @@ impl<'a> Parser<'a> {
     }
 
     fn expr(&mut self) -> Result<Json, String> {
-        self.or_expr()
+        self.nested(Self::or_expr)
     }
 
     fn or_expr(&mut self) -> Result<Json, String> {
@@ -91,7 +112,7 @@ impl<'a> Parser<'a> {
 
     fn not_expr(&mut self) -> Result<Json, String> {
         if self.eat_word("not") {
-            let operand = self.not_expr()?;
+            let operand = self.nested(Self::not_expr)?;
             return Ok(json!({"type": "Not", "operand": operand}));
         }
         if self.eat_word("if") {
@@ -172,7 +193,7 @@ impl<'a> Parser<'a> {
 
     fn unary(&mut self) -> Result<Json, String> {
         if self.eat('-') {
-            let operand = self.unary()?;
+            let operand = self.nested(Self::unary)?;
             return Ok(json!({
                 "type": "Subtract",
                 "operand": [{"type": "Literal", "valueType": "Integer", "value": 0}, operand]

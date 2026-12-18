@@ -267,9 +267,24 @@ async fn tenants_are_named_by_path_host_name_or_what_a_replica_forwards() {
     assert_eq!(deeper.status, StatusCode::NOT_FOUND);
 
     // The process's own probes, and each tenant's.
+    // Anyone learns whether the process takes traffic; the tenants are for the admin token.
     let health = call(&router, "GET", "/healthz", &[], None).await;
     assert_eq!(health.status, StatusCode::OK, "{}", health.body);
-    assert_eq!(health.body["tenants"]["a"]["status"], "ready");
+    assert!(health.body.get("tenants").is_none(), "{}", health.body);
+    let bearer = format!("Bearer {ADMIN_TOKEN}");
+    let health = call(
+        &router,
+        "GET",
+        "/healthz",
+        &[("authorization", &bearer)],
+        None,
+    )
+    .await;
+    assert_eq!(
+        health.body["tenants"]["a"]["status"], "ready",
+        "{}",
+        health.body
+    );
     let tenant_health = call(&router, "GET", "/t/a/healthz", &[], None).await;
     assert_eq!(tenant_health.body["tenant"], "a", "{}", tenant_health.body);
 
@@ -1295,4 +1310,100 @@ fn each_tenant_has_its_own_address_and_secrets() {
     }
     .validate()
     .is_err());
+}
+
+/// A header naming a tenant does not take a request to another tenant than its path or host name
+/// names: a proxy that sends a client only to tenant `a` keeps it there.
+#[tokio::test]
+async fn the_forwarded_tenant_header_does_not_override_the_route() {
+    let router = two_tenants().router();
+    let made = call(
+        &router,
+        "PUT",
+        "/t/b/Patient/only-b",
+        &[],
+        Some(json!({"resourceType": "Patient", "id": "only-b"})),
+    )
+    .await;
+    assert!(made.status.is_success(), "{}", made.body);
+    let headers = [
+        (crate::cluster::FORWARDED, "1"),
+        (crate::cluster::TENANT, "b"),
+    ];
+    // By path, and by host name: tenant a answers, and refuses what names tenant b.
+    let by_path = call(&router, "GET", "/t/a/Patient/only-b", &headers, None).await;
+    assert_ne!(by_path.status, StatusCode::OK, "{}", by_path.body);
+    let mut by_host = headers.to_vec();
+    by_host.push(("host", "a.fhir.example.com"));
+    let by_host = call(&router, "GET", "/Patient/only-b", &by_host, None).await;
+    assert_ne!(by_host.status, StatusCode::OK, "{}", by_host.body);
+    // What a replica forwards, with no route of its own, still reaches the tenant it names.
+    let forwarded = call(&router, "GET", "/Patient/only-b", &headers, None).await;
+    assert_eq!(forwarded.status, StatusCode::OK, "{}", forwarded.body);
+}
+
+/// With a listener of its own, the admin API is not on the public one; and wrong tokens soon
+/// shut it for a minute.
+#[tokio::test]
+async fn the_admin_api_keeps_to_its_listener_and_shuts_out_guessing() {
+    let host = TenantHost::new(HostConfig {
+        routing: Routing {
+            path_prefix: Some("/t".into()),
+            ..Routing::default()
+        },
+        admin_token: Some(ADMIN_TOKEN.into()),
+        role: "primary".into(),
+        admin_separate: true,
+        ..HostConfig::default()
+    });
+    host.set_ready();
+    let bearer = format!("Bearer {ADMIN_TOKEN}");
+    let public = call(
+        &host.router(),
+        "GET",
+        "/admin/tenants",
+        &[("authorization", &bearer)],
+        None,
+    )
+    .await;
+    assert_eq!(public.status, StatusCode::NOT_FOUND);
+    let admin = host.admin_router();
+    // Served here (it says the process is starting only because this host has no tenants to
+    // manage).
+    let listed = call(
+        &admin,
+        "GET",
+        "/admin/tenants",
+        &[("authorization", &bearer)],
+        None,
+    )
+    .await;
+    assert!(
+        !matches!(
+            listed.status,
+            StatusCode::NOT_FOUND | StatusCode::UNAUTHORIZED
+        ),
+        "{}",
+        listed.body
+    );
+    for _ in 0..60 {
+        let wrong = call(
+            &admin,
+            "GET",
+            "/admin/tenants",
+            &[("authorization", "Bearer guess")],
+            None,
+        )
+        .await;
+        assert_eq!(wrong.status, StatusCode::UNAUTHORIZED);
+    }
+    let shut = call(
+        &admin,
+        "GET",
+        "/admin/tenants",
+        &[("authorization", &bearer)],
+        None,
+    )
+    .await;
+    assert_eq!(shut.status, StatusCode::TOO_MANY_REQUESTS, "{}", shut.body);
 }

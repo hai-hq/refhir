@@ -38,6 +38,17 @@ This starts the host with [Postgres](https://www.postgresql.org) behind it and
 
 The links and their files are in the `pg-data` volume. Back up the database.
 
+Caddy answers `404` for `/admin/*` and `/metrics`, which only the operator calls, so the admin API
+is not open to the internet. Call it from the machine itself, through the compose network:
+
+```bash
+docker compose exec caddy wget -qO- --header "Authorization: Bearer $ADMIN_TOKEN" \
+  http://link-host:8090/admin/clients
+```
+
+To open it to the addresses you manage the host from, edit `deploy/Caddyfile`, which says how, and
+set `MANAGEMENT_ALLOW` to the same addresses.
+
 ### With Docker Compose, on one machine, with no database server
 
 `deploy/compose.sqlite.yaml` is the same, with the host keeping its links in a SQLite file in a
@@ -53,7 +64,7 @@ See [Choosing a database](#choosing-a-database) for what that is and is not good
 
 ```bash
 docker build -t refhir-link-host .
-docker run -d -p 8090:8090 \
+docker run -d -p 127.0.0.1:8090:8090 \
   -e DATABASE_URL=postgres://user:password@db.example:5432/links \
   -e ADMIN_TOKEN=<a secret of 16 characters or more> \
   -e PUBLIC_URL=https://links.example.org \
@@ -65,9 +76,13 @@ The container keeps nothing on its own disk, so it can be replaced, scaled and r
 schema is made on first start. With SQLite it is the same, with `-v links:/data` and
 `-e DATABASE_URL=sqlite:///data/links.db` in place of the Postgres address.
 
-Put something in front of it that serves HTTPS, and set `PUBLIC_URL` to the address it is reached
-at. `TRUST_PROXY=1` says there is one proxy in front, so the host counts callers by the address the
-proxy saw and not by the proxy's own.
+The host does not serve HTTPS, so it has to sit behind a proxy that does (Caddy, nginx, a load
+balancer), and `PUBLIC_URL` is the address that proxy is reached at. The port is published on
+`127.0.0.1` only, so the proxy on the same machine reaches it and the internet does not: a caller
+that could reach the host around the proxy would skip the proxy's HTTPS and limits. `TRUST_PROXY=1`
+says there is one proxy in front, so the host counts callers by the address the proxy saw and not
+by the proxy's own; it believes that from a proxy on a loopback or private address, or from the ones
+named in `TRUSTED_PROXIES`.
 
 ### From a checkout
 
@@ -120,8 +135,10 @@ Each entry of an access list says who asked as `recipient` (whatever the caller 
 Answers an operator will meet: `400` for a request that cannot be read, `401` for a token or a
 passcode that is wrong (a passcode refusal says `remainingAttempts`), `403` for an address or a hook
 that refuses, `404` for a link that has expired, been switched off or never existed (the three look
-alike), `409` for a link that is full, `413` for a body that is too large, `429` for too many requests
-and `503` for a host that is busy or stopping. The last two say in `Retry-After` how long to wait.
+alike), `409` for a link that is full, `413` for a body that is too large or a file that would take a
+client over `MAX_STORED_BYTES`, `429` for too many requests or a client that has `MAX_LIVE_LINKS`
+live links already, and `503` for a host that is busy or stopping. A `429` for too many requests and
+a `503` say in `Retry-After` how long to wait.
 
 ## Settings
 
@@ -143,7 +160,8 @@ does not start.
 |---|---|
 | `HOST` | The address to listen on. Default `0.0.0.0`. |
 | `PORT` | The port to listen on. Default `8090`. |
-| `TRUST_PROXY` | How many proxies are in front, so that the host counts callers by their address and not the proxy's. Default `0`. The host takes the address that many places from the right of `X-Forwarded-For`, which is the part each proxy writes. It says so when `PUBLIC_URL` is `https` and this is `0`. |
+| `TRUST_PROXY` | How many proxies are in front, so that the host counts callers by their address and not the proxy's. Default `0`. The host takes the address that many places from the right of `X-Forwarded-For`, which is the part each proxy writes, and only from a request whose direct peer is in `TRUSTED_PROXIES`. It says so when `PUBLIC_URL` is `https` and this is `0`. |
+| `TRUSTED_PROXIES` | The addresses and ranges of the proxy that connects to the host, comma-separated (`10.0.0.5`, `172.16.0.0/12`, `fd00::/8`). `X-Forwarded-For` is believed only from them: a caller that reaches the host some other way is counted by its own address, whatever it writes. Default, when `TRUST_PROXY` is set: loopback and the private ranges (`127.0.0.0/8`, `::1`, `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `fc00::/7`), which the host says when it starts. Name the proxy when the host shares a private network with anything else. |
 | `CORS_ORIGINS` | The pages that may call what a receiver calls, comma-separated. Default `*`, so a viewer in a browser works anywhere. |
 | `MANAGEMENT_CORS_ORIGINS` | The pages that may call what the owner of a link calls. Default none: a browser on another site cannot make a link. |
 | `MANAGEMENT_ALLOW` | Addresses and ranges, comma-separated (`203.0.113.10, 10.0.0.0/8`), the only ones from which links may be made, filled, read about or switched off. Default any. |
@@ -169,6 +187,7 @@ file, and is a load balancer, an ingress or the platform's own router elsewhere.
 | `DEFAULT_LIFETIME_DAYS`, `MAX_LIFETIME_DAYS` | How long a link lasts when it is not told, and the longest it may be asked to. Default 30 and 365. |
 | `DEFAULT_ATTEMPTS`, `MAX_ATTEMPTS` | Wrong passcodes a link allows, and the most a sender may ask for. Default 5 and 20. |
 | `MAX_FILE_BYTES`, `MAX_FILES_PER_LINK` | The largest file, and the most files on a link. Default 10 MB and 10. |
+| `MAX_LIVE_LINKS`, `MAX_STORED_BYTES` | The most live links one client may have, and the most bytes of files they may hold together. Default 1000 and 1 GiB (1073741824). A link that has expired or been switched off does not count. More is refused, with a `429` for a link and a `413` for a file. `0` is no limit. Requests made at the same moment may go a little over. |
 | `REQUIRE_PASSCODE` | `true` makes every link need a passcode. |
 | `ALLOWED_CONTENT_TYPES` | The media types of file the host keeps, comma-separated, such as `application/fhir+json,application/smart-health-card`. Default any. |
 | `RETENTION_DAYS` | How long a record is kept after its link ends, so that its owner can still read who asked. Default 30. The encrypted files go when the link ends. |
@@ -177,7 +196,8 @@ file, and is a load balancer, an ingress or the platform's own router elsewhere.
 ### Limits
 
 Each is a number of requests, `0` allows any number, and all are counted by each copy of the host on
-its own.
+its own. A caller is counted by its address, or for IPv6 by the `/64` it is in, so that the many
+addresses of one network are one caller.
 
 | Setting | |
 |---|---|
@@ -185,7 +205,7 @@ its own.
 | `RATE_LIMIT_PER_LINK` | What anyone may ask of one link in a minute. Default 60. This bounds the work of checking passcodes. |
 | `RATE_LIMIT_MANAGEMENT` | What an owner may ask in a minute, from one address. Default 300. |
 | `RATE_LIMIT_CREATE` | The links one client may make in a minute. Default 60. |
-| `RATE_LIMIT_AUTH_FAILURES` | Wrong tokens from one address in five minutes before it is shut out of what needs a token, for the rest of the five minutes, even with the right one. Default 10. |
+| `RATE_LIMIT_AUTH_FAILURES` | Wrong tokens from one address in five minutes before it is shut out of what needs a token, for the rest of the five minutes, even with the right one. Default 10. A shut-out is never forgotten early: when the host is counting 10,000 addresses already, every new one is counted together, so a flood of new addresses is shut out as one. |
 | `MAX_CONCURRENT` | Requests at once. More are told to come back. Default 200. |
 
 ### Logging, counts and stopping
@@ -193,7 +213,7 @@ its own.
 | Setting | |
 |---|---|
 | `LOG_REQUESTS` | `false` stops the line for each request. Events (a link made, ended, refused) are always logged. |
-| `RECORD_CLIENT_INFO` | `false` keeps the address and the browser of whoever asks out of the access list. Default `true`. |
+| `RECORD_CLIENT_INFO` | `false` keeps the address and the browser of whoever asks out of the access list, and the address and the `recipient` out of the log lines and the events (`onEvent`), so no caller's address and no recipient's name is written anywhere but the access list's `recipient`. Default `true`. |
 | `METRICS_TOKEN` | Turns on `/metrics`. |
 | `SHUTDOWN_DELAY_SECONDS` | After `SIGTERM`, how long to go on answering, saying it is not ready, before it stops listening, so that a balancer has seen. Default 0. |
 | `SHUTDOWN_GRACE_SECONDS` | Then how long to wait for what is being answered. Default 10. |
@@ -266,7 +286,9 @@ curl -s -X POST https://links.example.org/admin/clients \
 ```
 
 The admin API is a request for whoever runs the host, so `MANAGEMENT_ALLOW` limits where it may be
-called from, and `MANAGEMENT_CORS_ORIGINS` which pages. A client's token does not open it, and
+called from, and `MANAGEMENT_CORS_ORIGINS` which pages. Under the compose files Caddy does not pass
+`/admin/*` on from the internet at all, so the request above is made from the machine, as
+[above](#with-docker-compose-and-https-that-looks-after-itself), until you open it to your address. A client's token does not open it, and
 the admin token does not open a client's links: it is for managing clients.
 
 ### What a client may be given
@@ -277,9 +299,10 @@ misspelt is an error and not ignored.
 - `allow`: a list of addresses and ranges. The client's token is accepted only from them, and a
   right token from anywhere else is a `403`.
 - `defaultLifetimeDays`, `maxLifetimeDays`, `defaultAttempts`, `maxAttempts`, `maxFileBytes`,
-  `maxFilesPerLink`, `requirePasscode`: the limits of `DEFAULT_LIFETIME_DAYS`, `MAX_LIFETIME_DAYS`,
-  `DEFAULT_ATTEMPTS`, `MAX_ATTEMPTS`, `MAX_FILE_BYTES`, `MAX_FILES_PER_LINK` and `REQUIRE_PASSCODE`,
-  for this client alone.
+  `maxFilesPerLink`, `maxLiveLinks`, `maxStoredBytes`, `requirePasscode`: the limits of
+  `DEFAULT_LIFETIME_DAYS`, `MAX_LIFETIME_DAYS`, `DEFAULT_ATTEMPTS`, `MAX_ATTEMPTS`, `MAX_FILE_BYTES`,
+  `MAX_FILES_PER_LINK`, `MAX_LIVE_LINKS`, `MAX_STORED_BYTES` and `REQUIRE_PASSCODE`, for this client
+  alone.
 - `allowedContentTypes`: the media types of file its links may hold. A file of another type is a
   `400`. This is in addition to `ALLOWED_CONTENT_TYPES`, which limits every client, so a file has to
   pass both. A link keeps the list it was made with.
@@ -368,8 +391,13 @@ Things it cannot do, which are for the sender and the deployment:
 
 - **Serve it over HTTPS**, from Caddy as above or any proxy. A receiver will not open a link to an
   address that is not `https`.
-- **Say how many proxies there are** with `TRUST_PROXY`. Without it every caller looks like the
-  proxy, and one noisy caller uses up the limit of all.
+- **Say how many proxies there are** with `TRUST_PROXY`, and which they are with `TRUSTED_PROXIES`.
+  Without the first every caller looks like the proxy, and one noisy caller uses up the limit of
+  all. Without the second any loopback or private address is taken for a proxy.
+- **Let only the proxy reach the host.** Publish its port on `127.0.0.1`, or keep it on a private
+  network as the compose files do. A caller that reaches it directly skips the proxy's HTTPS.
+- **Keep the admin API and `/metrics` off the internet.** The compose files' Caddy answers `404` for
+  them; elsewhere, block them at the proxy or set `MANAGEMENT_ALLOW`.
 - **Back up the database**, with `pg_dump` or `refhir-link-host backup`. It holds each link's settings
   and its encrypted files, and no key and nothing readable.
 - **Run several copies**, and replace them whenever you like: a new one may start before the old one
@@ -387,13 +415,14 @@ Things it cannot do, which are for the sender and the deployment:
   | `shl_links_created_total`, `shl_files_stored_total`, `shl_files_served_total` | Work done. |
   | `shl_manifest_total{outcome}` | `opened`, `wrong_passcode`, `passcode_required`, `denied`, `not_found`. A rise in `wrong_passcode` is someone guessing. |
   | `shl_links_ended_total{reason}` | Links that ended by `attempts` or `revoked`. |
-  | `shl_rate_limited_total{bucket}`, `shl_refused_total{reason}` | Requests that were turned away, and why. |
+  | `shl_rate_limited_total{bucket}`, `shl_refused_total{reason}` | Requests that were turned away, and why: `address`, `live-links`, `stored-bytes`. |
   | `shl_links_live`, `shl_stored_bytes` | What is kept, as of the last sweep. |
   | `shl_in_flight` | Requests being answered. |
 
-- **Plan the database.** A link's file is at most `MAX_FILE_BYTES`, and a sender can make
-  `RATE_LIMIT_CREATE` links a minute, so a token that leaks can fill a disk. Keep `RETENTION_DAYS` and
-  the lifetimes short enough that it clears, and watch `shl_stored_bytes`.
+- **Plan the database.** A client keeps at most `MAX_STORED_BYTES` of files on at most
+  `MAX_LIVE_LINKS` live links, 1 GiB and 1000 unless you say otherwise, so a token that leaks fills
+  that much and no more. Plan for that many bytes for each client, keep `RETENTION_DAYS` and the
+  lifetimes short enough that ended links clear, and watch `shl_stored_bytes`.
 
 ## Change what it does
 
@@ -436,7 +465,7 @@ those:
 | `authenticate(request, { ip })` | Says who is making a link, by returning a client (`{ name, ...limits }`) or `null`, in place of `adminToken` and `clients` (a token it does not know is still looked up among the clients made over the admin API). It is asked again for what lists, reads about or switches off a client's links, so it has to answer `null` for a token it does not know and not throw. Use it to take a token from your own identity provider. |
 | `authorizeCreate({ client, options, ip, request })` | Returns `false`, or `{ allow: false, status, error }`, to refuse a link before it is made. |
 | `authorizeManifest({ link, recipient, ip, request })` | The same, for a receiver, before a passcode is looked at and so without using an attempt up. `link` says who made it and when it ends, and nothing that opens it. A hook that throws refuses. This is the place to require that a recipient is who the directory says. |
-| `onEvent(event)` | Told of `link.created`, `file.stored`, `manifest.opened`, `manifest.denied`, `file.served`, `link.ended`, `client.refused`, and `client.created`, `client.changed`, `client.rotated` and `client.revoked` for the admin API (which say the client's `clientId` and `client` name, never a token), each with `type`, `at` and the whole link `id`, which a log never has. Use it for an audit trail, or to tell the owner their link was opened. A failure here does not fail the request. |
+| `onEvent(event)` | Told of `link.created`, `file.stored`, `manifest.opened`, `manifest.denied`, `file.served`, `link.ended`, `client.refused`, and `client.created`, `client.changed`, `client.rotated` and `client.revoked` for the admin API (which say the client's `clientId` and `client` name, never a token), each with `type`, `at` and the whole link `id`, which a log never has. With `recordClientInfo: false` an event has no `ip` and no `recipient`. Use it for an audit trail, or to tell the owner their link was opened. A failure here does not fail the request. |
 | `logger(entry)` | Gets each log line as an object. Without one the library logs only errors. |
 | `store` | Where links are kept: `postgresStore({ url })`, `sqliteStore({ path })`, or `memoryStore()` for trying out. Required. |
 | `remoteAddress(c)` | The address a request came from, where it is not a Node request. |
