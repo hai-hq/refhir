@@ -108,6 +108,7 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
 
 ### Changed
 
+- **The Go client needs Go 1.27 or later** (it needed 1.23), and takes coder/websocket 1.8.17.
 - Requests the scope checks above refuse used to succeed: a conditional `PUT` now needs search of
   its type as well as update (and create when it may create), a batch or transaction entry needs
   the scopes its own URL would, and a Subscription needs search of what it matches.

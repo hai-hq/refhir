@@ -461,7 +461,7 @@ func TestTokenSourceIsUsedForRESTCalls(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { client.Close() })
-	for i := 0; i < 2; i++ {
+	for range 2 {
 		if _, err := client.Metadata(ctx); err != nil {
 			t.Fatal(err)
 		}
@@ -642,7 +642,7 @@ func TestWatchCancelledRightAfterItStartsDoesNotRace(t *testing.T) {
 	t.Cleanup(func() { client.Close() })
 
 	var wg sync.WaitGroup
-	for i := 0; i < 300; i++ {
+	for i := range 300 {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()

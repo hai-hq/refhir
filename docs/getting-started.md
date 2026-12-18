@@ -103,7 +103,7 @@ start it that way:
 REFHIR_PACKAGE_DOWNLOAD=true cargo run -p refhir -- --memory --update-as-create
 ```
 
-Then, with Go 1.23+ installed:
+Then, with Go 1.27+ installed:
 
 ```bash
 cd clients/go && go run ./cmd/seed -url http://127.0.0.1:8080

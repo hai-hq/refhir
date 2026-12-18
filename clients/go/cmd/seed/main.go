@@ -63,8 +63,7 @@ func main() {
 		}
 		result, err := client.Transaction(ctx, raw)
 		if err != nil {
-			var outcome *refhir.OutcomeError
-			if errors.As(err, &outcome) {
+			if outcome, ok := errors.AsType[*refhir.OutcomeError](err); ok {
 				log.Fatalf("batch %d failed (duplicate ids or validation): %s", i+1, outcome.Outcome)
 			}
 			log.Fatalf("batch %d: %v", i+1, err)

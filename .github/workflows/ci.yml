@@ -56,7 +56,7 @@ jobs:
       - name: Install Go
         uses: actions/setup-go@v7
         with:
-          go-version: "1.23"
+          go-version-file: clients/go/go.mod
 
       - name: Check the Go client
         working-directory: clients/go
@@ -417,7 +417,7 @@ jobs:
       - name: Install Go
         uses: actions/setup-go@v7
         with:
-          go-version: "1.23"
+          go-version-file: clients/go/go.mod
 
       - name: Build refhir (release)
         run: cargo build --release --locked -p refhir

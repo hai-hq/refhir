@@ -197,10 +197,7 @@ func chunkResources(resources []map[string]any, size int) [][]map[string]any {
 	}
 	var batches [][]map[string]any
 	for i := 0; i < len(resources); i += size {
-		end := i + size
-		if end > len(resources) {
-			end = len(resources)
-		}
+		end := min(i+size, len(resources))
 		batches = append(batches, resources[i:end])
 	}
 	return batches
