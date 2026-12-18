@@ -10,6 +10,7 @@ pub fn parse(input: &str) -> Result<Expr, Error> {
     let mut parser = Parser {
         tokens: lex(input)?,
         index: 0,
+        depth: 0,
     };
     if parser.tokens.is_empty() {
         return Err(Error::parse("empty expression"));
@@ -21,13 +22,37 @@ pub fn parse(input: &str) -> Result<Expr, Error> {
     Ok(expr)
 }
 
+/// How deeply sub-expressions (parentheses, arguments, indexers, signs) may nest. Each level
+/// takes several stack frames here and again when evaluated, and an expression can come from a
+/// client (a SearchParameter, a Questionnaire), so without a limit a couple of kilobytes of `(`
+/// would overflow the stack and abort the whole process. Real expressions stay far below it.
+const MAX_DEPTH: usize = 64;
+
 struct Parser {
     tokens: Vec<Tok>,
     index: usize,
+    depth: usize,
 }
 
 impl Parser {
+    /// Runs `parse` one level deeper, refusing to go past [`MAX_DEPTH`].
+    fn nested(&mut self, parse: fn(&mut Self) -> Result<Expr, Error>) -> Result<Expr, Error> {
+        if self.depth >= MAX_DEPTH {
+            return Err(Error::parse(format!(
+                "expression nests deeper than {MAX_DEPTH} levels"
+            )));
+        }
+        self.depth += 1;
+        let expr = parse(self);
+        self.depth -= 1;
+        expr
+    }
+
     fn parse_implies(&mut self) -> Result<Expr, Error> {
+        self.nested(Self::parse_implies_level)
+    }
+
+    fn parse_implies_level(&mut self) -> Result<Expr, Error> {
         let mut expr = self.parse_or()?;
         if self.eat_ident("implies") {
             let right = self.parse_implies()?;
@@ -172,10 +197,16 @@ impl Parser {
 
     fn parse_unary(&mut self) -> Result<Expr, Error> {
         if self.eat(&Tok::Plus) {
-            return Ok(Expr::Unary(UnaryOp::Plus, Box::new(self.parse_unary()?)));
+            return Ok(Expr::Unary(
+                UnaryOp::Plus,
+                Box::new(self.nested(Self::parse_unary)?),
+            ));
         }
         if self.eat(&Tok::Minus) {
-            return Ok(Expr::Unary(UnaryOp::Minus, Box::new(self.parse_unary()?)));
+            return Ok(Expr::Unary(
+                UnaryOp::Minus,
+                Box::new(self.nested(Self::parse_unary)?),
+            ));
         }
         self.parse_postfix()
     }
