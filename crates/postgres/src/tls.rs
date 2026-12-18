@@ -228,6 +228,9 @@ impl TlsSettings {
 
     /// Reads the certificate files and builds the rustls configuration.
     fn client_config(&self) -> Result<ClientConfig, String> {
+        // rustls 0.23.48 deprecates the ring provider because it has no post-quantum key exchange.
+        // Moving to aws-lc-rs means a C build in the static release binaries, so it is its own change.
+        #[allow(deprecated)]
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let verifier: Arc<dyn ServerCertVerifier> = match (self.verification(), &self.root_cert) {
             (Some(mode), Some(path)) => {
@@ -920,6 +923,7 @@ mod handshake {
     }
 
     fn provider() -> Arc<CryptoProvider> {
+        #[allow(deprecated)]
         Arc::new(rustls::crypto::ring::default_provider())
     }
 

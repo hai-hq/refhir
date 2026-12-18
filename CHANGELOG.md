@@ -28,6 +28,9 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   attack (RUSTSEC-2023-0071, CVE-2023-49092). ReFHIR never signed or decrypted with rsa, only made,
   stored and published the SMART signing key, so it was not exposed, but no longer carries the
   exception. Keys stored under `REFHIR_SIGNING_KEY_PASSPHRASE` by earlier releases still open.
+- **ReFHIR takes jsonwebtoken 12** (GHSA-h395-gr6q-cpjc, fixed in 10.3.0), on its pure-Rust
+  crypto. The claim checks of the client assertion already closed the hole this advisory describes;
+  the library now refuses a mistyped claim itself too.
 - **A token's scopes hold for everything a request runs, not only its URL.** Batch and transaction
   entries, GraphQL, compartment searches, `_include`/`_revinclude`, `_has`, chained parameters,
   `If-None-Exist` and conditional updates and deletes are each checked against the scopes for
