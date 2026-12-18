@@ -1027,8 +1027,62 @@ impl Governance {
                 }
             }
         });
+        if self.config.audit.enabled {
+            let this = Arc::downgrade(self);
+            runtime.spawn(async move {
+                // Soon after a start, to catch what changed while the server was down, and
+                // then each day. On a task of its own: it reads the whole trail.
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                loop {
+                    let Some(governance) = this.upgrade() else {
+                        break;
+                    };
+                    governance.verify_in_background().await;
+                    drop(governance);
+                    tokio::time::sleep(AUDIT_VERIFY_EVERY).await;
+                }
+            });
+        }
+    }
+
+    /// Check the audit trail's hash chain, as `GET /admin/audit/verify` does, and say so loudly
+    /// when it is broken: the trail can be changed by whoever holds the database role, and a
+    /// check that nobody runs finds nothing.
+    async fn verify_in_background(&self) {
+        let Some(_running) = self.begin_verify() else {
+            return;
+        };
+        self.flush().await;
+        let store = self.store.clone();
+        let key = self.config.audit.chain_key.clone();
+        let checked = tokio::task::spawn_blocking(move || {
+            refhir_persistence::verify_audit_chain(store.as_ref(), key.as_ref(), None)
+        })
+        .await;
+        match checked {
+            Ok(Ok(report)) if report.intact() => {
+                tracing::info!(
+                    checked = report.checked,
+                    "the audit trail's hash chain is intact"
+                );
+            }
+            Ok(Ok(report)) => {
+                let first = report.breaks.first().map(|found| found.id);
+                tracing::error!(
+                    breaks = report.breaks_total,
+                    first_break_id = first,
+                    "the audit trail's hash chain is broken: rows were changed, removed or \
+                     inserted outside ReFHIR. GET /admin/audit/verify lists where"
+                );
+            }
+            Ok(Err(err)) => tracing::warn!(error = %err, "could not check the audit trail"),
+            Err(_) => tracing::warn!("the task checking the audit trail stopped"),
+        }
     }
 }
+
+/// How often the audit trail's hash chain is checked in the background.
+const AUDIT_VERIFY_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Write `rows` a chunk at a time. On the first chunk that fails, the error and the rows not yet
 /// written (that chunk and all after it) come back; the chunks before it are in the store.

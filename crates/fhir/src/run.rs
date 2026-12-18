@@ -244,7 +244,7 @@ pub fn dispatch(
             tx,
             catalog,
             since_arg(args)?,
-            optional_usize(args, "_count")?,
+            optional_usize(args, "_count")?.map(|count| count.min(MAX_PAGE)),
             optional_usize(args, "_offset")?.unwrap_or(0),
         );
     }
@@ -397,13 +397,14 @@ pub fn dispatch(
                 tx,
                 model,
                 since_arg(args)?,
-                optional_usize(args, "_count")?,
+                optional_usize(args, "_count")?.map(|count| count.min(MAX_PAGE)),
                 optional_usize(args, "_offset")?.unwrap_or(0),
             )
         }
         "search" => {
             let mut params = search_args(args)?;
             page_by_default(&mut params, args)?;
+            cap_page(&mut params);
             let Some(scopes) = &scopes else {
                 return search::search_handling(tx, catalog, model, &params, handling_arg(args));
             };
@@ -762,6 +763,19 @@ fn handling_arg(args: &Value) -> search::Handling {
 /// A search that names no `_count` gets the page size the server asked for (`_defaultCount`), if
 /// it did. Only the server puts that argument in a search, so this is its word, not a client's.
 /// The REST handlers say it (`ask_for_default_page` in the server crate); this is where it applies.
+/// The most matches one page of a search or history holds, whatever `_count` asks for. A larger
+/// `_count` gets this many and a `next` link, as FHIR lets a server do (search.html#count), so
+/// one request cannot make the server build a response of every resource at once.
+pub const MAX_PAGE: usize = 1000;
+
+fn cap_page(params: &mut BTreeMap<String, String>) {
+    if let Some(count) = params.get_mut("_count") {
+        if count.parse::<usize>().is_ok_and(|asked| asked > MAX_PAGE) {
+            *count = MAX_PAGE.to_string();
+        }
+    }
+}
+
 fn page_by_default(params: &mut BTreeMap<String, String>, args: &Value) -> Result<(), FhirError> {
     let Some(size) = args.get(search::DEFAULT_COUNT) else {
         return Ok(());

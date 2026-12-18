@@ -16215,3 +16215,73 @@ fn a_card_for_what_is_new_holds_what_was_written_since_and_nothing_else() {
         "nothing new is no card"
     );
 }
+
+/// `$everything` comes a page at a time, the focus first, with a `next` link while more remain;
+/// and no `_count` gets a page larger than the largest.
+#[test]
+fn everything_comes_a_page_at_a_time_and_count_is_capped() {
+    let harness = ready();
+    apply(
+        &harness,
+        "Patient/create",
+        json!({"resource": patient("p1", true, "Ann")}),
+    );
+    for n in 0..5 {
+        apply(
+            &harness,
+            "Observation/create",
+            json!({"resource": observation(&format!("o{n}"), "p1", "2020-01-02", "8480-6")}),
+        );
+    }
+    let mut seen = Vec::new();
+    let mut offset = 0;
+    loop {
+        let page = apply(
+            &harness,
+            "Patient/$everything",
+            json!({"id": "p1", "_count": "2", "_offset": offset.to_string()}),
+        );
+        assert_eq!(page["total"], 6, "{page}");
+        let entries = page["entry"].as_array().cloned().unwrap_or_default();
+        assert!(entries.len() <= 2, "{page}");
+        for entry in &entries {
+            seen.push(format!(
+                "{}/{}",
+                entry["resource"]["resourceType"].as_str().unwrap(),
+                entry["resource"]["id"].as_str().unwrap()
+            ));
+        }
+        let next = page["link"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|link| link["relation"] == "next")
+            .cloned();
+        let Some(next) = next else { break };
+        assert!(
+            next["url"]
+                .as_str()
+                .unwrap()
+                .starts_with("Patient/p1/$everything?"),
+            "{next}"
+        );
+        offset += 2;
+    }
+    assert_eq!(seen.first().map(String::as_str), Some("Patient/p1"));
+    seen.sort();
+    seen.dedup();
+    assert_eq!(seen.len(), 6, "{seen:?}");
+
+    let all = apply(&harness, "Observation/search", json!({"_count": "1000000"}));
+    let next = all["link"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|link| link["relation"] == "next");
+    assert!(!next, "5 matches fit in the largest page");
+    let self_link = all["link"][0]["url"].as_str().unwrap();
+    assert!(
+        self_link.contains(&format!("_count={}", crate::run::MAX_PAGE)),
+        "{self_link}"
+    );
+}

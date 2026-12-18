@@ -62,6 +62,7 @@ pub struct TenantsSection {
     pub delete_hook: Option<String>,
     pub storage_check_interval: Option<String>,
     pub limits: Option<refhir_server::tenancy::TenantLimits>,
+    pub allow_row_security_bypass: Option<bool>,
 }
 
 /// How a process that serves every tenant of a shared database is set up (`--all-tenants`).
@@ -95,6 +96,9 @@ pub struct TenantsConfig {
     pub storage_check_interval: std::time::Duration,
     /// The limits of a tenant that sets none of its own.
     pub limits: refhir_server::tenancy::TenantLimits,
+    /// Whether to serve every tenant as a role that row-level security does not bind (a
+    /// superuser, or one with BYPASSRLS). Off, such a host refuses to start.
+    pub allow_row_security_bypass: bool,
 }
 
 impl Default for TenantsConfig {
@@ -113,6 +117,7 @@ impl Default for TenantsConfig {
             delete_hook: None,
             storage_check_interval: std::time::Duration::from_secs(300),
             limits: Default::default(),
+            allow_row_security_bypass: false,
         }
     }
 }
@@ -147,6 +152,9 @@ impl TenantsConfig {
         }
         if let Some(on) = file.warm_up {
             self.warm_up = on;
+        }
+        if let Some(on) = file.allow_row_security_bypass {
+            self.allow_row_security_bypass = on;
         }
         if let Some(grace) = &file.delete_grace {
             self.delete_grace =
@@ -1051,6 +1059,9 @@ pub fn apply_env(cfg: &mut ResolvedConfig) -> Result<(), String> {
     }
     if let Some(token) = env_value("REFHIR_ADMIN_TOKEN") {
         cfg.tenants.admin_token = Some(token);
+    }
+    if let Some(on) = env_value("REFHIR_ALLOW_ROW_SECURITY_BYPASS") {
+        cfg.tenants.allow_row_security_bypass = on == "1" || on.eq_ignore_ascii_case("true");
     }
     if let Some(size) = env_value("REFHIR_DB_POOL") {
         cfg.db_pool = Some(

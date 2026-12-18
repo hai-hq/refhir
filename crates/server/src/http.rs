@@ -2158,9 +2158,19 @@ async fn everything(
     State(app): State<AppState>,
     Path((resource_type, id)): Path<(String, String)>,
     headers: HeaderMap,
+    Query(params): Query<Vec<(String, String)>>,
 ) -> Response {
     // The caller's scopes ride with the request, so the answer holds only what they may read.
     let mut args = json!({"id": id});
+    // A page at a time, as a search: the page asked for, or the server's.
+    if let Some(object) = args.as_object_mut() {
+        for (name, value) in params {
+            if name == "_count" || name == "_offset" {
+                object.insert(name, Value::String(value));
+            }
+        }
+        ask_for_default_page(&app, object);
+    }
     stamp_sdc(&app, &headers, &mut args);
     run_read(&app, &format!("{resource_type}/$everything"), args).await
 }

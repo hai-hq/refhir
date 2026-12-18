@@ -469,6 +469,16 @@ fn serve(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     let bootstrap = refhir_server::serve_bootstrap(probe, role.name(), detail)?;
     let listener = TcpListener::from_std(std_listener)?;
     tracing::info!("{} listening on http://{addr}, not ready yet", role.name());
+    // Without SMART every request may read and change everything. That is fine on this machine,
+    // or behind a gateway that decides who gets through, and not otherwise; say so where it shows.
+    if !cfg.auth && !cfg.tenants.serve_all && !addr.ip().is_loopback() {
+        tracing::warn!(
+            "SMART authorization is off and the server listens on {addr}, which is not only this \
+             machine: anyone who can reach it can read, change and delete every resource. Turn \
+             SMART on (--smart, or [smart] enabled = true), bind 127.0.0.1, or make sure a gateway \
+             in front decides who may reach it"
+        );
+    }
     if cfg.tenants.serve_all {
         return host::run(cfg, &runtime, listener, bootstrap);
     }

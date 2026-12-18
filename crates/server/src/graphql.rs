@@ -76,6 +76,15 @@ async fn execute_document(
         // not read, so a field argument of that name is not the server's word.
         args.remove(refhir_fhir::HANDLING);
         args.remove(refhir_fhir::DEFAULT_COUNT);
+        // A list holds a page, as a search does: the server's page unless `_count` asks for
+        // another (and the engine holds that to its largest page). GraphQL has no next link, so
+        // more is asked for with `_count` and `_offset`.
+        if !args.contains_key("_count") && app.config.default_page_size > 0 {
+            args.insert(
+                "_count".into(),
+                Value::String(app.config.default_page_size.to_string()),
+            );
+        }
         let result = execute(
             &app.db,
             &app.catalog,

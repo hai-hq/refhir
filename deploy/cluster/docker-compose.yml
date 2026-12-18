@@ -17,7 +17,8 @@ x-refhir: &refhir
   environment: &refhir-env
     # The same database for every process. The environment wins over the config file in the
     # image, which names a SQLite file.
-    REFHIR_POSTGRES_URL: postgres://refhir:refhir@postgres:5432/refhir
+    # An ordinary role that owns the database (made by initdb/01-app-role.sql), not the superuser.
+    REFHIR_POSTGRES_URL: postgres://refhir_app:refhir_app@postgres:5432/refhir
     REFHIR_DB_POOL: "8"
     # With SMART enabled every process must be given the same two values, or it refuses to
     # start. Generate your own; these are placeholders.
@@ -34,6 +35,7 @@ services:
       POSTGRES_DB: refhir
     volumes:
       - pgdata:/var/lib/postgresql/data
+      - ./initdb:/docker-entrypoint-initdb.d:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U refhir -d refhir"]
       interval: 2s

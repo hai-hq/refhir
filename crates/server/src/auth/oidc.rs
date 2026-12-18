@@ -48,8 +48,9 @@ pub struct OidcConfig {
     /// Bind a person to a FHIR resource by search when the ID token has no usable
     /// `fhir_user_claim`. Off when unset.
     pub fhir_user_lookup: Option<FhirUserLookup>,
-    /// When the signed-in person is bound to a `Patient`, make that patient the launch context
-    /// instead of showing the patient picker. Off by default.
+    /// Look the signed-in person up (`fhir_user_lookup`) to find the `Patient` they are, when the
+    /// ID token does not say. A person whose `fhirUser` names a `Patient` is always that launch
+    /// patient, and never shown the picker, whether this is on or off. Off by default.
     pub patient_from_fhir_user: bool,
 }
 

@@ -360,13 +360,13 @@ pub fn introspect(app: &AppState, headers: &HeaderMap, body: &[u8]) -> Response 
         );
     }
     let form = parse_form(body);
-    if !introspect_authorized(app, headers, &form) {
+    let Some(caller) = introspect_authorized(app, headers, &form) else {
         return oauth_error(
             StatusCode::UNAUTHORIZED,
             "invalid_client",
             "introspection requires a confidential client or bearer token",
         );
-    }
+    };
     let Some(token) = form.get("token").filter(|value| !value.is_empty()) else {
         return oauth_error(
             StatusCode::BAD_REQUEST,
@@ -374,12 +374,23 @@ pub fn introspect(app: &AppState, headers: &HeaderMap, body: &[u8]) -> Response 
             "token is required",
         );
     };
-    let Some(record) = app
+    // An access token is described to a confidential client (a resource server asking), and to a
+    // bearer only when it is its own client's. A refresh token is described only to the client
+    // it was issued to, and says it is one, so nothing takes it for an access token.
+    let access = app
         .smart
         .token(token)
-        .or_else(|| app.smart.refresh(token))
         .filter(|record| record.exp > now())
-    else {
+        .filter(|record| caller.confidential || record.client_id == caller.client_id)
+        .map(|record| (record, "Bearer"));
+    let found = access.or_else(|| {
+        app.smart
+            .refresh(token)
+            .filter(|record| record.exp > now())
+            .filter(|record| record.client_id == caller.client_id)
+            .map(|record| (record, "refresh_token"))
+    });
+    let Some((record, token_type)) = found else {
         return json_response(StatusCode::OK, json!({"active": false}));
     };
     let mut body = json!({
@@ -387,7 +398,7 @@ pub fn introspect(app: &AppState, headers: &HeaderMap, body: &[u8]) -> Response 
         "scope": record.scopes.join(" "),
         "client_id": record.client_id,
         "exp": record.exp,
-        "token_type": "Bearer"
+        "token_type": token_type
     });
     if let Some(patient) = &record.patient {
         body["patient"] = json!(patient);
@@ -1206,29 +1217,42 @@ fn authenticate_client_at(
     }
 }
 
+/// Who asks to introspect: a confidential client that authenticated as itself, or the client of
+/// a bearer token.
+struct Introspector {
+    client_id: String,
+    confidential: bool,
+}
+
 fn introspect_authorized(
     app: &AppState,
     headers: &HeaderMap,
     form: &HashMap<String, String>,
-) -> bool {
-    if let Some(token) = super::resolve_token(headers, None) {
-        if let Some(record) = app.smart.token(&token).filter(|record| record.exp > now()) {
-            attribute(
-                &record.client_id,
-                record.sub.as_deref(),
-                record.fhir_user.as_deref(),
-            );
-            return true;
-        }
-    }
+) -> Option<Introspector> {
     // An assertion for introspection is only good here; the token endpoint does not take it.
-    match authenticate_client_at(app, headers, form, None, &["token", "introspect"]) {
-        Ok(client) if !client.public => {
+    if let Ok(client) = authenticate_client_at(app, headers, form, None, &["token", "introspect"]) {
+        if !client.public {
             attribute(&client.id, None, None);
-            true
+            return Some(Introspector {
+                client_id: client.id,
+                confidential: true,
+            });
         }
-        _ => false,
     }
+    let token = super::resolve_token(headers, None)?;
+    let record = app
+        .smart
+        .token(&token)
+        .filter(|record| record.exp > now())?;
+    attribute(
+        &record.client_id,
+        record.sub.as_deref(),
+        record.fhir_user.as_deref(),
+    );
+    Some(Introspector {
+        client_id: record.client_id,
+        confidential: false,
+    })
 }
 
 fn authenticate_jwt(

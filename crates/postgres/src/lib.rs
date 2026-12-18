@@ -2471,10 +2471,14 @@ mod tests {
             .map(|stored| stored.row.id)
             .collect::<Vec<_>>();
         assert!(found().is_empty());
+        // A plain UPDATE is refused; whoever owns the table can still drop the trigger first,
+        // and the chain shows that.
+        sql("ALTER TABLE audit_log DISABLE TRIGGER audit_log_append_only".to_string());
         sql(format!(
             "UPDATE audit_log SET principal = 'client:nobody' WHERE id = {}",
             ids[2]
         ));
+        sql("ALTER TABLE audit_log ENABLE TRIGGER audit_log_append_only".to_string());
         assert_eq!(found(), vec![(ids[2], ChainProblem::Edited)]);
         let ids = fresh()
             .iter()

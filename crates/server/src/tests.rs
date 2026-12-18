@@ -6275,17 +6275,19 @@ mod oidc {
 
     const PATIENT_SCOPE: &str = "openid fhirUser patient/Patient.rs";
 
+    /// A person who is a patient never gets the picker, so cannot open another patient's record,
+    /// even with `patient_from_fhir_user` off (which only decides whether to look them up).
     #[tokio::test]
-    async fn the_picker_stays_open_to_every_patient_unless_binding_is_turned_on() {
+    async fn a_patient_is_never_offered_another_patient() {
         let idp = start_idp().await;
         idp.mock.lock().unwrap().claims = json!({"fhirUser": "Patient/p1"});
         let app = app_with_oidc(&idp, &[patient("p1"), patient("p2")], |_| {});
         let (session, cookie) = to_consent(&app, &idp, PATIENT_SCOPE).await;
         let page = consent_page(&app, &session).await;
-        assert!(page.contains("name=\"patient_id\""), "{page}");
+        assert!(!page.contains("name=\"patient_id\""), "{page}");
         let (_, headers, _) = approve(&app, &session, &cookie, "&patient_id=p2").await;
         let tokens = redeem(&app, &location(&headers)).await;
-        assert_eq!(tokens["patient"], "p2");
+        assert_eq!(tokens["patient"], "p1");
     }
 
     #[tokio::test]
@@ -9780,4 +9782,44 @@ fn now_ms_for_tests() -> u128 {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos()
+}
+
+/// A bearer token lets its client introspect its own tokens, not another client's.
+#[tokio::test]
+async fn a_bearer_introspects_only_its_own_clients_tokens() {
+    let (db, catalog, store) = memory();
+    let smart = std::sync::Arc::new(crate::auth::SmartStore::with_defaults());
+    smart.install_client_token("app-a", "token-a", &["user/Patient.rs"], None, u64::MAX);
+    smart.install_client_token("app-a", "token-a2", &["user/Patient.rs"], None, u64::MAX);
+    smart.install_client_token("app-b", "token-b", &["user/Patient.rs"], None, u64::MAX);
+    let app = crate::app_with(
+        db,
+        catalog,
+        store,
+        crate::ServerConfig {
+            auth: true,
+            smart: Some(smart),
+            ..Default::default()
+        },
+    );
+    let introspect = |token: &'static str| {
+        let app = app.clone();
+        async move {
+            let (status, text) = send_text(
+                &app,
+                "POST",
+                "/oauth/introspect",
+                &format!("token={token}"),
+                &[
+                    ("authorization", "Bearer token-a"),
+                    ("content-type", "application/x-www-form-urlencoded"),
+                ],
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{text}");
+            serde_json::from_str::<Value>(&text).unwrap()
+        }
+    };
+    assert_eq!(introspect("token-a2").await["active"], true);
+    assert_eq!(introspect("token-b").await["active"], false);
 }

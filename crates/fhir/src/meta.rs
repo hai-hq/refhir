@@ -95,28 +95,82 @@ pub fn everything(
     catalog.deny_response_read(&model.name)?;
     let may_read = document::may_read(args);
     let focus = ops::read(tx, model, id)?;
-    let mut entries = vec![json!({"resource": focus, "search": {"mode": "match"}})];
-    let Some(compartment) = catalog.compartment(&model.name) else {
-        return Ok(bundle(entries));
+    // A page of what the compartment holds, the focus first and then each type in turn, as a
+    // search pages (search.html#count): `_count` (held to the largest page, the server's page
+    // when not given) from `_offset`, with a `next` link while more remain. Each type is counted
+    // first, so no more than the page is ever read.
+    let count = match number_arg(args, "_count")? {
+        Some(count) => count.min(crate::run::MAX_PAGE),
+        None => number_arg(args, search::DEFAULT_COUNT)?
+            .filter(|count| *count > 0)
+            .unwrap_or(crate::run::MAX_PAGE)
+            .min(crate::run::MAX_PAGE),
     };
-    for link in &compartment.resources {
-        let Ok(other) = catalog.get(&link.code) else {
-            continue;
-        };
-        if link.params.is_empty()
-            || catalog.deny_response_read(&link.code).is_err()
-            || !may_read(&link.code)
-        {
-            continue;
-        }
-        let mut params = BTreeMap::new();
-        params.insert(link.params[0].clone(), format!("{}/{}", model.name, id));
-        let found = search::search(tx, catalog, other, &params)?;
-        if let Some(items) = found.get("entry").and_then(|value| value.as_array()) {
-            entries.extend(items.iter().cloned());
+    let offset = number_arg(args, "_offset")?.unwrap_or(0);
+    let end = offset.saturating_add(count);
+    let mut entries = Vec::new();
+    if offset == 0 && count > 0 {
+        entries.push(json!({"resource": focus, "search": {"mode": "match"}}));
+    }
+    // Where in the whole list the next type starts: the focus is at 0.
+    let mut start = 1_usize;
+    if let Some(compartment) = catalog.compartment(&model.name) {
+        for link in &compartment.resources {
+            let Ok(other) = catalog.get(&link.code) else {
+                continue;
+            };
+            if link.params.is_empty()
+                || catalog.deny_response_read(&link.code).is_err()
+                || !may_read(&link.code)
+            {
+                continue;
+            }
+            let mut params = BTreeMap::new();
+            params.insert(link.params[0].clone(), format!("{}/{}", model.name, id));
+            let mut counting = params.clone();
+            counting.insert("_summary".into(), "count".into());
+            let matches = search::search(tx, catalog, other, &counting)?
+                .get("total")
+                .and_then(Value::as_u64)
+                .and_then(|total| usize::try_from(total).ok())
+                .unwrap_or(0);
+            let (from, to) = (start.max(offset), start.saturating_add(matches).min(end));
+            if from < to {
+                params.insert("_offset".into(), (from - start).to_string());
+                params.insert("_count".into(), (to - from).to_string());
+                let found = search::search(tx, catalog, other, &params)?;
+                if let Some(items) = found.get("entry").and_then(|value| value.as_array()) {
+                    entries.extend(items.iter().cloned());
+                }
+            }
+            start = start.saturating_add(matches);
         }
     }
-    Ok(bundle(entries))
+    let total = start;
+    let mut page = bundle(entries);
+    page["total"] = json!(total);
+    let url = |at: usize| {
+        format!(
+            "{}/{id}/$everything?_count={count}&_offset={at}",
+            model.name
+        )
+    };
+    let mut links = vec![json!({"relation": "self", "url": url(offset)})];
+    if end < total && count > 0 {
+        links.push(json!({"relation": "next", "url": url(end)}));
+    }
+    page["link"] = json!(links);
+    Ok(page)
+}
+
+fn number_arg(args: &Value, name: &str) -> Result<Option<usize>, FhirError> {
+    match args.get(name).and_then(|value| value.as_str()) {
+        None => Ok(None),
+        Some(text) => text
+            .parse()
+            .map(Some)
+            .map_err(|_| FhirError::Invalid(format!("{name} must be a whole number"))),
+    }
 }
 
 pub fn document(

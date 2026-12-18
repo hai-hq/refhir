@@ -315,14 +315,18 @@ fn bind_identity(
     // Used here and nowhere after: it is not kept on the stored session.
     let lookup_key = identity.lookup_key.take();
     let wants_user = session.scopes.iter().any(|scope| scope == "fhirUser");
-    let wants_patient = cfg.patient_from_fhir_user && scopes_need_patient(&session.scopes);
+    let needs_patient = scopes_need_patient(&session.scopes);
+    // The setting decides whether a person is looked up to find their patient.
+    let wants_patient = cfg.patient_from_fhir_user && needs_patient;
     if identity.fhir_user.is_none() && session.fhir_user.is_none() && (wants_user || wants_patient)
     {
         if let (Some(lookup), Some(key)) = (&cfg.fhir_user_lookup, &lookup_key) {
             identity.fhir_user = lookup_fhir_user(app, lookup, key);
         }
     }
-    if !wants_patient {
+    // A person who is a patient is the launch patient whatever the setting says: the picker is
+    // for staff choosing whom to work on, and would let a patient open anyone's record.
+    if !needs_patient {
         return Ok(());
     }
     let iss = issuer(app, headers);

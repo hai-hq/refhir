@@ -885,7 +885,12 @@ fn a_tenant_that_failed_to_open_is_tried_again_without_a_restart() {
     assert_eq!(code, 0, "{said}");
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
-        let (_, health) = call("GET", &format!("{}/healthz", host.base()), &[], None);
+        let (_, health) = call(
+            "GET",
+            &format!("{}/healthz", host.base()),
+            &[("authorization", &format!("Bearer {TOKEN}"))],
+            None,
+        );
         if health["tenants"]["late"]["status"] == "unavailable" {
             break;
         }
@@ -1801,7 +1806,12 @@ fn a_tenant_is_given_a_package_and_its_newer_versions_without_being_made_again()
     assert_eq!(code, 0, "{said}");
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
-        let (_, health) = call("GET", &format!("{}/healthz", host.base()), &[], None);
+        let (_, health) = call(
+            "GET",
+            &format!("{}/healthz", host.base()),
+            &[("authorization", &format!("Bearer {TOKEN}"))],
+            None,
+        );
         if health["tenants"]["broken"]["status"] == "unavailable" {
             break;
         }

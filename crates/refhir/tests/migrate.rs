@@ -300,7 +300,7 @@ fn postgres_status_reports_the_recorded_versions() {
     let after = migrate(&["--status", "--postgres", &database.url]);
     assert!(after.status.success(), "{}", stderr(&after));
     assert!(
-        stdout(&after).contains("up to date at version 3"),
+        stdout(&after).contains("up to date at version 4"),
         "{}",
         stdout(&after)
     );
@@ -317,7 +317,7 @@ fn status_says_when_a_postgres_database_is_shared_by_tenants() {
     assert!(shared.status.success(), "{}", stderr(&shared));
     let said = stdout(&shared);
     assert!(said.contains("layout: shared by tenants"), "{said}");
-    assert!(said.contains("up to date at version 4"), "{said}");
+    assert!(said.contains("up to date at version 6"), "{said}");
 
     // A database made without tenants says nothing of the kind.
     let plain = common::fresh_database(&admin, "migrateplain");
