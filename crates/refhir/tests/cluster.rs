@@ -254,6 +254,80 @@ fn get_patient(base: &str, id: &str, min_ts: Option<u64>) -> Result<Reply, Strin
     request("GET", &format!("{base}/Patient/{id}"), None, &headers)
 }
 
+/// The deployment the governance guide recommends: one role owns the schema and migrates it with
+/// `refhir migrate --apply`; the server connects as another, which writes and reads FHIR data
+/// and adds to the audit trail but cannot delete from it.
+#[test]
+fn a_server_runs_as_a_role_that_does_not_own_the_tables_and_cannot_rewrite_the_audit_trail() {
+    use refhir_postgres::test_support::{as_ordinary_role, ensure_ordinary_role, ORDINARY_ROLE};
+    let Some(admin) = admin_url("cluster: server as a non-owner role") else {
+        return;
+    };
+    ensure_ordinary_role(&admin);
+    let database = common::fresh_database(&admin, "nonowner");
+    let mut owner = postgres::Client::connect(&database.url, postgres::NoTls).unwrap();
+    owner
+        .batch_execute(&format!(
+            "ALTER DEFAULT PRIVILEGES IN SCHEMA public \
+               GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO {ORDINARY_ROLE}; \
+             ALTER DEFAULT PRIVILEGES IN SCHEMA public \
+               GRANT USAGE, SELECT ON SEQUENCES TO {ORDINARY_ROLE}"
+        ))
+        .unwrap();
+    let migrated = Command::new(env!("CARGO_BIN_EXE_refhir"))
+        .args(["migrate", "--apply", "--postgres", &database.url])
+        .env_remove("REFHIR_CONFIG")
+        .env_remove("REFHIR_POSTGRES_URL")
+        .current_dir(std::env::temp_dir())
+        .output()
+        .unwrap();
+    assert!(
+        migrated.status.success(),
+        "{}",
+        String::from_utf8_lossy(&migrated.stderr)
+    );
+
+    let app = as_ordinary_role(&database.url);
+    let mut node = Node::start("nonowner", &app, &[]);
+    node.wait_ready(60);
+    let put = put_patient(&node.base(), "nonowner1").unwrap();
+    assert!(put.status == 201 || put.status == 200, "{}", put.body);
+    let got = get_patient(&node.base(), "nonowner1", None).unwrap();
+    assert_eq!(got.status, 200, "{}", got.body);
+    assert_eq!(got.body["name"][0]["family"], "Ann");
+
+    // The write and the read are on the record, which the server's role cannot take back.
+    let mut audited = || -> i64 {
+        owner
+            .query_one(
+                "SELECT count(*) FROM audit_log WHERE resource_id = 'nonowner1'",
+                &[],
+            )
+            .unwrap()
+            .get(0)
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while audited() < 2 {
+        assert!(Instant::now() < deadline, "no audit rows:\n{}", node.log());
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let mut as_app = postgres::Client::connect(&app, postgres::NoTls).unwrap();
+    for statement in [
+        "DELETE FROM audit_log",
+        "UPDATE audit_log SET principal = 'nobody'",
+        "DROP TRIGGER audit_log_append_only ON audit_log",
+    ] {
+        let err = as_app.batch_execute(statement).expect_err(statement);
+        assert_eq!(
+            err.code(),
+            Some(&postgres::error::SqlState::INSUFFICIENT_PRIVILEGE),
+            "{statement}: {err}"
+        );
+    }
+    assert!(audited() >= 2);
+    node.kill();
+}
+
 #[test]
 fn a_second_primary_refuses_to_start() {
     let Some(admin) = admin_url("cluster: second primary") else {
