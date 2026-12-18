@@ -1,9 +1,11 @@
 // Make a SMART Health Link for one patient's summary.
 //
 //   FHIR_BASE=https://refhir.example.org/fhir ACCESS_TOKEN=... PATIENT_ID=p1 \
-//   MANIFEST_URL=https://links.example.org/shl/abc123/manifest node share-summary.mjs
+//   MANIFEST_URL=https://links.example.org/shl/<id> EXPIRES_AT=<expiresAt> node share-summary.mjs
 //
-// Set LINK_FLAGS to P for a link that asks for a passcode, or L for one that is meant to last.
+// MANIFEST_URL and EXPIRES_AT are the manifestUrl and expiresAt the link host answered when it made
+// the link, so that the link says it ends when the host ends it. Set LINK_FLAGS to P for a link that
+// asks for a passcode, or L for one that is meant to last.
 //
 // It asks ReFHIR for the summary, encrypts it with a key made here, writes the encrypted file to
 // summary.jwe for you to put on the link host, and prints the link. The key is in the link and
@@ -50,14 +52,21 @@ async function main() {
     headers: { authorization: `Bearer ${ACCESS_TOKEN}`, accept: 'application/fhir+json' },
   });
   if (!response.ok) throw new Error(`$summary answered ${response.status}`);
+  // The link ends when the host ends it. Without EXPIRES_AT it says a week from now, which is right
+  // only for a link the host was asked to keep for a week.
+  const week = 7 * 24 * 60 * 60;
+  const expiresAt = process.env.EXPIRES_AT ? Number(process.env.EXPIRES_AT) : Math.floor(Date.now() / 1000) + week;
+  if (!Number.isInteger(expiresAt)) {
+    console.error('EXPIRES_AT is the expiresAt the link host answered, in seconds since 1970.');
+    process.exit(1);
+  }
   const key = crypto.getRandomValues(new Uint8Array(32));
   await writeFile('summary.jwe', await encryptFile(await response.text(), key));
-  const week = 7 * 24 * 60 * 60;
   console.log(makeLink({
     manifestUrl: MANIFEST_URL,
     key,
     label: 'Patient summary',
-    expiresAt: Math.floor(Date.now() / 1000) + week,
+    expiresAt,
     flag: process.env.LINK_FLAGS ?? '',
   }));
 }

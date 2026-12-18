@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import { rateLimiter } from '../src/limits.js';
+import { PRIVATE_RANGES, addressList, callerKey, clientAddress } from '../src/util.js';
 
 function clocked() {
   let clock = 1_000_000;
@@ -61,5 +62,56 @@ describe('a rate limiter', () => {
     expect(fresh.blocked('live-1').ok).toBe(true);
     fresh.hit('live-1');
     expect(fresh.size).toBe(3);
+  });
+
+  it('forgets no shut-out to make room, when it is told not to, and counts a flood of new keys together', () => {
+    const time = clocked();
+    const limiter = rateLimiter({ limit: 2, windowSeconds: 300, now: time.now, maxKeys: 3, evict: false });
+    limiter.hit('guesser');
+    limiter.hit('guesser');
+    expect(limiter.blocked('guesser').ok).toBe(false);
+    limiter.hit('b');
+    limiter.hit('c');
+    // Full: a flood of new addresses goes into one window of their own, and the shut-out stays.
+    expect(limiter.blocked('newcomer').ok).toBe(true); // nothing counted against a newcomer yet
+    for (let index = 0; index < 1000; index += 1) limiter.hit(`flood-${index}`);
+    expect(limiter.size).toBe(3);
+    expect(limiter.blocked('guesser').ok).toBe(false);
+    expect(limiter.blocked('newcomer').ok).toBe(false); // the flood is counted, and shuts new keys out with it
+    expect(limiter.blocked('b').ok).toBe(true); // a key it already counts is counted on its own
+    time.advance(301);
+    expect(limiter.blocked('guesser').ok).toBe(true);
+    expect(limiter.blocked('newcomer').ok).toBe(true);
+    limiter.hit('newcomer');
+    expect(limiter.blocked('newcomer').ok).toBe(true); // counted on its own again, in a window that was over
+    expect(limiter.size).toBeLessThanOrEqual(3);
+  });
+});
+
+describe('what a caller is counted by', () => {
+  it('is its address, or the /64 of an IPv6 one, however it is written', () => {
+    expect(callerKey('203.0.113.9')).toBe('203.0.113.9');
+    expect(callerKey('2001:db8:1:2::1')).toBe('2001:db8:1:2::/64');
+    expect(callerKey('2001:DB8:1:2:ffff:ffff:ffff:ffff')).toBe('2001:db8:1:2::/64');
+    expect(callerKey('2001:db8:0:0:1::')).toBe('2001:db8:0:0::/64');
+    expect(callerKey('::1')).toBe('0:0:0:0::/64');
+    expect(callerKey('64:ff9b::192.0.2.33')).toBe('64:ff9b:0:0::/64');
+    expect(callerKey('fe80::1%eth0')).toBe('fe80:0:0:0::/64');
+    expect(callerKey('2001:db8:1:3::1')).not.toBe(callerKey('2001:db8:1:2::1'));
+    expect(callerKey('')).toBe('');
+  });
+
+  it('believes X-Forwarded-For only from a proxy it was told of', () => {
+    const proxies = addressList([...PRIVATE_RANGES]);
+    const only = addressList(['10.0.0.5']);
+    expect(clientAddress('172.18.0.3', '203.0.113.9', 1, proxies)).toBe('203.0.113.9');
+    expect(clientAddress('::ffff:172.18.0.3', '203.0.113.9', 1, proxies)).toBe('203.0.113.9'); // a dual-stack socket's form of it
+    expect(clientAddress('fd00::4', '2001:db8::7', 1, proxies)).toBe('2001:db8::7');
+    expect(clientAddress('198.51.100.20', '203.0.113.9', 1, proxies)).toBe('198.51.100.20'); // straight from the internet: its own address
+    expect(clientAddress('10.0.0.6', '203.0.113.9', 1, only)).toBe('10.0.0.6'); // a private address that is not the proxy
+    expect(clientAddress('10.0.0.5', '6.6.6.6, 203.0.113.9', 1, only)).toBe('203.0.113.9'); // what the proxy wrote, not what the caller did
+    expect(clientAddress('10.0.0.5', '203.0.113.9', 0, only)).toBe('10.0.0.5'); // no proxies in front
+    expect(clientAddress(undefined, '203.0.113.9', 1, proxies)).toBe(''); // no peer is not a proxy
+    expect(clientAddress('10.0.0.5', '::::', 1, only)).toBe('10.0.0.5');
   });
 });

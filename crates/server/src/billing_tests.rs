@@ -10,7 +10,6 @@ use refhir_fhir::{install_builtin_terminology, install_package_dir, r4_dir, Cata
 use refhir_sqlite::SqlitePersistence;
 use serde_json::{json, Value};
 
-use crate::app;
 use crate::tests::send;
 
 /// One server for the module: installing the R4 package is most of the time a test would otherwise

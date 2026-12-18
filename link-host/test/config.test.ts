@@ -177,7 +177,28 @@ describe('the settings of a host', () => {
 
   it('tell a host behind a proxy that every caller looks the same until it says so', () => {
     expect(loadConfig(BASE).notes.join()).toMatch(/set TRUST_PROXY=1/);
-    expect(loadConfig({ ...BASE, TRUST_PROXY: '1' }).notes).toEqual([]);
+    expect(loadConfig({ ...BASE, TRUST_PROXY: '1', TRUSTED_PROXIES: '10.0.0.5' }).notes).toEqual([]);
+  });
+
+  it('say which proxies X-Forwarded-For is believed from, and what that is when it is not said', () => {
+    const { options, notes } = loadConfig({ ...BASE, TRUST_PROXY: '1', TRUSTED_PROXIES: '10.0.0.5, fd00::/8' });
+    expect(options.trustedProxies).toEqual(['10.0.0.5', 'fd00::/8']);
+    expect(notes).toEqual([]);
+    const unsaid = loadConfig({ ...BASE, TRUST_PROXY: '1' });
+    expect(unsaid.options).not.toHaveProperty('trustedProxies');
+    expect(unsaid.notes.join()).toMatch(/TRUSTED_PROXIES is not, so X-Forwarded-For is believed from any loopback or private address \(127\.0\.0\.0\/8, /);
+    expect(loadConfig({ ...BASE, TRUSTED_PROXIES: '10.0.0.5' }).notes.join()).toMatch(/TRUST_PROXY is 0, so X-Forwarded-For is not read/);
+    expect(problemsOf({ ...BASE, TRUST_PROXY: '1', TRUSTED_PROXIES: '10.0.0.0/33' }).join()).toMatch(/TRUSTED_PROXIES: 10\.0\.0\.0\/33 is not an address or a range/);
+  });
+
+  it('limit what one client may keep, and 0 is no limit', () => {
+    const { options } = loadConfig(BASE);
+    expect([options.maxLiveLinks, options.maxStoredBytes]).toEqual([1000, 1024 * 1024 * 1024]);
+    const set = loadConfig({ ...BASE, MAX_LIVE_LINKS: '0', MAX_STORED_BYTES: '5000000000' }).options;
+    expect([set.maxLiveLinks, set.maxStoredBytes]).toEqual([0, 5_000_000_000]);
+    expect(problemsOf({ ...BASE, MAX_LIVE_LINKS: '-1' }).join()).toMatch(/MAX_LIVE_LINKS is a whole number/);
+    const reader = files({ '/c.json': JSON.stringify({ clients: [{ name: 'a', token: 'a-token-of-sixteen-chars', maxLiveLinks: 5, maxStoredBytes: 3_000_000_000 }] }) });
+    expect(loadConfig({ ...BASE, CLIENTS_FILE: '/c.json' }, reader).options.clients[0]).toMatchObject({ maxLiveLinks: 5, maxStoredBytes: 3_000_000_000 });
   });
 
   it('are read in the units they are named in', () => {

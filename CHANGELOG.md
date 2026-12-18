@@ -24,6 +24,82 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   fixes are in 4.13.16 and 2.1.6). They fix middleware that `mount()` or some encoded paths could
   skip, form validation skipped for some multipart requests, a backslash read as a path separator,
   and a crash on a reset connection during a WebSocket upgrade.
+- **A token's scopes hold for everything a request runs, not only its URL.** Batch and transaction
+  entries, GraphQL, compartment searches, `_include`/`_revinclude`, `_has`, chained parameters,
+  `If-None-Exist` and conditional updates and deletes are each checked against the scopes for
+  what they read or write, so a token for one type can no longer reach another through them.
+  A scope limited by a query (`user/Observation.rs?category=…`) limits reads and searches to what
+  that query finds, and is refused for writes. `$meta-add` and `$meta-delete` need update.
+- **A patient token cannot read another patient's old version.** `vread` and instance history
+  check every version they return, so a resource moved from one patient to another does not
+  show the first patient's data to the second.
+- **Deeply nested XML, FHIRPath and CQL are refused rather than crashing the server.** Each
+  parser stops at a fixed depth (XML 128 elements, FHIRPath and CQL 64 levels), and FHIRPath
+  string functions (`&`, `+`, `replace`, `replaceMatches`) refuse to build a string over 1 MiB.
+- **Subscriptions are held to their writer's scopes, and rest-hooks reach public addresses only.**
+  Writing a Subscription, or opening its `$websocket`, needs search without a query limit of all
+  its criteria reach; a patient token may do neither. A rest-hook connects only to public
+  addresses, checked as it connects, so it cannot be pointed at a cloud metadata service, an admin
+  port or the database; `[features] subscription_private_endpoints = true` allows private
+  receivers. A failed delivery is recorded as "could not be reached", "not a public address" or
+  the HTTP status rather than the transport error. Deliveries to different Subscriptions run side
+  by side, and a `$websocket` client 1,024 notifications behind is let go.
+- **An export holds only what its caller may read, and only that caller fetches it.** `$export`
+  writes the types the token may read in full, records the client and user that started it, and
+  answers 404 to anyone else polling or fetching it. One caller may start 20 an hour, finished
+  files are removed after a day, and the file is streamed.
+- **Binary content is served so it cannot run, and `securityContext` is enforced.** Content
+  comes with `X-Content-Type-Options: nosniff` and `Content-Security-Policy: sandbox`, and HTML,
+  XML, SVG, script and PDF as attachments. A Binary whose `securityContext` names a resource is
+  read, changed and found by search exactly as that resource may be, in transactions too; a
+  patient token reads one whose context is in its compartment.
+- **A tenant host follows `x-refhir-tenant` only when the path and host name name no tenant.**
+  Behind a proxy that passed headers on, a client could add it to reach a tenant the proxy would
+  not send it to.
+- **The admin API is harder to reach and to guess.** With `admin_bind` it is served only on that
+  listener; the host's `/healthz` lists tenants only there or with the admin token; 60 wrong
+  admin tokens in a minute shut the admin API for the rest of it; and the admin token must have
+  16 characters or more.
+- **An all-tenants host will not run as a role that bypasses row-level security** unless
+  `[tenants] allow_row_security_bypass = true`. The cluster compose file now connects as an
+  ordinary role that owns the database.
+- **The audit trail cannot be edited in place on Postgres, and its hash chain is checked daily.**
+  `UPDATE` on `audit_log` is refused, and a break in the chain is logged as an error.
+- **Introspection says less.** A refresh token is described only to its own client, as
+  `token_type: refresh_token`, and a caller with only a bearer token may introspect only its own
+  client's tokens.
+- **A signed-in patient is always their own launch patient.** Someone whose `fhirUser` is a
+  Patient is never shown the patient picker, whatever `patient_from_fhir_user` says.
+- **No request builds an unbounded answer.** A search or history page holds at most 1,000 matches
+  whatever `_count` asks (with a `next` link for the rest), GraphQL lists get the server's page,
+  and `$everything` is paged with `_count`, `_offset` and a `next` link.
+- **`$install` installs only from the package registry.** A version such as `1.tgz` was read as a
+  file on the server.
+- **The server warns when SMART is off on an address other than loopback.**
+- **The SMART Health Links host believes `X-Forwarded-For` only from its proxy.** `TRUSTED_PROXIES`
+  names it (loopback and private ranges when unset), and the documented `docker run` publishes on
+  `127.0.0.1`.
+- **A link host's rate limits and wrong-token shut-out count an IPv6 caller by its `/64`,** and a
+  shut-out is never forgotten to make room for new callers.
+- **A link host limits what one client keeps:** 1,000 live links and 1 GiB by default
+  (`MAX_LIVE_LINKS`, `MAX_STORED_BYTES`, or per client), refused with `429` and `413`.
+- **The link host's compose files no longer pass `/admin/*` and `/metrics` on from the internet.**
+- **`RECORD_CLIENT_INFO=false` also keeps addresses and recipient names out of the link host's
+  logs and events,** and the guide's example script gives a link the expiry the host allows.
+
+### Changed
+
+- Requests the scope checks above refuse used to succeed: a conditional `PUT` now needs search of
+  its type as well as update (and create when it may create), a batch or transaction entry needs
+  the scopes its own URL would, and a Subscription needs search of what it matches.
+- `_count` above 1,000 gets 1,000 and a `next` link; `$everything` answers a page at a time (the
+  server's page size unless `_count` says otherwise); GraphQL lists are paged the same way.
+- `GET /export/{id}` and its file answer only the client and user that started the export.
+- The host's `/healthz` shows only `status` and `role` without the admin token.
+- With `admin_bind` set, `/admin` on the public listener is `404`.
+- An all-tenants host as a superuser or `BYPASSRLS` role, or with an admin token under 16
+  characters, refuses to start.
+- Postgres databases move to schema version 4 (6 for the shared layout).
 
 ## [0.0.15] - 2026-12-16
 

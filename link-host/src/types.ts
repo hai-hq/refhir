@@ -49,6 +49,14 @@ export interface AccessEntry {
   userAgent?: string;
 }
 
+/** What one client's live links hold. */
+export interface Usage {
+  /** Links that can be served. */
+  links: number;
+  /** The bytes of their files. */
+  bytes: number;
+}
+
 export interface SweepCounts {
   /** Links that can be served, and the bytes of their files. */
   links: number;
@@ -101,6 +109,8 @@ export interface Store {
   /** A client's links, newest first, `limit` at most, and only those made before `before` when it is
    * given (the last of the page before). Links that have ended are listed until they are forgotten. */
   listLinks(clientId: string, page: { limit: number; before?: { createdAt: number; id: string } }): Promise<LinkListed[]>;
+  /** How many of a client's links can be served at `now`, and the bytes of their files. */
+  usage(clientId: string, now: number): Promise<Usage>;
 
   /** Clients made over the admin API. A name is one client's: a second is `NameTaken`. */
   createClient(client: StoredClient): Promise<void>;
@@ -136,6 +146,10 @@ export interface ClientSettings {
   maxLifetimeSeconds?: number;
   maxFileBytes?: number;
   maxFilesPerLink?: number;
+  /** The most links it may have that can be served at once. */
+  maxLiveLinks?: number;
+  /** The most bytes of files its live links may hold together. */
+  maxStoredBytes?: number;
   requirePasscode?: boolean;
   /** The media types of file its links may hold, besides what the host allows. */
   allowedContentTypes?: string[];
@@ -226,6 +240,10 @@ export interface HostOptions {
   maxAttempts?: number;
   maxFileBytes?: number;
   maxFilesPerLink?: number;
+  /** The most live links one client may have. 0 allows any number. */
+  maxLiveLinks?: number;
+  /** The most bytes of files one client's live links may hold together. 0 allows any number. */
+  maxStoredBytes?: number;
   defaultLifetimeSeconds?: number;
   maxLifetimeSeconds?: number;
   retainSeconds?: number;
@@ -233,11 +251,16 @@ export interface HostOptions {
   accessKept?: number;
   maxConcurrent?: number;
   trustProxy?: number;
+  /** The addresses and ranges of the proxies in front: `X-Forwarded-For` is read only from a request
+   * that came from one. Default, when `trustProxy` is more than 0: loopback and the private ranges. */
+  trustedProxies?: string[];
   requirePasscode?: boolean;
   allowedContentTypes?: string[];
   corsOrigins?: string[];
   managementCorsOrigins?: string[];
   managementAllow?: string[];
+  /** `false` keeps the address and the browser of whoever asks out of the access list, and the address
+   * and the recipient out of the log and the events. */
   recordClientInfo?: boolean;
   metricsToken?: string;
   rateLimits?: Partial<RateLimits>;

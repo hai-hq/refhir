@@ -65,4 +65,6 @@ refhir --postgres 'postgresql://refhir:...@db.example.com:5432/refhir?sslmode=ve
 
 **Export jobs are durable.** `$export` records each job in a `jobs` table in the same database (SQLite file or Postgres), so `GET /export/{job}` and `GET /export/{job}/file` still answer after a restart. The NDJSON output is a file under `[export].dir`. With `--memory` the table is in memory too, so nothing survives a restart.
 
+**An export is its caller's.** With SMART, an export holds only the types the token may read in full, and the job remembers the client and user that started it: anyone else polling it or fetching its file gets `404`. One caller may start 20 exports an hour (`429` beyond that), and finished files older than a day are removed when the next export is asked for.
+
 **Several servers can share the job table.** A job is worked on by one server at a time. If that server stops, another takes the job over once its 30-second lease runs out, and a job that has been started three times without finishing is marked failed rather than run forever. Exports write to the local `[export].dir`, so use a directory that every server serving `/export` can reach.

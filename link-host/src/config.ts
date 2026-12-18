@@ -5,7 +5,7 @@ import { readFileSync } from 'node:fs';
 import { DEFAULTS } from './app.js';
 import { SETTING_FIELDS, STORED_ID, checkFields, toSettings } from './clients.js';
 import type { Client, ClientSettings, HostOptions, RateLimits } from './types.js';
-import { addressList } from './util.js';
+import { PRIVATE_RANGES, addressList } from './util.js';
 
 const DAY = 86_400;
 const LOOPBACK = new Set(['127.0.0.1', '::1', 'localhost']);
@@ -162,6 +162,21 @@ export function loadConfig(env: Env = process.env, { read = (file: string) => re
     );
   }
 
+  // Who is a proxy: a caller that reaches the host some other way could write any X-Forwarded-For.
+  const trustedProxies = list('TRUSTED_PROXIES');
+  if (trustedProxies) {
+    try {
+      addressList(trustedProxies, 'TRUSTED_PROXIES');
+    } catch (error) {
+      bad((error as Error).message);
+    }
+    if (!trustProxy) notes.push('TRUSTED_PROXIES is set and TRUST_PROXY is 0, so X-Forwarded-For is not read: set TRUST_PROXY to the number of proxies in front.');
+  } else if (trustProxy) {
+    notes.push(
+      `TRUST_PROXY is set and TRUSTED_PROXIES is not, so X-Forwarded-For is believed from any loopback or private address (${PRIVATE_RANGES.join(', ')}): set TRUSTED_PROXIES to the proxy's address or range to believe it from that alone.`,
+    );
+  }
+
   const ticketSecret = secret('TICKET_SECRET');
   const metricsToken = secret('METRICS_TOKEN');
 
@@ -170,6 +185,7 @@ export function loadConfig(env: Env = process.env, { read = (file: string) => re
     clients,
     ...(publicUrl ? { publicUrl } : {}),
     trustProxy,
+    ...(trustedProxies ? { trustedProxies } : {}),
     ...(ticketSecret ? { ticketSecret } : {}),
     ...(metricsToken ? { metricsToken } : {}),
     corsOrigins: list('CORS_ORIGINS') ?? ['*'],
@@ -182,6 +198,8 @@ export function loadConfig(env: Env = process.env, { read = (file: string) => re
     maxAttempts: number('MAX_ATTEMPTS', DEFAULTS.maxAttempts, { min: 1, max: 20 }),
     maxFileBytes: number('MAX_FILE_BYTES', DEFAULTS.maxFileBytes, { min: 1024, max: 1024 * 1024 * 1024 }),
     maxFilesPerLink: number('MAX_FILES_PER_LINK', DEFAULTS.maxFilesPerLink, { min: 1, max: 1000 }),
+    maxLiveLinks: number('MAX_LIVE_LINKS', DEFAULTS.maxLiveLinks, { min: 0, max: 100_000_000 }),
+    maxStoredBytes: number('MAX_STORED_BYTES', DEFAULTS.maxStoredBytes),
     defaultLifetimeSeconds: number('DEFAULT_LIFETIME_DAYS', DEFAULTS.defaultLifetimeSeconds / DAY, { min: 1, max: 36500 }) * DAY,
     maxLifetimeSeconds: number('MAX_LIFETIME_DAYS', DEFAULTS.maxLifetimeSeconds / DAY, { min: 1, max: 36500 }) * DAY,
     retainSeconds: number('RETENTION_DAYS', DEFAULTS.retainSeconds / DAY, { min: 0, max: 36500 }) * DAY,

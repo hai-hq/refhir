@@ -281,6 +281,14 @@ export async function postgresStore(options: PostgresOptions): Promise<Store> {
       return rows.map(toListed);
     },
 
+    async usage(clientId, now) {
+      const [row] = await sql<{ links: number; bytes: string }[]>`
+        SELECT count(DISTINCT l.id)::int AS links, COALESCE(sum(f.bytes), 0)::bigint AS bytes
+        FROM links l LEFT JOIN link_files f ON f.link_id = l.id
+        WHERE l.client_id = ${clientId} AND l.active AND l.expires_at > ${now}`;
+      return { links: row?.links ?? 0, bytes: Number(row?.bytes ?? 0) };
+    },
+
     async createClient(client) {
       try {
         await sql`

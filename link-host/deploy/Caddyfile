@@ -1,4 +1,12 @@
 {$DOMAIN} {
+	# What only the operator calls, the admin API and the counts, is not passed on from the internet.
+	# Call it from the machine instead:
+	#   docker compose exec caddy wget -qO- --header "Authorization: Bearer $ADMIN_TOKEN" http://link-host:8090/admin/clients
+	# To open it to one address, add a line `not remote_ip 203.0.113.10` inside @operator, and set
+	# MANAGEMENT_ALLOW for the host too. To open it to everyone, delete these two lines.
+	@operator path /admin /admin/* /metrics
+	respond @operator 404
+
 	# A file is at most 10 MB, and a request a little more than that.
 	request_body {
 		max_size 11MB

@@ -50,11 +50,20 @@ A `Binary` can be sent and fetched as the file itself, as well as as a resource:
   (`Accept: application/pdf`) returns the content itself, with the `Binary`'s `contentType` as its
   `Content-Type` and its `securityContext` in `X-Security-Context`. `Accept: application/fhir+json`,
   no `Accept` at all, or `_format=json` (which wins over the `Accept`) returns the resource. A
-  `vread` of a version is the same.
+  `vread` of a version is the same. The content is sent with `X-Content-Type-Options: nosniff`
+  and `Content-Security-Policy: sandbox`, and HTML, XML, SVG, script or PDF as an attachment, so a
+  file someone stored cannot run in a reader's browser as a page of this server.
 
 Over [`/sync`](sync-protocol.md) a `Binary` is a resource like any other, with its content in `data`
-as base64. The server does not apply `securityContext` to who may read a `Binary`: it is stored and
-returned, and access is decided by the token's scopes, as for any other type.
+as base64.
+
+**`securityContext` decides who reaches a `Binary`** (R4 binary.html#security). With SMART, a
+`Binary` whose `securityContext` names a resource here is read (`read`, `vread`, history) only by a
+token that may read that resource, and created, changed or deleted only by one that may update it,
+in a transaction too; a search leaves out the ones the token could not read one by one. A token
+limited to one patient reaches a `Binary` whose context is in that patient's compartment. A
+context that no longer exists admits only a token that may read every resource of its type. A
+`Binary` with no `securityContext` is reached by the token's scopes for `Binary` alone.
 
 ### When a resource was written
 
@@ -130,12 +139,14 @@ resource gets its time the next time it is written.
   per name and cannot say it.
 - **A search that names no `_count` returns one page of 100 matches** with a `next` link, instead
   of every match in one response. The `self` link shows the `_count` that applied, and `total`
-  still counts every match. A `_count` in the request is used as it is, and `_count=0` returns the
-  total alone. Follow `next` (or ask for a larger `_count`) to read the rest. Set
-  `[server].default_page_size` or `REFHIR_DEFAULT_PAGE_SIZE` to change the page, or to `0` to
-  return every match as a search used to. Only a search a client sends with `GET` is paged this way:
-  a conditional update or delete, the searches behind a chain, `_has` or `_include`, a live query,
-  GraphQL, `$export` and the entries of a Bundle read every match. Without `_sort`, a page is in
+  still counts every match. A `_count` in the request is used up to 1,000 (a larger one gets 1,000
+  and a `next` link), and `_count=0` returns the total alone. Follow `next` (or ask for a larger
+  `_count`) to read the rest. Set `[server].default_page_size` or `REFHIR_DEFAULT_PAGE_SIZE` to
+  change the page, or to `0` to leave a search that names no `_count` unpaged. The server's page
+  also applies to a GraphQL list (ask for more with `_count` and `_offset`) and to `$everything`,
+  which comes a page at a time, the patient first, with a `next` link. A conditional update or
+  delete, the searches behind a chain, `_has` or `_include`, a live query, `$export` and the
+  entries of a Bundle read every match. Without `_sort`, a page is in
   index order, which is not an order a client can rely on: send `_sort` for a stable one.
 - `_sort` with a small `_count` costs about what the same search costs unsorted: it reads each
   match once and keeps only the first page. The time follows the number of matches the filters
@@ -729,10 +740,24 @@ query. The query is run against the new version, so, as R4 defines it:
   `error` included. The server does not move `requested` to `active` when it accepts one.
 - A transaction Bundle notifies once for each matching resource it wrote.
 
+**Who may write one.** A Subscription is sent everything its criteria match, so with SMART the
+token that writes one, or opens its `$websocket`, must be allowed to search all of that without a
+query limit: the criteria's type and every type its `_has` and chained parameters reach. A token
+limited to one patient may do neither.
+
 **`rest-hook`.** Each notification is a `POST` to `channel.endpoint` with
 `Content-Type: application/fhir+json` (unless a `channel.header` entry sets another, in any
 case) and the full resource as the body. Any `2xx` is delivery. Redirects are not followed: a
 `3xx` is a failed delivery. A `rest-hook` channel with no endpoint fails the same way.
+
+The endpoint must be a public address. The addresses its name resolves to are checked as the
+server connects, and a loopback, private, link-local or other internal one (a cloud metadata
+service, an admin port, the database) fails the delivery with `the endpoint is not a public
+address`, so whoever may write a Subscription cannot make the server call what only it can reach.
+Set `[features] subscription_private_endpoints = true` where every receiver is on your own
+network. A failed delivery records only `the endpoint could not be reached`, that, or the HTTP
+status, never what the connection said. Notifications for different Subscriptions go out side by
+side, so a receiver that does not answer holds up only its own.
 
 When the resource is itself a Subscription (a Subscription whose `criteria` are `Subscription` is
 told about every one that is written), its `channel.header` entries are left out of the body: they

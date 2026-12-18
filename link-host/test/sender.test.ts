@@ -25,7 +25,8 @@ it('takes a summary from ReFHIR to a receiver through the host, which never hold
     const work = fs.mkdtempSync(path.join(os.tmpdir(), 'sender-'));
     try {
       // The host makes the link, and the sender makes the key and the encrypted file.
-      const made = (await makeLink(host, { passcode: 'correct horse' })).json;
+      const week = 7 * 86_400;
+      const made = (await makeLink(host, { passcode: 'correct horse', expiresAt: Math.floor(host.now() / 1000) + week })).json;
       expect(made.passcodeRequired).toBe(true);
       const { stdout } = await run('node', [sender], {
         cwd: work,
@@ -35,6 +36,7 @@ it('takes a summary from ReFHIR to a receiver through the host, which never hold
           ACCESS_TOKEN: 'patient-token',
           PATIENT_ID: 'p1',
           MANIFEST_URL: made.manifestUrl,
+          EXPIRES_AT: String(made.expiresAt),
           LINK_FLAGS: 'P',
         },
       });
@@ -42,6 +44,7 @@ it('takes a summary from ReFHIR to a receiver through the host, which never hold
       const payload = JSON.parse(Buffer.from(link.slice('shlink:/'.length), 'base64url').toString('utf8'));
       expect(payload.flag).toBe('P');
       expect(payload.url).toBe(made.manifestUrl);
+      expect(payload.exp).toBe(made.expiresAt); // the link ends when the host ends it
 
       const upload = await call(`${host.base}/shl/${made.id}/file`, {
         method: 'POST',

@@ -152,7 +152,7 @@ pub fn check(
     let allowed_here = if exports {
         reads_something()
     } else {
-        allowed(interaction) && !(creates && !allowed("create"))
+        allowed(interaction) && (!creates || allowed("create"))
     };
     if !allowed_here {
         return Some(

@@ -4,7 +4,7 @@ import { describe, expect, it } from 'vitest';
 import { createHost } from '../src/app.js';
 
 import { memoryStore } from '../src/store/memory.js';
-import type { Store } from '../src/types.js';
+import type { HostEvent, LogEntry, Store } from '../src/types.js';
 import {
   ADMIN,
   SUMMARY,
@@ -13,6 +13,7 @@ import {
   makeLink,
   manifest,
   open,
+  putFile,
   rawRequest,
   readSome,
   startHost,
@@ -68,6 +69,31 @@ describe('what a host does to keep itself in order', () => {
     });
   });
 
+  it('logs and tells no address and no recipient when it is told not to record who asks', async () => {
+    const ask = async (options: { recordClientInfo?: boolean }) => {
+      const lines: LogEntry[] = [];
+      const events: HostEvent[] = [];
+      await using({ ...options, logger: (entry) => lines.push(entry), onEvent: (event) => void events.push(event) }, async (host) => {
+        const link = await linkWithFile(host, { passcode: 'right' });
+        await manifest(`${host.base}/shl/${link.id}`, { recipient: 'Dr Okafor', passcode: 'wrong' });
+        await manifest(`${host.base}/shl/${link.id}`, { recipient: 'Dr Okafor', passcode: 'right' });
+      });
+      return { lines, events };
+    };
+    const loud = await ask({});
+    expect(loud.events.find((event) => event.type === 'manifest.opened')).toMatchObject({ recipient: 'Dr Okafor', ip: expect.stringMatching(PEER) });
+    expect(loud.lines.find((line) => line.msg === 'request')).toHaveProperty('ip');
+
+    const quiet = await ask({ recordClientInfo: false });
+    expect(quiet.events.map((event) => event.type)).toEqual(expect.arrayContaining(['manifest.denied', 'manifest.opened']));
+    expect(quiet.lines.some((line) => line.msg === 'request')).toBe(true);
+    for (const said of [...quiet.lines, ...quiet.events]) {
+      expect(said).not.toHaveProperty('ip');
+      expect(said).not.toHaveProperty('recipient');
+      expect(JSON.stringify(said)).not.toContain('Okafor');
+    }
+  });
+
   it('counts a caller by the address a proxy saw, and only when it is told there is one', async () => {
     const through = (host: { base: string }, link: { id: string }, forwarded?: string) =>
       manifest(`${host.base}/shl/${link.id}`, { recipient: 'r' }, forwarded ? { 'x-forwarded-for': forwarded } : {});
@@ -92,6 +118,24 @@ describe('what a host does to keep itself in order', () => {
       await through(twice, c, '7.7.7.7, 198.51.100.4, 10.0.0.2');
       expect(await seen(twice, c)).toEqual(['198.51.100.4']); // two proxies
     });
+    await using({ trustProxy: 1, trustedProxies: ['10.0.0.0/8'] }, async (elsewhere) => {
+      // The test calls from loopback, which is not the proxy: a caller that goes around it is the
+      // address it came from, whatever it says, so it cannot pass for an address it is not.
+      const d = await linkWithFile(elsewhere);
+      await through(elsewhere, d, '203.0.113.9');
+      expect((await seen(elsewhere, d))[0]).toMatch(PEER);
+    });
+  });
+
+  it('shuts out a caller that forges X-Forwarded-For from around the proxy, and allows only the addresses it is told of', async () => {
+    const forged = { 'x-forwarded-for': '203.0.113.10' };
+    await using({ trustProxy: 1, trustedProxies: ['10.0.0.5'], managementAllow: ['203.0.113.10'] }, async (host) => {
+      expect((await call(`${host.base}/shl`, { method: 'POST', token: ADMIN, body: {}, headers: forged })).status).toBe(403);
+    });
+    await using({ trustProxy: 1, managementAllow: ['203.0.113.10'] }, async (host) => {
+      // From loopback, which is a proxy when none is named, the proxy's word is taken.
+      expect((await call(`${host.base}/shl`, { method: 'POST', token: ADMIN, body: {}, headers: forged })).status).toBe(201);
+    });
   });
 });
 
@@ -109,6 +153,23 @@ describe('how often a host may be asked', () => {
       expect((await call(`${host.base}/healthz`)).status).toBe(200); // a probe is never limited
       host.advance(61);
       expect((await ask()).status).toBe(200);
+    }));
+
+  it('counts an IPv6 caller by its /64, so that walking through its addresses does not reset the count', () =>
+    using({ trustProxy: 1, rateLimits: { public: 3, authFailures: 2 } }, async (host) => {
+      const link = await linkWithFile(host);
+      const from = (address: string) => manifest(`${host.base}/shl/${link.id}`, { recipient: 'r' }, { 'x-forwarded-for': address });
+      expect((await from('2001:db8:1:2::1')).status).toBe(200);
+      expect((await from('2001:db8:1:2::2')).status).toBe(200);
+      expect((await from('2001:db8:1:2:ffff:ffff:ffff:ffff')).status).toBe(200);
+      expect((await from('2001:db8:1:2::3')).status).toBe(429); // one /64 is one caller
+      expect((await from('2001:db8:1:3::1')).status).toBe(200); // and the next /64 another
+
+      const right = (address: string) => call(`${host.base}/shl`, { method: 'POST', token: ADMIN, body: {}, headers: { 'x-forwarded-for': address } });
+      await call(`${host.base}/shl`, { method: 'POST', token: 'wrong-token-number-one', body: {}, headers: { 'x-forwarded-for': '2001:db8:9:9::1' } });
+      await call(`${host.base}/shl`, { method: 'POST', token: 'wrong-token-number-two', body: {}, headers: { 'x-forwarded-for': '2001:db8:9:9::2' } });
+      expect((await right('2001:db8:9:9::3')).status).toBe(429); // shut out across the /64
+      expect((await right('2001:db8:9:8::1')).status).toBe(201);
     }));
 
   it('is only so often for one link, from anywhere, and another link is not slowed by it', () =>
@@ -229,6 +290,58 @@ describe('how often a host may be asked', () => {
     }));
 });
 
+describe('how much one client may keep', () => {
+  it('is so many live links, and a link that ends makes room for another', () =>
+    using({ maxLiveLinks: 2, clients: [{ name: 'roomy', token: 'a-roomy-client-token', maxLiveLinks: 3 }] }, async (host) => {
+      const first = (await makeLink(host)).json;
+      expect((await makeLink(host, { expiresAt: seconds(host) + 60 })).status).toBe(201);
+      const refused = await makeLink(host);
+      expect(refused.status).toBe(429);
+      expect(refused.json.error).toMatch(/2 live links, the most it may have/);
+      expect(refused.headers.get('retry-after')).toBeNull(); // it is not a matter of waiting a moment
+      expect((await call(`${host.base}/shl/${first.id}`, { method: 'DELETE', token: first.manageToken })).status).toBe(204);
+      expect((await makeLink(host)).status).toBe(201); // one switched off
+      host.advance(61);
+      expect((await makeLink(host)).status).toBe(201); // one expired
+      expect((await makeLink(host)).status).toBe(429);
+      // Another client is counted on its own, and may be given a limit of its own.
+      for (let index = 0; index < 3; index += 1) expect((await makeLink(host, {}, 'a-roomy-client-token')).status).toBe(201);
+      expect((await makeLink(host, {}, 'a-roomy-client-token')).status).toBe(429);
+    }));
+
+  it('is so many bytes of files on its live links, refused with a 413 that keeps nothing', () =>
+    using({ maxStoredBytes: 1500 }, async (host) => {
+      const one = (await makeLink(host)).json;
+      expect((await putFile(host, one, 'x'.repeat(400))).status).toBe(201); // about 600 bytes encrypted
+      expect((await putFile(host, one, 'x'.repeat(400))).status).toBe(201);
+      const refused = await putFile(host, (await makeLink(host)).json, 'x'.repeat(400));
+      expect(refused.status).toBe(413);
+      expect(refused.json.error).toMatch(/more than the 1500 bytes it may keep/);
+      expect((await host.host.store.get(one.id))?.files).toHaveLength(2);
+      expect((await call(`${host.base}/shl/${one.id}`, { method: 'DELETE', token: one.manageToken })).status).toBe(204);
+      expect((await putFile(host, (await makeLink(host)).json, 'x'.repeat(400))).status).toBe(201); // the files of an ended link do not count
+    }));
+
+  it('is a limit of the client of the link, kept in the store, which the admin API can change', () =>
+    using({ maxStoredBytes: 0 }, async (host) => {
+      const made = await call(`${host.base}/admin/clients`, { method: 'POST', token: ADMIN, body: { name: 'small', maxStoredBytes: 1000 } });
+      expect(made.status).toBe(201);
+      expect(made.json.maxStoredBytes).toBe(1000);
+      const link = (await makeLink(host, {}, made.json.token)).json;
+      expect((await putFile(host, link, 'x'.repeat(400))).status).toBe(201);
+      expect((await putFile(host, link, 'x'.repeat(400))).status).toBe(413);
+      const big = await call(`${host.base}/admin/clients/${made.json.id}`, { method: 'PATCH', token: ADMIN, body: { maxStoredBytes: 10_000 } });
+      expect(big.status).toBe(200);
+      expect((await putFile(host, link, 'x'.repeat(400))).status).toBe(201);
+      const wrong = await call(`${host.base}/admin/clients/${made.json.id}`, { method: 'PATCH', token: ADMIN, body: { maxStoredBytes: 1.5 } });
+      expect(wrong.status).toBe(400);
+      expect(wrong.json.error).toMatch(/maxStoredBytes is a whole number of bytes/);
+      // No limit at all, for the admin's links, with 0.
+      const admins = (await makeLink(host)).json;
+      for (let index = 0; index < 3; index += 1) expect((await putFile(host, admins, 'x'.repeat(400))).status).toBe(201);
+    }));
+});
+
 describe('what a host says about itself', () => {
   it('says what each answer is, and tells a browser not to keep it or guess at it', async () => {
     await using(async (plain) => {
@@ -346,6 +459,7 @@ describe('where a host keeps its links', () => {
       ping: () => inner.ping(),
       close: () => inner.close(),
       listLinks: (clientId, page) => inner.listLinks(clientId, page),
+      usage: (clientId, now) => inner.usage(clientId, now),
       createClient: (client) => inner.createClient(client),
       getClient: (id) => inner.getClient(id),
       clientByToken: (hash) => inner.clientByToken(hash),

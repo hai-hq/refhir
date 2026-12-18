@@ -36,7 +36,7 @@ import {
   type SweepCounts,
   type Verdict,
 } from './types.js';
-import { addressList, base64url, clientAddress, same, sha256 } from './util.js';
+import { PRIVATE_RANGES, addressList, base64url, callerKey, clientAddress, same, sha256 } from './util.js';
 
 const scryptAsync = promisify(scrypt) as (password: string, salt: Buffer, keylen: number) => Promise<Buffer>;
 
@@ -58,6 +58,8 @@ export const DEFAULTS = Object.freeze({
   maxAttempts: 20,
   maxFileBytes: 10 * 1024 * 1024,
   maxFilesPerLink: 10,
+  maxLiveLinks: 1000,
+  maxStoredBytes: 1024 * 1024 * 1024,
   defaultLifetimeSeconds: 30 * DAY,
   maxLifetimeSeconds: 365 * DAY,
   retainSeconds: 30 * DAY,
@@ -72,6 +74,8 @@ type Kind = 'public' | 'management' | 'ops';
 interface Ctx {
   requestId: string;
   ip: string;
+  /** What the caller is counted by in a rate limit: its address, or the /64 of an IPv6 one. */
+  caller: string;
   route: string;
   kind: Kind;
   client?: string;
@@ -220,6 +224,8 @@ export async function createHost(options: HostOptions): Promise<Host> {
     maxAttempts = DEFAULTS.maxAttempts,
     maxFileBytes = DEFAULTS.maxFileBytes,
     maxFilesPerLink = DEFAULTS.maxFilesPerLink,
+    maxLiveLinks = DEFAULTS.maxLiveLinks,
+    maxStoredBytes = DEFAULTS.maxStoredBytes,
     defaultLifetimeSeconds = DEFAULTS.defaultLifetimeSeconds,
     maxLifetimeSeconds = DEFAULTS.maxLifetimeSeconds,
     retainSeconds = DEFAULTS.retainSeconds,
@@ -227,6 +233,7 @@ export async function createHost(options: HostOptions): Promise<Host> {
     accessKept = DEFAULTS.accessKept,
     maxConcurrent = DEFAULTS.maxConcurrent,
     trustProxy = DEFAULTS.trustProxy,
+    trustedProxies,
     requirePasscode = false,
     allowedContentTypes,
     corsOrigins = ['*'],
@@ -250,6 +257,8 @@ export async function createHost(options: HostOptions): Promise<Host> {
   const ticketSecret = options.ticketSecret ?? (await store.secret('ticket'));
   const allowedTypes = allowedContentTypes?.map((type) => type.toLowerCase());
   const managementAllows = managementAllow?.length ? addressList(managementAllow, 'managementAllow') : null;
+  // A header that says where a request came from is believed only from a proxy the host was told of.
+  const fromProxy = addressList(trustedProxies ?? [...PRIVATE_RANGES], 'trustedProxies');
   const https = /^https:/i.test(publicUrl ?? '');
 
   const seconds = () => Math.floor(now() / 1000);
@@ -262,7 +271,8 @@ export async function createHost(options: HostOptions): Promise<Host> {
     perLink: rateLimiter({ limit: rateLimits.perLink, now }),
     management: rateLimiter({ limit: rateLimits.management, now }),
     create: rateLimiter({ limit: rateLimits.create, now }),
-    authFailures: rateLimiter({ limit: rateLimits.authFailures, windowSeconds: 300, now }),
+    // A shut-out is not forgotten to make room: a flood of new addresses cannot lift one.
+    authFailures: rateLimiter({ limit: rateLimits.authFailures, windowSeconds: 300, now, evict: false }),
   };
   const limited = (bucket: string, limit: Limit) => {
     if (limit.ok) return;
@@ -270,16 +280,24 @@ export async function createHost(options: HostOptions): Promise<Host> {
     throw tooMany(limit);
   };
 
+  // Who asked and from where are not logged or told when the host is not to record them.
+  const scrub = (fields: Record<string, unknown>) => {
+    if (recordClientInfo) return fields;
+    const { ip: _ip, recipient: _recipient, ...rest } = fields;
+    return rest;
+  };
+
   // What is logged says which link by its first eight characters, which is enough to follow one
   // through the logs and no use for opening it: a link's address is the capability.
   function log(level: 'info' | 'warn' | 'error', msg: string, fields: Record<string, unknown> = {}) {
-    const { id, ...rest } = fields;
+    const { id, ...rest } = scrub(fields);
     const entry = { ts: new Date(now()).toISOString(), level, msg, ...(typeof id === 'string' ? { link: id.slice(0, 8) } : {}), ...rest };
     if (logger) logger(entry);
     else if (level === 'error') console.error(msg, rest.error ?? '');
   }
   const failure = (error: unknown) => String((error as Error)?.stack ?? error);
-  function emit(type: string, fields: Record<string, unknown> = {}) {
+  function emit(type: string, given: Record<string, unknown> = {}) {
+    const fields = scrub(given);
     const event: HostEvent = { type, at: seconds(), ...fields };
     log('info', type, fields);
     if (!onEvent) return;
@@ -326,10 +344,10 @@ export async function createHost(options: HostOptions): Promise<Host> {
   }
 
   async function who(c: C, ctx: Ctx): Promise<Known> {
-    limited('auth-failures', limiters.authFailures.blocked(ctx.ip));
+    limited('auth-failures', limiters.authFailures.blocked(ctx.caller));
     const known = await identify(c, ctx);
     if (!known) {
-      limiters.authFailures.hit(ctx.ip);
+      limiters.authFailures.hit(ctx.caller);
       throw new Refused(401, { error: 'a token that may make links is required' });
     }
     admit(known, ctx);
@@ -337,9 +355,9 @@ export async function createHost(options: HostOptions): Promise<Host> {
   }
 
   function requireManager(c: C, ctx: Ctx, link: Link | null): asserts link is Link {
-    limited('auth-failures', limiters.authFailures.blocked(ctx.ip));
+    limited('auth-failures', limiters.authFailures.blocked(ctx.caller));
     if (!manages(link, c)) {
-      if (link) limiters.authFailures.hit(ctx.ip);
+      if (link) limiters.authFailures.hit(ctx.caller);
       throw notYours(link);
     }
   }
@@ -347,7 +365,7 @@ export async function createHost(options: HostOptions): Promise<Host> {
   // Whoever holds a link's own token, or the client that made it. Answers the same question, to ask
   // again of the link as a transaction holds it.
   async function requireOwner(c: C, ctx: Ctx, link: Link | null): Promise<(held: Link | null) => held is Link> {
-    limited('auth-failures', limiters.authFailures.blocked(ctx.ip));
+    limited('auth-failures', limiters.authFailures.blocked(ctx.caller));
     if (manages(link, c)) return (held): held is Link => manages(held, c);
     if (link) {
       const known = await identify(c, ctx);
@@ -356,16 +374,16 @@ export async function createHost(options: HostOptions): Promise<Host> {
         return (held): held is Link => held !== null && ownerOf(held) === known.owner;
       }
       // A client's own token on another's link is not a guess at a token.
-      if (!known) limiters.authFailures.hit(ctx.ip);
+      if (!known) limiters.authFailures.hit(ctx.caller);
     }
     throw notYours(link);
   }
 
   function requireAdmin(c: C, ctx: Ctx) {
     if (!adminToken) throw notFound();
-    limited('auth-failures', limiters.authFailures.blocked(ctx.ip));
+    limited('auth-failures', limiters.authFailures.blocked(ctx.caller));
     if (!same(bearer(c), adminToken)) {
-      limiters.authFailures.hit(ctx.ip);
+      limiters.authFailures.hit(ctx.caller);
       throw new Refused(401, { error: 'the admin token is required' });
     }
     ctx.client = 'admin';
@@ -435,9 +453,17 @@ export async function createHost(options: HostOptions): Promise<Host> {
       maxLifetimeSeconds: maxLifetime,
       maxFileBytes: client.maxFileBytes ?? maxFileBytes,
       maxFilesPerLink: client.maxFilesPerLink ?? maxFilesPerLink,
+      maxLiveLinks: client.maxLiveLinks ?? maxLiveLinks,
+      maxStoredBytes: client.maxStoredBytes ?? maxStoredBytes,
       requirePasscode: client.requirePasscode ?? requirePasscode,
     };
   };
+  // The limits of the client a link is kept under, as they are now: one the host was given, one kept
+  // in the store, or the host's own for one it no longer knows or that its `authenticate` named.
+  async function ownerPolicy(owner: string) {
+    const client = configured.get(owner)?.client ?? (STORED_ID.test(owner) ? (await store.getClient(owner))?.settings : undefined) ?? {};
+    return policyOf(client as Client);
+  }
   // What a hook is told of a link: nothing that opens it.
   const describe = (link: Link): LinkSummary => ({
     id: link.id,
@@ -473,6 +499,13 @@ export async function createHost(options: HostOptions): Promise<Host> {
       throw new Refused(400, { error: `expiresAt is later than this host keeps a link: ${latest} at the latest` });
     }
     await permitted(authorizeCreate, { client: client.name, options: asked, ip: ctx.ip, request: c.req.raw });
+    // Counted before the link is made, so links made at the same moment may go a few over.
+    if (policy.maxLiveLinks && (await store.usage(owner, seconds())).links >= policy.maxLiveLinks) {
+      metrics.count('shl_refused_total', { reason: 'live-links' });
+      throw new Refused(429, {
+        error: `this client has ${policy.maxLiveLinks} live links, the most it may have: switch some off, or wait for them to end`,
+      });
+    }
 
     const id = base64url(randomBytes(32));
     const manageToken = base64url(randomBytes(32));
@@ -531,6 +564,15 @@ export async function createHost(options: HostOptions): Promise<Host> {
     if (!looksEncrypted(text)) {
       throw new Refused(400, {
         error: 'a file has to be a compact JWE (alg dir, enc A256GCM): this host stores only encrypted files',
+      });
+    }
+    const owner = ownerOf(first);
+    const most = (await ownerPolicy(owner)).maxStoredBytes;
+    // Counted before the file is kept, so files put at the same moment may go a little over.
+    if (most && (await store.usage(owner, seconds())).bytes + text.length > most) {
+      metrics.count('shl_refused_total', { reason: 'stored-bytes' });
+      throw new Refused(413, {
+        error: `the live links of this client would hold more than the ${most} bytes it may keep: switch some off, or wait for them to end`,
       });
     }
     const outcome = await store.update(id, async (link, tx) => {
@@ -890,7 +932,7 @@ export async function createHost(options: HostOptions): Promise<Host> {
     } catch {
       peer = undefined;
     }
-    return clientAddress(peer, c.req.header('x-forwarded-for'), trustProxy);
+    return clientAddress(peer, c.req.header('x-forwarded-for'), trustProxy, fromProxy);
   };
 
   const securityHeaders: Record<string, string> = {
@@ -926,12 +968,13 @@ export async function createHost(options: HostOptions): Promise<Host> {
   // itself, and the line that says what happened.
   app.use('*', async (c, next) => {
     const started = Date.now();
-    const ctx: Ctx = { requestId: randomBytes(6).toString('hex'), ip: '', route: 'unknown', kind: 'public' };
+    const ctx: Ctx = { requestId: randomBytes(6).toString('hex'), ip: '', caller: '', route: 'unknown', kind: 'public' };
     c.set('ctx', ctx);
     inFlight += 1;
     let response: Response;
     try {
       ctx.ip = addressOf(c);
+      ctx.caller = callerKey(ctx.ip);
       await next();
       response = c.res;
     } catch (error) {
@@ -976,8 +1019,8 @@ export async function createHost(options: HostOptions): Promise<Host> {
         metrics.count('shl_refused_total', { reason: 'address' });
         throw new Refused(403, { error: 'not allowed from this address' });
       }
-      if (kind === 'public') limited('public', limiters.public.hit(ctx.ip));
-      if (kind === 'management') limited('management', limiters.management.hit(ctx.ip));
+      if (kind === 'public') limited('public', limiters.public.hit(ctx.caller));
+      if (kind === 'management') limited('management', limiters.management.hit(ctx.caller));
       await next();
     };
 
@@ -995,9 +1038,9 @@ export async function createHost(options: HostOptions): Promise<Host> {
     },
     metrics: (c, ctx) => {
       if (!metricsToken) throw notFound();
-      limited('auth-failures', limiters.authFailures.blocked(ctx.ip));
+      limited('auth-failures', limiters.authFailures.blocked(ctx.caller));
       if (!same(bearer(c), metricsToken)) {
-        limiters.authFailures.hit(ctx.ip);
+        limiters.authFailures.hit(ctx.caller);
         throw new Refused(401, { error: 'a metrics token is required' });
       }
       metrics.set('shl_in_flight', inFlight);
@@ -1035,7 +1078,7 @@ export async function createHost(options: HostOptions): Promise<Host> {
   });
   app.notFound(async (c) => {
     // A guess at an address counts against the caller like any other request of a receiver's.
-    limited('public', limiters.public.hit(c.get('ctx').ip));
+    limited('public', limiters.public.hit(c.get('ctx').caller));
     return reply(404, { error: 'not found' });
   });
 

@@ -205,6 +205,10 @@ export async function sqliteStore(options: SqliteOptions): Promise<SqliteStore> 
       WHERE client_id = ? AND (? IS NULL OR created_at < ? OR (created_at = ? AND id < ?))
       ORDER BY created_at DESC, id DESC
       LIMIT ?`),
+    usage: db.prepare(`
+      SELECT count(DISTINCT l.id) AS links, COALESCE(SUM(f.bytes), 0) AS bytes
+      FROM links l LEFT JOIN link_files f ON f.link_id = l.id
+      WHERE l.client_id = ? AND l.active = 1 AND l.expires_at > ?`),
     client: db.prepare('SELECT * FROM link_clients WHERE id = ?'),
     clientByToken: db.prepare('SELECT * FROM link_clients WHERE token_hash = ?'),
     clients: db.prepare('SELECT * FROM link_clients ORDER BY created_at, id'),
@@ -384,6 +388,11 @@ export async function sqliteStore(options: SqliteOptions): Promise<SqliteStore> 
     async listLinks(clientId, { limit, before }) {
       const at = before?.createdAt ?? null;
       return rows<ListedRow>(sql.links, clientId, at, at, at, before?.id ?? null, limit).map(toListed);
+    },
+
+    async usage(clientId, now) {
+      const found = row<{ links: number; bytes: number }>(sql.usage, clientId, now);
+      return { links: found?.links ?? 0, bytes: Number(found?.bytes ?? 0) };
     },
 
     async createClient(client) {
