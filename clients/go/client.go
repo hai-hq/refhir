@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -721,7 +721,7 @@ func (c *Client) resubscribe() {
 	for id := range c.subs {
 		ids = append(ids, id)
 	}
-	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	slices.Sort(ids)
 	mods := make([]modification, 0, len(ids))
 	for _, id := range ids {
 		sub := c.subs[id]
@@ -788,8 +788,7 @@ func (c *Client) dialUntilCancelled() (*websocket.Conn, error) {
 			return conn, nil
 		}
 		wait := backoff
-		var refused *UpgradeError
-		if errors.As(err, &refused) {
+		if refused, ok := errors.AsType[*UpgradeError](err); ok {
 			// A token the server does not accept, even one the source has just renewed, will not be
 			// accepted by asking again.
 			if refused.Status == http.StatusUnauthorized || refused.Status == http.StatusForbidden {

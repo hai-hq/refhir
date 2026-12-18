@@ -8,7 +8,7 @@ TypeScript sibling: [`clients/ts`](../ts) (`@haihq/refhir`)
 
 ## Requirements
 
-- Go 1.23+
+- Go 1.27+
 - A running `refhir` server (see [Getting started](../../docs/getting-started.md))
 
 ## Install

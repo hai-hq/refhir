@@ -1,5 +1,5 @@
 module github.com/hai-hq/refhir/clients/go
 
-go 1.23
+go 1.27
 
-require github.com/coder/websocket v1.8.15
+require github.com/coder/websocket v1.8.17
