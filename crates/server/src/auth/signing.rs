@@ -10,7 +10,7 @@ use jsonwebtoken::EncodingKey;
 use refhir_persistence::AuthStore;
 use rsa::pkcs8::{DecodePrivateKey, EncodePrivateKey, LineEnding};
 use rsa::traits::PublicKeyParts;
-use rsa::{RsaPrivateKey, RsaPublicKey};
+use rsa::{PrivateKey as RsaPrivateKey, PublicKey as RsaPublicKey};
 use sha2::{Digest, Sha256};
 
 use super::store::SIGNING_KEY;
@@ -57,7 +57,7 @@ const NO_KEY_YET: &str = "the smart signing key has not been created yet; start 
 fn seal(key: &RsaPrivateKey, passphrase: Option<&str>) -> String {
     let pem = match passphrase {
         Some(passphrase) => key
-            .to_pkcs8_encrypted_pem(&mut rand::thread_rng(), passphrase, LineEnding::LF)
+            .to_pkcs8_encrypted_pem(passphrase, LineEnding::LF)
             .expect("encrypt signing key")
             .to_string(),
         None => {
@@ -144,7 +144,7 @@ fn load_with(
             Ok(None) => {}
             Err(err) => return Err(format!("smart signing key could not be read: {err}")),
         }
-        let key = RsaPrivateKey::new(&mut rand::thread_rng(), 2048).expect("rsa key");
+        let key = RsaPrivateKey::new(&mut getrandom::SysRng, 2048).expect("rsa key");
         let json = seal(&key, passphrase);
         // Another server may have created a key meanwhile; then loop and use that one.
         match store.auth_insert(SIGNING_KEY, ACTIVE, &json, u64::MAX, 0) {
@@ -159,8 +159,8 @@ fn keys_from_rsa(key: &RsaPrivateKey) -> ServerKeys {
     let pem = key.to_pkcs8_pem(LineEnding::LF).expect("pem");
     let encoding = EncodingKey::from_rsa_pem(pem.as_bytes()).expect("encoding key");
     let public = RsaPublicKey::from(key);
-    let n = URL_SAFE_NO_PAD.encode(public.n().to_bytes_be());
-    let e = URL_SAFE_NO_PAD.encode(public.e().to_bytes_be());
+    let n = URL_SAFE_NO_PAD.encode(public.n().as_ref().to_be_bytes_trimmed_vartime());
+    let e = URL_SAFE_NO_PAD.encode(public.e().to_be_bytes_trimmed_vartime());
     // RFC 7638 thumbprint, so a new key always gets a new kid.
     let thumbprint = format!(r#"{{"e":"{e}","kty":"RSA","n":"{n}"}}"#);
     ServerKeys {
@@ -183,6 +183,25 @@ mod tests {
         let second = load_or_create(&store).unwrap();
         assert_eq!(first.kid, second.kid);
         assert_eq!(first.n, second.n);
+    }
+
+    /// A key that 0.0.15 (rsa 0.9) stored under a passphrase opens, and is the same key.
+    #[test]
+    fn a_key_sealed_by_the_previous_release_still_opens() {
+        let store = MemoryAuthStore::default();
+        let sealed = include_str!("../testdata/sealed-0.0.15/smart-key.pem");
+        let json = serde_json::to_string(sealed).unwrap();
+        assert!(store
+            .auth_insert(SIGNING_KEY, ACTIVE, &json, u64::MAX, 0)
+            .unwrap());
+        let opened = load_or_create_with(&store, Some("old passphrase")).unwrap();
+        let clear = RsaPrivateKey::from_pkcs8_pem(include_str!(
+            "../testdata/sealed-0.0.15/smart-key-clear.pem"
+        ))
+        .unwrap();
+        let expected = keys_from_rsa(&clear);
+        assert_eq!((opened.n, opened.e), (expected.n, expected.e));
+        assert!(load_or_create_with(&store, Some("new passphrase")).is_err());
     }
 
     #[test]

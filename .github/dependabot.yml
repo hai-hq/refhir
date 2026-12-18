@@ -17,6 +17,10 @@ updates:
     groups:
       ts-minor-and-patch:
         update-types: [minor, patch]
+    # @types/node follows the oldest Node the package supports, not the newest Node there is.
+    ignore:
+      - dependency-name: "@types/node"
+        update-types: ["version-update:semver-major"]
 
   - package-ecosystem: npm
     directory: /site
@@ -26,6 +30,10 @@ updates:
     groups:
       site-minor-and-patch:
         update-types: [minor, patch]
+    # astro check refuses TypeScript 7 ("install TypeScript 6 instead"); lift this once it doesn't.
+    ignore:
+      - dependency-name: typescript
+        versions: [">=7"]
 
   - package-ecosystem: npm
     directory: /link-host
@@ -35,11 +43,19 @@ updates:
     groups:
       link-host-minor-and-patch:
         update-types: [minor, patch]
+    # @types/node follows the oldest Node the package supports, not the newest Node there is.
+    ignore:
+      - dependency-name: "@types/node"
+        update-types: ["version-update:semver-major"]
 
   - package-ecosystem: docker
     directory: /link-host
     schedule:
       interval: weekly
+    # Odd-numbered Node releases never become LTS and are out of support within a year.
+    ignore:
+      - dependency-name: node
+        versions: ["23.x", "25.x", "27.x", "29.x"]
 
   - package-ecosystem: gomod
     directory: /clients/go
@@ -54,8 +70,14 @@ updates:
     groups:
       actions:
         patterns: ["*"]
+    # This action's tag is the Rust version; it moves with rust-toolchain.toml, not on its own.
+    ignore:
+      - dependency-name: dtolnay/rust-toolchain
 
   - package-ecosystem: docker
     directory: /
     schedule:
       interval: weekly
+    # The build image's Rust is rust-toolchain.toml's; change both together, by hand.
+    ignore:
+      - dependency-name: rust

@@ -29,7 +29,7 @@ publish = false
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-thiserror = "1"
+thiserror = "2"
 rusqlite = { version = "0.41", features = ["bundled"] }
 postgres = { version = "0.19", features = ["with-serde_json-1"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "net", "signal", "fs", "io-util"] }
@@ -45,13 +45,16 @@ http-body-util = "0.1"
 ureq = { version = "2.12", default-features = false, features = ["tls"] }
 flate2 = "1"
 tar = "0.4"
-base64 = "0.22"
-jsonwebtoken = "9.3"
+base64 = "0.23"
+jsonwebtoken = { version = "12", default-features = false, features = ["rust_crypto", "use_pem"] }
 rand = "0.8"
-rsa = { version = "0.9", features = ["pem", "pkcs5"] }
+rsa = { version = "0.10", features = ["pkcs5"] }
+# Turned on for rsa's key encoding: PBES2 encryption with the operating system's random numbers.
+pkcs8 = { version = "0.11", features = ["getrandom", "pem"] }
+getrandom = { version = "0.4", features = ["sys_rng"] }
 sha2 = "0.10"
 hmac = "0.12"
-toml = "0.8"
+toml = "1"
 unicode-normalization = "0.1"
 
 # Key derivation and RSA are unusably slow unoptimised; the SMART key tests depend on them.
@@ -63,7 +66,7 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.sha2]
 opt-level = 3
-[profile.dev.package.num-bigint-dig]
+[profile.dev.package.crypto-bigint]
 opt-level = 3
 
 # Bulk package installs parse and store hundreds of MB; unoptimised SQLite and JSON make a

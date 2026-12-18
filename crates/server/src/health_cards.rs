@@ -687,12 +687,12 @@ const ENCRYPTED_END: &str = "-----END ENCRYPTED PRIVATE KEY-----";
 
 /// A `PRIVATE KEY` PEM as an `ENCRYPTED PRIVATE KEY` PEM under `passphrase`.
 fn seal(pem: &str, passphrase: &str) -> Result<String, String> {
-    use rsa::pkcs8::PrivateKeyInfo;
+    use rsa::pkcs8::PrivateKeyInfoRef as PrivateKeyInfo;
     let der = pkcs8_der(pem)?;
     let info = PrivateKeyInfo::try_from(der.as_slice())
         .map_err(|err| format!("the health card key: {err}"))?;
     let sealed = info
-        .encrypt(&mut rand::thread_rng(), passphrase)
+        .encrypt(passphrase)
         .map_err(|err| format!("cannot encrypt the health card key: {err}"))?;
     let body = STANDARD.encode(sealed.as_bytes());
     let mut out = format!("{ENCRYPTED_BEGIN}\n");
@@ -707,7 +707,7 @@ fn seal(pem: &str, passphrase: &str) -> Result<String, String> {
 
 /// The PKCS#8 DER inside an `ENCRYPTED PRIVATE KEY` PEM, opened with `passphrase`.
 fn unseal(pem: &str, passphrase: &str) -> Result<Vec<u8>, String> {
-    use rsa::pkcs8::EncryptedPrivateKeyInfo;
+    use rsa::pkcs8::EncryptedPrivateKeyInfoRef as EncryptedPrivateKeyInfo;
     let start = pem.find(ENCRYPTED_BEGIN).ok_or("not an encrypted key")? + ENCRYPTED_BEGIN.len();
     let end = pem[start..]
         .find(ENCRYPTED_END)
@@ -782,6 +782,16 @@ mod tests {
     use refhir_persistence::AuthStore;
     use ring::signature::{UnparsedPublicKey, ECDSA_P256_SHA256_FIXED};
     use std::io::Read;
+
+    /// A health card key that 0.0.15 (pkcs8 0.10) sealed opens, and is the same key.
+    #[test]
+    fn a_health_card_key_sealed_by_the_previous_release_still_opens() {
+        let sealed = include_str!("testdata/sealed-0.0.15/card-key.pem");
+        let opened = IssuerKey::from_der(&unseal(sealed, "old passphrase").unwrap()).unwrap();
+        let clear =
+            IssuerKey::from_pem(include_str!("testdata/sealed-0.0.15/card-key-clear.pem")).unwrap();
+        assert_eq!(opened.kid(), clear.kid());
+    }
 
     #[test]
     fn a_sealed_health_card_key_opens_with_its_passphrase_and_no_other() {
