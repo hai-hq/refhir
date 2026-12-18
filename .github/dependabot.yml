@@ -54,8 +54,14 @@ updates:
     groups:
       actions:
         patterns: ["*"]
+    # This action's tag is the Rust version; it moves with rust-toolchain.toml, not on its own.
+    ignore:
+      - dependency-name: dtolnay/rust-toolchain
 
   - package-ecosystem: docker
     directory: /
     schedule:
       interval: weekly
+    # The build image's Rust is rust-toolchain.toml's; change both together, by hand.
+    ignore:
+      - dependency-name: rust
