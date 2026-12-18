@@ -79,7 +79,10 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   and `$everything` is paged with `_count`, `_offset` and a `next` link.
 - **`$install` installs only from the package registry.** A version such as `1.tgz` was read as a
   file on the server.
-- **The server warns when SMART is off on an address other than loopback.**
+- **The server will not start without SMART on an address other than loopback** unless
+  `[server] allow_unauthenticated = true` (`REFHIR_ALLOW_UNAUTHENTICATED=1`) says a gateway in
+  front decides who gets through. Without SMART anyone who reached it could read, change and
+  delete every resource, and nothing said so.
 - **The SMART Health Links host believes `X-Forwarded-For` only from its proxy.** `TRUSTED_PROXIES`
   names it (loopback and private ranges when unset), and the documented `docker run` publishes on
   `127.0.0.1`.
@@ -103,6 +106,10 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   the scopes its own URL would, and a Subscription needs search of what it matches.
 - `_count` above 1,000 gets 1,000 and a `next` link; `$everything` answers a page at a time (the
   server's page size unless `_count` says otherwise); GraphQL lists are paged the same way.
+- **Without SMART, a bind other than loopback refuses to start.** This includes the container
+  image, which listens on `0.0.0.0`: run it with `-e REFHIR_ALLOW_UNAUTHENTICATED=1` (and publish
+  the port on `127.0.0.1`), or turn SMART on. Behind a gateway that authenticates, set
+  `[server] allow_unauthenticated = true`; the Helm chart's value is `server.allowUnauthenticated`.
 - `GET /export/{id}` and its file answer only the client and user that started the export.
 - The host's `/healthz` shows only `status` and `role` without the admin token.
 - With `admin_bind` set, `/admin` on the public listener is `404`.

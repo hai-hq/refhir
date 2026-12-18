@@ -10,6 +10,8 @@ Configuration file search order: `./refhir.toml`, `/etc/refhir/refhir.toml`, or 
 
 `[server].default_page_size` (or `REFHIR_DEFAULT_PAGE_SIZE`, and it has no CLI flag) is how many matches a search `GET` returns on a page when it names no `_count`: 100 by default, and `0` returns every match in one response. See [FHIR API](fhir-api.md#search).
 
+`[server].allow_unauthenticated` (or `REFHIR_ALLOW_UNAUTHENTICATED=1`, and it has no CLI flag) lets the server start without SMART on a bind other than loopback. Without SMART every request may read, change and delete every resource, so the server refuses to start that way unless this says a gateway in front decides who gets through; it then warns at start-up. Off by default. The container image listens on `0.0.0.0`, so running it without SMART needs this too: publish the port on `127.0.0.1` (`-p 127.0.0.1:8080:8080`) unless something in front authenticates. A host that serves every tenant keeps SMART per tenant and is not checked.
+
 `[server].max_request_bytes` (or `REFHIR_MAX_REQUEST_BYTES`, and it has no CLI flag) is the largest request the server takes, in bytes: a REST request's body, or one `/sync` message. It is 33554432 (32 MiB) by default, room for a 10 MB file sent as a `Binary` in JSON. A larger request is refused with `413` and an `OperationOutcome` (`too-costly`); a `/sync` message more than twice as large closes the socket (close code 1009). A replica holds a request to the same limit before it sends it to the primary, and a host that serves every tenant (`--all-tenants`) applies it to each tenant. A `/sync` client must read messages as large as the limit for a reply that carries a large `Binary`.
 
 ## Upgrading a package

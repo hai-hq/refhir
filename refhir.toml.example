@@ -31,6 +31,10 @@ bind = "0.0.0.0:8080"
 # (base64 makes it about 13.4 MB). It is the same on a tenant host, for every tenant.
 # REFHIR_MAX_REQUEST_BYTES.
 # max_request_bytes = 33554432
+# Without SMART, a bind other than loopback lets anyone who reaches the server read, change and
+# delete every resource, so the server refuses to start that way unless this says a gateway in
+# front decides who gets through. REFHIR_ALLOW_UNAUTHENTICATED.
+# allow_unauthenticated = false
 
 [database]
 kind = "sqlite" # sqlite | memory | postgres

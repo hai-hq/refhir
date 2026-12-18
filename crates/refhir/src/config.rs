@@ -244,6 +244,9 @@ pub struct ServerSection {
     /// The largest request body (or `/sync` message) the server takes, in bytes. See
     /// `[server] max_request_bytes` in `refhir.toml.example`.
     pub max_request_bytes: Option<usize>,
+    /// Serve without SMART on an address other than loopback. See `[server]
+    /// allow_unauthenticated` in `refhir.toml.example`.
+    pub allow_unauthenticated: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -509,6 +512,9 @@ pub struct ResolvedConfig {
     pub default_page_size: usize,
     /// The largest request body, or `/sync` message, in bytes; above it the answer is a 413.
     pub max_request_bytes: usize,
+    /// Start without SMART on an address other than loopback, where a gateway in front decides
+    /// who gets through.
+    pub allow_unauthenticated: bool,
     /// Observing by default: usage, the request log and the audit trail are on, and nothing is
     /// limited until an operator sizes a limit for their traffic.
     pub governance: GovernanceConfig,
@@ -552,6 +558,7 @@ impl ResolvedConfig {
             subscription_private_endpoints: false,
             default_page_size: refhir_server::DEFAULT_PAGE_SIZE,
             max_request_bytes: refhir_server::DEFAULT_MAX_REQUEST_BYTES,
+            allow_unauthenticated: false,
             governance: GovernanceConfig::observing(),
             role: Role::Primary,
             primary_url: None,
@@ -582,6 +589,9 @@ impl ResolvedConfig {
         }
         if let Some(size) = file.server.default_page_size {
             self.default_page_size = size;
+        }
+        if let Some(allow) = file.server.allow_unauthenticated {
+            self.allow_unauthenticated = allow;
         }
         if let Some(bytes) = file.server.max_request_bytes {
             if bytes == 0 {
@@ -1079,6 +1089,10 @@ pub fn apply_env(cfg: &mut ResolvedConfig) -> Result<(), String> {
     if let Some(url) = env_value("REFHIR_PUBLIC_URL") {
         cfg.public_url = Some(url);
     }
+    if let Some(value) = env_value("REFHIR_ALLOW_UNAUTHENTICATED") {
+        cfg.allow_unauthenticated =
+            matches!(value.to_ascii_lowercase().as_str(), "1" | "true" | "yes");
+    }
     if let Some(size) = env_value("REFHIR_DEFAULT_PAGE_SIZE") {
         cfg.default_page_size = size.parse::<usize>().map_err(|_| {
             format!("REFHIR_DEFAULT_PAGE_SIZE must be a number (0 for no limit), not `{size}`")
@@ -1405,6 +1419,22 @@ mod tests {
             ..FileConfig::default()
         };
         assert!(cfg.apply_file(&no_url).is_err());
+    }
+
+    #[test]
+    fn serving_without_smart_elsewhere_is_allowed_by_the_file_or_the_environment() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::remove_var("REFHIR_ALLOW_UNAUTHENTICATED");
+        assert!(!ResolvedConfig::defaults().allow_unauthenticated);
+        assert!(resolved("[server]\nallow_unauthenticated = true\n").allow_unauthenticated);
+        let mut cfg = ResolvedConfig::defaults();
+        std::env::set_var("REFHIR_ALLOW_UNAUTHENTICATED", "1");
+        apply_env(&mut cfg).unwrap();
+        assert!(cfg.allow_unauthenticated);
+        std::env::set_var("REFHIR_ALLOW_UNAUTHENTICATED", "false");
+        apply_env(&mut cfg).unwrap();
+        assert!(!cfg.allow_unauthenticated);
+        std::env::remove_var("REFHIR_ALLOW_UNAUTHENTICATED");
     }
 
     #[test]

@@ -21,6 +21,10 @@ x-refhir: &refhir
     # change the schema or the audit trail. The `migrate` service brings the schema up to date.
     REFHIR_POSTGRES_URL: postgres://refhir_app:refhir_app@postgres:5432/refhir
     REFHIR_DB_POOL: "8"
+    # SMART is off below, so serving on the container's network has to be allowed in so many
+    # words. Turn SMART on, or keep the load balancer's port on this machine, before anyone else
+    # can reach it.
+    REFHIR_ALLOW_UNAUTHENTICATED: "1"
     # With SMART enabled every process must be given the same two values, or it refuses to
     # start. Generate your own; these are placeholders.
     # REFHIR_SMART_DCR_TOKEN: change-me

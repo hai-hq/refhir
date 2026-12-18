@@ -45,7 +45,8 @@ docker compose up --build
 Or run the release image with persistent data and your config:
 
 ```bash
-docker run --rm -p 8080:8080 \
+docker run --rm -p 127.0.0.1:8080:8080 \
+  -e REFHIR_ALLOW_UNAUTHENTICATED=1 \
   -v refhir-data:/data \
   -v "$PWD/refhir.toml:/etc/refhir/refhir.toml:ro" \
   -e REFHIR_PACKAGE_CACHE=/data/package-cache \
