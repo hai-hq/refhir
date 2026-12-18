@@ -28,7 +28,6 @@ use refhir_persistence::{
 };
 use refhir_types::{rfc3339, Order, Timestamp};
 use serde_json::{json, Value};
-use tokio::sync::mpsc::UnboundedSender;
 use uuid::Uuid;
 
 use crate::http::{fhir_json_public, AppState, ServerConfig};
@@ -398,6 +397,7 @@ pub fn attach(
         store,
         sockets,
         pending: Mutex::new(Vec::new()),
+        hooks: hook_agent(config.subscription_private_endpoints),
     });
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(Duration::from_secs(2));
@@ -865,20 +865,46 @@ fn deliver_subscriptions(relay: &Relay, ts: Timestamp) {
         }
     }
     drop(catalog);
+    // Each Subscription's notifications go out in order, and Subscriptions side by side, so an
+    // endpoint that is slow or does not answer holds up only its own.
+    let mut by_target = BTreeMap::<String, (Arc<Target>, Vec<String>)>::new();
+    for (target, body) in deliveries {
+        by_target
+            .entry(target.id.clone())
+            .or_insert_with(|| (target.clone(), Vec::new()))
+            .1
+            .push(body);
+    }
+    let queue = Mutex::new(by_target.into_values().collect::<Vec<_>>());
     // How each Subscription's delivery ended, where that is already known: recorded once all
     // are sent, and once for each.
-    let mut outcomes = BTreeMap::<String, (Arc<Target>, Outcome)>::new();
-    for (target, body) in deliveries {
-        if let Some(outcome) = post_hook(relay, &target, &body) {
-            outcomes
-                .entry(target.id.clone())
-                .or_insert((target, outcome));
+    let outcomes = Mutex::new(BTreeMap::<String, (Arc<Target>, Outcome)>::new());
+    let workers = HOOK_WORKERS.min(queue.lock().expect("hooks").len());
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| loop {
+                let Some((target, bodies)) = queue.lock().expect("hooks").pop() else {
+                    break;
+                };
+                for body in bodies {
+                    if let Some(outcome) = post_hook(relay, &target, &body) {
+                        outcomes
+                            .lock()
+                            .expect("hooks")
+                            .entry(target.id.clone())
+                            .or_insert((target.clone(), outcome));
+                    }
+                }
+            });
         }
-    }
-    for (target, outcome) in outcomes.into_values() {
+    });
+    for (target, outcome) in outcomes.into_inner().expect("hooks").into_values() {
         relay.record(&target, outcome);
     }
 }
+
+/// How many Subscriptions' notifications are sent at once.
+const HOOK_WORKERS: usize = 8;
 
 /// The text a notification carries for `resource`, which is the stored text unless the resource
 /// is a Subscription. Its `channel.header` entries are credentials for its own receiver, so they
@@ -937,18 +963,28 @@ fn criteria_matches(
 /// (each tenant of a process that serves many) has its own, so a Subscription is only ever told
 /// about the commits of the server it belongs to, whatever id another tenant gives its own.
 #[derive(Default)]
-pub struct Sockets(Mutex<BTreeMap<String, UnboundedSender<String>>>);
+pub struct Sockets(Mutex<BTreeMap<String, tokio::sync::mpsc::Sender<String>>>);
+
+/// How many notifications wait for a `$websocket` client that is slow to read them. A client
+/// that falls this far behind is let go: its socket closes, and it may open another.
+const SOCKET_QUEUE: usize = 1024;
 
 impl Sockets {
-    pub fn register(&self, id: String) -> tokio::sync::mpsc::UnboundedReceiver<String> {
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    pub fn register(&self, id: String) -> tokio::sync::mpsc::Receiver<String> {
+        let (tx, rx) = tokio::sync::mpsc::channel(SOCKET_QUEUE);
         self.0.lock().expect("sockets").insert(id, tx);
         rx
     }
 
     fn notify(&self, id: &str, payload: &str) {
-        if let Some(sender) = self.0.lock().expect("sockets").get(id) {
-            let _ = sender.send(payload.to_string());
+        let mut sockets = self.0.lock().expect("sockets");
+        let Some(sender) = sockets.get(id) else {
+            return;
+        };
+        if sender.try_send(payload.to_string()).is_err() {
+            // Full (the client stopped reading) or closed: either way it is not listening, and
+            // what would wait for it must not grow without end.
+            sockets.remove(id);
         }
     }
 }
@@ -1049,6 +1085,8 @@ struct Relay {
     /// Notifications that failed and wait for another attempt. They are held in memory only: a
     /// restart loses them.
     pending: Mutex<Vec<PendingHook>>,
+    /// What sends the notifications (see [`hook_agent`]).
+    hooks: ureq::Agent,
 }
 
 /// The Subscription a rest-hook notification is for, as it was when the notification was sent.
@@ -1264,7 +1302,7 @@ fn post_hook(relay: &Relay, target: &Arc<Target>, body: &str) -> Option<Outcome>
         Err(message) => return Some(failure(message)),
     };
     for attempt in 1..=HOOK_QUICK_ATTEMPTS {
-        if http_post(&target.endpoint, headers, body).is_ok() {
+        if http_post(&relay.hooks, &target.endpoint, headers, body).is_ok() {
             return Some(Outcome::Delivered);
         }
         if attempt < HOOK_QUICK_ATTEMPTS {
@@ -1302,7 +1340,7 @@ fn drain_hooks(relay: &Relay) {
             }
         };
         hook.attempts = hook.attempts.saturating_add(1);
-        match http_post(&hook.target.endpoint, headers, &hook.body) {
+        match http_post(&relay.hooks, &hook.target.endpoint, headers, &hook.body) {
             Ok(()) => relay.record(&hook.target, Outcome::Delivered),
             Err(error) if hook.attempts >= HOOK_ATTEMPTS => {
                 tracing::warn!(subscription = %hook.target.id, attempts = hook.attempts, "rest-hook notification given up on");
@@ -1339,13 +1377,94 @@ fn http_agent() -> &'static ureq::Agent {
 /// The agent for notifications. It does not follow redirects: a notification that is redirected
 /// has not been delivered, a 301, 302 or 303 would turn the POST into a GET the receiver never
 /// sees as one, and the headers (which can hold a credential) must not follow it to another host.
-fn hook_agent() -> &'static ureq::Agent {
-    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
-    AGENT.get_or_init(|| agent(0))
+///
+/// Unless `private` is set, it connects only to public addresses. The check is made on the
+/// addresses the name resolves to as it connects, so a name that resolves to a private address
+/// (or to a public one when it is written and a private one later) is refused all the same.
+fn hook_agent(private: bool) -> ureq::Agent {
+    let builder = ureq::AgentBuilder::new().timeout(HTTP_TIMEOUT).redirects(0);
+    if private {
+        builder.build()
+    } else {
+        builder.resolver(PublicOnly).build()
+    }
 }
 
-fn http_post(url: &str, headers: &[(String, String)], body: &str) -> Result<(), String> {
-    let mut request = hook_agent().post(url);
+/// Resolves a name to its public addresses only, and fails where it has none.
+struct PublicOnly;
+
+impl ureq::Resolver for PublicOnly {
+    fn resolve(&self, netloc: &str) -> std::io::Result<Vec<std::net::SocketAddr>> {
+        let addresses: Vec<std::net::SocketAddr> =
+            std::net::ToSocketAddrs::to_socket_addrs(netloc)?
+                .filter(|address| is_public(address.ip()))
+                .collect();
+        if addresses.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                NOT_PUBLIC,
+            ));
+        }
+        Ok(addresses)
+    }
+}
+
+const NOT_PUBLIC: &str = "the endpoint is not a public address";
+
+/// Whether `ip` is an address on the public internet: not loopback, private, link-local, shared,
+/// reserved, multicast, documentation or unspecified, and not one of those inside an IPv6 form.
+pub(crate) fn is_public(ip: std::net::IpAddr) -> bool {
+    use std::net::IpAddr;
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, c, _] = v4.octets();
+            !(v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || a == 0
+                || a >= 240
+                || (a == 100 && (64..128).contains(&b))
+                || (a == 192 && b == 0 && c == 0)
+                || (a == 198 && (18..20).contains(&b)))
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_public(IpAddr::V4(v4));
+            }
+            let segments = v6.segments();
+            // NAT64 (64:ff9b::/96) carries an IPv4 address in its last 32 bits.
+            if segments[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
+                let [_, _, _, _, _, _, high, low] = segments;
+                let v4 = std::net::Ipv4Addr::new(
+                    (high >> 8) as u8,
+                    high as u8,
+                    (low >> 8) as u8,
+                    low as u8,
+                );
+                return is_public(IpAddr::V4(v4));
+            }
+            !(v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (segments[0] & 0xfe00) == 0xfc00
+                || (segments[0] & 0xffc0) == 0xfe80
+                || (segments[0] == 0x2001 && segments[1] == 0x0db8)
+                || segments[..6] == [0, 0, 0, 0, 0, 0])
+        }
+    }
+}
+
+fn http_post(
+    agent: &ureq::Agent,
+    url: &str,
+    headers: &[(String, String)],
+    body: &str,
+) -> Result<(), String> {
+    let mut request = agent.post(url);
     // The client compares header names case-sensitively, so a `content-type` entry would not
     // replace this one and both would be sent.
     if !headers
@@ -1357,13 +1476,23 @@ fn http_post(url: &str, headers: &[(String, String)], body: &str) -> Result<(), 
     for (name, value) in headers {
         request = request.set(name, value);
     }
-    let response = request.send_string(body).map_err(|err| {
+    let response = request.send_string(body).map_err(|err| match err.kind() {
         // The text of this one repeats the header line, and the line is a credential.
-        if err.kind() == ureq::ErrorKind::BadHeader {
+        ureq::ErrorKind::BadHeader => {
             "a channel.header entry is not a valid HTTP header".to_string()
-        } else {
-            err.to_string()
         }
+        ureq::ErrorKind::HTTP => match err {
+            ureq::Error::Status(status, _) => format!("hook status {status}"),
+            _ => "the endpoint did not answer as HTTP".to_string(),
+        },
+        ureq::ErrorKind::InvalidUrl | ureq::ErrorKind::UnknownScheme => {
+            "the endpoint is not an http or https URL".to_string()
+        }
+        // What the client says of a connection that failed (refused, timed out, reset, no such
+        // name) tells whoever reads the Subscription what is listening where, so it says only
+        // that the endpoint was not reached.
+        _ if format!("{err:?}").contains(NOT_PUBLIC) => NOT_PUBLIC.to_string(),
+        _ => "the endpoint could not be reached".to_string(),
     })?;
     if (200..300).contains(&response.status()) {
         Ok(())
@@ -1389,8 +1518,59 @@ mod tests {
 
     #[test]
     fn https_endpoints_are_attempted() {
-        let err = http_post("https://127.0.0.1:1/hook", &[], "{}").unwrap_err();
+        let err = http_post(&hook_agent(true), "https://127.0.0.1:1/hook", &[], "{}").unwrap_err();
         assert!(!err.contains("only http"), "{err}");
+    }
+
+    #[test]
+    fn a_hook_does_not_reach_a_private_address_and_says_little() {
+        for url in [
+            "http://127.0.0.1:1/hook",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://10.0.0.1/",
+            "http://[::1]:1/",
+            "http://[::ffff:127.0.0.1]:1/",
+            "http://localhost:1/",
+        ] {
+            let err = http_post(&hook_agent(false), url, &[], "{}").unwrap_err();
+            assert_eq!(err, NOT_PUBLIC, "{url}");
+        }
+        // Where private addresses are allowed, a port nobody listens on is only "not reached".
+        let err = http_post(&hook_agent(true), "http://127.0.0.1:1/hook", &[], "{}").unwrap_err();
+        assert_eq!(err, "the endpoint could not be reached");
+    }
+
+    #[test]
+    fn public_addresses_are_told_from_the_rest() {
+        for public in [
+            "8.8.8.8",
+            "1.1.1.1",
+            "2606:4700:4700::1111",
+            "64:ff9b::808:808",
+        ] {
+            assert!(is_public(public.parse().unwrap()), "{public}");
+        }
+        for private in [
+            "127.0.0.1",
+            "10.1.2.3",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "0.0.0.0",
+            "224.0.0.1",
+            "255.255.255.255",
+            "198.18.0.1",
+            "::1",
+            "::",
+            "fd00::1",
+            "fe80::1",
+            "::ffff:10.0.0.1",
+            "64:ff9b::a00:1",
+            "2001:db8::1",
+        ] {
+            assert!(!is_public(private.parse().unwrap()), "{private}");
+        }
     }
 
     fn headers_of(entries: Value) -> Result<Vec<(String, String)>, String> {
@@ -1468,7 +1648,7 @@ mod tests {
             }
         });
         let headers = [("X-Api-Key".to_string(), "secret".to_string())];
-        let err = http_post(&url, &headers, "{}").unwrap_err();
+        let err = http_post(&hook_agent(true), &url, &headers, "{}").unwrap_err();
         assert!(err.contains("302"), "{err}");
     }
 

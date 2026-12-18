@@ -4310,7 +4310,16 @@ async fn rest_hook_retries_after_a_failure() {
 /// headers) and the ones the server writes back (`status` and `error`), as R4's does.
 fn subscription_app() -> axum::Router {
     let (db, catalog, store) = subscription_parts();
-    app(db, catalog, store)
+    // Its receivers listen on this machine.
+    crate::app_with(
+        db,
+        catalog,
+        store,
+        crate::ServerConfig {
+            subscription_private_endpoints: true,
+            ..Default::default()
+        },
+    )
 }
 
 /// What [`subscription_app`] serves.
@@ -9568,4 +9577,83 @@ async fn a_patient_token_does_not_read_another_patients_old_version() {
     // One that was always p1's reads as before.
     let (status, body) = get_as(&app, "p1-reader", "/Observation/o1/_history").await;
     assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+/// Unless the server is told its receivers are on its own network, a rest-hook is not sent to a
+/// loopback address, and the Subscription says only that, not what answered there.
+#[tokio::test]
+async fn a_rest_hook_is_not_sent_to_a_private_address_by_default() {
+    let (port, requests) = hook_receiver("204 No Content");
+    let (db, catalog, store) = subscription_parts();
+    let app = app(db, catalog, store);
+    let created = put(
+        &app,
+        json!({
+            "resourceType": "Subscription",
+            "id": "sub-inside",
+            "status": "active",
+            "criteria": "Patient",
+            "channel": {"type": "rest-hook", "endpoint": format!("http://127.0.0.1:{port}/hook")}
+        }),
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    let patient = put(&app, patient("inside1")).await;
+    assert_eq!(patient.status, StatusCode::CREATED, "{}", patient.body);
+    let failed = subscription_where(&app, "sub-inside", 30, |sub| sub["status"] == "error").await;
+    let error = failed["error"].as_str().expect("the failure is recorded");
+    assert!(error.contains("not a public address"), "{error}");
+    assert!(bodies(&requests).is_empty());
+}
+
+/// A Subscription is sent all that matches its criteria, so the token that writes one must be
+/// allowed to search all of that.
+#[tokio::test]
+async fn a_subscription_needs_the_scope_to_search_what_it_sends() {
+    let (db, catalog, store) = subscription_parts();
+    let app = crate::app_with(
+        db,
+        catalog,
+        store,
+        crate::ServerConfig {
+            auth: true,
+            smart_demo_login: true,
+            export_dir: "export".into(),
+            terminology_urls: Vec::new(),
+            sdc_archiver: false,
+            ..Default::default()
+        },
+    );
+    let subscription = json!({
+        "resourceType": "Subscription", "status": "active",
+        "criteria": "Observation",
+        "channel": {"type": "rest-hook", "endpoint": "https://receiver.example.org/hook"}
+    })
+    .to_string();
+    let create = |token: String| {
+        let app = app.clone();
+        let subscription = subscription.clone();
+        async move {
+            send_text(
+                &app,
+                "POST",
+                "/Subscription",
+                &subscription,
+                &[
+                    ("authorization", &format!("Bearer {token}")),
+                    ("content-type", "application/fhir+json"),
+                ],
+            )
+            .await
+        }
+    };
+    let only_subscriptions = token(&app, "user/Subscription.c").await;
+    let (status, body) = create(only_subscriptions).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let part = token(&app, "user/Subscription.c user/Observation.rs?code=x").await;
+    let (status, body) = create(part).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let watcher = token(&app, "user/Subscription.c user/Observation.rs").await;
+    let (status, body) = create(watcher).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
 }

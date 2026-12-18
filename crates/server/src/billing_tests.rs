@@ -27,7 +27,16 @@ fn server() -> axum::Router {
     install_package_dir(store.as_ref(), &db, &catalog, r4_dir()).unwrap();
     install_builtin_terminology(store.as_ref(), &db, &catalog).unwrap();
     catalog.write().unwrap().set_update_create(true);
-    app(db, catalog, store)
+    // Its Subscription test sends to a receiver on this machine.
+    crate::app_with(
+        db,
+        catalog,
+        store,
+        crate::ServerConfig {
+            subscription_private_endpoints: true,
+            ..Default::default()
+        },
+    )
 }
 
 async fn put(resource: Value) -> crate::tests::Reply {

@@ -347,6 +347,8 @@ pub struct TerminologySection {
 pub struct FeaturesSection {
     pub trace_engine: Option<bool>,
     pub sdc_archiver: Option<bool>,
+    /// `[features] subscription_private_endpoints` in `refhir.toml.example`.
+    pub subscription_private_endpoints: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -493,6 +495,8 @@ pub struct ResolvedConfig {
     pub terminology_urls: Vec<String>,
     pub trace_engine: bool,
     pub sdc_archiver: bool,
+    /// Whether a Subscription's rest-hook may send to a loopback or private address.
+    pub subscription_private_endpoints: bool,
     /// Matches on the page of a search that names no `_count`; 0 is every match.
     pub default_page_size: usize,
     /// The largest request body, or `/sync` message, in bytes; above it the answer is a 413.
@@ -537,6 +541,7 @@ impl ResolvedConfig {
             terminology_urls: Vec::new(),
             trace_engine: false,
             sdc_archiver: false,
+            subscription_private_endpoints: false,
             default_page_size: refhir_server::DEFAULT_PAGE_SIZE,
             max_request_bytes: refhir_server::DEFAULT_MAX_REQUEST_BYTES,
             governance: GovernanceConfig::observing(),
@@ -739,6 +744,9 @@ impl ResolvedConfig {
         }
         if let Some(v) = file.features.sdc_archiver {
             self.sdc_archiver = v;
+        }
+        if let Some(v) = file.features.subscription_private_endpoints {
+            self.subscription_private_endpoints = v;
         }
         self.apply_governance(file)
     }

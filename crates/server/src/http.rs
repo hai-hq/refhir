@@ -89,6 +89,12 @@ pub struct ServerConfig {
     /// replica buffers to forward, too), or one `/sync` message. Above it the answer is a 413 with
     /// an OperationOutcome (`too-costly`), and nothing is written.
     pub max_request_bytes: usize,
+    /// Whether a Subscription's rest-hook may send to a loopback, private, link-local or other
+    /// non-public address. Off, the address an endpoint's name resolves to is checked as it is
+    /// connected to, so a client that may write a Subscription cannot use the server to reach
+    /// what only it can reach (a cloud metadata service, an admin port, the database). Turn it on
+    /// only where every receiver is on your own network.
+    pub subscription_private_endpoints: bool,
 }
 
 /// The page a search `GET` that names no `_count` gets. FHIR leaves the page size to the server.
@@ -143,6 +149,7 @@ impl Default for ServerConfig {
             default_page_size: DEFAULT_PAGE_SIZE,
             tenant: None,
             max_request_bytes: DEFAULT_MAX_REQUEST_BYTES,
+            subscription_private_endpoints: false,
         }
     }
 }
@@ -1980,7 +1987,9 @@ async fn patch_op(
 async fn subscription_socket(
     ws: WebSocketUpgrade,
     State(app): State<AppState>,
-    Path((_resource_type, id)): Path<(String, String)>,
+    Path((resource_type, id)): Path<(String, String)>,
+    headers: HeaderMap,
+    uri: axum::http::Uri,
 ) -> Response {
     // Notifications are delivered by the process that commits, so a socket opened on a replica
     // would never hear anything.
@@ -1990,6 +1999,55 @@ async fn subscription_socket(
             "subscription sockets are served by the primary",
         )
             .into_response();
+    }
+    if resource_type != "Subscription" {
+        return outcome(
+            StatusCode::NOT_FOUND,
+            "not-found",
+            "$websocket is an operation on a Subscription",
+        );
+    }
+    // The socket is sent whatever the Subscription matches, so the caller must be allowed to read
+    // the Subscription (which reading it as them checks) and to search all its criteria reach.
+    let subscription = match execute(
+        &app.db,
+        &app.catalog,
+        &app.store,
+        "Subscription/read",
+        json!({"id": id}),
+    )
+    .await
+    {
+        Ok(result) => result.value,
+        Err(err) => return error_response(err),
+    };
+    if app.config.auth {
+        let query = uri.query();
+        if crate::auth::patient_compartment(&app, &headers, query).is_some() {
+            return forbidden_response(
+                "a token limited to one patient cannot listen to a Subscription",
+            );
+        }
+        let criteria = subscription
+            .get("criteria")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let criteria_type = criteria
+            .split('?')
+            .next()
+            .unwrap_or("")
+            .trim_start_matches('/');
+        if !criteria_type.is_empty() {
+            let scopes = crate::auth::token_scopes(&app, &headers, query).unwrap_or_default();
+            let whole = scopes.iter().any(|scope| {
+                !scope.contains('?') && refhir_fhir::scope_allows(scope, criteria_type, "search")
+            });
+            if !whole {
+                return forbidden_response(&format!(
+                    "scope does not allow search of all {criteria_type}, which this Subscription sends"
+                ));
+            }
+        }
     }
     ws.on_upgrade(move |socket| async move {
         let mut rx = app.sockets.register(id);

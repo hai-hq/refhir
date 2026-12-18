@@ -150,6 +150,11 @@ urls = []
 [features]
 trace_engine = false
 sdc_archiver = false
+# A Subscription's rest-hook sends only to public addresses: a name that resolves to a loopback,
+# private, link-local or other internal address is refused as it is connected to, so whoever may
+# write a Subscription cannot make the server call what only it can reach. Set this to true only
+# where every receiver is on your own network.
+subscription_private_endpoints = false
 
 # --- Rate limits, quotas, metering, request logs and the audit trail -----------------------
 # Metering, the request log and the audit trail are ON by default. Nothing is limited until you
