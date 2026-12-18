@@ -80,7 +80,9 @@ refhir --postgres $URL --tenant acme --role replica --primary-url http://acme:80
   only the rows of the tenant it serves and lets it write only its own, so a process cannot read or
   change another tenant's rows even if a statement asks for them. Superusers, and roles with
   `BYPASSRLS`, are never bound by policies, so run ReFHIR as an ordinary role that owns its
-  database (`CREATE ROLE refhir LOGIN PASSWORD '…'`, then `CREATE DATABASE refhir OWNER refhir`).
+  database (`CREATE ROLE refhir LOGIN PASSWORD '…'`, then `CREATE DATABASE refhir OWNER refhir`),
+  or better, as a role that does not own the tables at all, so that it cannot change the audit
+  trail either ([governance](governance.md)).
   The policies bind the owner too. A process serving every tenant (`--all-tenants`) refuses to
   start as a role the policies do not bind, unless `[tenants] allow_row_security_bypass = true`
   (`REFHIR_ALLOW_ROW_SECURITY_BYPASS=1`); one serving a single tenant starts and logs a warning

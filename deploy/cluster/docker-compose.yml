@@ -12,12 +12,13 @@ x-refhir: &refhir
   # or a replica.
   restart: unless-stopped
   depends_on:
-    postgres:
-      condition: service_healthy
+    migrate:
+      condition: service_completed_successfully
   environment: &refhir-env
     # The same database for every process. The environment wins over the config file in the
     # image, which names a SQLite file.
-    # An ordinary role that owns the database (made by initdb/01-app-role.sql), not the superuser.
+    # An ordinary role that does not own the tables (made by initdb/01-roles.sql): it cannot
+    # change the schema or the audit trail. The `migrate` service brings the schema up to date.
     REFHIR_POSTGRES_URL: postgres://refhir_app:refhir_app@postgres:5432/refhir
     REFHIR_DB_POOL: "8"
     # With SMART enabled every process must be given the same two values, or it refuses to
@@ -42,17 +43,28 @@ services:
       timeout: 3s
       retries: 30
 
+  # Brings the schema up to date as the role that owns it, then exits; the servers start after.
+  migrate:
+    image: refhir:cluster
+    # One service builds the image; the others use it. (Several parallel builds of the same tag
+    # race each other.)
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+    command: ["migrate", "--apply"]
+    restart: "no"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      REFHIR_POSTGRES_URL: postgres://refhir_owner:refhir_owner@postgres:5432/refhir
+
   # Two writers. Both start as standbys; whichever takes the writer lease first serves as the
   # primary, and the other waits and takes over within seconds if it goes away. Neither is
   # configured as "the" primary, so it does not matter which one starts first, and a writer that
   # is restarted after a failure simply comes back as the standby.
   writer1:
     <<: *refhir
-    # One service builds the image; the others use it. (Several parallel builds of the same tag
-    # race each other.)
-    build:
-      context: ../..
-      dockerfile: Dockerfile
     environment:
       <<: *refhir-env
       REFHIR_ROLE: standby

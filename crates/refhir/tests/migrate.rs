@@ -130,7 +130,7 @@ fn it_needs_to_be_told_what_to_do() {
     // Not the exit code that means "this build would refuse to start".
     let output = migrate(&[]);
     assert_eq!(output.status.code(), Some(2));
-    assert!(stderr(&output).contains("--status or --dry-run"));
+    assert!(stderr(&output).contains("--status, --dry-run or --apply"));
     let both = migrate(&["--status", "--dry-run"]);
     assert_eq!(both.status.code(), Some(2));
 }
@@ -304,6 +304,40 @@ fn postgres_status_reports_the_recorded_versions() {
         "{}",
         stdout(&after)
     );
+}
+
+#[test]
+fn apply_migrates_a_postgres_database_and_exits() {
+    let Some(admin) = common::admin_url("refhir migrate --apply on postgres") else {
+        return;
+    };
+    let database = common::fresh_database(&admin, "migrateapply");
+    let applied = migrate(&["--apply", "--postgres", &database.url]);
+    assert!(applied.status.success(), "{}", stderr(&applied));
+    assert!(
+        stdout(&applied).contains("applied:"),
+        "{}",
+        stdout(&applied)
+    );
+    let after = stdout(&migrate(&["--status", "--postgres", &database.url]));
+    assert!(after.contains("up to date at version 4"), "{after}");
+    // Again, nothing to do.
+    assert!(migrate(&["--apply", "--postgres", &database.url])
+        .status
+        .success());
+}
+
+#[test]
+fn apply_is_for_postgres_only() {
+    let path = temp_db("apply");
+    let out = migrate(&["--apply", "--sqlite", path.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(2), "{}", stdout(&out));
+    assert!(
+        stderr(&out).contains("--apply is for Postgres"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(!path.exists());
 }
 
 #[test]

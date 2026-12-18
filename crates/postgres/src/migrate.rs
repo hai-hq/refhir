@@ -293,6 +293,22 @@ pub fn migration_report(url: &str) -> Result<Report, PersistError> {
     })
 }
 
+/// Brings the database at `url` to the schema this build knows, as startup would, and returns.
+/// For a deployment that migrates as the role owning the tables and serves as another: the
+/// server, connecting as a role that may not change the schema, finds nothing to do. A database
+/// in the shared tenant layout gets the shared migrations; an empty one, the classic schema.
+pub fn apply_migrations(url: &str) -> Result<(), PersistError> {
+    off_runtime(|| {
+        let mut client = connect_client(url)?;
+        let known = if crate::tenant::detect_layout(&mut client)? == crate::tenant::Layout::Shared {
+            SHARED_MIGRATIONS
+        } else {
+            MIGRATIONS
+        };
+        run(&mut client, known)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -29,7 +29,7 @@ pub mod test_support;
 mod tls;
 
 pub use listen::Subscription;
-pub use migrate::migration_report;
+pub use migrate::{apply_migrations, migration_report};
 use scope::Scope;
 use serde_json::Value as JsonValue;
 use shared::Connections;
@@ -2501,6 +2501,79 @@ mod tests {
         persistence.prune(None, Some(now + 1)).unwrap();
         assert!(found().is_empty());
         clear();
+    }
+
+    /// Run as a role that does not own the tables, ReFHIR adds and reads audit rows but cannot
+    /// change, delete or unprotect them, even when it was granted every table in the schema before
+    /// the schema was made; its retention prunes the request log and keeps the audit rows.
+    #[test]
+    fn postgres_audit_trail_is_out_of_an_ordinary_roles_reach_when_configured() {
+        use crate::test_support::{as_ordinary_role, ensure_ordinary_role, ORDINARY_ROLE};
+        use refhir_persistence::{AuditRow, ChainKey, GovernanceStore};
+        let Some(admin) = test_url("postgres audit out of reach") else {
+            return;
+        };
+        ensure_ordinary_role(&admin);
+        let url = fresh_database(&admin, "auditreach");
+        // The owner grants the application role every table it will make, then migrates.
+        Client::connect(&url, NoTls)
+            .unwrap()
+            .batch_execute(&format!(
+                "ALTER DEFAULT PRIVILEGES IN SCHEMA public \
+                   GRANT SELECT, INSERT, UPDATE, DELETE, TRUNCATE ON TABLES TO {ORDINARY_ROLE}; \
+                 ALTER DEFAULT PRIVILEGES IN SCHEMA public \
+                   GRANT USAGE, SELECT ON SEQUENCES TO {ORDINARY_ROLE}"
+            ))
+            .unwrap();
+        drop(PostgresPersistence::connect(&url).expect("migrate as the owner"));
+
+        let app_url = as_ordinary_role(&url);
+        let app = PostgresPersistence::connect(&app_url).expect("connect as the application role");
+        let key = ChainKey::new(b"a key for the postgres tests".to_vec());
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let rows: Vec<AuditRow> = (0..3)
+            .map(|n| AuditRow {
+                ts_ms: now,
+                request_id: format!("r{n}"),
+                source: "http".into(),
+                action: "R".into(),
+                subtype: "read".into(),
+                principal: "client:a".into(),
+                ..Default::default()
+            })
+            .collect();
+        app.audit_append(&rows, Some(&key)).unwrap();
+        assert_eq!(app.audit_scan(0, 100).unwrap().len(), 3);
+        // Retention runs, and keeps what this role may not delete.
+        let pruned = app
+            .prune(Some(now + 86_400_000), Some(now + 86_400_000))
+            .unwrap();
+        assert_eq!(pruned.audit, 0);
+        assert_eq!(app.audit_scan(0, 100).unwrap().len(), 3);
+
+        let mut raw = Client::connect(&app_url, NoTls).unwrap();
+        for statement in [
+            "UPDATE audit_log SET principal = 'client:nobody'",
+            "DELETE FROM audit_log",
+            "TRUNCATE audit_log",
+            "ALTER TABLE audit_log DISABLE TRIGGER audit_log_append_only",
+            "DROP TRIGGER audit_log_append_only ON audit_log",
+        ] {
+            let err = raw.batch_execute(statement).expect_err(statement);
+            assert_eq!(
+                err.code(),
+                Some(&postgres::error::SqlState::INSUFFICIENT_PRIVILEGE),
+                "{statement}: {err}"
+            );
+        }
+        // The rest of the schema is the role's to change.
+        raw.batch_execute("DELETE FROM request_log").unwrap();
+        // The owner still prunes by retention.
+        let owner = PostgresPersistence::connect(&url).unwrap();
+        assert_eq!(owner.prune(None, Some(now + 1)).unwrap().audit, 3);
     }
 
     fn unique() -> u128 {

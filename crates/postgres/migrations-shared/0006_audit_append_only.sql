@@ -11,3 +11,25 @@ $$;
 CREATE TRIGGER audit_log_append_only
     BEFORE UPDATE ON audit_log
     FOR EACH ROW EXECUTE FUNCTION audit_log_refuse_update();
+
+-- A role other than the table's owner may add audit rows and read them, but not change or delete
+-- them, whatever it was granted before (a database-wide grant included). Run ReFHIR as such a role
+-- and neither ReFHIR nor anything that takes it over can rewrite the trail or drop this trigger;
+-- the owner keeps every right and deletes rows past their retention (docs/governance.md).
+REVOKE UPDATE, DELETE, TRUNCATE ON audit_log FROM PUBLIC;
+DO $$
+DECLARE
+    holder text;
+BEGIN
+    FOR holder IN
+        SELECT DISTINCT a.grantee::regrole::text
+        FROM pg_class c, aclexplode(c.relacl) a
+        WHERE c.oid = 'audit_log'::regclass
+          AND a.privilege_type IN ('UPDATE', 'DELETE', 'TRUNCATE')
+          AND a.grantee <> 0
+          AND a.grantee <> c.relowner
+    LOOP
+        EXECUTE 'REVOKE UPDATE, DELETE, TRUNCATE ON audit_log FROM ' || holder;
+    END LOOP;
+END
+$$;

@@ -63,8 +63,12 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
 - **An all-tenants host will not run as a role that bypasses row-level security** unless
   `[tenants] allow_row_security_bypass = true`. The cluster compose file now connects as an
   ordinary role that owns the database.
-- **The audit trail cannot be edited in place on Postgres, and its hash chain is checked daily.**
-  `UPDATE` on `audit_log` is refused, and a break in the chain is logged as an error.
+- **The audit trail cannot be edited in place on Postgres, and can be put out of ReFHIR's reach.**
+  `UPDATE` on `audit_log` is refused, and the hash chain is checked a minute after start and then
+  daily, with a break logged as an error. Only the table's owner may delete, truncate or unprotect
+  audit rows: run ReFHIR as a role that does not own the tables (`refhir migrate --apply` as the
+  owner first) and nothing that takes the server over can rewrite the trail. The cluster compose
+  file now does this; such a server's retention keeps audit rows for the owner to delete.
 - **Introspection says less.** A refresh token is described only to its own client, as
   `token_type: refresh_token`, and a caller with only a bearer token may introspect only its own
   client's tokens.
@@ -87,6 +91,11 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
 - **`RECORD_CLIENT_INFO=false` also keeps addresses and recipient names out of the link host's
   logs and events,** and the guide's example script gives a link the expiry the host allows.
 
+### Added
+
+- **`refhir migrate --apply`** brings a Postgres database to this build's schema and exits, for a
+  deployment where one role owns the schema and the servers connect as another.
+
 ### Changed
 
 - Requests the scope checks above refuse used to succeed: a conditional `PUT` now needs search of
@@ -99,7 +108,8 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
 - With `admin_bind` set, `/admin` on the public listener is `404`.
 - An all-tenants host as a superuser or `BYPASSRLS` role, or with an admin token under 16
   characters, refuses to start.
-- Postgres databases move to schema version 4 (6 for the shared layout).
+- Postgres databases move to schema version 4 (6 for the shared layout). The migration takes
+  `UPDATE`, `DELETE` and `TRUNCATE` on `audit_log` back from every role but the table's owner.
 
 ## [0.0.15] - 2026-12-16
 
