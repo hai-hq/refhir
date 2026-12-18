@@ -2944,6 +2944,46 @@ async fn smart_rejects_open_redirects_system_scopes_and_bad_clients() {
     .await;
     assert_eq!(kid_mismatch.0, StatusCode::UNAUTHORIZED);
 
+    // A signed assertion whose `aud` is not a string must not skip the audience check
+    // (CVE-2026-25537: jsonwebtoken treats a claim it cannot parse as absent).
+    let numeric_aud = {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256);
+        header.kid = Some("client-1".into());
+        jsonwebtoken::encode(
+            &header,
+            &json!({
+                "iss": client_id,
+                "sub": client_id,
+                "aud": 12345,
+                "exp": now + 60,
+                "iat": now,
+                "jti": "numeric-aud",
+            }),
+            &encoding,
+        )
+        .unwrap()
+    };
+    let aud_not_a_string = send_text(
+        &app,
+        "POST",
+        "/oauth/token",
+        &format!(
+            "grant_type=client_credentials&client_assertion_type=urn:ietf:params:oauth:client-assertion-type:jwt-bearer&client_assertion={numeric_aud}&scope=system/*.rs"
+        ),
+        &[("content-type", "application/x-www-form-urlencoded")],
+    )
+    .await;
+    assert_eq!(
+        aud_not_a_string.0,
+        StatusCode::UNAUTHORIZED,
+        "{}",
+        aud_not_a_string.1
+    );
+
     let none_alg = send_text(
         &app,
         "POST",
