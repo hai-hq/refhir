@@ -59,7 +59,11 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   comes with `X-Content-Type-Options: nosniff` and `Content-Security-Policy: sandbox`, and HTML,
   XML, SVG, script and PDF as attachments. A Binary whose `securityContext` names a resource is
   read, changed and found by search exactly as that resource may be, in transactions too; a
-  patient token reads one whose context is in its compartment.
+  patient token reads one whose context is in its compartment. That holds on every way to a
+  Binary (#90): a transaction's `GET` entries, read or search; conditional create, update and
+  delete, judged on the Binary they match; a patch, judged on what it would store; adding or
+  reading its tags; a type's `_history`; a `$document` or `$summary` that refers to one; and
+  `$export`.
 - **A tenant host follows `x-refhir-tenant` only when the path and host name name no tenant.**
   Behind a proxy that passed headers on, a client could add it to reach a tenant the proxy would
   not send it to.

@@ -196,6 +196,7 @@ pub fn document(
         &document::may_read(args),
         &|resource| own.is_none_or(|patient| document::within_patient(resource, patient)),
     )?;
+    let resources = crate::run::without_unreadable_binaries(tx, catalog, args, resources)?;
     Ok(document::package(resources))
 }
 

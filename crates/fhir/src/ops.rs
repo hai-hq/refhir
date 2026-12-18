@@ -696,7 +696,7 @@ pub fn conditional_delete(
     }
 }
 
-fn search_ids(
+pub(crate) fn search_ids(
     tx: &mut Transaction,
     catalog: &Catalog,
     model: &ResourceModel,

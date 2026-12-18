@@ -522,21 +522,40 @@ async fn next_json(
     }
 }
 
-/// A Binary with a `securityContext` is reached as the resource it names is (R4
-/// binary.html#security, issue 90): read by those who may read it, changed by those who may
-/// change it, left out of a search for the rest; a patient's when that resource is theirs.
-#[tokio::test]
-async fn a_binary_is_reached_as_its_security_context_is() {
+/// The server the `securityContext` tests run on (R4 binary.html#security, issue 90), with
+/// DocumentReference `a` (current) and `b` (superseded), and four Binaries: `x` whose context is
+/// `a`, `y` whose context is `b`, `z` whose context was deleted, and `w` with none. The tokens:
+///
+/// - `admin` may do anything;
+/// - `reader` may do anything to a Binary, but reads only the DocumentReferences that are current
+///   and changes none;
+/// - `writer` may do anything to a Binary, and reads and changes the current DocumentReferences;
+/// - `documents` reads every Binary and every DocumentReference;
+/// - `p1` reads what is patient `p1`'s.
+async fn with_contexts(config: ServerConfig) -> axum::Router {
     let (db, catalog, store) = r4();
     let smart = Arc::new(crate::auth::SmartStore::with_defaults());
     smart.install_token("admin", &["user/*.*"], None);
-    // Reads every Binary, but only the DocumentReferences that are current.
     smart.install_token(
         "reader",
         &[
             "user/Binary.cruds",
             "user/DocumentReference.rs?status=current",
+            "user/Composition.rs",
         ],
+        None,
+    );
+    smart.install_token(
+        "writer",
+        &[
+            "user/Binary.cruds",
+            "user/DocumentReference.rus?status=current",
+        ],
+        None,
+    );
+    smart.install_token(
+        "documents",
+        &["user/Binary.rs", "user/DocumentReference.rs"],
         None,
     );
     smart.install_token("p1", &["patient/*.rs"], Some("p1"));
@@ -547,27 +566,14 @@ async fn a_binary_is_reached_as_its_security_context_is() {
         ServerConfig {
             auth: true,
             smart: Some(smart),
-            ..ServerConfig::default()
+            ..config
         },
     );
-    let bearer = |token: &str| format!("Bearer {token}");
-    let admin = bearer("admin");
     let put = |path: &str, body: Value| {
         let app = app.clone();
-        let admin = admin.clone();
         let path = path.to_string();
         async move {
-            let answer = request(
-                &app,
-                "PUT",
-                &path,
-                &[
-                    ("authorization", &admin),
-                    ("content-type", "application/fhir+json"),
-                ],
-                body.to_string().into_bytes(),
-            )
-            .await;
+            let answer = call(&app, "admin", "PUT", &path, Some(body)).await;
             assert!(
                 answer.status.is_success(),
                 "{path}: {}",
@@ -575,44 +581,85 @@ async fn a_binary_is_reached_as_its_security_context_is() {
             );
         }
     };
-    let document = |id: &str, status: &str| {
-        json!({"resourceType": "DocumentReference", "id": id, "status": status,
-               "subject": {"reference": "Patient/p1"},
-               "content": [{"attachment": {"contentType": "text/plain"}}]})
-    };
     put("/DocumentReference/a", document("a", "current")).await;
     put("/DocumentReference/b", document("b", "superseded")).await;
-    let binary = |id: &str, context: Option<&str>| {
-        let mut value = json!({"resourceType": "Binary", "id": id, "contentType": "text/html",
-                               "data": base64::engine::general_purpose::STANDARD.encode("<script>alert(1)</script>")});
-        if let Some(context) = context {
-            value["securityContext"] = json!({"reference": context});
-        }
-        value
-    };
     put("/Binary/x", binary("x", Some("DocumentReference/a"))).await;
     put("/Binary/y", binary("y", Some("DocumentReference/b"))).await;
     // A context that is gone (made, pointed at, then deleted).
     put("/DocumentReference/gone", document("gone", "current")).await;
     put("/Binary/z", binary("z", Some("DocumentReference/gone"))).await;
-    let removed = request(
-        &app,
-        "DELETE",
-        "/DocumentReference/gone",
-        &[("authorization", &admin)],
-        Vec::new(),
-    )
-    .await;
+    let removed = call(&app, "admin", "DELETE", "/DocumentReference/gone", None).await;
     assert!(
         removed.status.is_success(),
         "{}",
         String::from_utf8_lossy(&removed.bytes)
     );
     put("/Binary/w", binary("w", None)).await;
+    app
+}
 
+fn document(id: &str, status: &str) -> Value {
+    json!({"resourceType": "DocumentReference", "id": id, "status": status,
+           "subject": {"reference": "Patient/p1"},
+           "content": [{"attachment": {"contentType": "text/plain"}}]})
+}
+
+fn binary(id: &str, context: Option<&str>) -> Value {
+    let mut value = json!({"resourceType": "Binary", "id": id, "contentType": "text/html",
+                           "data": base64::engine::general_purpose::STANDARD.encode("<script>alert(1)</script>")});
+    if let Some(context) = context {
+        value["securityContext"] = json!({"reference": context});
+    }
+    value
+}
+
+/// `method` on `path` with `token`, the body (if any) sent and the answer asked for as FHIR JSON.
+async fn call(
+    app: &axum::Router,
+    token: &str,
+    method: &str,
+    path: &str,
+    body: Option<Value>,
+) -> Answer {
+    let auth = format!("Bearer {token}");
+    request(
+        app,
+        method,
+        path,
+        &[
+            ("authorization", &auth),
+            ("accept", "application/fhir+json"),
+            ("content-type", "application/fhir+json"),
+        ],
+        body.map(|body| body.to_string().into_bytes())
+            .unwrap_or_default(),
+    )
+    .await
+}
+
+/// The ids of the resources of `type_name` in a Bundle, sorted.
+fn ids_of(bundle: &Value, type_name: &str) -> Vec<String> {
+    let mut ids: Vec<String> = bundle["entry"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.get("resource"))
+        .filter(|resource| resource["resourceType"] == type_name)
+        .filter_map(|resource| resource["id"].as_str().map(str::to_string))
+        .collect();
+    ids.sort_unstable();
+    ids
+}
+
+/// A Binary with a `securityContext` is reached as the resource it names is (R4
+/// binary.html#security, issue 90): read by those who may read it, changed by those who may
+/// change it, left out of a search for the rest; a patient's when that resource is theirs.
+#[tokio::test]
+async fn a_binary_is_reached_as_its_security_context_is() {
+    let app = with_contexts(ServerConfig::default()).await;
     let get = |token: &str, path: &str, accept: &str| {
         let app = app.clone();
-        let auth = bearer(token);
+        let auth = format!("Bearer {token}");
         let path = path.to_string();
         let accept = accept.to_string();
         async move {
@@ -645,52 +692,27 @@ async fn a_binary_is_reached_as_its_security_context_is() {
         );
     }
     let search = get("reader", "/Binary", json_type).await.json();
-    let mut found: Vec<&str> = search["entry"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|entry| entry.pointer("/resource/id").and_then(Value::as_str))
-        .collect();
-    found.sort_unstable();
-    assert_eq!(found, vec!["w", "x"], "{search}");
+    assert_eq!(ids_of(&search, "Binary"), ["w", "x"], "{search}");
 
     // Changing the Binary needs leave to change what it names: the reader may only read it.
-    let auth = bearer("reader");
-    let changed = request(
+    let changed = call(
         &app,
+        "reader",
         "PUT",
         "/Binary/x",
-        &[
-            ("authorization", &auth),
-            ("content-type", "application/fhir+json"),
-        ],
-        binary("x", Some("DocumentReference/a"))
-            .to_string()
-            .into_bytes(),
+        Some(binary("x", Some("DocumentReference/a"))),
     )
     .await;
     assert_eq!(changed.status, StatusCode::FORBIDDEN);
-    let deleted = request(
-        &app,
-        "DELETE",
-        "/Binary/x",
-        &[("authorization", &auth)],
-        Vec::new(),
-    )
-    .await;
+    let deleted = call(&app, "reader", "DELETE", "/Binary/x", None).await;
     assert_eq!(deleted.status, StatusCode::FORBIDDEN);
     // Nor does a new Binary get a context the caller may not change.
-    let created = request(
+    let created = call(
         &app,
+        "reader",
         "POST",
         "/Binary",
-        &[
-            ("authorization", &auth),
-            ("content-type", "application/fhir+json"),
-        ],
-        binary("new", Some("DocumentReference/a"))
-            .to_string()
-            .into_bytes(),
+        Some(binary("new", Some("DocumentReference/a"))),
     )
     .await;
     assert_eq!(created.status, StatusCode::FORBIDDEN);
@@ -707,27 +729,19 @@ async fn a_binary_is_reached_as_its_security_context_is() {
     );
 
     // Content a browser would run is sent so that it does not run.
-    let raw = request(
-        &app,
-        "GET",
-        "/Binary/x",
-        &[("authorization", &admin), ("accept", "text/html")],
-        Vec::new(),
-    )
-    .await;
-    assert_eq!(raw.status, StatusCode::OK);
     let response = app
         .clone()
         .oneshot(
             Request::builder()
                 .uri("/Binary/x")
-                .header("authorization", &admin)
+                .header("authorization", "Bearer admin")
                 .header("accept", "text/html")
                 .body(Body::empty())
                 .unwrap(),
         )
         .await
         .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
     let headers = response.headers();
     assert_eq!(headers["x-content-type-options"], "nosniff");
     assert!(headers["content-security-policy"]
@@ -735,4 +749,394 @@ async fn a_binary_is_reached_as_its_security_context_is() {
         .unwrap()
         .starts_with("sandbox"));
     assert_eq!(headers["content-disposition"], "attachment");
+}
+
+/// Versions and history of a Binary are read as the Binary is, and a type's history leaves out
+/// the Binaries the caller may not read.
+#[tokio::test]
+async fn a_binarys_versions_and_history_follow_its_security_context() {
+    let app = with_contexts(ServerConfig::default()).await;
+    for (id, expected) in [("x", StatusCode::OK), ("y", StatusCode::FORBIDDEN)] {
+        let version = call(&app, "admin", "GET", &format!("/Binary/{id}"), None)
+            .await
+            .json()["meta"]["versionId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let vread = call(
+            &app,
+            "reader",
+            "GET",
+            &format!("/Binary/{id}/_history/{version}"),
+            None,
+        )
+        .await;
+        assert_eq!(vread.status, expected, "vread {id}");
+        let history = call(
+            &app,
+            "reader",
+            "GET",
+            &format!("/Binary/{id}/_history"),
+            None,
+        )
+        .await;
+        assert_eq!(history.status, expected, "history of {id}");
+    }
+    let history = call(&app, "reader", "GET", "/Binary/_history", None).await;
+    assert_eq!(history.status, StatusCode::OK);
+    let history = history.json();
+    assert_eq!(ids_of(&history, "Binary"), ["w", "x"], "{history}");
+    assert!(history.get("total").is_none(), "{history}");
+    // Whoever may read every DocumentReference reads the whole history.
+    let history = call(&app, "documents", "GET", "/Binary/_history", None)
+        .await
+        .json();
+    assert_eq!(
+        ids_of(&history, "Binary"),
+        ["w", "x", "y", "z"],
+        "{history}"
+    );
+}
+
+/// A context that names a resource that is not there refuses everyone but a caller that may
+/// read every resource of its type.
+#[tokio::test]
+async fn a_binary_whose_context_is_gone_is_read_only_by_who_reads_every_one_of_its_type() {
+    let app = with_contexts(ServerConfig::default()).await;
+    assert_eq!(
+        call(&app, "reader", "GET", "/Binary/z", None).await.status,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        call(&app, "documents", "GET", "/Binary/z", None)
+            .await
+            .status,
+        StatusCode::OK
+    );
+}
+
+/// Update and delete follow leave to change the resource a Binary names: the one it names now,
+/// and the one a new version would name, however the change is sent.
+#[tokio::test]
+async fn changing_a_binary_follows_leave_to_change_its_security_context() {
+    let app = with_contexts(ServerConfig::default()).await;
+    let status = |token: &'static str, method: &'static str, path: &'static str, body| {
+        let app = app.clone();
+        async move { call(&app, token, method, path, body).await.status }
+    };
+    // The writer changes what `a` guards, and not what `b` guards.
+    assert_eq!(
+        status(
+            "writer",
+            "PUT",
+            "/Binary/x",
+            Some(binary("x", Some("DocumentReference/a")))
+        )
+        .await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        status(
+            "writer",
+            "PUT",
+            "/Binary/y",
+            Some(binary("y", Some("DocumentReference/a")))
+        )
+        .await,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        status("writer", "DELETE", "/Binary/y", None).await,
+        StatusCode::FORBIDDEN
+    );
+    // Nor may it move a Binary under a context it may not change.
+    assert_eq!(
+        status(
+            "writer",
+            "PUT",
+            "/Binary/x",
+            Some(binary("x", Some("DocumentReference/b")))
+        )
+        .await,
+        StatusCode::FORBIDDEN
+    );
+    // A patch is judged by what it would store.
+    let patch = |context: &str| {
+        Some(json!([{"op": "add", "path": "/securityContext",
+                     "value": {"reference": context}}]))
+    };
+    assert_eq!(
+        status("writer", "PATCH", "/Binary/w", patch("DocumentReference/b")).await,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        status("writer", "PATCH", "/Binary/y", patch("DocumentReference/a")).await,
+        StatusCode::FORBIDDEN
+    );
+    // Adding a tag is changing it too.
+    let tag = Some(json!({"resourceType": "Parameters", "parameter": [
+        {"name": "meta", "valueMeta": {"tag": [{"system": "urn:t", "code": "t"}]}}]}));
+    assert_eq!(
+        status("writer", "POST", "/Binary/y/$meta", tag.clone()).await,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        status("writer", "POST", "/Binary/x/$meta", tag).await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        status("reader", "GET", "/Binary/y/$meta", None).await,
+        StatusCode::FORBIDDEN
+    );
+
+    // A conditional change of `y` is refused as a direct one is, and a conditional create does
+    // not hand back the `y` it matched.
+    assert_eq!(
+        status("writer", "DELETE", "/Binary?_id=y", None).await,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        status(
+            "writer",
+            "PUT",
+            "/Binary?_id=y",
+            Some(binary("y", Some("DocumentReference/a")))
+        )
+        .await,
+        StatusCode::FORBIDDEN
+    );
+    let auth = "Bearer reader";
+    let created = request(
+        &app,
+        "POST",
+        "/Binary",
+        &[
+            ("authorization", auth),
+            ("content-type", "application/fhir+json"),
+            ("if-none-exist", "_id=y"),
+        ],
+        binary("y2", None).to_string().into_bytes(),
+    )
+    .await;
+    assert_eq!(
+        created.status,
+        StatusCode::FORBIDDEN,
+        "{}",
+        String::from_utf8_lossy(&created.bytes)
+    );
+    // `y` is as it was, and `w` has no context still.
+    let y = call(&app, "admin", "GET", "/Binary/y", None).await.json();
+    assert_eq!(y["securityContext"]["reference"], "DocumentReference/b");
+    assert!(y["meta"].get("tag").is_none(), "{y}");
+    let w = call(&app, "admin", "GET", "/Binary/w", None).await.json();
+    assert!(w.get("securityContext").is_none(), "{w}");
+
+    // The writer deletes what `a` guards.
+    assert_eq!(
+        status("writer", "DELETE", "/Binary/x", None).await,
+        StatusCode::NO_CONTENT
+    );
+}
+
+/// The entries of a transaction or batch reach a Binary as the interactions they stand for do.
+/// Sent over `/sync`, where a Bundle meets only the checks on its entries.
+#[tokio::test]
+async fn bundle_entries_follow_a_binarys_security_context() {
+    let mut socket = sync_as(with_contexts(ServerConfig::default()).await, "reader").await;
+    let bundle = |id: u64, kind: &str, entries: Value| {
+        json!({"type": "Mutation", "requestId": id, "udfPath": format!("Bundle/{kind}"),
+               "args": {"resource": {"resourceType": "Bundle", "type": kind, "entry": entries}}})
+    };
+    let get = |url: &str| json!({"request": {"method": "GET", "url": url}});
+
+    let read = exchange(
+        &mut socket,
+        bundle(1, "transaction", json!([get("Binary/x")])),
+    )
+    .await;
+    assert_eq!(read["success"], true, "{read}");
+    assert_eq!(read["result"]["entry"][0]["resource"]["id"], "x", "{read}");
+    for (n, entry) in [
+        get("Binary/y"),
+        json!({"request": {"method": "DELETE", "url": "Binary/y"}}),
+        json!({"request": {"method": "DELETE", "url": "Binary?_id=y"}}),
+        json!({"request": {"method": "PUT", "url": "Binary?_id=y"},
+               "resource": binary("y", None)}),
+        json!({"request": {"method": "POST", "url": "Binary", "ifNoneExist": "_id=y"},
+               "resource": binary("y2", None)}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let refused = exchange(
+            &mut socket,
+            bundle(10 + n as u64, "transaction", json!([entry.clone()])),
+        )
+        .await;
+        assert_eq!(refused["success"], false, "{entry}: {refused}");
+        assert_eq!(
+            refused["result"]["issue"][0]["code"], "forbidden",
+            "{entry}: {refused}"
+        );
+    }
+    // A search in a transaction leaves out what a search on its own would.
+    let found = exchange(
+        &mut socket,
+        bundle(20, "transaction", json!([get("Binary?_id=x,y,z,w")])),
+    )
+    .await;
+    assert_eq!(found["success"], true, "{found}");
+    assert_eq!(
+        ids_of(&found["result"]["entry"][0]["resource"], "Binary"),
+        ["w", "x"],
+        "{found}"
+    );
+    // A batch answers each entry on its own.
+    let batch = exchange(
+        &mut socket,
+        bundle(21, "batch", json!([get("Binary/x"), get("Binary/y")])),
+    )
+    .await;
+    assert_eq!(batch["success"], true, "{batch}");
+    let entries = &batch["result"]["entry"];
+    assert_eq!(entries[0]["response"]["status"], "200 OK", "{batch}");
+    assert!(
+        entries[1]["response"]["status"]
+            .as_str()
+            .is_some_and(|status| status.starts_with("403")),
+        "{batch}"
+    );
+}
+
+/// A `/sync` socket on `app` with `token`.
+async fn sync_as(
+    app: axum::Router,
+    token: &str,
+) -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>> {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    crate::tests::connect(&format!("ws://{addr}/sync?access_token={token}"))
+        .await
+        .0
+}
+
+/// Over `/sync`, read, update, delete and search of a Binary are judged as over REST.
+#[tokio::test]
+async fn sync_follows_a_binarys_security_context() {
+    let mut socket = sync_as(with_contexts(ServerConfig::default()).await, "reader").await;
+    let mut next_id = 0;
+    let mut ask = |path: &str, args: Value| {
+        next_id += 1;
+        json!({"type": "Mutation", "requestId": next_id, "udfPath": path, "args": args})
+    };
+    let read = exchange(&mut socket, ask("Binary/read", json!({"id": "x"}))).await;
+    assert_eq!(read["success"], true, "{read}");
+    for (path, args) in [
+        ("Binary/read", json!({"id": "y"})),
+        (
+            "Binary/update",
+            json!({"id": "y", "resource": binary("y", None)}),
+        ),
+        ("Binary/delete", json!({"id": "y"})),
+    ] {
+        let refused = exchange(&mut socket, ask(path, args)).await;
+        assert_eq!(refused["success"], false, "{path}: {refused}");
+    }
+    let found = exchange(&mut socket, ask("Binary/search", json!({}))).await;
+    assert_eq!(found["success"], true, "{found}");
+    assert_eq!(ids_of(&found["result"], "Binary"), ["w", "x"], "{found}");
+}
+
+async fn exchange(
+    socket: &mut tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+    message: Value,
+) -> Value {
+    socket
+        .send(Message::Text(message.to_string()))
+        .await
+        .unwrap();
+    next_json(socket).await
+}
+
+/// A document carries the Binaries its Composition points at only where the caller may read
+/// them, and an export holds only the Binaries its caller may read.
+#[tokio::test]
+async fn documents_and_exports_hold_only_the_binaries_their_caller_may_read() {
+    let export_dir = std::env::temp_dir().join(format!(
+        "refhir-binary-context-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let app = with_contexts(ServerConfig {
+        export_dir: export_dir.display().to_string(),
+        ..ServerConfig::default()
+    })
+    .await;
+    let composition = json!({"resourceType": "Composition", "id": "c", "status": "final",
+        "type": {"text": "SOP"}, "date": "2026-12-19", "title": "SOPs",
+        "author": [{"display": "Ops"}],
+        "section": [{"title": "Files",
+                     "entry": [{"reference": "Binary/x"}, {"reference": "Binary/y"}]}]});
+    let put = call(&app, "admin", "PUT", "/Composition/c", Some(composition)).await;
+    assert!(
+        put.status.is_success(),
+        "{}",
+        String::from_utf8_lossy(&put.bytes)
+    );
+    let document = call(&app, "reader", "GET", "/Composition/c/$document", None).await;
+    assert_eq!(
+        document.status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&document.bytes)
+    );
+    let document = document.json();
+    assert_eq!(ids_of(&document, "Binary"), ["x"], "{document}");
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/$export")
+                .header("authorization", "Bearer reader")
+                .header("content-type", "application/fhir+json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let job = response.headers()["content-location"]
+        .to_str()
+        .unwrap()
+        .trim_start_matches("/export/")
+        .to_string();
+    let mut finished = false;
+    for _ in 0..400 {
+        let status = call(&app, "reader", "GET", &format!("/export/{job}"), None).await;
+        if String::from_utf8_lossy(&status.bytes).contains("\"completed\"") {
+            finished = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(finished, "the export never finished");
+    let file = call(&app, "reader", "GET", &format!("/export/{job}/file"), None).await;
+    assert_eq!(file.status, StatusCode::OK);
+    let mut exported: Vec<String> = String::from_utf8_lossy(&file.bytes)
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|resource| resource["resourceType"] == "Binary")
+        .filter_map(|resource| resource["id"].as_str().map(str::to_string))
+        .collect();
+    exported.sort_unstable();
+    assert_eq!(exported, ["w", "x"]);
+    let _ = std::fs::remove_dir_all(&export_dir);
 }

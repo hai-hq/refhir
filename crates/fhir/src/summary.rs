@@ -162,6 +162,7 @@ pub fn summary(
     let found = document::gather(tx, catalog, start, &may_read, &|resource| {
         shared_or_the_patients(resource, &own)
     })?;
+    let found = crate::run::without_unreadable_binaries(tx, catalog, args, found)?;
     let index: BTreeMap<String, &Value> = found
         .iter()
         .filter_map(|resource| Some((identity(resource)?, resource)))

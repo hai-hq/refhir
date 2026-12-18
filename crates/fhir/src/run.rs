@@ -255,7 +255,7 @@ pub fn dispatch(
     };
     if type_name == "Binary" {
         if let Some(scopes) = &scopes {
-            binary_change_within_scopes(tx, catalog, model, scopes, op, args)?;
+            binary_within_scopes(tx, catalog, model, scopes, op, args)?;
         }
     }
     match op {
@@ -306,6 +306,10 @@ pub fn dispatch(
                 .ok_or_else(|| FhirError::Invalid("patch is required".into()))?;
             let mut resource = ops::read(tx, model, &id)?;
             crate::patch::apply(&mut resource, &patch)?;
+            // What the patch would store is judged as an update's body is.
+            if let Some(scopes) = &scopes {
+                context_within_scopes(tx, catalog, scopes, &resource, "update")?;
+            }
             let resource = crate::sdc::prepare_store(tx, catalog, args, resource)?;
             ops::update(
                 tx,
@@ -393,13 +397,17 @@ pub fn dispatch(
                      resource at a time"
                 )));
             }
-            history::type_history(
+            let mut bundle = history::type_history(
                 tx,
                 model,
                 since_arg(args)?,
                 optional_usize(args, "_count")?.map(|count| count.min(MAX_PAGE)),
                 optional_usize(args, "_offset")?.unwrap_or(0),
-            )
+            )?;
+            if let Some(scopes) = &scopes {
+                keep_within_scopes(tx, catalog, scopes, &reach, false, &mut bundle)?;
+            }
+            Ok(bundle)
         }
         "search" => {
             let mut params = search_args(args)?;
@@ -527,7 +535,7 @@ fn within_reach(
 
 /// A Binary with a `securityContext` is reached as that resource is (R4 binary.html#security): a
 /// token that may not read (or change) the resource it names may not read (or change) the Binary.
-fn context_within_scopes(
+pub(crate) fn context_within_scopes(
     tx: &mut refhir_database::Transaction,
     catalog: &Catalog,
     scopes: &[String],
@@ -570,9 +578,12 @@ fn context_within_scopes(
     }
 }
 
-/// Changing a Binary with a `securityContext` needs leave to change the resource it names: the
-/// one it has now, and the one a new version would give it.
-pub(crate) fn binary_change_within_scopes(
+/// What an operation on a Binary with a `securityContext` reaches, checked before it runs, for
+/// the operations that are not checked on what they return (read, vread, history and search are):
+/// a change needs leave to change the resource the Binary names now and the one a new version
+/// would name, and reading its tags or validating it needs leave to read it. A conditional
+/// operation is judged on the Binary its query matches, when it matches the one it would act on.
+pub(crate) fn binary_within_scopes(
     tx: &mut refhir_database::Transaction,
     catalog: &Catalog,
     model: &crate::catalog::ResourceModel,
@@ -580,22 +591,102 @@ pub(crate) fn binary_change_within_scopes(
     op: &str,
     args: &Value,
 ) -> Result<(), FhirError> {
-    if !matches!(op, "create" | "update" | "patch" | "delete") {
-        return Ok(());
-    }
-    if op != "create" {
-        if let Some(id) = args.get("id").and_then(Value::as_str) {
-            match ops::read(tx, model, id) {
-                Ok(stored) => context_within_scopes(tx, catalog, scopes, &stored, "update")?,
-                Err(FhirError::NotFound(_) | FhirError::Gone(_)) => {}
-                Err(err) => return Err(err),
-            }
+    let named = || {
+        args.get("id")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .into_iter()
+            .collect::<Vec<_>>()
+    };
+    let text = |name: &str| args.get(name).and_then(Value::as_str).unwrap_or("");
+    let (stored, interaction) = match op {
+        "create" => (Vec::new(), "update"),
+        "update" | "patch" | "delete" | "$meta-add" | "$meta-delete" => (named(), "update"),
+        "$meta" => (named(), "read"),
+        "$validate" if args.get("resource").is_none() => (named(), "read"),
+        "conditional-update" | "conditional-delete" => {
+            (only_match(tx, catalog, model, text("query"))?, "update")
+        }
+        // A match is handed back instead of created: that is a read of it.
+        "conditional-create" => (only_match(tx, catalog, model, text("ifNoneExist"))?, "read"),
+        _ => return Ok(()),
+    };
+    for id in stored {
+        match ops::read(tx, model, &id) {
+            Ok(found) => context_within_scopes(tx, catalog, scopes, &found, interaction)?,
+            Err(FhirError::NotFound(_) | FhirError::Gone(_)) => {}
+            Err(err) => return Err(err),
         }
     }
-    if let Some(resource) = args.get("resource") {
-        context_within_scopes(tx, catalog, scopes, resource, "update")?;
+    if matches!(
+        op,
+        "create" | "update" | "conditional-create" | "conditional-update"
+    ) {
+        if let Some(resource) = args.get("resource") {
+            context_within_scopes(tx, catalog, scopes, resource, "update")?;
+        }
     }
     Ok(())
+}
+
+/// The id a conditional operation with `query` acts on: its one match. With none or several, it
+/// acts on no stored resource.
+fn only_match(
+    tx: &mut refhir_database::Transaction,
+    catalog: &Catalog,
+    model: &crate::catalog::ResourceModel,
+    query: &str,
+) -> Result<Vec<String>, FhirError> {
+    let found = ops::search_ids(tx, catalog, model, query)?;
+    Ok(if found.len() == 1 { found } else { Vec::new() })
+}
+
+/// Refuse `resource` to the caller whose scopes are on `args` where they may not read it, as far
+/// as a Binary's `securityContext` goes. Without scopes on the arguments, nothing is refused.
+pub(crate) fn context_readable(
+    tx: &mut refhir_database::Transaction,
+    catalog: &Catalog,
+    args: &Value,
+    resource: &Value,
+) -> Result<(), FhirError> {
+    match crate::scopes::caller_scopes(args) {
+        Some(scopes) => context_within_scopes(tx, catalog, &scopes, resource, "read"),
+        None => Ok(()),
+    }
+}
+
+/// `resources` without the Binaries the caller whose scopes are on `args` may not read.
+pub(crate) fn without_unreadable_binaries(
+    tx: &mut refhir_database::Transaction,
+    catalog: &Catalog,
+    args: &Value,
+    resources: Vec<Value>,
+) -> Result<Vec<Value>, FhirError> {
+    let mut kept = Vec::with_capacity(resources.len());
+    for resource in resources {
+        match context_readable(tx, catalog, args, &resource) {
+            Ok(()) => kept.push(resource),
+            Err(FhirError::Forbidden(_)) => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(kept)
+}
+
+/// Whether `scopes` let their holder read `resource`, as far as a Binary's `securityContext`
+/// goes (R4 binary.html#security): for what reads stored resources outside an operation, such as
+/// an export.
+pub fn binary_readable(
+    tx: &mut refhir_database::Transaction,
+    catalog: &Catalog,
+    scopes: &[String],
+    resource: &Value,
+) -> Result<bool, FhirError> {
+    match context_within_scopes(tx, catalog, scopes, resource, "read") {
+        Ok(()) => Ok(true),
+        Err(FhirError::Forbidden(_)) => Ok(false),
+        Err(err) => Err(err),
+    }
 }
 
 /// Whether the resource of `model` with `id` is found by one of `queries`.
@@ -631,7 +722,7 @@ fn matches_any(
 /// scopes do not reach (or outside the part they reach), and, where `filter_matches`, matches
 /// outside the part of the searched type they reach. A page that lost a match no longer says how
 /// many there are in all, since that count would tell of the ones taken out.
-fn keep_within_scopes(
+pub(crate) fn keep_within_scopes(
     tx: &mut refhir_database::Transaction,
     catalog: &Catalog,
     scopes: &[String],
