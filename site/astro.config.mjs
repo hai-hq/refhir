@@ -13,6 +13,9 @@ export default defineConfig({
   trailingSlash: 'always',
   // Astro 7's default ('jsx') drops the space between text and an inline element on the next line.
   compressHTML: true,
+  // Starlight before 0.43 forced ':where(.astro-HASH)' selectors; keep them so component styles
+  // keep their low specificity against Starlight's own.
+  scopedStyleStrategy: 'where',
   // The docs have no index page of their own; send /docs/ to the first page.
   redirects: { '/docs': '/docs/introduction/' },
   integrations: [
