@@ -1315,6 +1315,9 @@ fn authenticate_jwt(
         )
     })?;
     let mut validation = Validation::new(header.alg);
+    // jsonwebtoken skips a check whose claim it cannot parse (a number where a string belongs)
+    // unless the claim is required, so every claim the checks below rely on is required.
+    validation.set_required_spec_claims(&["exp", "iss", "sub", "aud"]);
     validation.set_issuer(&[iss]);
     validation.validate_aud = true;
     // The assertion is addressed to the endpoint it is sent to (RFC 7523): each caller names the

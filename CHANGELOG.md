@@ -10,6 +10,21 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
 
 ## [Unreleased]
 
+### Security
+
+- **A client assertion's audience is always checked** (CVE-2026-25537). A SMART backend client
+  signs a JWT addressed to the endpoint it calls. When its `aud` was not a string (a number, say),
+  jsonwebtoken treated the claim as absent and skipped the audience check, so an assertion made
+  for one endpoint could be used at another. `exp`, `iss`, `sub` and `aud` are now required, and
+  an assertion whose claims are the wrong type is refused with `401 invalid_client`. Signing it
+  still takes the client's own private key.
+- **The TypeScript client needs ws 8.23.3 or later** (the fix is in 8.23.0), which stops a server
+  from exhausting the client's memory with automatic pong replies.
+- **The SMART Health Links host takes hono 4.13.27 and @hono/node-server 2.1.13 or later** (the
+  fixes are in 4.13.16 and 2.1.6). They fix middleware that `mount()` or some encoded paths could
+  skip, form validation skipped for some multipart requests, a backslash read as a path separator,
+  and a crash on a reset connection during a WebSocket upgrade.
+
 ## [0.0.15] - 2026-12-16
 
 ### Added
