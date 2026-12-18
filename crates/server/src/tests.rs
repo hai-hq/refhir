@@ -7804,7 +7804,11 @@ mod durable_jobs {
         // The row exists by the time the 202 is back, before anything has been polled.
         let row = first.persistence.job_get(&job).unwrap().expect("job row");
         assert_eq!(row.kind, "export");
-        assert_eq!(row.request, json!({"type": null, "id": null}));
+        // Without authorization there is no caller to hold the export to.
+        assert_eq!(
+            row.request,
+            json!({"type": null, "id": null, "owner": null, "scopes": null})
+        );
 
         let before = finished(&first.app, &job).await;
         assert_eq!(before["status"], "completed", "{before}");
@@ -9656,4 +9660,124 @@ async fn a_subscription_needs_the_scope_to_search_what_it_sends() {
     let watcher = token(&app, "user/Subscription.c user/Observation.rs").await;
     let (status, body) = create(watcher).await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
+}
+
+/// An export holds only what its caller's token may read, and only that caller polls it or
+/// fetches its file.
+#[tokio::test]
+async fn an_export_is_its_callers_and_holds_only_what_they_may_read() {
+    let (db, catalog, store) = memory();
+    let export_dir = std::env::temp_dir().join(format!(
+        "refhir-export-scopes-{}-{}",
+        std::process::id(),
+        now_ms_for_tests()
+    ));
+    let smart = std::sync::Arc::new(crate::auth::SmartStore::with_defaults());
+    // Two clients: a job belongs to the client that started it.
+    smart.install_client_token("other-app", "admin", &["user/*.*"], None, u64::MAX);
+    smart.install_token("patients", &["system/Patient.read"], None);
+    let app = crate::app_with(
+        db,
+        catalog,
+        store,
+        crate::ServerConfig {
+            auth: true,
+            smart: Some(smart),
+            export_dir: export_dir.display().to_string(),
+            terminology_urls: Vec::new(),
+            sdc_archiver: false,
+            ..Default::default()
+        },
+    );
+    let call = |token: String, method: &'static str, path: String| {
+        let app = app.clone();
+        async move {
+            let body = if method == "POST" { "{}" } else { "" };
+            let request = axum::http::Request::builder()
+                .method(method)
+                .uri(&path)
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/fhir+json")
+                .body(axum::body::Body::from(body))
+                .unwrap();
+            let response = tower::ServiceExt::oneshot(app, request).await.unwrap();
+            let status = response.status();
+            let location = response
+                .headers()
+                .get(axum::http::header::CONTENT_LOCATION)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_string);
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            (
+                status,
+                location,
+                String::from_utf8_lossy(&bytes).into_owned(),
+            )
+        }
+    };
+    let admin = "admin".to_string();
+    for (path, resource) in [
+        (
+            "/Patient/p1",
+            json!({"resourceType": "Patient", "id": "p1"}),
+        ),
+        (
+            "/Observation/o1",
+            json!({"resourceType": "Observation", "id": "o1", "status": "final",
+                   "code": {"text": "HIV test"}, "subject": {"reference": "Patient/p1"}}),
+        ),
+    ] {
+        let (status, _, body) = {
+            let (status, body) = send_text(
+                &app,
+                "PUT",
+                path,
+                &resource.to_string(),
+                &[
+                    ("authorization", &format!("Bearer {admin}")),
+                    ("content-type", "application/fhir+json"),
+                ],
+            )
+            .await;
+            (status, (), body)
+        };
+        assert!(status.is_success(), "{body}");
+    }
+    let patients = "patients".to_string();
+    let (status, location, body) = call(patients.clone(), "POST", "/$export".into()).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let job = location.expect("content-location");
+    let job = job.trim_start_matches("/export/").to_string();
+    let mut finished = false;
+    for _ in 0..200 {
+        let (_, _, body) = call(patients.clone(), "GET", format!("/export/{job}")).await;
+        if body.contains("\"completed\"") {
+            finished = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(finished, "the export never finished");
+    let (status, _, file) = call(patients.clone(), "GET", format!("/export/{job}/file")).await;
+    assert_eq!(status, StatusCode::OK, "{file}");
+    assert!(file.contains("\"p1\""), "{file}");
+    assert!(
+        !file.contains("HIV test"),
+        "the export holds what the token may not read: {file}"
+    );
+    // Another caller, even one that may read everything, does not see this job.
+    let (status, _, _) = call(admin.clone(), "GET", format!("/export/{job}")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _, _) = call(admin, "GET", format!("/export/{job}/file")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let _ = std::fs::remove_dir_all(&export_dir);
+}
+
+fn now_ms_for_tests() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos()
 }

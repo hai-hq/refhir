@@ -427,8 +427,21 @@ pub fn attach(
     });
 }
 
+/// Who asks for an export (see `http::export_caller`).
+pub struct ExportCaller {
+    /// The client and user of the token, as text; `None` where authorization is off.
+    pub owner: Option<String>,
+    /// The token's scopes; `None` where authorization is off.
+    pub scopes: Option<Vec<String>>,
+}
+
+/// How long a finished export's file is kept. Files older than this are removed when the next
+/// export is asked for, so repeated exports do not fill the disk.
+const EXPORT_RETENTION: Duration = Duration::from_secs(24 * 60 * 60);
+
 pub async fn accept_export(
     app: &AppState,
+    caller: &ExportCaller,
     type_name: Option<String>,
     id: Option<String>,
     body: &[u8],
@@ -438,8 +451,27 @@ pub async fn accept_export(
     if app.db.is_read_only() {
         return crate::cluster::read_only_response(crate::cluster::READ_ONLY_MESSAGE);
     }
-    // The job is in the database before the 202 goes out, so the id always resolves later.
-    let request = json!({"type": type_name, "id": id});
+    if !export_allowed(app.config.tenant.as_deref(), caller.owner.as_deref()) {
+        let mut response = fhir_json_public(
+            StatusCode::TOO_MANY_REQUESTS,
+            json!({"resourceType": "OperationOutcome", "issue": [{"severity": "error", "code": "throttled", "diagnostics": format!("no more than {EXPORTS_PER_HOUR} exports an hour")}]}),
+        );
+        response.headers_mut().insert(
+            header::RETRY_AFTER,
+            axum::http::HeaderValue::from_static("600"),
+        );
+        return response;
+    }
+    let dir = PathBuf::from(&app.config.export_dir);
+    let _ = tokio::task::spawn_blocking(move || remove_old_exports(&dir, EXPORT_RETENTION)).await;
+    // The job is in the database before the 202 goes out, so the id always resolves later. It
+    // records who asked and what they may read, so that it holds only that, and only they see it.
+    let request = json!({
+        "type": type_name,
+        "id": id,
+        "owner": caller.owner,
+        "scopes": caller.scopes,
+    });
     let job_id = match app.jobs.submit(EXPORT_KIND, request).await {
         Ok(job_id) => job_id,
         Err(err) => {
@@ -467,23 +499,73 @@ pub async fn accept_export(
     response
 }
 
-pub async fn status(app: &AppState, job: &str) -> Response {
+/// How many exports one caller may start in an hour. Each reads the whole store and writes a file,
+/// so without a limit a client could keep the server busy and fill its disk.
+const EXPORTS_PER_HOUR: usize = 20;
+
+/// Whether the caller (the client and user, in this tenant) may start another export now, and
+/// if so, counts this one. Kept in memory: a restart forgets it.
+fn export_allowed(tenant: Option<&str>, owner: Option<&str>) -> bool {
+    static STARTED: std::sync::OnceLock<Mutex<BTreeMap<String, Vec<std::time::Instant>>>> =
+        std::sync::OnceLock::new();
+    let key = format!("{}\u{0}{}", tenant.unwrap_or(""), owner.unwrap_or(""));
+    let hour = Duration::from_secs(60 * 60);
+    let now = std::time::Instant::now();
+    let mut started = STARTED
+        .get_or_init(Default::default)
+        .lock()
+        .expect("exports");
+    started.retain(|_, times| {
+        times.retain(|time| now.duration_since(*time) < hour);
+        !times.is_empty()
+    });
+    let times = started.entry(key).or_default();
+    if times.len() >= EXPORTS_PER_HOUR {
+        return false;
+    }
+    times.push(now);
+    true
+}
+
+/// Removes the finished export files in `dir` that are older than `age`.
+fn remove_old_exports(dir: &Path, age: Duration) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("ndjson") {
+            continue;
+        }
+        let old = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|elapsed| elapsed > age);
+        if old {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+pub async fn status(app: &AppState, caller: &ExportCaller, job: &str) -> Response {
     // Export jobs are run, and their files kept, by the primary: a replica sends all of it there.
     if app.db.is_read_only() {
         return crate::cluster::read_only_response(crate::cluster::READ_ONLY_MESSAGE);
     }
-    match export_job(app, job).await {
+    match export_job(app, caller, job).await {
         Ok(job) => (StatusCode::OK, Json(status_body(&job))).into_response(),
         Err(response) => response,
     }
 }
 
-pub async fn file(app: &AppState, job: &str) -> Response {
+pub async fn file(app: &AppState, caller: &ExportCaller, job: &str) -> Response {
     // Export jobs are run, and their files kept, by the primary: a replica sends all of it there.
     if app.db.is_read_only() {
         return crate::cluster::read_only_response(crate::cluster::READ_ONLY_MESSAGE);
     }
-    let Ok(job) = export_job(app, job).await else {
+    let Ok(job) = export_job(app, caller, job).await else {
         return StatusCode::NOT_FOUND.into_response();
     };
     // Only a completed job has a finished file, and its result names it. The directory is the
@@ -499,27 +581,53 @@ pub async fn file(app: &AppState, job: &str) -> Response {
         return StatusCode::NOT_FOUND.into_response();
     };
     let path = PathBuf::from(&app.config.export_dir).join(name);
-    match tokio::task::spawn_blocking(move || fs::read(path)).await {
-        Ok(Ok(bytes)) => (
-            StatusCode::OK,
-            [(header::CONTENT_TYPE, "application/fhir+ndjson")],
-            bytes,
-        )
-            .into_response(),
-        _ => StatusCode::NOT_FOUND.into_response(),
-    }
+    // Sent as it is read, so a large export is not held in memory whole.
+    let Ok(file) = tokio::fs::File::open(path).await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let chunks = futures_util::stream::unfold(file, |mut file| async move {
+        let mut buffer = vec![0_u8; 64 * 1024];
+        match tokio::io::AsyncReadExt::read(&mut file, &mut buffer).await {
+            Ok(0) => None,
+            Ok(read) => {
+                buffer.truncate(read);
+                Some((
+                    Ok::<_, std::io::Error>(axum::body::Bytes::from(buffer)),
+                    file,
+                ))
+            }
+            Err(err) => Some((Err(err), file)),
+        }
+    });
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/fhir+ndjson")],
+        axum::body::Body::from_stream(chunks),
+    )
+        .into_response()
 }
 
-/// The export job with this id, or the response to send when there is none.
-async fn export_job(app: &AppState, id: &str) -> Result<StoredJob, Response> {
+/// The export job with this id, or the response to send when there is none. A job someone else
+/// asked for is not there, as far as the caller can tell.
+async fn export_job(
+    app: &AppState,
+    caller: &ExportCaller,
+    id: &str,
+) -> Result<StoredJob, Response> {
     let runner = app.jobs.clone();
     let id = id.to_string();
     let found = tokio::task::spawn_blocking(move || runner.store().job_get(&id))
         .await
         .map_err(|_| PersistError::Definite("job store worker stopped".into()))
         .and_then(|found| found);
+    let owner = |job: &StoredJob| {
+        job.request
+            .get("owner")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    };
     match found {
-        Ok(Some(job)) if job.kind == EXPORT_KIND => Ok(job),
+        Ok(Some(job)) if job.kind == EXPORT_KIND && owner(&job) == caller.owner => Ok(job),
         Ok(_) => Err(fhir_json_public(
             StatusCode::NOT_FOUND,
             json!({"resourceType": "OperationOutcome", "issue": [{"severity": "error", "code": "not-found", "diagnostics": "export job was not found"}]}),
@@ -563,14 +671,31 @@ impl JobHandler for ExportHandler {
     fn run(&self, job: &StoredJob) -> Result<Value, String> {
         let type_name = job.request.get("type").and_then(Value::as_str);
         let id = job.request.get("id").and_then(Value::as_str);
+        let scopes: Option<Vec<String>> =
+            job.request
+                .get("scopes")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|item| item.as_str().map(str::to_string))
+                        .collect()
+                });
         fs::create_dir_all(&self.dir).map_err(|err| err.to_string())?;
         let file = format!("{}.ndjson", job.id);
         // Each attempt writes a file of its own and moves it into place when it is whole, so an
         // attempt that lost its lease cannot interleave with the one that took over, and a
         // reader never sees a half-written export.
         let part = self.dir.join(format!("{}.{}.part", job.id, job.attempts));
-        let written = write_export(&self.db, &self.catalog, type_name, id, &part)
-            .and_then(|()| fs::rename(&part, self.dir.join(&file)).map_err(|err| err.to_string()));
+        let written = write_export(
+            &self.db,
+            &self.catalog,
+            type_name,
+            id,
+            scopes.as_deref(),
+            &part,
+        )
+        .and_then(|()| fs::rename(&part, self.dir.join(&file)).map_err(|err| err.to_string()));
         if written.is_err() {
             let _ = fs::remove_file(&part);
         }
@@ -586,7 +711,7 @@ pub fn export_everything(
     catalog: &std::sync::RwLock<Catalog>,
     path: &Path,
 ) -> Result<(), String> {
-    write_export(db, catalog, None, None, &path.to_path_buf())
+    write_export(db, catalog, None, None, None, &path.to_path_buf())
 }
 
 fn write_export(
@@ -594,6 +719,7 @@ fn write_export(
     catalog: &std::sync::RwLock<Catalog>,
     type_name: Option<&str>,
     id: Option<&str>,
+    scopes: Option<&[String]>,
     path: &PathBuf,
 ) -> Result<(), String> {
     let snapshot = db.latest_ts();
@@ -634,6 +760,15 @@ fn write_export(
         let Some(text) = value.as_deref() else {
             continue;
         };
+        // Only the types the caller may read all of: a scope limited by a search is not
+        // applied to an export, so it does not let one hold that type.
+        if let Some(scopes) = scopes {
+            if !scopes.iter().any(|scope| {
+                !scope.contains('?') && refhir_fhir::scope_allows(scope, tablet, "read")
+            }) {
+                continue;
+            }
+        }
         if !export_keeps(
             &catalog,
             tablet,

@@ -253,6 +253,11 @@ pub fn dispatch(
         Some(scopes) => authorize_operation(scopes, catalog, type_name, op, args)?,
         None => crate::scopes::Reach::All,
     };
+    if type_name == "Binary" {
+        if let Some(scopes) = &scopes {
+            binary_change_within_scopes(tx, catalog, model, scopes, op, args)?;
+        }
+    }
     match op {
         "create" => {
             let resource = crate::sdc::prepare_store(tx, catalog, args, resource_arg(args)?)?;
@@ -265,6 +270,9 @@ pub fn dispatch(
             let id = id_arg(args)?;
             let value = ops::read(tx, model, &id)?;
             within_reach(tx, catalog, model, &id, &reach)?;
+            if let Some(scopes) = &scopes {
+                context_within_scopes(tx, catalog, scopes, &value, "read")?;
+            }
             Ok(value)
         }
         "update" => {
@@ -353,6 +361,9 @@ pub fn dispatch(
             let id = id_arg(args)?;
             let value = history::vread(tx, model, &id, version)?;
             within_reach(tx, catalog, model, &id, &reach)?;
+            if let Some(scopes) = &scopes {
+                context_within_scopes(tx, catalog, scopes, &value, "read")?;
+            }
             Ok(value)
         }
         "history" => {
@@ -360,7 +371,20 @@ pub fn dispatch(
             if let Some(id) = args.get("id").and_then(|value| value.as_str()) {
                 if !id.is_empty() {
                     within_reach(tx, catalog, model, id, &reach)?;
-                    return history::history(tx, model, id);
+                    let bundle = history::history(tx, model, id)?;
+                    if let Some(scopes) = &scopes {
+                        for entry in bundle
+                            .get("entry")
+                            .and_then(Value::as_array)
+                            .into_iter()
+                            .flatten()
+                        {
+                            if let Some(version) = entry.get("resource") {
+                                context_within_scopes(tx, catalog, scopes, version, "read")?;
+                            }
+                        }
+                    }
+                    return Ok(bundle);
                 }
             }
             if reach != crate::scopes::Reach::All {
@@ -500,6 +524,79 @@ fn within_reach(
     }
 }
 
+/// A Binary with a `securityContext` is reached as that resource is (R4 binary.html#security): a
+/// token that may not read (or change) the resource it names may not read (or change) the Binary.
+fn context_within_scopes(
+    tx: &mut refhir_database::Transaction,
+    catalog: &Catalog,
+    scopes: &[String],
+    resource: &Value,
+    interaction: &str,
+) -> Result<(), FhirError> {
+    if resource.get("resourceType").and_then(Value::as_str) != Some("Binary") {
+        return Ok(());
+    }
+    let Some(reference) = resource
+        .pointer("/securityContext/reference")
+        .and_then(Value::as_str)
+    else {
+        return Ok(());
+    };
+    // A relative `Type/id` (with or without `/_history/n`) names a resource here; anything else
+    // names one this server cannot judge, and only a token that may read every type passes it.
+    let mut parts = reference.split('/');
+    let (Some(type_name), Some(id)) = (parts.next(), parts.next()) else {
+        return crate::scopes::require(scopes, "*", interaction);
+    };
+    let Ok(model) = catalog.get(type_name) else {
+        return crate::scopes::require(scopes, "*", interaction);
+    };
+    let refused = || {
+        FhirError::Forbidden(format!(
+            "access to this Binary is access to {type_name}/{id}, and scope does not allow \
+             {interaction} of it"
+        ))
+    };
+    match crate::scopes::reach(scopes, type_name, interaction).map_err(|_| refused())? {
+        crate::scopes::Reach::All => Ok(()),
+        crate::scopes::Reach::Matching(queries) => {
+            if matches_any(tx, catalog, model, id, &queries)? {
+                Ok(())
+            } else {
+                Err(refused())
+            }
+        }
+    }
+}
+
+/// Changing a Binary with a `securityContext` needs leave to change the resource it names: the
+/// one it has now, and the one a new version would give it.
+pub(crate) fn binary_change_within_scopes(
+    tx: &mut refhir_database::Transaction,
+    catalog: &Catalog,
+    model: &crate::catalog::ResourceModel,
+    scopes: &[String],
+    op: &str,
+    args: &Value,
+) -> Result<(), FhirError> {
+    if !matches!(op, "create" | "update" | "patch" | "delete") {
+        return Ok(());
+    }
+    if op != "create" {
+        if let Some(id) = args.get("id").and_then(Value::as_str) {
+            match ops::read(tx, model, id) {
+                Ok(stored) => context_within_scopes(tx, catalog, scopes, &stored, "update")?,
+                Err(FhirError::NotFound(_) | FhirError::Gone(_)) => {}
+                Err(err) => return Err(err),
+            }
+        }
+    }
+    if let Some(resource) = args.get("resource") {
+        context_within_scopes(tx, catalog, scopes, resource, "update")?;
+    }
+    Ok(())
+}
+
 /// Whether the resource of `model` with `id` is found by one of `queries`.
 fn matches_any(
     tx: &mut refhir_database::Transaction,
@@ -573,6 +670,14 @@ fn keep_within_scopes(
                 continue;
             };
             if !matches_any(tx, catalog, model, &id, queries)? {
+                if !included {
+                    dropped_match = true;
+                }
+                continue;
+            }
+        }
+        if let Some(resource) = entry.get("resource") {
+            if context_within_scopes(tx, catalog, scopes, resource, "read").is_err() {
                 if !included {
                     dropped_match = true;
                 }

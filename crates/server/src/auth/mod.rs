@@ -128,7 +128,33 @@ pub fn check(
             .iter()
             .any(|scope| scope_allows(scope, resource_type, interaction))
     };
-    if !allowed(interaction) || (creates && !allowed("create")) {
+    // An export holds only what the token may read (see `jobs::write_export`), and is polled and
+    // fetched only by whoever started it (see `jobs::export_job`), so any scope that reads some
+    // type lets one be started, polled and fetched.
+    let exports =
+        path.split('/').any(|segment| segment == "$export") || path.starts_with("/export/");
+    let reads_something = || {
+        record.scopes.iter().any(|scope| {
+            let head = scope.split('?').next().unwrap_or(scope);
+            let type_name = head
+                .split('/')
+                .nth(1)
+                .and_then(|rest| rest.split('.').next())
+                .unwrap_or("");
+            let type_name = if type_name == "*" {
+                "Patient"
+            } else {
+                type_name
+            };
+            scope_allows(scope, type_name, "read")
+        })
+    };
+    let allowed_here = if exports {
+        reads_something()
+    } else {
+        allowed(interaction) && !(creates && !allowed("create"))
+    };
+    if !allowed_here {
         return Some(
             (
                 StatusCode::FORBIDDEN,
@@ -664,9 +690,7 @@ fn stored_in_patient(
         Err(FhirError::NotFound(_)) => return Ok(None),
         Err(err) => return Err(err.to_string()),
     };
-    Ok(Some(resource_in_compartment(
-        catalog, &mut tx, &resource, "Patient", patient_id,
-    )))
+    Ok(Some(in_patient(catalog, &mut tx, &resource, patient_id)))
 }
 
 /// Whether every version that a `history` or `vread` of a resource returns is in the patient's
@@ -708,7 +732,7 @@ fn versions_in_patient(
     };
     Ok(versions
         .iter()
-        .all(|version| resource_in_compartment(catalog, &mut tx, version, "Patient", patient_id)))
+        .all(|version| in_patient(catalog, &mut tx, version, patient_id)))
 }
 
 fn body_in_patient(
@@ -718,9 +742,44 @@ fn body_in_patient(
     patient_id: &str,
 ) -> Result<bool, String> {
     let mut tx = db.begin();
-    Ok(resource_in_compartment(
-        catalog, &mut tx, resource, "Patient", patient_id,
-    ))
+    Ok(in_patient(catalog, &mut tx, resource, patient_id))
+}
+
+/// Whether `resource` is the patient's: in their compartment, or, for a Binary with a
+/// `securityContext`, when the resource that names is (R4 binary.html#security). A Binary
+/// without one is in no patient's compartment, as before.
+fn in_patient(
+    catalog: &Catalog,
+    tx: &mut refhir_database::Transaction,
+    resource: &Value,
+    patient_id: &str,
+) -> bool {
+    if resource.get("resourceType").and_then(Value::as_str) == Some("Binary") {
+        let Some((type_name, id)) = resource
+            .pointer("/securityContext/reference")
+            .and_then(Value::as_str)
+            .and_then(|reference| {
+                let mut parts = reference.split('/');
+                Some((parts.next()?, parts.next()?))
+            })
+        else {
+            return false;
+        };
+        // A Binary's context is never another Binary: that would chain without end.
+        if type_name == "Binary" {
+            return false;
+        }
+        return match refhir_fhir::dispatch(
+            tx,
+            catalog,
+            &format!("{type_name}/read"),
+            &json!({"id": id}),
+        ) {
+            Ok(context) => resource_in_compartment(catalog, tx, &context, "Patient", patient_id),
+            Err(_) => false,
+        };
+    }
+    resource_in_compartment(catalog, tx, resource, "Patient", patient_id)
 }
 
 /// The type a Bundle entry acts on: the one its URL names. A `resource` of another type does not

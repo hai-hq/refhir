@@ -2559,32 +2559,76 @@ async fn graphql_route(State(app): State<AppState>, headers: HeaderMap, body: By
     crate::graphql::handle(&app, &headers, &body).await
 }
 
-async fn export_system(State(app): State<AppState>, body: Bytes) -> Response {
-    crate::jobs::accept_export(&app, None, None, &body).await
+async fn export_system(
+    State(app): State<AppState>,
+    headers: HeaderMap,
+    uri: axum::http::Uri,
+    body: Bytes,
+) -> Response {
+    let caller = export_caller(&app, &headers, &uri);
+    crate::jobs::accept_export(&app, &caller, None, None, &body).await
 }
 
 async fn export_type(
     State(app): State<AppState>,
     Path(resource_type): Path<String>,
+    headers: HeaderMap,
+    uri: axum::http::Uri,
     body: Bytes,
 ) -> Response {
-    crate::jobs::accept_export(&app, Some(resource_type), None, &body).await
+    let caller = export_caller(&app, &headers, &uri);
+    crate::jobs::accept_export(&app, &caller, Some(resource_type), None, &body).await
 }
 
 async fn export_instance(
     State(app): State<AppState>,
     Path((resource_type, id)): Path<(String, String)>,
+    headers: HeaderMap,
+    uri: axum::http::Uri,
     body: Bytes,
 ) -> Response {
-    crate::jobs::accept_export(&app, Some(resource_type), Some(id), &body).await
+    let caller = export_caller(&app, &headers, &uri);
+    crate::jobs::accept_export(&app, &caller, Some(resource_type), Some(id), &body).await
 }
 
-async fn export_status(State(app): State<AppState>, Path(job): Path<String>) -> Response {
-    crate::jobs::status(&app, &job).await
+async fn export_status(
+    State(app): State<AppState>,
+    Path(job): Path<String>,
+    headers: HeaderMap,
+    uri: axum::http::Uri,
+) -> Response {
+    let caller = export_caller(&app, &headers, &uri);
+    crate::jobs::status(&app, &caller, &job).await
 }
 
-async fn export_file(State(app): State<AppState>, Path(job): Path<String>) -> Response {
-    crate::jobs::file(&app, &job).await
+async fn export_file(
+    State(app): State<AppState>,
+    Path(job): Path<String>,
+    headers: HeaderMap,
+    uri: axum::http::Uri,
+) -> Response {
+    let caller = export_caller(&app, &headers, &uri);
+    crate::jobs::file(&app, &caller, &job).await
+}
+
+/// Who asks for an export, and what their token may read: an export holds only what its caller
+/// may read, and is polled and fetched only by them. Empty where authorization is off.
+fn export_caller(
+    app: &AppState,
+    headers: &HeaderMap,
+    uri: &axum::http::Uri,
+) -> crate::jobs::ExportCaller {
+    let query = uri.query();
+    crate::jobs::ExportCaller {
+        owner: crate::auth::identity(app, headers, query).map(|identity| {
+            json!({"client": identity.client_id, "user": identity.user}).to_string()
+        }),
+        scopes: if app.config.auth {
+            Some(crate::auth::token_scopes(app, headers, query).unwrap_or_default())
+        } else {
+            None
+        },
+    }
 }
 
 async fn run_read(app: &AppState, path: &str, args: Value) -> Response {
@@ -2896,6 +2940,24 @@ fn binary_content(value: Value) -> Response {
         .unwrap_or_else(|| axum::http::HeaderValue::from_static("application/octet-stream"));
     let mut response = (StatusCode::OK, bytes).into_response();
     let headers = response.headers_mut();
+    // Whoever may write a Binary chooses its bytes and its type. Served from this origin, an
+    // HTML or SVG Binary would run its script with the reader's session, so content is never
+    // sniffed into something else, runs in a sandbox with nothing allowed, and a type a browser
+    // would render as a page is downloaded instead.
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        axum::http::HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        axum::http::HeaderValue::from_static("sandbox; default-src 'none'"),
+    );
+    if renders_as_page(content_type.to_str().unwrap_or("")) {
+        headers.insert(
+            header::CONTENT_DISPOSITION,
+            axum::http::HeaderValue::from_static("attachment"),
+        );
+    }
     headers.insert(header::CONTENT_TYPE, content_type);
     if let Some(etag) = value
         .pointer("/meta/versionId")
@@ -2912,6 +2974,24 @@ fn binary_content(value: Value) -> Response {
         headers.insert("x-security-context", context);
     }
     response
+}
+
+/// Whether a browser shown `content_type` would render it as a page that can run script.
+fn renders_as_page(content_type: &str) -> bool {
+    let media = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    media.is_empty()
+        || media.starts_with("text/html")
+        || media.contains("xml")
+        || media.contains("javascript")
+        || media.contains("ecmascript")
+        || media == "text/xsl"
+        || media == "multipart/x-mixed-replace"
+        || media == "application/pdf"
 }
 
 fn prefer_xml(headers: &HeaderMap, params: &[(String, String)]) -> bool {

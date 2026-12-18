@@ -225,6 +225,27 @@ fn apply_entry(
         .ok_or_else(|| FhirError::Invalid("entry.request.url is required".into()))?;
     if let Some(scopes) = crate::scopes::caller_scopes(args) {
         authorize_entry(catalog, &scopes, entry, method, url)?;
+        let (path, _) = url.split_once('?').unwrap_or((url, ""));
+        if let Ok((type_name, id)) = parse_url(path) {
+            if type_name == "Binary" {
+                let op = match method {
+                    "POST" => "create",
+                    "PUT" => "update",
+                    "PATCH" => "patch",
+                    "DELETE" => "delete",
+                    _ => "read",
+                };
+                let mut call = serde_json::json!({});
+                if let Some(id) = id {
+                    call["id"] = Value::String(id);
+                }
+                if let Some(resource) = entry.get("resource") {
+                    call["resource"] = resource.clone();
+                }
+                let model = catalog.get("Binary")?;
+                crate::run::binary_change_within_scopes(tx, catalog, model, &scopes, op, &call)?;
+            }
+        }
     }
     if let Some((path, query)) = url.split_once('?') {
         return conditional_entry(tx, catalog, args, entry, method, path, query);

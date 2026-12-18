@@ -521,3 +521,218 @@ async fn next_json(
         }
     }
 }
+
+/// A Binary with a `securityContext` is reached as the resource it names is (R4
+/// binary.html#security, issue 90): read by those who may read it, changed by those who may
+/// change it, left out of a search for the rest; a patient's when that resource is theirs.
+#[tokio::test]
+async fn a_binary_is_reached_as_its_security_context_is() {
+    let (db, catalog, store) = r4();
+    let smart = Arc::new(crate::auth::SmartStore::with_defaults());
+    smart.install_token("admin", &["user/*.*"], None);
+    // Reads every Binary, but only the DocumentReferences that are current.
+    smart.install_token(
+        "reader",
+        &[
+            "user/Binary.cruds",
+            "user/DocumentReference.rs?status=current",
+        ],
+        None,
+    );
+    smart.install_token("p1", &["patient/*.rs"], Some("p1"));
+    let app = crate::app_with(
+        db,
+        catalog,
+        store,
+        ServerConfig {
+            auth: true,
+            smart: Some(smart),
+            ..ServerConfig::default()
+        },
+    );
+    let bearer = |token: &str| format!("Bearer {token}");
+    let admin = bearer("admin");
+    let put = |path: &str, body: Value| {
+        let app = app.clone();
+        let admin = admin.clone();
+        let path = path.to_string();
+        async move {
+            let answer = request(
+                &app,
+                "PUT",
+                &path,
+                &[
+                    ("authorization", &admin),
+                    ("content-type", "application/fhir+json"),
+                ],
+                body.to_string().into_bytes(),
+            )
+            .await;
+            assert!(
+                answer.status.is_success(),
+                "{path}: {}",
+                String::from_utf8_lossy(&answer.bytes)
+            );
+        }
+    };
+    let document = |id: &str, status: &str| {
+        json!({"resourceType": "DocumentReference", "id": id, "status": status,
+               "subject": {"reference": "Patient/p1"},
+               "content": [{"attachment": {"contentType": "text/plain"}}]})
+    };
+    put("/DocumentReference/a", document("a", "current")).await;
+    put("/DocumentReference/b", document("b", "superseded")).await;
+    let binary = |id: &str, context: Option<&str>| {
+        let mut value = json!({"resourceType": "Binary", "id": id, "contentType": "text/html",
+                               "data": base64::engine::general_purpose::STANDARD.encode("<script>alert(1)</script>")});
+        if let Some(context) = context {
+            value["securityContext"] = json!({"reference": context});
+        }
+        value
+    };
+    put("/Binary/x", binary("x", Some("DocumentReference/a"))).await;
+    put("/Binary/y", binary("y", Some("DocumentReference/b"))).await;
+    // A context that is gone (made, pointed at, then deleted).
+    put("/DocumentReference/gone", document("gone", "current")).await;
+    put("/Binary/z", binary("z", Some("DocumentReference/gone"))).await;
+    let removed = request(
+        &app,
+        "DELETE",
+        "/DocumentReference/gone",
+        &[("authorization", &admin)],
+        Vec::new(),
+    )
+    .await;
+    assert!(
+        removed.status.is_success(),
+        "{}",
+        String::from_utf8_lossy(&removed.bytes)
+    );
+    put("/Binary/w", binary("w", None)).await;
+
+    let get = |token: &str, path: &str, accept: &str| {
+        let app = app.clone();
+        let auth = bearer(token);
+        let path = path.to_string();
+        let accept = accept.to_string();
+        async move {
+            request(
+                &app,
+                "GET",
+                &path,
+                &[("authorization", &auth), ("accept", &accept)],
+                Vec::new(),
+            )
+            .await
+        }
+    };
+    let json_type = "application/fhir+json";
+    for (path, expected) in [
+        ("/Binary/x", StatusCode::OK),
+        ("/Binary/y", StatusCode::FORBIDDEN),
+        ("/Binary/z", StatusCode::FORBIDDEN),
+        ("/Binary/w", StatusCode::OK),
+    ] {
+        assert_eq!(
+            get("reader", path, json_type).await.status,
+            expected,
+            "{path} as JSON"
+        );
+        assert_eq!(
+            get("reader", path, "text/html").await.status,
+            expected,
+            "{path} raw"
+        );
+    }
+    let search = get("reader", "/Binary", json_type).await.json();
+    let mut found: Vec<&str> = search["entry"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|entry| entry.pointer("/resource/id").and_then(Value::as_str))
+        .collect();
+    found.sort_unstable();
+    assert_eq!(found, vec!["w", "x"], "{search}");
+
+    // Changing the Binary needs leave to change what it names: the reader may only read it.
+    let auth = bearer("reader");
+    let changed = request(
+        &app,
+        "PUT",
+        "/Binary/x",
+        &[
+            ("authorization", &auth),
+            ("content-type", "application/fhir+json"),
+        ],
+        binary("x", Some("DocumentReference/a"))
+            .to_string()
+            .into_bytes(),
+    )
+    .await;
+    assert_eq!(changed.status, StatusCode::FORBIDDEN);
+    let deleted = request(
+        &app,
+        "DELETE",
+        "/Binary/x",
+        &[("authorization", &auth)],
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(deleted.status, StatusCode::FORBIDDEN);
+    // Nor does a new Binary get a context the caller may not change.
+    let created = request(
+        &app,
+        "POST",
+        "/Binary",
+        &[
+            ("authorization", &auth),
+            ("content-type", "application/fhir+json"),
+        ],
+        binary("new", Some("DocumentReference/a"))
+            .to_string()
+            .into_bytes(),
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::FORBIDDEN);
+
+    // A patient token reads the Binary whose context is in their compartment, and not one
+    // without a context.
+    assert_eq!(
+        get("p1", "/Binary/x", json_type).await.status,
+        StatusCode::OK
+    );
+    assert_ne!(
+        get("p1", "/Binary/w", json_type).await.status,
+        StatusCode::OK
+    );
+
+    // Content a browser would run is sent so that it does not run.
+    let raw = request(
+        &app,
+        "GET",
+        "/Binary/x",
+        &[("authorization", &admin), ("accept", "text/html")],
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(raw.status, StatusCode::OK);
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/Binary/x")
+                .header("authorization", &admin)
+                .header("accept", "text/html")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let headers = response.headers();
+    assert_eq!(headers["x-content-type-options"], "nosniff");
+    assert!(headers["content-security-policy"]
+        .to_str()
+        .unwrap()
+        .starts_with("sandbox"));
+    assert_eq!(headers["content-disposition"], "attachment");
+}

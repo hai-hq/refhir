@@ -33,6 +33,11 @@ pub(crate) fn http_interaction(method: &str, path: &str) -> &'static str {
         ) {
             return "read";
         }
+        // An export writes what is already stored: it reads, and holds only what the token may
+        // read, whatever starts it.
+        if op == "$export" {
+            return "read";
+        }
         // Adding or removing tags and security labels changes a resource that exists: an update,
         // however it is sent.
         if matches!(op, "$meta-add" | "$meta-delete") || (op == "$meta" && method == "POST") {

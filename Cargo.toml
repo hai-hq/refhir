@@ -32,7 +32,7 @@ serde_json = "1"
 thiserror = "1"
 rusqlite = { version = "0.41", features = ["bundled"] }
 postgres = { version = "0.19", features = ["with-serde_json-1"] }
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "net", "signal"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "net", "signal", "fs", "io-util"] }
 axum = { version = "0.7", features = ["ws", "json"] }
 tower = { version = "0.5", features = ["util"] }
 uuid = { version = "1", features = ["v4"] }
