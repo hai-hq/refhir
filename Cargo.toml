@@ -48,7 +48,10 @@ tar = "0.4"
 base64 = "0.22"
 jsonwebtoken = "9.3"
 rand = "0.8"
-rsa = { version = "0.9", features = ["pem", "pkcs5"] }
+rsa = { version = "0.10", features = ["pkcs5"] }
+# Turned on for rsa's key encoding: PBES2 encryption with the operating system's random numbers.
+pkcs8 = { version = "0.11", features = ["getrandom", "pem"] }
+getrandom = { version = "0.4", features = ["sys_rng"] }
 sha2 = "0.10"
 hmac = "0.12"
 toml = "0.8"

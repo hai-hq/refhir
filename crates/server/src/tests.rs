@@ -2680,11 +2680,10 @@ fn backend_client_keys() -> (jsonwebtoken::EncodingKey, Value) {
     use rsa::pkcs8::{EncodePrivateKey, LineEnding};
     use rsa::traits::PublicKeyParts;
 
-    let mut rng = rand::thread_rng();
-    let key = rsa::RsaPrivateKey::new(&mut rng, 2048).unwrap();
+    let key = rsa::PrivateKey::new(&mut getrandom::SysRng, 2048).unwrap();
     let pem = key.to_pkcs8_pem(LineEnding::LF).unwrap();
     let encoding = jsonwebtoken::EncodingKey::from_rsa_pem(pem.as_bytes()).unwrap();
-    let public = rsa::RsaPublicKey::from(&key);
+    let public = rsa::PublicKey::from(&key);
     (
         encoding,
         json!({
@@ -2693,8 +2692,8 @@ fn backend_client_keys() -> (jsonwebtoken::EncodingKey, Value) {
                 "alg": "RS256",
                 "use": "sig",
                 "kid": "client-1",
-                "n": URL_SAFE_NO_PAD.encode(public.n().to_bytes_be()),
-                "e": URL_SAFE_NO_PAD.encode(public.e().to_bytes_be())
+                "n": URL_SAFE_NO_PAD.encode(public.n().as_ref().to_be_bytes_trimmed_vartime()),
+                "e": URL_SAFE_NO_PAD.encode(public.e().to_be_bytes_trimmed_vartime())
             }]
         }),
     )
@@ -5513,14 +5512,14 @@ mod oidc {
     }
 
     async fn start_idp() -> Idp {
-        let rsa = rsa::RsaPrivateKey::new(&mut rand::thread_rng(), 2048).unwrap();
+        let rsa = rsa::PrivateKey::new(&mut getrandom::SysRng, 2048).unwrap();
         let pem = rsa.to_pkcs8_pem(LineEnding::LF).unwrap();
         let encoding = jsonwebtoken::EncodingKey::from_rsa_pem(pem.as_bytes()).unwrap();
-        let public = rsa::RsaPublicKey::from(&rsa);
+        let public = rsa::PublicKey::from(&rsa);
         let jwks = json!({"keys": [{
             "kty": "RSA", "kid": "k1", "alg": "RS256", "use": "sig",
-            "n": URL_SAFE_NO_PAD.encode(public.n().to_bytes_be()),
-            "e": URL_SAFE_NO_PAD.encode(public.e().to_bytes_be()),
+            "n": URL_SAFE_NO_PAD.encode(public.n().as_ref().to_be_bytes_trimmed_vartime()),
+            "e": URL_SAFE_NO_PAD.encode(public.e().to_be_bytes_trimmed_vartime()),
         }]});
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
