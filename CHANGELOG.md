@@ -112,8 +112,9 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   an allergy recorded while an agent decided to prescribe. A commit into what the queries read,
   between the check and the write's commit, makes the write run again, so there is no window.
   Queries run with the caller's scopes and compartment. `[server].max_assumptions`
-  (`REFHIR_MAX_ASSUMPTIONS`, 16 by default) limits how many one write carries, and each is metered
-  as a search. A `batch` Bundle cannot carry them.
+  (`REFHIR_MAX_ASSUMPTIONS`, 16 by default) limits how many one write carries. A search that names
+  no `_count` is held to 1000 matches. Each is metered as a search and recorded in the audit trail
+  as a search by the caller, beside the write. A `batch` Bundle cannot carry them.
 - **The TypeScript and Go clients take assumptions from live queries.** `watch.assumption()`
   (TypeScript) and `Watch.Assumption` (Go) capture what a live query holds when a decision is made,
   and `create`, `update`, `delete`, `transaction` and `mutate` take them: `{ assume: [basis] }`, or

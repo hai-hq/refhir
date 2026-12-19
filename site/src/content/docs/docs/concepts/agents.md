@@ -95,9 +95,10 @@ as well when the write changes a resource the agent read: the server refuses a s
 
 - **Assumptions refuse a write; they do not hold the data.** Nothing is locked while the agent
   thinks. What to do after a refusal, decide again or ask a person, is up to the runtime.
-- **A search is fingerprinted whole.** The server runs an assumed search without a default page,
-  so the fingerprint covers every match. A live query has every match too, so take assumptions from
-  live queries, or name the `_count` of the page you read.
+- **A search is fingerprinted whole, up to 1000 matches.** The server runs an assumed search
+  without a default page, so the fingerprint covers every match, and refuses one that matches more
+  than 1000. A live query has every match too, so take assumptions from live queries, or name the
+  `_count` of the page you read.
 - **A write carries at most 16 assumptions** unless the server sets another limit, and each is a
   search the server runs when the write commits.
 - **`latest()` is the newest result received, not the newest committed.** A push is asynchronous,

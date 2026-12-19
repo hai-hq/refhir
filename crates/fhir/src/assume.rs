@@ -133,6 +133,16 @@ pub(crate) fn check(
         }
         let described = describe(type_name, op, &query);
         let named = |err: FhirError| name_assumption(number, &described, err);
+        // A search that names no page reads every match, and a write may carry several: each is
+        // held to the largest page a search returns, and one that matches more is refused rather
+        // than read whole.
+        let capped = op == "search" && !query.contains_key("_count");
+        if capped {
+            query.insert(
+                "_count".into(),
+                Value::String(crate::run::MAX_PAGE.to_string()),
+            );
+        }
         catalog.deny_response_read(type_name).map_err(named)?;
         let result = match crate::run::dispatch(tx, catalog, path, &Value::Object(query)) {
             Ok(value) => Some(value),
@@ -141,6 +151,13 @@ pub(crate) fn check(
             Err(FhirError::NotFound(_) | FhirError::Gone(_)) if op == "read" => None,
             Err(err) => return Err(named(err)),
         };
+        if capped && result.as_ref().is_some_and(has_next_page) {
+            return Err(FhirError::Invalid(format!(
+                "assumption {number} ({described}) matches more than {} resources: narrow the \
+                 query, or name the _count of the page the write rests on",
+                crate::run::MAX_PAGE
+            )));
+        }
         if fingerprint(result.as_ref()) != expected {
             return Err(FhirError::Precondition(format!(
                 "assumption {number} no longer holds: the result of {described} has changed \
@@ -149,6 +166,17 @@ pub(crate) fn check(
         }
     }
     Ok(())
+}
+
+fn has_next_page(bundle: &Value) -> bool {
+    bundle
+        .get("link")
+        .and_then(Value::as_array)
+        .is_some_and(|links| {
+            links
+                .iter()
+                .any(|link| link.get("relation").and_then(Value::as_str) == Some("next"))
+        })
 }
 
 /// The query as a person would write it: `AllergyIntolerance?patient=Patient/p1` or

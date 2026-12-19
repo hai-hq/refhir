@@ -2186,3 +2186,75 @@ async fn a_health_probe_is_never_refused_counted_logged_or_audited() {
         StatusCode::OK
     );
 }
+
+/// A write's assumptions read what their queries find, as the caller. Each is recorded in the
+/// audit trail as the search it is, beside the write, and metered as a search.
+#[tokio::test]
+async fn a_writes_assumptions_are_audited_and_metered_as_searches() {
+    let started = today();
+    let rig = rig(observing(), true);
+    let acme = rig.token("acme", &["user/*.*"]);
+    let created = rig
+        .call("POST", "/Patient", Some(patient("ignored")), Some(&acme))
+        .await;
+    let id = created.body["id"].as_str().unwrap().to_string();
+    let query = format!("Patient/{id}");
+    let read = rig
+        .call(
+            "GET",
+            &format!("/Observation?subject={query}"),
+            None,
+            Some(&acme),
+        )
+        .await;
+    let assumptions = json!([{
+        "udfPath": "Observation/search",
+        "args": {"subject": query},
+        "fingerprint": refhir_fhir::fingerprint(Some(&read.body))
+    }])
+    .to_string();
+    let updated = rig
+        .call_from(
+            "PUT",
+            &format!("/Patient/{id}"),
+            Some(patient(&id)),
+            Some(&acme),
+            &[(crate::ASSUMPTIONS_HEADER, assumptions.as_str())],
+            None,
+        )
+        .await;
+    assert_eq!(updated.status, StatusCode::OK, "{}", updated.body);
+
+    let rows = rig.audit().await;
+    let assumed: Vec<&AuditRow> = rows
+        .iter()
+        .filter(|row| {
+            row.detail
+                .as_deref()
+                .is_some_and(|detail| detail.starts_with("assumption 1 of Patient/"))
+        })
+        .collect();
+    assert_eq!(assumed.len(), 1, "{rows:#?}");
+    let row = assumed[0];
+    assert_eq!(row.subtype, "search-type");
+    assert_eq!(row.resource_type.as_deref(), Some("Observation"));
+    assert_eq!(row.client_id.as_deref(), Some("acme"));
+    assert_eq!(row.outcome, 0);
+    assert!(
+        row.query
+            .as_deref()
+            .is_some_and(|text| text.contains("subject=")),
+        "{row:?}"
+    );
+    // The write itself is recorded as it always was.
+    assert!(rows
+        .iter()
+        .any(|row| row.subtype == "update" && row.request_id == assumed[0].request_id));
+
+    let usage = rig.usage("client:acme").await;
+    if today() != started {
+        return;
+    }
+    // The search the client sent, and the one the write ran.
+    assert_eq!(class_row(&usage, "search").counters.requests, 2);
+}

@@ -87,12 +87,15 @@ When the write commits:
 - Each query runs as the caller: with the token's scopes and, for a patient token, only inside its
   patient's compartment. A query the token may not run is refused with `403`, whatever the
   fingerprint, so an assumption cannot tell a caller anything its own search could not.
-- A search runs as a live query does, with no default page: the fingerprint is of every match. If
-  you read a page of a REST search (a `GET` with no `_count` is paged at
-  `[server].default_page_size`), put that page's `_count` in `args`.
+- A search that names no `_count` is run as a live query is, without the REST default page, so the
+  fingerprint is of every match, up to 1000. One that matches more than 1000 is refused with `400`
+  (narrow it, or name the page). A search that names `_count` rests on that page: if you read a page
+  of a REST search (a `GET` with no `_count` is paged at `[server].default_page_size`), put that
+  page's `_count` in `args`.
 - A write may carry at most 16 assumptions; `[server].max_assumptions` changes the limit, and `0`
   refuses every write that carries one. More is refused with `400` before any query runs. Where
-  [metering](governance.md) is on, each query counts as a search by the caller.
+  [metering](governance.md) is on, each query counts as a search by the caller, and the
+  [audit trail](governance.md) records each as a search by the caller beside the write.
 
 Why a header: FHIR has no standard way to say this. A header fits every kind of write and leaves
 the resource as it is, where an extension in the body would be stored with the resource and a

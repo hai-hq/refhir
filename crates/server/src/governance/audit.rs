@@ -278,6 +278,8 @@ pub fn outcome_of(status: u16) -> u8 {
 pub struct Pending {
     scope: Arc<RequestScope>,
     facts: Facts,
+    /// The searches and reads the operation's assumptions run, each with its own facts.
+    assumed: Vec<Facts>,
 }
 
 /// Start auditing an operation, if there is a request to attribute it to and the audit is on.
@@ -293,7 +295,24 @@ pub fn begin(path: &str, args: &Value) -> Option<Pending> {
         scope.note_audited(1);
         return None;
     }
-    Some(Pending { scope, facts })
+    // A write's assumptions read what their queries find, as the caller, so each is recorded as
+    // the search or read it is, beside the write.
+    let assumed = args
+        .get(refhir_fhir::ASSUMPTIONS)
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|assumption| {
+            let path = assumption.get("udfPath")?.as_str()?;
+            let query = assumption.get("args").cloned().unwrap_or(Value::Null);
+            Some(Facts::from_call(path, &query, config.include_query))
+        })
+        .collect();
+    Some(Pending {
+        scope,
+        facts,
+        assumed,
+    })
 }
 
 impl Pending {
@@ -308,16 +327,65 @@ impl Pending {
             return;
         }
         let config = &self.scope.governance().config.audit;
-        let rows = rows_for(&self.scope, &self.facts, outcome, super::now_ms());
+        let now = super::now_ms();
+        let rows = rows_for(&self.scope, &self.facts, outcome, now);
         // Whatever is recorded, this request has been accounted for.
         self.scope.note_audited(1);
         let failed = outcome.is_err();
+        let assumed = assumed_rows(&self.scope, &self.facts, &self.assumed, outcome, now);
+        let assumed = if config.reads || failed {
+            assumed
+        } else {
+            Vec::new()
+        };
         let read_only = !is_write(&self.facts.op);
         if !config.reads && read_only && !failed {
             return;
         }
+        let mut rows = rows;
+        rows.extend(assumed);
         self.scope.governance().push_audit(rows);
     }
+}
+
+/// One row for each query an operation's assumptions ran: a search (or read) by the caller, in the
+/// same request. Its outcome is the operation's, since an assumption that no longer holds refuses
+/// the operation, and its detail says whose assumption it was. An assumption after the one that
+/// refused may not have run; it is recorded all the same, as what the caller asked to be read.
+fn assumed_rows(
+    scope: &RequestScope,
+    write: &Facts,
+    assumed: &[Facts],
+    outcome: &Result<RunResult, RunError>,
+    ts_ms: u64,
+) -> Vec<AuditRow> {
+    let status = match outcome {
+        Ok(_) => 200,
+        Err(err) => crate::http::run_error_status(err).as_u16(),
+    };
+    let target = match (&write.resource_type, &write.resource_id) {
+        (Some(kind), Some(id)) => format!("{kind}/{id}/{}", write.op),
+        (Some(kind), None) => format!("{kind}/{}", write.op),
+        _ => write.op.clone(),
+    };
+    assumed
+        .iter()
+        .enumerate()
+        .map(|(index, facts)| {
+            let (action, subtype) = interaction_of(
+                facts.op.as_str(),
+                facts.resource_type.as_deref(),
+                facts.resource_id.is_some(),
+            );
+            let mut row = base_row(scope, ts_ms, action, &subtype, status);
+            fill_from_facts(&mut row, facts);
+            row.detail = Some(truncate(
+                &format!("assumption {} of {target}", index + 1),
+                MAX_DETAIL,
+            ));
+            row
+        })
+        .collect()
 }
 
 /// Record an operation that was refused before the engine ran it: a `/sync` message whose

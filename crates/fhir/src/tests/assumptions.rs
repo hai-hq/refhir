@@ -169,3 +169,43 @@ fn an_assumption_is_a_search_or_a_read_with_a_fingerprint() {
     }]);
     run_op(&harness, "Patient/create", &write_args(missing)).expect("nobody is still missing");
 }
+
+/// An assumed search that names no page is held to the largest page a search returns: one that
+/// matches more is refused rather than read whole on every attempt. A search that names its page
+/// rests on that page.
+#[test]
+fn an_assumed_search_with_no_page_that_matches_more_than_a_page_is_refused() {
+    let harness = seeded();
+    let many = crate::run::MAX_PAGE + 1;
+    {
+        let catalog = harness.catalog.read().expect("catalog");
+        for n in 0..many {
+            let reading = observation(&format!("m{n}"), "p2", "8462-4");
+            crate::run::import_resource(&harness.db, &catalog, &reading).unwrap();
+        }
+    }
+    let readings = json!({"subject": "Patient/p2"});
+    let whole = json!([{
+        "udfPath": "Observation/search",
+        "args": readings,
+        "fingerprint": fingerprint(None)
+    }]);
+    match run_op(&harness, "Patient/create", &write_args(whole)) {
+        Err(RunError::Fhir(FhirError::Invalid(message))) => {
+            assert!(message.contains("more than 1000"), "{message}");
+            assert!(message.contains("_count"), "{message}");
+        }
+        other => panic!("expected the search to be refused for its size, got {other:?}"),
+    }
+
+    let paged = json!({"subject": "Patient/p2", "_count": "5"});
+    let page = run_op(&harness, "Observation/search", &paged)
+        .unwrap()
+        .value;
+    let on_page = json!([{
+        "udfPath": "Observation/search",
+        "args": paged,
+        "fingerprint": fingerprint(Some(&page))
+    }]);
+    run_op(&harness, "Patient/create", &write_args(on_page)).expect("the page is unchanged");
+}
