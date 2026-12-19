@@ -501,6 +501,8 @@ pub fn tenant_app(
     // with a request it cannot serve. The limits come before that, so that a request is turned
     // away before a replica buffers its body to forward it or waits for a snapshot.
     let router = router
+        // Innermost, so it covers each handler and nothing that only forwards a request.
+        .layer(middleware::from_fn(carry_assumptions))
         // Every body is held to `max_request_bytes` by `limit_body`, before any handler reads it,
         // so axum's own limit (2 MB, answered in plain text) is off.
         .layer(axum::extract::DefaultBodyLimit::disable())
@@ -553,6 +555,18 @@ pub async fn execute(
     {
         return Err(RunError::Fhir(FhirError::Unsupported(format!(
             "{path} is signed with the server's health card key and is not run here"
+        ))));
+    }
+    // A REST request that carries assumptions reaches the engine through `execute_write`. One that
+    // gets here instead is an operation that does not check them, and running it would commit what
+    // the client asked to have checked, unchecked.
+    if CARRIES_ASSUMPTIONS
+        .try_with(|carries| *carries)
+        .unwrap_or(false)
+    {
+        return Err(RunError::Fhir(FhirError::Invalid(format!(
+            "{path} does not take X-Refhir-Assumptions: send them with a create, update, patch, \
+             delete, transaction, $submit or $meta-add/$meta-delete"
         ))));
     }
     let mut args = args;
@@ -613,6 +627,21 @@ pub async fn execute_assuming(
     outcome
 }
 
+tokio::task_local! {
+    /// Whether the REST request being handled carries [`ASSUMPTIONS_HEADER`]. `execute` refuses
+    /// such a request, so an operation that does not check assumptions cannot commit one unchecked.
+    static CARRIES_ASSUMPTIONS: bool;
+}
+
+/// Say, for the rest of the request, whether it carries assumptions.
+async fn carry_assumptions(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let carries = request.headers().contains_key(ASSUMPTIONS_HEADER);
+    CARRIES_ASSUMPTIONS.scope(carries, next.run(request)).await
+}
+
 /// A REST write, with the assumptions its [`ASSUMPTIONS_HEADER`] carries. With assumptions, the
 /// patient compartment of a patient-scoped token is stamped on the arguments, so the queries see
 /// only what the token's own searches would.
@@ -630,6 +659,15 @@ async fn execute_write(
     if values.next().is_some() {
         return Err(RunError::Fhir(FhirError::Invalid(
             "X-Refhir-Assumptions is sent once, with every assumption in its array".into(),
+        )));
+    }
+    // A replica hands a write it cannot commit to the primary with its headers, and a header that
+    // is not ASCII cannot be sent on. Taken here, it would reach the primary without its
+    // assumptions and commit unchecked; refused here, it is refused wherever it lands.
+    if value.to_str().is_err() {
+        return Err(RunError::Fhir(FhirError::Invalid(
+            "X-Refhir-Assumptions must be ASCII: write other characters as JSON escapes, such as \\u00e9"
+                .into(),
         )));
     }
     let assumptions: Value = serde_json::from_slice(value.as_bytes()).map_err(|err| {
@@ -1607,6 +1645,7 @@ async fn submit_op(
     State(app): State<AppState>,
     Path(resource_type): Path<String>,
     headers: HeaderMap,
+    uri: axum::http::Uri,
     Query(params): Query<Vec<(String, String)>>,
     body: Bytes,
 ) -> Response {
@@ -1619,10 +1658,10 @@ async fn submit_op(
     if let Some(response) = crate::auth::require_scopes(&app, &headers, None, &writes) {
         return response;
     }
-    match execute(
-        &app.db,
-        &app.catalog,
-        &app.store,
+    match execute_write(
+        &app,
+        &headers,
+        uri.query(),
         &format!("{resource_type}/$submit"),
         json!({"resource": resource}),
     )
@@ -2222,6 +2261,8 @@ async fn meta_get(
 async fn meta_post(
     State(app): State<AppState>,
     Path((resource_type, id)): Path<(String, String)>,
+    headers: HeaderMap,
+    uri: axum::http::Uri,
     Query(params): Query<Vec<(String, String)>>,
     body: Bytes,
 ) -> Response {
@@ -2231,10 +2272,10 @@ async fn meta_post(
     };
     let delete = params.iter().any(|(key, _)| key == "_delete");
     let op = if delete { "$meta-delete" } else { "$meta-add" };
-    match execute(
-        &app.db,
-        &app.catalog,
-        &app.store,
+    match execute_write(
+        &app,
+        &headers,
+        uri.query(),
         &format!("{resource_type}/{op}"),
         json!({"id": id, "resource": resource}),
     )

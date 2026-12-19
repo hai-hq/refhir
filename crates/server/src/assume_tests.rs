@@ -600,3 +600,88 @@ async fn a_replica_leaves_assumptions_to_the_primary() {
     );
     let _ = std::fs::remove_file(&path);
 }
+
+/// A header that is not ASCII could not be handed on by a replica, and would reach the primary
+/// without its assumptions; it is refused wherever it lands. The same text written as JSON escapes
+/// is taken.
+#[tokio::test]
+async fn an_assumptions_header_that_is_not_ascii_is_refused() {
+    let app = seeded(crate::ServerConfig::default());
+    // Nobody is named José, and the client relies on that.
+    let nobody = json!([{
+        "udfPath": "Patient/search",
+        "args": {"name": "José"},
+        "fingerprint": fingerprint(None)
+    }])
+    .to_string();
+    assert!(!nobody.is_ascii());
+    let (status, outcome) = call(
+        &app,
+        "PUT",
+        "/Patient/p1",
+        Some(&patient("p1")),
+        &[(ASSUMPTIONS_HEADER, nobody.clone())],
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{outcome}");
+    assert!(diagnostics(&outcome).contains("ASCII"), "{outcome}");
+
+    let escaped = nobody.replace('é', "\\u00e9");
+    assert!(escaped.is_ascii());
+    let (status, body) = call(
+        &app,
+        "PUT",
+        "/Patient/p1",
+        Some(&patient("p1")),
+        &[(ASSUMPTIONS_HEADER, escaped)],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+/// Writes outside create, update, patch and delete check assumptions too, and a request that would
+/// not check them is refused instead of run as if it carried none.
+#[tokio::test]
+async fn every_rest_request_with_assumptions_checks_them_or_is_refused() {
+    let app = seeded(crate::ServerConfig::default());
+    let (_, read) = call(&app, "GET", "/Observation?subject=Patient/p1", None, &[]).await;
+    let assumptions = json!([assumption("Observation", readings_of("p1"), &read)]);
+    call(
+        &app,
+        "PUT",
+        "/Observation/o5",
+        Some(&observation("o5", "p1", "8480-6")),
+        &[],
+    )
+    .await;
+
+    // `$meta-add` writes, so it checks them: the result changed, and no tag is added.
+    let tag = json!({"resourceType": "Parameters", "parameter": [{"name": "meta", "valueMeta": {
+        "tag": [{"system": "http://example.org/tags", "code": "reviewed"}]}}]});
+    let (status, outcome) = call(
+        &app,
+        "POST",
+        "/Patient/p1/$meta",
+        Some(&tag),
+        &[header(&assumptions)],
+    )
+    .await;
+    assert_eq!(status, StatusCode::PRECONDITION_FAILED, "{outcome}");
+    let (_, person) = call(&app, "GET", "/Patient/p1", None, &[]).await;
+    assert!(person["meta"].get("tag").is_none(), "{person}");
+
+    // A search does not check them, so it is refused rather than answered as if it had none.
+    let (status, outcome) = call(
+        &app,
+        "GET",
+        "/Patient?active=true",
+        None,
+        &[header(&assumptions)],
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{outcome}");
+    assert!(
+        diagnostics(&outcome).contains("does not take X-Refhir-Assumptions"),
+        "{outcome}"
+    );
+}

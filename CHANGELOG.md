@@ -123,6 +123,13 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
 
 ### Changed
 
+- **The Go client's writes take options last**: `Create`, `Update`, `Delete`, `Transaction` and
+  `Mutate` end in `...WriteOption`. Calls compile as before, but an interface of your own that
+  lists the old methods (a mock, say) no longer matches `*Client`: add `opts ...refhir.WriteOption`
+  to it.
+- **A REST request with `X-Refhir-Assumptions` is refused where assumptions are not checked.** Only
+  writes check them, so a read, an operation or GraphQL that carries the header answers `400`
+  rather than running as if it had none.
 - **The Go client needs Go 1.27 or later** (it needed 1.23), and takes coder/websocket 1.8.17.
 - Requests the scope checks above refuse used to succeed: a conditional `PUT` now needs search of
   its type as well as update (and create when it may create), a batch or transaction entry needs

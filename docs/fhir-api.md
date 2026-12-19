@@ -66,9 +66,11 @@ curl -X POST http://127.0.0.1:8080/MedicationRequest \
 ```
 
 The header works on a create (with or without `If-None-Exist`), an update, a conditional update, a
-`PATCH`, a delete, a conditional delete and a `transaction` Bundle. A `batch` Bundle with it is
-refused with `400`, because each of its entries commits on its own. Send the header once; non-ASCII
-characters in it are written as JSON escapes (`\u00e9`).
+`PATCH`, a delete, a conditional delete, a `transaction` Bundle, `$submit`, and `$meta` with
+`POST` (`$meta-add` and `$meta-delete`). Any other request that carries it is refused with `400`,
+a `batch` Bundle included (each of its entries commits on its own), rather than run unchecked.
+Send the header once, in ASCII: write other characters as JSON escapes (`\u00e9`). A header that
+is not ASCII is refused with `400`.
 
 When the write commits:
 
