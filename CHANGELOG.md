@@ -37,6 +37,11 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   what they read or write, so a token for one type can no longer reach another through them.
   A scope limited by a query (`user/Observation.rs?category=…`) limits reads and searches to what
   that query finds, and is refused for writes. `$meta-add` and `$meta-delete` need update.
+  The query limit also holds for the resource `$everything`, `$document`, `$summary`,
+  `$health-cards-issue`, `$meta` and `$validate` run on, and for what a document, summary, health
+  card, `$everything` page or form (`$populate` and the other SDC operations) gathers. Before, those
+  checked the type alone. A query that names ids (`?_id=p2`) now finds only those ids: before, a
+  read of any other id matched it.
 - **A patient token cannot read another patient's old version.** `vread` and instance history
   check every version they return, so a resource moved from one patient to another does not
   show the first patient's data to the second.
@@ -59,7 +64,11 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   comes with `X-Content-Type-Options: nosniff` and `Content-Security-Policy: sandbox`, and HTML,
   XML, SVG, script and PDF as attachments. A Binary whose `securityContext` names a resource is
   read, changed and found by search exactly as that resource may be, in transactions too; a
-  patient token reads one whose context is in its compartment.
+  patient token reads one whose context is in its compartment. That holds on every way to a
+  Binary (#90): a transaction's `GET` entries, read or search; conditional create, update and
+  delete, judged on the Binary they match; a patch, judged on what it would store; adding or
+  reading its tags; a type's `_history`; a `$document` or `$summary` that refers to one; and
+  `$export`.
 - **A tenant host follows `x-refhir-tenant` only when the path and host name name no tenant.**
   Behind a proxy that passed headers on, a client could add it to reach a tenant the proxy would
   not send it to.

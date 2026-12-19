@@ -15257,6 +15257,149 @@ fn a_summary_holds_only_what_the_callers_scopes_let_them_read() {
     );
 }
 
+/// A scope limited by a search (`Condition.rs?_id=c2`) reaches only what that search finds, in a
+/// summary and in `$everything` as in a search: what it does not find stays out, and so does how
+/// many there are.
+#[test]
+fn a_summary_and_everything_hold_only_what_a_query_limited_scope_finds() {
+    let harness = summary_ready();
+    let scopes = json!(["patient/Patient.rs", "patient/Condition.rs?_id=c2"]);
+    let summary = apply(
+        harness,
+        "Patient/$summary",
+        json!({"id": "p1", "_readScopes": scopes}),
+    );
+    let ids = entry_ids(&summary);
+    assert!(!ids.contains(&"Condition/c1".to_string()), "{ids:?}");
+
+    let everything = apply(
+        harness,
+        "Patient/$everything",
+        json!({"id": "p1", "_readScopes": scopes}),
+    );
+    let conditions: Vec<&str> = everything["entry"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|entry| entry["resource"]["resourceType"] == "Condition")
+        .filter_map(|entry| entry["resource"]["id"].as_str())
+        .collect();
+    assert_eq!(conditions, ["c2"], "{everything}");
+    assert!(everything.get("total").is_none(), "{everything}");
+}
+
+/// The resource an operation is on is held to a scope limited by a search, as a read of it is.
+#[test]
+fn an_operation_on_a_resource_a_query_limited_scope_does_not_find_is_refused() {
+    let harness = summary_ready();
+    let scopes = json!(["user/Patient.rs?_id=p2", "user/Condition.rs"]);
+    // A plain read too: a scope's own `_id` is not replaced by the id asked for.
+    for op in ["read", "$summary", "$everything", "$meta", "$validate"] {
+        let refused = run_op(
+            harness,
+            &format!("Patient/{op}"),
+            &json!({"id": "p1", "_readScopes": scopes}),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(refused, RunError::Fhir(FhirError::Forbidden(_))),
+            "{op}: {refused:?}"
+        );
+    }
+    let everything = apply(
+        harness,
+        "Patient/$everything",
+        json!({"id": "p2", "_readScopes": scopes}),
+    );
+    assert_eq!(everything["entry"][0]["resource"]["id"], "p2");
+}
+
+/// A document holds what its Composition refers to only where the caller's scopes find it, and
+/// is refused for a Composition they do not find.
+#[test]
+fn a_document_holds_only_what_a_query_limited_scope_finds() {
+    let harness = r4_ready();
+    for resource in [
+        patient("p1", true, "Ada"),
+        r4_observation("final", "final", "Patient/p1"),
+        r4_observation("draft", "preliminary", "Patient/p1"),
+        json!({"resourceType": "Composition", "id": "c", "status": "final",
+               "type": {"text": "note"}, "date": "2026-12-19", "title": "Note",
+               "author": [{"display": "Ops"}],
+               "section": [{"title": "Results", "entry": [
+                   {"reference": "Observation/final"}, {"reference": "Observation/draft"}]}]}),
+    ] {
+        apply(
+            &harness,
+            &format!("{}/create", resource["resourceType"].as_str().unwrap()),
+            json!({"resource": resource}),
+        );
+    }
+    let document = apply(
+        &harness,
+        "Composition/$document",
+        json!({"id": "c",
+               "_readScopes": ["user/Composition.rs", "user/Observation.rs?status=final"]}),
+    );
+    let observations: Vec<&str> = document["entry"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|entry| entry["resource"]["resourceType"] == "Observation")
+        .filter_map(|entry| entry["resource"]["id"].as_str())
+        .collect();
+    assert_eq!(observations, ["final"], "{document}");
+
+    let refused = run_op(
+        &harness,
+        "Composition/$document",
+        &json!({"id": "c",
+                "_readScopes": ["user/Composition.rs?status=preliminary", "user/Observation.rs"]}),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(refused, RunError::Fhir(FhirError::Forbidden(_))),
+        "{refused:?}"
+    );
+}
+
+/// What a form reads while it is filled in or stored is held to a scope limited by a search.
+#[test]
+fn a_form_reads_only_what_a_query_limited_scope_finds() {
+    let harness = ready();
+    install_package_dir(&harness.store, &harness.db, &harness.catalog, sdc_dir()).unwrap();
+    apply(
+        &harness,
+        "Patient/create",
+        json!({"resource": patient("p1", true, "Ada")}),
+    );
+    let denied = run_op(
+        &harness,
+        "Bundle/transaction",
+        &json!({
+            "_readScopes": ["user/Patient.rs?active=false", "user/QuestionnaireResponse.write"],
+            "resource": launch_bundle()
+        }),
+    )
+    .unwrap_err();
+    assert!(
+        denied.to_string().contains("unknown variable"),
+        "the form read a Patient the scope does not find: {denied}"
+    );
+    let allowed = apply(
+        &harness,
+        "Bundle/transaction",
+        json!({
+            "_readScopes": ["user/Patient.rs?active=true", "user/QuestionnaireResponse.write"],
+            "resource": launch_bundle()
+        }),
+    );
+    assert_eq!(
+        allowed["entry"][0]["resource"]["item"][0]["answer"][0]["valueString"],
+        "secret"
+    );
+}
+
 fn card_request(parameters: Value) -> Value {
     json!({"resource": {"resourceType": "Parameters", "parameter": parameters}})
 }
@@ -16006,6 +16149,7 @@ fn a_section_holds_the_latest_of_what_there_is_and_a_read_is_bounded_and_newest_
         "p1",
         "Immunization",
         &|_| true,
+        None,
         3,
     )
     .unwrap();

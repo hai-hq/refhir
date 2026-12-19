@@ -756,6 +756,9 @@ fn write_export(
     }
     let members = group_members(&seen, type_name, id);
     let mut file = fs::File::create(path).map_err(|err| err.to_string())?;
+    // A Binary with a `securityContext` is read as the resource it names is; that is looked up
+    // when the export first meets one.
+    let mut lookup = None;
     for ((tablet, doc_id), value) in &seen {
         let Some(text) = value.as_deref() else {
             continue;
@@ -779,6 +782,19 @@ fn write_export(
             &members,
         ) {
             continue;
+        }
+        // Base64 content has no quotes, so a Binary without the field is not parsed to find out.
+        if let Some(scopes) =
+            scopes.filter(|_| tablet == "Binary" && text.contains("\"securityContext\""))
+        {
+            let resource: serde_json::Value =
+                serde_json::from_str(text).map_err(|err| err.to_string())?;
+            let tx = lookup.get_or_insert_with(|| db.begin());
+            if !refhir_fhir::binary_readable(tx, &catalog, scopes, &resource)
+                .map_err(|err| err.to_string())?
+            {
+                continue;
+            }
         }
         writeln!(file, "{text}").map_err(|err| err.to_string())?;
     }

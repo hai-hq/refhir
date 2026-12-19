@@ -88,6 +88,7 @@ pub fn issue(
     // Every kind asked for has to be there: the types are "and", a card of what is left would say
     // less than was asked.
     let may_read = document::may_read(args);
+    let scopes = crate::scopes::caller_scopes(args);
     let mut found: Vec<Value> = Vec::new();
     let mut seen = BTreeSet::new();
     for want in &wanted {
@@ -98,6 +99,7 @@ pub fn issue(
             id,
             &want.resource_type,
             &may_read,
+            scopes.as_deref(),
             summary::READ_LIMIT,
         )? {
             if believed(&resource)

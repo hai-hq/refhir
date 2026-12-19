@@ -60,7 +60,10 @@ as base64.
 **`securityContext` decides who reaches a `Binary`** (R4 binary.html#security). With SMART, a
 `Binary` whose `securityContext` names a resource here is read (`read`, `vread`, history) only by a
 token that may read that resource, and created, changed or deleted only by one that may update it,
-in a transaction too; a search leaves out the ones the token could not read one by one. A token
+in a transaction too; a search, a type's `_history`, a `$document`, a `$summary` and an
+`$export` leave out the ones the token could not read one by one. A conditional create, update or
+delete is judged on the `Binary` it matches, a patch on what it would store, and `$meta` as a read
+or, when it adds or removes tags, a change. A token
 limited to one patient reaches a `Binary` whose context is in that patient's compartment. A
 context that no longer exists admits only a token that may read every resource of its type. A
 `Binary` with no `securityContext` is reached by the token's scopes for `Binary` alone.

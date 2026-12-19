@@ -62,8 +62,8 @@ pub use package::{
 pub use prepared::{install_prepared, write_prepared, PreparedBundle, BUNDLE_FILE};
 pub use refhir_persistence::ConformanceStore;
 pub use run::{
-    dispatch, import_resource, run, stamp_stored_json, RunError, RunResult, CONTROL_ARGS,
-    MAX_OCC_FAILURES,
+    binary_readable, dispatch, import_resource, run, stamp_stored_json, RunError, RunResult,
+    CONTROL_ARGS, MAX_OCC_FAILURES,
 };
 pub use scopes::scope_allows;
 pub use search::{

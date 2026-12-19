@@ -31,11 +31,15 @@ impl Chart for Bridge<'_> {
         let Ok(model) = self.catalog.get(type_name) else {
             return Ok(None);
         };
-        match ops::read(self.tx, model, id) {
-            Ok(value) => Ok(Some(value)),
-            Err(FhirError::NotFound(_)) => Ok(None),
-            Err(err) => Err(err.to_string()),
-        }
+        let value = match ops::read(self.tx, model, id) {
+            Ok(value) => value,
+            Err(FhirError::NotFound(_)) => return Ok(None),
+            Err(err) => return Err(err.to_string()),
+        };
+        let kept =
+            crate::run::keep_readable(self.tx, self.catalog, self.scopes.as_deref(), vec![value])
+                .map_err(|err| err.to_string())?;
+        Ok(kept.into_iter().next())
     }
 
     fn search_type(
@@ -62,7 +66,8 @@ impl Chart for Bridge<'_> {
             rest.iter()
                 .all(|(name, value)| field_matches(row, name, value))
         });
-        Ok(rows)
+        crate::run::keep_readable(self.tx, self.catalog, self.scopes.as_deref(), rows)
+            .map_err(|err| err.to_string())
     }
 
     fn allows(&self, type_name: &str) -> bool {
