@@ -169,6 +169,25 @@ struct LiveQuery {
     token: SubToken,
     path: String,
     args: Value,
+    /// What its de-identified answers make pseudonyms with: the same on every push, so a client
+    /// can follow a value from one push to the next, and another watch's differs.
+    key: String,
+}
+
+/// Run `path` with `key` as the pseudonym key of a de-identified answer.
+async fn execute_keyed(
+    engine: &Engine,
+    path: &str,
+    args: Value,
+    key: &str,
+) -> Result<RunResult, RunError> {
+    let view = crate::view::RequestView::with_key(None, key.to_string());
+    crate::view::REQUEST_VIEW
+        .scope(
+            view,
+            execute(&engine.db, &engine.catalog, &engine.store, path, args),
+        )
+        .await
 }
 
 /// What a socket signs SMART Health Cards with: the key of the server (or tenant) it was opened
@@ -532,8 +551,9 @@ async fn handle_text(
                                 continue;
                             }
                         };
+                        let key = refhir_fhir::new_pseudonym_key();
                         let added = message
-                            .run(add_query(engine, query_id, &udf_path, args))
+                            .run(add_query(engine, query_id, &udf_path, args, &key))
                             .await;
                         match added {
                             Ok((value, token, args)) => {
@@ -544,6 +564,7 @@ async fn handle_text(
                                         token,
                                         path: udf_path,
                                         args,
+                                        key,
                                     },
                                 );
                                 transition.push(json!({
@@ -803,16 +824,11 @@ async fn add_query(
     query_id: u64,
     path: &str,
     args: Value,
+    key: &str,
 ) -> Result<(Value, SubToken, Value), QueryError> {
-    let Engine {
-        db,
-        catalog,
-        store,
-        inv_tx,
-        ..
-    } = engine;
+    let Engine { db, inv_tx, .. } = engine;
     for _ in 0..8 {
-        let result = execute(db, catalog, store, path, args.clone())
+        let result = execute_keyed(engine, path, args.clone(), key)
             .await
             .map_err(|err| QueryError::from_run(&err))?;
         if result.wrote {
@@ -866,7 +882,8 @@ async fn push_updates(
         let path = query.path.clone();
         let args = query.args.clone();
         let token = query.token;
-        match rerun(engine, token, query_id, &path, &args).await {
+        let key = query.key.clone();
+        match rerun(engine, token, query_id, &path, &args, &key).await {
             Ok((value, new_token)) => {
                 if let Some(patient) = session.and_then(|session| session.patient()) {
                     let allowed = {
@@ -937,18 +954,13 @@ async fn rerun(
     query_id: u64,
     path: &str,
     args: &Value,
+    key: &str,
 ) -> Result<(Value, SubToken), QueryError> {
-    let Engine {
-        db,
-        catalog,
-        store,
-        inv_tx,
-        ..
-    } = engine;
+    let Engine { db, inv_tx, .. } = engine;
     for _ in 0..8 {
         let RunResult {
             value, ts, reads, ..
-        } = execute(db, catalog, store, path, args.clone())
+        } = execute_keyed(engine, path, args.clone(), key)
             .await
             .map_err(|err| QueryError::from_run(&err))?;
         match db.refresh_subscription(token, reads.clone(), ts) {

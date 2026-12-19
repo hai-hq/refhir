@@ -304,7 +304,8 @@ pub(crate) async fn cluster_layer(
     next: Next,
 ) -> Response {
     let path = request.uri().path();
-    if path == "/healthz" || path == "/sync" {
+    // A socket or an MCP session is answered here, as a long-lived connection is.
+    if path == "/healthz" || path == "/sync" || path == "/mcp" {
         return next.run(request).await;
     }
     if let Some(refusal) = tenant_mismatch(&app, request.headers()) {

@@ -33,6 +33,12 @@ export const synced = [
     description: 'What the server supports: interactions, search, operations, resource ids and terminology.',
   },
   {
+    source: 'docs/mcp.md',
+    slug: 'docs/guides/mcp',
+    label: 'MCP',
+    description: 'The MCP endpoint for AI clients: tools, subscribable resources, the de-identified view and guarded, stale-safe writes.',
+  },
+  {
     source: 'docs/smart.md',
     slug: 'docs/guides/smart',
     label: 'SMART on FHIR',
@@ -208,6 +214,7 @@ export const sidebar = [
     items: [
       'docs/guides/fhir-api',
       'docs/guides/subscriptions',
+      'docs/guides/mcp',
       'docs/guides/smart',
       'docs/guides/register-smart-app',
       'docs/guides/patient-summary',

@@ -1003,6 +1003,8 @@ impl Manager {
             governance_store: Some(refhir_server::SharedGovernanceStore::new(Arc::new(
                 persistence.clone(),
             ))),
+            deidentify: self.cfg.deidentify.clone(),
+            mcp: self.cfg.mcp.clone(),
         };
         // Opened: the lease is the tenant's now.
         lease_guard.0 = None;

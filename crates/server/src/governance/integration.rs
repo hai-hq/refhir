@@ -2186,3 +2186,88 @@ async fn a_health_probe_is_never_refused_counted_logged_or_audited() {
         StatusCode::OK
     );
 }
+
+/// One JSON-RPC message to `/mcp` as `token`, on `session` once there is one.
+async fn mcp(rig: &Rig, token: &str, session: Option<&str>, method: &str, params: Value) -> Answer {
+    let mut headers = vec![("mcp-protocol-version", "2025-11-25")];
+    if let Some(session) = session {
+        headers.push(("mcp-session-id", session));
+    }
+    rig.call_from(
+        "POST",
+        "/mcp",
+        Some(json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params})),
+        Some(token),
+        &headers,
+        None,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn each_mcp_tool_call_is_audited_as_what_it_read_or_was_refused() {
+    let rig = rig(observing(), true);
+    let acme = rig.token("acme", &["user/Patient.rs"]);
+    let admin = rig.token("ops", &["system/*.*"]);
+    let created = rig
+        .call("POST", "/Patient", Some(patient("ignored")), Some(&admin))
+        .await;
+    let id = created.body["id"].as_str().unwrap().to_string();
+
+    let opened = mcp(
+        &rig,
+        &acme,
+        None,
+        "initialize",
+        json!({"protocolVersion": "2025-11-25"}),
+    )
+    .await;
+    assert_eq!(opened.status, StatusCode::OK, "{}", opened.body);
+    let session = opened.header("mcp-session-id");
+    let read = mcp(
+        &rig,
+        &acme,
+        Some(&session),
+        "tools/call",
+        json!({"name": "fhir_read", "arguments": {"resourceType": "Patient", "id": id}}),
+    )
+    .await;
+    assert_eq!(read.body["result"]["isError"], false, "{}", read.body);
+    let refused = mcp(
+        &rig,
+        &acme,
+        Some(&session),
+        "tools/call",
+        json!({"name": "fhir_search", "arguments": {"resourceType": "Observation", "query": "code=8480-6"}}),
+    )
+    .await;
+    assert_eq!(refused.body["result"]["isError"], true, "{}", refused.body);
+
+    let rows = rig.audit().await;
+    let summary: Vec<_> = rows
+        .iter()
+        .map(|row| {
+            (
+                row.action.clone(),
+                row.subtype.clone(),
+                row.resource_type.clone(),
+                row.status,
+            )
+        })
+        .collect();
+    let read_row = rows
+        .iter()
+        .find(|row| row.subtype == "read" && row.resource_type.as_deref() == Some("Patient"))
+        .unwrap_or_else(|| panic!("no read in {summary:?}"));
+    assert_eq!(read_row.resource_id.as_deref(), Some(id.as_str()));
+    assert_eq!(read_row.client_id.as_deref(), Some("acme"));
+    let denied = rows
+        .iter()
+        .find(|row| row.status == 403 && row.resource_type.as_deref() == Some("Observation"))
+        .unwrap_or_else(|| panic!("no refusal in {summary:?}"));
+    assert_eq!(denied.client_id.as_deref(), Some("acme"));
+    assert!(
+        denied.detail.as_deref().unwrap_or("").contains("scope"),
+        "{denied:?}"
+    );
+}

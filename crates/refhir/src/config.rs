@@ -35,6 +35,10 @@ pub struct FileConfig {
     pub audit: Option<AuditSection>,
     pub request_log: Option<RequestLogSection>,
     pub metering: Option<MeteringSection>,
+    /// Changes to the built-in de-identification policy: what the de-identified view hides.
+    pub deidentify: Option<refhir_fhir::PolicyOverride>,
+    #[serde(default)]
+    pub mcp: McpSection,
     /// Sections nothing here reads. A misspelt `[rate_limt]` would otherwise leave the server
     /// without the limit its operator thinks it has, so they are named at start-up.
     #[serde(flatten)]
@@ -354,6 +358,21 @@ pub struct TerminologySection {
     pub urls: Option<Vec<String>>,
 }
 
+/// The MCP endpoint at `/mcp`. See `refhir_server::McpConfig`.
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct McpSection {
+    pub enabled: Option<bool>,
+    pub writes: Option<bool>,
+    pub write_types: Option<Vec<String>>,
+    pub require_basis: Option<bool>,
+    pub approval: Option<bool>,
+    pub max_sessions: Option<usize>,
+    pub max_sessions_per_caller: Option<usize>,
+    pub max_watches: Option<usize>,
+    pub session_idle_seconds: Option<u64>,
+}
+
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct FeaturesSection {
     pub trace_engine: Option<bool>,
@@ -527,6 +546,9 @@ pub struct ResolvedConfig {
     pub tenant: Option<String>,
     /// Serving every tenant of a shared database from this process.
     pub tenants: TenantsConfig,
+    /// What the de-identified view hides; `None` is the built-in policy.
+    pub deidentify: Option<std::sync::Arc<refhir_fhir::DeidentifyPolicy>>,
+    pub mcp: refhir_server::McpConfig,
 }
 
 impl ResolvedConfig {
@@ -565,6 +587,8 @@ impl ResolvedConfig {
             db_pool: None,
             tenant: None,
             tenants: TenantsConfig::default(),
+            deidentify: None,
+            mcp: refhir_server::McpConfig::default(),
         }
     }
 
@@ -766,7 +790,58 @@ impl ResolvedConfig {
         if let Some(v) = file.features.subscription_private_endpoints {
             self.subscription_private_endpoints = v;
         }
+        if let Some(change) = &file.deidentify {
+            let policy = refhir_fhir::DeidentifyPolicy::builtin()
+                .with_override(change.clone())
+                .map_err(|err| format!("[deidentify]: {err}"))?;
+            self.deidentify = Some(std::sync::Arc::new(policy));
+        }
+        self.apply_mcp(&file.mcp)?;
         self.apply_governance(file)
+    }
+
+    fn apply_mcp(&mut self, section: &McpSection) -> Result<(), String> {
+        let mcp = &mut self.mcp;
+        if let Some(v) = section.enabled {
+            mcp.enabled = v;
+        }
+        if let Some(v) = section.writes {
+            mcp.writes = v;
+        }
+        if let Some(v) = &section.write_types {
+            mcp.write_types = v.clone();
+        }
+        if let Some(v) = section.require_basis {
+            mcp.require_basis = v;
+        }
+        if let Some(v) = section.approval {
+            mcp.approval = v;
+        }
+        if let Some(v) = section.max_sessions {
+            if v == 0 {
+                return Err("[mcp] max_sessions must be at least 1".into());
+            }
+            mcp.max_sessions = v;
+        }
+        if let Some(v) = section.max_sessions_per_caller {
+            if v == 0 {
+                return Err("[mcp] max_sessions_per_caller must be at least 1".into());
+            }
+            mcp.max_sessions_per_caller = v;
+        }
+        if let Some(v) = section.max_watches {
+            mcp.max_watches = v;
+        }
+        if let Some(v) = section.session_idle_seconds {
+            mcp.session_idle = std::time::Duration::from_secs(v);
+        }
+        if mcp.writes && mcp.write_types.is_empty() {
+            return Err(
+                "[mcp] writes = true needs write_types: the resource types MCP clients may write"
+                    .into(),
+            );
+        }
+        Ok(())
     }
 
     fn apply_governance(&mut self, file: &FileConfig) -> Result<(), String> {
@@ -1726,6 +1801,42 @@ mod tests {
         assert!(line.contains("quotas off"), "{line}");
         cfg.governance.audit.enabled = false;
         assert!(cfg.describe_governance().contains("audit OFF"));
+    }
+
+    #[test]
+    fn mcp_and_the_deidentified_view_are_configured_in_their_sections() {
+        let cfg = resolved("");
+        assert!(cfg.mcp.enabled && !cfg.mcp.writes && cfg.mcp.require_basis);
+        assert!(cfg.deidentify.is_none(), "the built-in policy applies");
+
+        let cfg = resolved(
+            "[mcp]\nwrites = true\nwrite_types = [\"Observation\"]\nrequire_basis = false\n\
+             session_idle_seconds = 60\nmax_watches = 5\nmax_sessions_per_caller = 3\n\
+             [deidentify.data_types]\nAddress = \"remove\"\n\
+             [deidentify.types.Patient.elements]\nbirthDate = \"keep\"\n",
+        );
+        assert!(cfg.mcp.writes && !cfg.mcp.require_basis);
+        assert_eq!(cfg.mcp.write_types, ["Observation"]);
+        assert_eq!(cfg.mcp.session_idle, std::time::Duration::from_secs(60));
+        assert_eq!(
+            (cfg.mcp.max_watches, cfg.mcp.max_sessions_per_caller),
+            (5, 3)
+        );
+        let policy = cfg.deidentify.expect("a policy");
+        assert_eq!(
+            policy.data_types.get("Address"),
+            Some(&refhir_fhir::DeidentifyAction::Remove)
+        );
+
+        let mut cfg = ResolvedConfig::defaults();
+        let file: FileConfig = toml::from_str("[mcp]\nwrites = true\n").unwrap();
+        let err = cfg.apply_file(&file).unwrap_err();
+        assert!(err.contains("write_types"), "{err}");
+        assert!(toml::from_str::<FileConfig>(
+            "[deidentify.types.Patient.elements]\nname = \"blur\"\n"
+        )
+        .is_err());
+        assert!(toml::from_str::<FileConfig>("[deidentify]\nunknown = 1\n").is_err());
     }
 
     #[test]

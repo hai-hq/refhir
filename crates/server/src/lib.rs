@@ -8,8 +8,10 @@ mod health;
 mod health_cards;
 mod http;
 mod jobs;
+mod mcp;
 mod sync;
 pub mod tenancy;
+mod view;
 mod xml;
 
 use std::future::IntoFuture;
@@ -33,6 +35,7 @@ pub use http::{
     TenantApp, DEFAULT_MAX_REQUEST_BYTES, DEFAULT_PAGE_SIZE,
 };
 pub use jobs::{export_everything, SharedJobStore};
+pub use mcp::McpConfig;
 
 /// How long the rows still buffered are given to reach the database once the server is told to
 /// stop. Under the ten seconds `deploy/production.md` asks a pod's termination grace to be.
@@ -142,7 +145,11 @@ mod binary_tests;
 #[cfg(test)]
 mod booking_tests;
 #[cfg(test)]
+mod deidentify_tests;
+#[cfg(test)]
 mod match_tests;
+#[cfg(test)]
+mod mcp_tests;
 #[cfg(test)]
 mod near_tests;
 #[cfg(test)]
