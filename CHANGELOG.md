@@ -103,6 +103,21 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
 
 ### Added
 
+- **A write can rest on what queries returned, and is refused if they changed** (commit-time
+  revalidation, #94). A write carries assumptions, each a query (`udfPath` and `args`, as a live
+  query names it) and the fingerprint of the result the client relied on: in the
+  `X-Refhir-Assumptions` header over REST, or `assumptions` on a `/sync` `Mutation`. The server runs
+  each query again in the write's own transaction and refuses the write with `412` (`conflict`,
+  naming the query) if a result changed, which catches a resource that newly joins a result, like
+  an allergy recorded while an agent decided to prescribe. A commit into what the queries read,
+  between the check and the write's commit, makes the write run again, so there is no window.
+  Queries run with the caller's scopes and compartment. `[server].max_assumptions`
+  (`REFHIR_MAX_ASSUMPTIONS`, 16 by default) limits how many one write carries, and each is metered
+  as a search. A `batch` Bundle cannot carry them.
+- **The TypeScript and Go clients take assumptions from live queries.** `watch.assumption()`
+  (TypeScript) and `Watch.Assumption` (Go) capture what a live query holds when a decision is made,
+  and `create`, `update`, `delete`, `transaction` and `mutate` take them: `{ assume: [basis] }`, or
+  `refhir.Assume(basis)` in Go. `fingerprint` computes one for a result read some other way.
 - **`refhir migrate --apply`** brings a Postgres database to this build's schema and exits, for a
   deployment where one role owns the schema and the servers connect as another.
 

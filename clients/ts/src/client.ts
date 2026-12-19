@@ -6,6 +6,7 @@ import {
   QueryError,
   UpgradeError,
 } from "./errors.js";
+import type { Assumption } from "./assume.js";
 import { modifyQuerySet, mutationMessage, type QueryModification, type StateModification } from "./protocol.js";
 import type { SocketConnection } from "./socket.js";
 import { SOCKET_OPEN } from "./socket.js";
@@ -59,6 +60,16 @@ export type CallOptions = {
    * answer rejects with the signal's reason. A mutation that was already sent may still be applied.
    */
   signal?: AbortSignal;
+};
+
+/** Options for one write: `mutate`, `create`, `update`, `delete` or `transaction`. */
+export type WriteOptions = CallOptions & {
+  /**
+   * What the write rests on, each taken with `watch.assumption()` when the decision was made. The
+   * server refuses the write, as an `OutcomeError` whose issue code is `conflict`, if the result of
+   * any of their queries has changed by the time the write commits.
+   */
+  assume?: Assumption[];
 };
 
 /** @internal The source `dial` hands to the client for a `token` option. */
@@ -192,8 +203,8 @@ export class Client {
    * once `connected` is true. `DisconnectedError`: it was sent and the socket dropped before the
    * answer, so it may have been applied.
    */
-  async mutate(path: string, args: Args, options: CallOptions = {}): Promise<JsonValue> {
-    const { signal } = options;
+  async mutate(path: string, args: Args, options: WriteOptions = {}): Promise<JsonValue> {
+    const { signal, assume } = options;
     if (signal?.aborted) throw errNotSent;
     const sent = this.enqueue(async () => {
       // The caller may have given up while this waited its turn.
@@ -204,7 +215,7 @@ export class Client {
       const result = new Promise<JsonValue>((resolve, reject) => {
         this.pending.set(id, { resolve, reject });
       });
-      this.send(mutationMessage(id, path, args));
+      this.send(mutationMessage(id, path, args, assume as JsonValue[] | undefined));
       return result;
     });
     return abortable(sent, signal);
@@ -222,6 +233,7 @@ export class Client {
         await this.removeWatch(watch);
       }),
     );
+    watch.query = { udfPath: path, args };
     await this.enqueue(async () => {
       signal?.throwIfAborted();
       if (this.terminal) throw this.terminal;
@@ -551,8 +563,8 @@ export class Client {
     return helpers.query(this, path, args);
   }
 
-  create(resourceType: string, resource: JsonValue): Promise<JsonValue> {
-    return helpers.create(this, resourceType, resource);
+  create(resourceType: string, resource: JsonValue, options?: WriteOptions): Promise<JsonValue> {
+    return helpers.create(this, resourceType, resource, options);
   }
 
   update(
@@ -560,16 +572,17 @@ export class Client {
     id: string,
     resource: JsonValue,
     ifMatch?: string,
+    options?: WriteOptions,
   ): Promise<JsonValue> {
-    return helpers.update(this, resourceType, id, resource, ifMatch);
+    return helpers.update(this, resourceType, id, resource, ifMatch, options);
   }
 
-  delete(resourceType: string, id: string): Promise<JsonValue> {
-    return helpers.deleteResource(this, resourceType, id);
+  delete(resourceType: string, id: string, options?: WriteOptions): Promise<JsonValue> {
+    return helpers.deleteResource(this, resourceType, id, options);
   }
 
-  transaction(bundle: JsonValue): Promise<JsonValue> {
-    return helpers.transaction(this, bundle);
+  transaction(bundle: JsonValue, options?: WriteOptions): Promise<JsonValue> {
+    return helpers.transaction(this, bundle, options);
   }
 
   /**

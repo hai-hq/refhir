@@ -22,15 +22,18 @@ use crate::search;
 /// scopes of the token (`_readScopes`, read by the SDC operations and by stores that must not
 /// read what the token may not), whether it is an archiver, and the compartment a patient-scoped
 /// token is limited to (`_patientCompartment`, read by every search), and how a search is to treat a
-/// value it cannot read (`_handling`, from the `Prefer` header of a `GET`). They are not the
-/// client's, so a search does not take them for search parameters, and the code that adds them (and
-/// the code that makes sure a client did not) uses this same list.
-pub const CONTROL_ARGS: [&str; 5] = [
+/// value it cannot read (`_handling`, from the `Prefer` header of a `GET`). The assumptions a write
+/// rests on (`_assumptions`) are here too: the client sends them, but the server puts them under
+/// this name only once it has checked how many there are. They are not the client's, so a search
+/// does not take them for search parameters, and the code that adds them (and the code that makes
+/// sure a client did not) uses this same list.
+pub const CONTROL_ARGS: [&str; 6] = [
     "_readScopes",
     "_sdcArchiver",
     search::PATIENT_COMPARTMENT,
     search::HANDLING,
     search::DEFAULT_COUNT,
+    crate::assume::ASSUMPTIONS,
 ];
 
 /// Retries after an OCC conflict. The first attempt is not counted.
@@ -89,6 +92,12 @@ pub fn run(
     args: &Value,
 ) -> Result<RunResult, RunError> {
     if path == "Bundle/batch" {
+        if args.get(crate::assume::ASSUMPTIONS).is_some() {
+            // Each entry of a batch commits by itself, so there is no one commit to guard.
+            return Err(RunError::Fhir(FhirError::Invalid(
+                "a batch has no single commit for assumptions to guard: send a transaction".into(),
+            )));
+        }
         return bundle::batch(db, catalog, args);
     }
     run_in_transaction(db, path, |tx| dispatch(tx, catalog, path, args))
@@ -221,6 +230,16 @@ pub fn dispatch(
     path: &str,
     args: &Value,
 ) -> Result<Value, FhirError> {
+    if args.get(crate::assume::ASSUMPTIONS).is_some() {
+        // Checked first, in this transaction, so the queries' reads guard the commit; then the
+        // operation runs without them, and nothing it runs in turn checks them again.
+        crate::assume::check(tx, catalog, args)?;
+        let mut rest = args.clone();
+        if let Some(object) = rest.as_object_mut() {
+            object.remove(crate::assume::ASSUMPTIONS);
+        }
+        return dispatch(tx, catalog, path, &rest);
+    }
     if path == "Bundle/transaction" {
         let bundle = args.get("resource").unwrap_or(args);
         return bundle::transaction(tx, catalog, bundle, args);

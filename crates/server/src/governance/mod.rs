@@ -416,6 +416,31 @@ impl Governance {
         }
     }
 
+    /// Count the queries a write's assumptions ran, each as the search it is. They are the
+    /// caller's doing, so they count toward a quota like the caller's own searches; the write was
+    /// already let through, so they are never refused here.
+    pub(crate) fn record_assumed(&self, scope: &RequestScope, count: usize) {
+        if !(self.config.metering || self.config.quota.enabled) || scope.forwarded() {
+            return;
+        }
+        let principal = scope.principal();
+        let now = now_ms();
+        for _ in 0..count {
+            self.meter.record(
+                &Observation {
+                    principal: &principal,
+                    class: Class::Search,
+                    status: 200,
+                    throttled: false,
+                    bytes_in: 0,
+                    bytes_out: 0,
+                    elapsed: Duration::ZERO,
+                },
+                now,
+            );
+        }
+    }
+
     /// The most live queries one `/sync` connection may hold, or `None` for no limit.
     pub(crate) fn live_query_cap(&self) -> Option<usize> {
         let rate = &self.config.rate_limit;

@@ -49,6 +49,7 @@ async fn forward_mutation(
     request_id: u64,
     udf_path: &str,
     args: &Value,
+    assumptions: Option<&Value>,
 ) -> Result<Value, String> {
     use std::time::Duration;
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -88,12 +89,16 @@ async fn forward_mutation(
     .await
     .map_err(|_| "connecting to the primary timed out".to_string())?
     .map_err(|err| format!("connecting to the primary: {err}"))?;
-    let message = json!({
+    let mut message = json!({
         "type": "Mutation",
         "requestId": request_id,
         "udfPath": udf_path,
         "args": args,
     });
+    // The primary checks them again, in the transaction that commits.
+    if let Some(assumptions) = assumptions {
+        message["assumptions"] = assumptions.clone();
+    }
     socket
         .send(Wire::Text(message.to_string()))
         .await
@@ -132,8 +137,9 @@ async fn forwarded_response(
     request_id: u64,
     udf_path: &str,
     args: &Value,
+    assumptions: Option<&Value>,
 ) -> Value {
-    match forward_mutation(upstream, request_id, udf_path, args).await {
+    match forward_mutation(upstream, request_id, udf_path, args, assumptions).await {
         Ok(response) => {
             let committed = response["ts"]
                 .as_str()
@@ -208,6 +214,7 @@ struct Engine {
     catalog: Arc<RwLock<Catalog>>,
     store: Arc<dyn ConformanceStore>,
     cards: Cards,
+    max_assumptions: usize,
     inv_tx: tokio::sync::mpsc::UnboundedSender<refhir_database::Invalidation>,
 }
 
@@ -293,6 +300,8 @@ pub struct Served {
     /// The server's request limit ([`crate::ServerConfig::max_request_bytes`]), which each
     /// message is held to.
     pub max_message: usize,
+    /// The most assumptions one `Mutation` may carry ([`crate::ServerConfig::max_assumptions`]).
+    pub max_assumptions: usize,
 }
 
 pub async fn handle_socket(
@@ -308,6 +317,7 @@ pub async fn handle_socket(
         store,
         cards,
         max_message,
+        max_assumptions,
     } = served;
     let (mut sink, mut stream) = socket.split();
     let (inv_tx, mut inv_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -316,6 +326,7 @@ pub async fn handle_socket(
         catalog,
         store,
         cards,
+        max_assumptions,
         inv_tx,
     };
     let mut live = Live::default();
@@ -424,6 +435,7 @@ async fn handle_text(
         catalog,
         store,
         cards,
+        max_assumptions,
         ..
     } = engine;
     match message {
@@ -583,6 +595,7 @@ async fn handle_text(
             request_id,
             udf_path,
             args,
+            assumptions,
         } => {
             tracing::debug!(
                 target: ENGINE,
@@ -653,7 +666,15 @@ async fn handle_text(
                     .await
             } else {
                 message
-                    .run(execute(db, catalog, store, &udf_path, args))
+                    .run(http::execute_assuming(
+                        db,
+                        catalog,
+                        store,
+                        &udf_path,
+                        args,
+                        assumptions.clone(),
+                        *max_assumptions,
+                    ))
                     .await
                     .map_err(OperationError::Run)
             };
@@ -680,8 +701,15 @@ async fn handle_text(
                 {
                     let (upstream, args) = (upstream.expect("checked"), replay.expect("checked"));
                     message.forwarded();
-                    let response =
-                        forwarded_response(db, upstream, request_id, &udf_path, &args).await;
+                    let response = forwarded_response(
+                        db,
+                        upstream,
+                        request_id,
+                        &udf_path,
+                        &args,
+                        assumptions.as_ref(),
+                    )
+                    .await;
                     let status = if response["success"] == true {
                         200
                     } else {
@@ -1108,6 +1136,10 @@ enum ClientMessage {
         #[serde(rename = "udfPath")]
         udf_path: String,
         args: Value,
+        /// The queries the mutation rests on and the fingerprints of their results: the mutation
+        /// is refused if one has changed by the time it commits.
+        #[serde(default)]
+        assumptions: Option<Value>,
     },
 }
 

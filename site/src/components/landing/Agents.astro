@@ -1,17 +1,17 @@
 ---
 // The claims are docs/concepts/agents', run against a live server, with its limits stated. The four
-// steps are its pattern. The printed lines are that page's output. Commit-time revalidation is not built.
+// steps are its pattern. The printed lines are that page's output.
 import { Code } from 'astro:components';
 
-const printed = `agent reads 1 active medication(s) and starts reasoning
-context changed: now 0 active medication(s), so the agent re-plans
-write refused: If-Match 12 does not match version 13`;
+const printed = `agent sees 0 allergy record(s) and decides to prescribe
+context changed: now 1 allergy record(s)
+write refused: assumption 1 no longer holds: the result of AllergyIntolerance?patient=Patient/989c5566-6c75-4206-a465-cb2e6cf0d5ba has changed since it was read`;
 
 const steps = [
   { name: 'Read', note: 'a live query keeps it current' },
   { name: 'Reason', note: 'seconds or minutes pass' },
   { name: 'Check', note: 'did the result change?' },
-  { name: 'Write', note: 'refused if the record moved' },
+  { name: 'Write', note: 'refused if what it rests on changed' },
 ];
 ---
 

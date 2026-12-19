@@ -244,6 +244,9 @@ pub struct ServerSection {
     /// The largest request body (or `/sync` message) the server takes, in bytes. See
     /// `[server] max_request_bytes` in `refhir.toml.example`.
     pub max_request_bytes: Option<usize>,
+    /// The most assumptions one write may carry. See `[server] max_assumptions` in
+    /// `refhir.toml.example`.
+    pub max_assumptions: Option<usize>,
     /// Serve without SMART on an address other than loopback. See `[server]
     /// allow_unauthenticated` in `refhir.toml.example`.
     pub allow_unauthenticated: Option<bool>,
@@ -512,6 +515,8 @@ pub struct ResolvedConfig {
     pub default_page_size: usize,
     /// The largest request body, or `/sync` message, in bytes; above it the answer is a 413.
     pub max_request_bytes: usize,
+    /// The most assumptions one write may carry; 0 refuses any.
+    pub max_assumptions: usize,
     /// Start without SMART on an address other than loopback, where a gateway in front decides
     /// who gets through.
     pub allow_unauthenticated: bool,
@@ -558,6 +563,7 @@ impl ResolvedConfig {
             subscription_private_endpoints: false,
             default_page_size: refhir_server::DEFAULT_PAGE_SIZE,
             max_request_bytes: refhir_server::DEFAULT_MAX_REQUEST_BYTES,
+            max_assumptions: refhir_server::DEFAULT_MAX_ASSUMPTIONS,
             allow_unauthenticated: false,
             governance: GovernanceConfig::observing(),
             role: Role::Primary,
@@ -589,6 +595,9 @@ impl ResolvedConfig {
         }
         if let Some(size) = file.server.default_page_size {
             self.default_page_size = size;
+        }
+        if let Some(count) = file.server.max_assumptions {
+            self.max_assumptions = count;
         }
         if let Some(allow) = file.server.allow_unauthenticated {
             self.allow_unauthenticated = allow;
@@ -1098,6 +1107,11 @@ pub fn apply_env(cfg: &mut ResolvedConfig) -> Result<(), String> {
             format!("REFHIR_DEFAULT_PAGE_SIZE must be a number (0 for no limit), not `{size}`")
         })?;
     }
+    if let Some(count) = env_value("REFHIR_MAX_ASSUMPTIONS") {
+        cfg.max_assumptions = count.parse::<usize>().map_err(|_| {
+            format!("REFHIR_MAX_ASSUMPTIONS must be a number (0 refuses any), not `{count}`")
+        })?;
+    }
     if let Some(bytes) = env_value("REFHIR_MAX_REQUEST_BYTES") {
         cfg.max_request_bytes = bytes
             .parse::<usize>()
@@ -1435,6 +1449,25 @@ mod tests {
         apply_env(&mut cfg).unwrap();
         assert!(!cfg.allow_unauthenticated);
         std::env::remove_var("REFHIR_ALLOW_UNAUTHENTICATED");
+    }
+
+    #[test]
+    fn the_assumption_limit_comes_from_the_file_then_the_environment() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::remove_var("REFHIR_MAX_ASSUMPTIONS");
+        assert_eq!(
+            ResolvedConfig::defaults().max_assumptions,
+            refhir_server::DEFAULT_MAX_ASSUMPTIONS
+        );
+        let mut cfg = resolved("[server]\nmax_assumptions = 3\n");
+        assert_eq!(cfg.max_assumptions, 3);
+        std::env::set_var("REFHIR_MAX_ASSUMPTIONS", "0");
+        apply_env(&mut cfg).unwrap();
+        assert_eq!(cfg.max_assumptions, 0);
+        std::env::set_var("REFHIR_MAX_ASSUMPTIONS", "many");
+        let err = apply_env(&mut cfg).unwrap_err();
+        assert!(err.to_string().contains("REFHIR_MAX_ASSUMPTIONS"), "{err}");
+        std::env::remove_var("REFHIR_MAX_ASSUMPTIONS");
     }
 
     #[test]

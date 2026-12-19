@@ -120,10 +120,32 @@ Runs one operation and returns one `MutationResponse`.
 | `requestId` | unsigned integer | Chosen by the client. Echoed in the response. The server does not require it to be unique. |
 | `udfPath` | string | An operation name, for example `Patient/update`. |
 | `args` | any JSON value | Required. The operation's arguments. |
+| `assumptions` | array | Optional. The queries the mutation rests on, each with the fingerprint of the result the client relied on. |
 
 ```json
 {"type": "Mutation", "requestId": 4, "udfPath": "Patient/update", "args": {"id": "p1", "resource": {"resourceType": "Patient", "id": "p1", "active": true, "name": [{"family": "Bee"}]}}}
 ```
+
+With `assumptions`, the server runs each query again in the mutation's own transaction and refuses
+the mutation if a result has changed. Each item is `{"udfPath", "args", "fingerprint"}`, where
+`udfPath` and `args` name the query as an `Add` does (`{type}/search` or `{type}/read`), and
+`fingerprint` is the SHA-256 of the result's `{resourceType}/{id}@{meta.versionId}` lines, sorted
+and joined with `\n`. A client takes it from the `value` of the `QueryUpdated` it decided on:
+
+```json
+{"type": "Mutation", "requestId": 5, "udfPath": "MedicationRequest/create",
+ "args": {"resource": {"resourceType": "MedicationRequest", "status": "active", "intent": "order", "medicationCodeableConcept": {"text": "amoxicillin"}, "subject": {"reference": "Patient/123"}}},
+ "assumptions": [{"udfPath": "AllergyIntolerance/search", "args": {"patient": "Patient/123"}, "fingerprint": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"}]}
+```
+
+A refused mutation is a `MutationResponse` with `success: false` and an `OperationOutcome` whose
+code is `conflict`, naming the query whose result changed. A write that lands in what the queries
+read between the check and the commit makes the server run the mutation again, checks included, so
+nothing slips between them. The queries run with the connection's scopes and patient compartment,
+and a mutation may carry at most `[server].max_assumptions` of them (16 unless set). A `Bundle/batch`
+with assumptions is refused (`invalid`). [Writes that rest on what a query returned](fhir-api.md#writes-that-rest-on-what-a-query-returned-assumptions)
+has the full rules, which are the same over REST. A replica that hands a mutation to the primary
+hands its assumptions on too, and the primary checks them.
 
 The server handles one incoming message at a time per connection and finishes it, including the commit, before it reads the next. Answers therefore come back in the order the requests were sent, with pushes possibly between them, and a slow mutation delays later messages and pushes on the same socket.
 

@@ -1,5 +1,6 @@
+import { fingerprint, type Assumption } from "./assume.js";
 import { errClosed } from "./errors.js";
-import type { JsonValue } from "./types.js";
+import type { Args, JsonValue } from "./types.js";
 
 type Waiter = {
   after: number;
@@ -18,11 +19,32 @@ export class Watch {
   /** @internal */
   id = 0;
 
+  /** @internal The query this watch is of, for `assumption()`. */
+  query: { udfPath: string; args: Args } | null = null;
+
   /** @internal */
   constructor(private readonly remove: () => Promise<void>) {}
 
   latest(): JsonValue | null {
     return this.current;
+  }
+
+  /**
+   * What this watch holds now (`latest()`), as an assumption a write can rest on: pass it in a
+   * write's `assume` and the server refuses the write if the query's result has changed by the
+   * time it commits. Take it when the decision is made, from the result the decision is made on,
+   * not when the write is sent: a change that arrives in between is the one to be refused. The
+   * result is read when this is called; only the hashing waits.
+   */
+  assumption(): Promise<Assumption> {
+    const query = this.query;
+    if (!query) return Promise.reject(new Error("refhir: this watch was not made by watch, search or read"));
+    const result = this.current;
+    return fingerprint(result).then((digest) => ({
+      udfPath: query.udfPath,
+      args: query.args,
+      fingerprint: digest,
+    }));
   }
 
   async next(): Promise<JsonValue> {

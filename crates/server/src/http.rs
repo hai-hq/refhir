@@ -95,7 +95,19 @@ pub struct ServerConfig {
     /// what only it can reach (a cloud metadata service, an admin port, the database). Turn it on
     /// only where every receiver is on your own network.
     pub subscription_private_endpoints: bool,
+    /// The most assumptions one write may carry: queries the write rests on, each re-run in the
+    /// write's own transaction and compared with the result the client relied on. Each is a
+    /// search the write runs, so a write with more is refused (`400`) before any of them runs.
+    /// `0` refuses every write that carries one.
+    pub max_assumptions: usize,
 }
+
+/// What [`ServerConfig::max_assumptions`] is unless it is set.
+pub const DEFAULT_MAX_ASSUMPTIONS: usize = 16;
+
+/// The REST header a write carries its assumptions in: a JSON array, each item what a `/sync`
+/// `Mutation` puts in its `assumptions` (`udfPath`, `args`, `fingerprint`).
+pub const ASSUMPTIONS_HEADER: &str = "x-refhir-assumptions";
 
 /// The page a search `GET` that names no `_count` gets. FHIR leaves the page size to the server.
 pub const DEFAULT_PAGE_SIZE: usize = 100;
@@ -150,6 +162,7 @@ impl Default for ServerConfig {
             tenant: None,
             max_request_bytes: DEFAULT_MAX_REQUEST_BYTES,
             subscription_private_endpoints: false,
+            max_assumptions: DEFAULT_MAX_ASSUMPTIONS,
         }
     }
 }
@@ -542,7 +555,101 @@ pub async fn execute(
             "{path} is signed with the server's health card key and is not run here"
         ))));
     }
+    let mut args = args;
+    // Assumptions reach the engine only through `execute_assuming`, which holds them to the
+    // server's limit. Whatever else put one under the name is not obeyed.
+    if let Some(object) = args.as_object_mut() {
+        object.remove(refhir_fhir::ASSUMPTIONS);
+    }
     run_engine(db, catalog, store, path, args).await
+}
+
+/// Run an operation that rests on `assumptions`: the queries a client read and the fingerprints of
+/// the results it relied on (see `refhir_fhir::fingerprint`). The engine re-runs each in the
+/// operation's own transaction, as the caller, and refuses the operation (`412`) if a result has
+/// changed. More than `limit` are refused before any runs. Each query run is metered as a search.
+pub async fn execute_assuming(
+    db: &Arc<Database>,
+    catalog: &Arc<RwLock<Catalog>>,
+    store: &Arc<dyn ConformanceStore>,
+    path: &str,
+    args: Value,
+    assumptions: Option<Value>,
+    limit: usize,
+) -> Result<RunResult, RunError> {
+    let Some(assumptions) = assumptions else {
+        return execute(db, catalog, store, path, args).await;
+    };
+    let invalid = |message: String| Err(RunError::Fhir(FhirError::Invalid(message)));
+    let Value::Array(list) = assumptions else {
+        return invalid("assumptions must be a JSON array".into());
+    };
+    if list.len() > limit {
+        return invalid(format!(
+            "a write may carry at most {limit} assumptions, and this one carries {}",
+            list.len()
+        ));
+    }
+    // A replica's snapshot can be behind the result the client relied on, and the write commits on
+    // the primary anyway: it is handed on unchecked, and the primary checks the assumptions in the
+    // transaction that commits.
+    if db.is_read_only() {
+        return Err(RunError::Commit(CommitError::ReadOnly));
+    }
+    let count = list.len();
+    let mut args = args;
+    let Some(object) = args.as_object_mut() else {
+        return invalid("operation arguments must be an object".into());
+    };
+    object.insert(refhir_fhir::ASSUMPTIONS.into(), Value::Array(list));
+    let outcome = run_engine(db, catalog, store, path, args).await;
+    // A replica runs the queries and then cannot commit; the primary it hands the write to runs
+    // them again and counts them there.
+    if count > 0 && !matches!(outcome, Err(RunError::Commit(CommitError::ReadOnly))) {
+        if let Some(scope) = crate::governance::current() {
+            scope.governance().record_assumed(&scope, count);
+        }
+    }
+    outcome
+}
+
+/// A REST write, with the assumptions its [`ASSUMPTIONS_HEADER`] carries. With assumptions, the
+/// patient compartment of a patient-scoped token is stamped on the arguments, so the queries see
+/// only what the token's own searches would.
+async fn execute_write(
+    app: &AppState,
+    headers: &HeaderMap,
+    query: Option<&str>,
+    path: &str,
+    mut args: Value,
+) -> Result<RunResult, RunError> {
+    let mut values = headers.get_all(ASSUMPTIONS_HEADER).iter();
+    let Some(value) = values.next() else {
+        return execute(&app.db, &app.catalog, &app.store, path, args).await;
+    };
+    if values.next().is_some() {
+        return Err(RunError::Fhir(FhirError::Invalid(
+            "X-Refhir-Assumptions is sent once, with every assumption in its array".into(),
+        )));
+    }
+    let assumptions: Value = serde_json::from_slice(value.as_bytes()).map_err(|err| {
+        RunError::Fhir(FhirError::Invalid(format!(
+            "X-Refhir-Assumptions must be a JSON array: {err}"
+        )))
+    })?;
+    if let Some(object) = args.as_object_mut() {
+        limit_to_patient(app, headers, query, object);
+    }
+    execute_assuming(
+        &app.db,
+        &app.catalog,
+        &app.store,
+        path,
+        args,
+        Some(assumptions),
+        app.config.max_assumptions,
+    )
+    .await
 }
 
 /// The operation at `path`, as the engine answers it.
@@ -1126,6 +1233,7 @@ async fn sync_ws(
                         store: app.store,
                         cards,
                         max_message: app.config.max_request_bytes,
+                        max_assumptions: app.config.max_assumptions,
                     },
                     session,
                     scope,
@@ -1157,7 +1265,7 @@ async fn bundle_post(
     if let Some(object) = args.as_object_mut() {
         limit_to_patient(&app, &headers, uri.query(), object);
     }
-    match execute(&app.db, &app.catalog, &app.store, path, args).await {
+    match execute_write(&app, &headers, uri.query(), path, args).await {
         Ok(result) => render(StatusCode::OK, result.value, prefer_xml(&headers, &[])),
         Err(err) => error_response(err),
     }
@@ -1167,6 +1275,7 @@ async fn create(
     State(app): State<AppState>,
     Path(resource_type): Path<String>,
     headers: HeaderMap,
+    uri: axum::http::Uri,
     body: Bytes,
 ) -> Response {
     let resource = match request_resource(
@@ -1194,7 +1303,7 @@ async fn create(
         )
     };
     stamp_sdc(&app, &headers, &mut args);
-    match execute(&app.db, &app.catalog, &app.store, &path, args).await {
+    match execute_write(&app, &headers, uri.query(), &path, args).await {
         Ok(result) => {
             let id = result.value["id"].as_str().unwrap_or("");
             let location = format!("{resource_type}/{id}/_history/{}", result.ts);
@@ -1675,6 +1784,7 @@ async fn update(
     State(app): State<AppState>,
     Path((resource_type, id)): Path<(String, String)>,
     headers: HeaderMap,
+    uri: axum::http::Uri,
     body: Bytes,
 ) -> Response {
     let resource = match request_resource(
@@ -1695,10 +1805,10 @@ async fn update(
         args["ifMatch"] = json!(tag);
     }
     stamp_sdc(&app, &headers, &mut args);
-    match execute(
-        &app.db,
-        &app.catalog,
-        &app.store,
+    match execute_write(
+        &app,
+        &headers,
+        uri.query(),
         &format!("{resource_type}/update"),
         args,
     )
@@ -1726,6 +1836,7 @@ async fn remove(
     State(app): State<AppState>,
     Path((resource_type, id)): Path<(String, String)>,
     headers: HeaderMap,
+    uri: axum::http::Uri,
 ) -> Response {
     let mut args = json!({"id": id});
     if let Some(tag) = headers
@@ -1734,10 +1845,10 @@ async fn remove(
     {
         args["ifMatch"] = json!(tag);
     }
-    match execute(
-        &app.db,
-        &app.catalog,
-        &app.store,
+    match execute_write(
+        &app,
+        &headers,
+        uri.query(),
         &format!("{resource_type}/delete"),
         args,
     )
@@ -1886,6 +1997,7 @@ async fn conditional_update(
     Path(resource_type): Path<String>,
     Query(params): Query<Vec<(String, String)>>,
     headers: HeaderMap,
+    uri: axum::http::Uri,
     body: Bytes,
 ) -> Response {
     let resource = match request_resource(
@@ -1903,10 +2015,10 @@ async fn conditional_update(
         .map(|(key, value)| format!("{key}={}", value.as_str().unwrap_or("")))
         .collect::<Vec<_>>()
         .join("&");
-    match execute(
-        &app.db,
-        &app.catalog,
-        &app.store,
+    match execute_write(
+        &app,
+        &headers,
+        uri.query(),
         &format!("{resource_type}/conditional-update"),
         json!({"resource": resource, "query": query}),
     )
@@ -1928,16 +2040,18 @@ async fn conditional_delete(
     State(app): State<AppState>,
     Path(resource_type): Path<String>,
     Query(params): Query<Vec<(String, String)>>,
+    headers: HeaderMap,
+    uri: axum::http::Uri,
 ) -> Response {
     let query = search_object(params)
         .iter()
         .map(|(key, value)| format!("{key}={}", value.as_str().unwrap_or("")))
         .collect::<Vec<_>>()
         .join("&");
-    match execute(
-        &app.db,
-        &app.catalog,
-        &app.store,
+    match execute_write(
+        &app,
+        &headers,
+        uri.query(),
         &format!("{resource_type}/conditional-delete"),
         json!({"query": query}),
     )
@@ -1952,6 +2066,7 @@ async fn patch_op(
     State(app): State<AppState>,
     Path((resource_type, id)): Path<(String, String)>,
     headers: HeaderMap,
+    uri: axum::http::Uri,
     body: Bytes,
 ) -> Response {
     let patch = match parse_body(&body) {
@@ -1965,10 +2080,10 @@ async fn patch_op(
     {
         args["ifMatch"] = json!(tag);
     }
-    match execute(
-        &app.db,
-        &app.catalog,
-        &app.store,
+    match execute_write(
+        &app,
+        &headers,
+        uri.query(),
         &format!("{resource_type}/patch"),
         args,
     )

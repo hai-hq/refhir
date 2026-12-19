@@ -118,9 +118,8 @@ ReFHIR is **version 0.x**. Configuration, the `/sync` protocol and the HTTP API 
 before 1.0; [CHANGELOG.md](CHANGELOG.md) says when they do. Upgrades run forward-only schema
 migrations, so **back up the database before upgrading**. It is not a certified product.
 
-Not built yet: commit-time revalidation, where the assumptions an agent read with must still hold
-when it commits. It is the direction the dependency tracking points at, and it is not part of the
-server today.
+A write can say which query results it rests on, and the server refuses it if one of them has
+changed by the time it commits ([assumptions](docs/fhir-api.md#writes-that-rest-on-what-a-query-returned-assumptions)).
 
 ## Contributing
 

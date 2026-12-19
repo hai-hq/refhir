@@ -23,6 +23,8 @@ type mutationMessage struct {
 	RequestID uint64          `json:"requestId"`
 	UdfPath   string          `json:"udfPath"`
 	Args      json.RawMessage `json:"args"`
+	// Assumptions the server checks in the mutation's transaction, when there are any.
+	Assumptions json.RawMessage `json:"assumptions,omitempty"`
 }
 
 type transitionMessage struct {

@@ -88,10 +88,12 @@ function PatientList() {
 | `client.watch(path, args?)` | Subscribe; blocks until first result |
 | `watch.latest()` / `watch.next()` | Read committed JSON |
 | `watch.close()` | Remove subscription |
-| `client.mutate(path, args, { signal }?)` | Write operation |
+| `client.mutate(path, args, { signal, assume }?)` | Write operation |
 | `client.connected` | `false` while the client dials again; `mutate` rejects with `NotSentError` until it is `true` |
 | `client.search` / `read` / `query` | Helpers |
-| `client.create` / `update` / `delete` / `transaction` | Mutations |
+| `client.create` / `update` / `delete` / `transaction` | Mutations; each takes `{ signal, assume }` last |
+| `watch.assumption()` | What the watch holds now, as an assumption a write can rest on |
+| `fingerprint(result)` | The fingerprint of a result read some other way |
 | `client.metadata()` | `GET /metadata` |
 | `client.doRequest(method, path, body?)` | One HTTP call |
 | `client.requestWithHeaders(method, path, body?)` | Same, returning `{ status, headers, body }` |
@@ -113,6 +115,33 @@ await dial(url, { readYourWrites: false });              // never send the heade
 With `readYourWrites: false`, `lastCommitTs` still tracks. In browsers, `fetch` can only read `X-Refhir-Commit-Ts` if the server lists it in `Access-Control-Expose-Headers`; timestamps from `/sync` mutations always count. Watches are not affected: they follow committed state over `/sync`.
 
 Failed mutations throw `OutcomeError` with `.outcome`. HTTP errors throw `HttpError` with `.status` and `.body`.
+
+### Writes that rest on a live query
+
+A write can rest on what live queries returned: the server refuses it if any of their results has
+changed by the time it commits, even when the change is a resource that newly matches, which
+`ifMatch` cannot catch. Take the assumption when the decision is made, from the result it is made
+on, and pass it to the write:
+
+```ts
+const allergies = await client.search("AllergyIntolerance", { patient: "Patient/123" });
+const basis = await allergies.assumption(); // what the decision rests on, captured now
+
+// ... decide ...
+
+try {
+  await client.create("MedicationRequest", prescription, { assume: [basis] });
+} catch (error) {
+  if (error instanceof OutcomeError) {
+    // issue code "conflict": the allergies changed after the decision was made. Decide again.
+  }
+}
+```
+
+Taking the assumption at the write instead, from whatever the watch holds then, would rest the
+write on a change the decision never saw. The fingerprint uses Web Crypto, which a browser has only
+on `https:` or `localhost`. The [FHIR API](../../docs/fhir-api.md#writes-that-rest-on-what-a-query-returned-assumptions)
+has the rules.
 
 ### Failed live queries
 
