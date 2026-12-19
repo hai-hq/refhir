@@ -37,6 +37,11 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   what they read or write, so a token for one type can no longer reach another through them.
   A scope limited by a query (`user/Observation.rs?category=…`) limits reads and searches to what
   that query finds, and is refused for writes. `$meta-add` and `$meta-delete` need update.
+  The query limit also holds for the resource `$everything`, `$document`, `$summary`,
+  `$health-cards-issue`, `$meta` and `$validate` run on, and for what a document, summary, health
+  card, `$everything` page or form (`$populate` and the other SDC operations) gathers. Before, those
+  checked the type alone. A query that names ids (`?_id=p2`) now finds only those ids: before, a
+  read of any other id matched it.
 - **A patient token cannot read another patient's old version.** `vread` and instance history
   check every version they return, so a resource moved from one patient to another does not
   show the first patient's data to the second.

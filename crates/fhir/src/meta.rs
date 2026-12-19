@@ -94,6 +94,10 @@ pub fn everything(
 ) -> Result<Value, FhirError> {
     catalog.deny_response_read(&model.name)?;
     let may_read = document::may_read(args);
+    let scopes = crate::scopes::caller_scopes(args);
+    // Where a scope reaches only part of a type, what it does not reach is taken out of each page,
+    // and the count of all there are would tell of it.
+    let mut limited = false;
     let focus = ops::read(tx, model, id)?;
     // A page of what the compartment holds, the focus first and then each type in turn, as a
     // search pages (search.html#count): `_count` (held to the largest page, the server's page
@@ -140,15 +144,34 @@ pub fn everything(
                 params.insert("_count".into(), (to - from).to_string());
                 let found = search::search(tx, catalog, other, &params)?;
                 if let Some(items) = found.get("entry").and_then(|value| value.as_array()) {
-                    entries.extend(items.iter().cloned());
+                    for item in items {
+                        let keep = match (&scopes, item.get("resource")) {
+                            (Some(scopes), Some(resource)) => {
+                                crate::run::readable(tx, catalog, scopes, resource)?
+                            }
+                            _ => true,
+                        };
+                        if keep {
+                            entries.push(item.clone());
+                        }
+                    }
                 }
             }
             start = start.saturating_add(matches);
+            limited |= scopes
+                .as_deref()
+                .is_some_and(|scopes| crate::run::reach_is_limited(scopes, &link.code));
         }
     }
     let total = start;
     let mut page = bundle(entries);
-    page["total"] = json!(total);
+    if limited {
+        if let Some(object) = page.as_object_mut() {
+            object.remove("total");
+        }
+    } else {
+        page["total"] = json!(total);
+    }
     let url = |at: usize| {
         format!(
             "{}/{id}/$everything?_count={count}&_offset={at}",
@@ -189,14 +212,15 @@ pub fn document(
     // A caller limited to one patient gets that patient's document: what the Composition reaches
     // that is another patient's stays out, and so does what it would reach through that.
     let own = document::limited_to(args);
+    let scopes = crate::scopes::caller_scopes(args);
     let resources = document::gather(
         tx,
         catalog,
         vec![composition],
         &document::may_read(args),
+        scopes.as_deref(),
         &|resource| own.is_none_or(|patient| document::within_patient(resource, patient)),
     )?;
-    let resources = crate::run::without_unreadable_binaries(tx, catalog, args, resources)?;
     Ok(document::package(resources))
 }
 

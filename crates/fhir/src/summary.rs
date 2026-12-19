@@ -132,15 +132,30 @@ pub fn summary(
         .ok_or_else(|| FhirError::Invalid("the patient has no id".into()))?
         .to_string();
     let may_read = document::may_read(args);
+    let scopes = crate::scopes::caller_scopes(args);
+    // Found by identifier or by id, the patient is held to the caller's scopes as a read is.
+    if let Some(scopes) = &scopes {
+        if !crate::run::readable(tx, catalog, scopes, &patient)? {
+            return Err(FhirError::Forbidden(
+                "scope does not allow read of this Patient".into(),
+            ));
+        }
+    }
 
     // What goes in each section: the patient's resources of the kinds it takes that its rules keep.
     let mut matched: Vec<Vec<Value>> = Vec::new();
     for section in SECTIONS {
         let mut found = Vec::new();
         for type_name in section.types {
-            for resource in
-                compartment_resources(tx, catalog, &patient_id, type_name, &may_read, READ_LIMIT)?
-            {
+            for resource in compartment_resources(
+                tx,
+                catalog,
+                &patient_id,
+                type_name,
+                &may_read,
+                scopes.as_deref(),
+                READ_LIMIT,
+            )? {
                 if keep(type_name, &resource) {
                     found.push(resource);
                 }
@@ -159,10 +174,14 @@ pub fn summary(
     let mut start = vec![patient.clone()];
     start.extend(matched.iter().flatten().cloned());
     let own = format!("Patient/{patient_id}");
-    let found = document::gather(tx, catalog, start, &may_read, &|resource| {
-        shared_or_the_patients(resource, &own)
-    })?;
-    let found = crate::run::without_unreadable_binaries(tx, catalog, args, found)?;
+    let found = document::gather(
+        tx,
+        catalog,
+        start,
+        &may_read,
+        scopes.as_deref(),
+        &|resource| shared_or_the_patients(resource, &own),
+    )?;
     let index: BTreeMap<String, &Value> = found
         .iter()
         .filter_map(|resource| Some((identity(resource)?, resource)))
@@ -293,6 +312,7 @@ pub(crate) fn compartment_resources(
     patient_id: &str,
     type_name: &str,
     may_read: &dyn Fn(&str) -> bool,
+    scopes: Option<&[String]>,
     limit: usize,
 ) -> Result<Vec<Value>, FhirError> {
     if !may_read(type_name) || catalog.deny_response_read(type_name).is_err() {
@@ -318,7 +338,7 @@ pub(crate) fn compartment_resources(
     }
     query.insert("_count".to_string(), limit.to_string());
     let found = search::search(tx, catalog, model, &query)?;
-    Ok(found
+    let resources = found
         .get("entry")
         .and_then(|entries| entries.as_array())
         .map(|entries| {
@@ -327,7 +347,8 @@ pub(crate) fn compartment_resources(
                 .filter_map(|entry| entry.get("resource").cloned())
                 .collect()
         })
-        .unwrap_or_default())
+        .unwrap_or_default();
+    crate::run::keep_readable(tx, catalog, scopes, resources)
 }
 
 /// What a resource reached through a reference has to be to go in the summary: a shared kind of

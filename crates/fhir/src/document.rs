@@ -91,13 +91,15 @@ pub(crate) fn within_patient(resource: &Value, patient: &str) -> bool {
 }
 
 /// `start` and every stored resource they reference, and those reference, in the order they are
-/// found. A resource that is not stored, that the caller may not read (`may_read`), or that
-/// `keep` refuses once it is read, is left out, and what it references is not followed.
+/// found. A resource that is not stored, that the caller may not read (`may_read`, then all of
+/// what `scopes` say of it once it is read), or that `keep` refuses once it is read, is left out,
+/// and what it references is not followed.
 pub(crate) fn gather(
     tx: &mut Transaction,
     catalog: &Catalog,
     start: Vec<Value>,
     may_read: &dyn Fn(&str) -> bool,
+    scopes: Option<&[String]>,
     keep: &dyn Fn(&Value) -> bool,
 ) -> Result<Vec<Value>, FhirError> {
     if start.len() > MAX_RESOURCES {
@@ -135,6 +137,11 @@ pub(crate) fn gather(
             let resource = decorate(stored.json, &id, stored.ts);
             if !keep(&resource) {
                 continue;
+            }
+            if let Some(scopes) = scopes {
+                if !crate::run::readable(tx, catalog, scopes, &resource)? {
+                    continue;
+                }
             }
             if found.len() >= MAX_RESOURCES {
                 return Err(too_large());

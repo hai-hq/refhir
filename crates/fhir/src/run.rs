@@ -258,6 +258,22 @@ pub fn dispatch(
             binary_within_scopes(tx, catalog, model, scopes, op, args)?;
         }
     }
+    // An operation on one resource reads it, so it is held to the part of its type the caller's
+    // scopes reach, as a read is. (`$summary` may find its patient by identifier, and checks the
+    // one it finds.)
+    if matches!(
+        op,
+        "$meta" | "$everything" | "$document" | "$health-cards-issue"
+    ) || (op == "$validate" && args.get("resource").is_none())
+    {
+        if let Some(id) = args
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+        {
+            within_reach(tx, catalog, model, id, &reach)?;
+        }
+    }
     match op {
         "create" => {
             let resource = crate::sdc::prepare_store(tx, catalog, args, resource_arg(args)?)?;
@@ -655,19 +671,76 @@ pub(crate) fn context_readable(
     }
 }
 
-/// `resources` without the Binaries the caller whose scopes are on `args` may not read.
-pub(crate) fn without_unreadable_binaries(
+/// What a token's scopes let it read or find of a type: `None` where they reach none of it.
+fn read_reach(scopes: &[String], type_name: &str) -> Option<crate::scopes::Reach> {
+    use crate::scopes::Reach;
+    match (
+        crate::scopes::reach(scopes, type_name, "read"),
+        crate::scopes::reach(scopes, type_name, "search"),
+    ) {
+        (Ok(Reach::All), _) | (_, Ok(Reach::All)) => Some(Reach::All),
+        (Ok(Reach::Matching(mut read)), Ok(Reach::Matching(search))) => {
+            read.extend(search);
+            Some(Reach::Matching(read))
+        }
+        (Ok(found), Err(_)) | (Err(_), Ok(found)) => Some(found),
+        (Err(_), Err(_)) => None,
+    }
+}
+
+/// Whether `scopes` reach only part of a type: a scope for it is limited by a search.
+pub(crate) fn reach_is_limited(scopes: &[String], type_name: &str) -> bool {
+    matches!(
+        read_reach(scopes, type_name),
+        Some(crate::scopes::Reach::Matching(_))
+    )
+}
+
+/// Whether `scopes` let their holder read `resource`, for what an operation gathers on its own
+/// (a document, a summary, `$everything`, a form's reads) rather than through a read or a search:
+/// its type, the part of the type a scope limited by a search reaches, and, for a Binary, the
+/// resource its `securityContext` names.
+pub(crate) fn readable(
     tx: &mut refhir_database::Transaction,
     catalog: &Catalog,
-    args: &Value,
+    scopes: &[String],
+    resource: &Value,
+) -> Result<bool, FhirError> {
+    let Some(type_name) = resource.get("resourceType").and_then(Value::as_str) else {
+        return Ok(false);
+    };
+    match read_reach(scopes, type_name) {
+        None => return Ok(false),
+        Some(crate::scopes::Reach::All) => {}
+        Some(crate::scopes::Reach::Matching(queries)) => {
+            let (Ok(model), Some(id)) = (
+                catalog.get(type_name),
+                resource.get("id").and_then(Value::as_str),
+            ) else {
+                return Ok(false);
+            };
+            if !matches_any(tx, catalog, model, id, &queries)? {
+                return Ok(false);
+            }
+        }
+    }
+    binary_readable(tx, catalog, scopes, resource)
+}
+
+/// `resources` without those `scopes` do not let their holder read; all of them without scopes.
+pub(crate) fn keep_readable(
+    tx: &mut refhir_database::Transaction,
+    catalog: &Catalog,
+    scopes: Option<&[String]>,
     resources: Vec<Value>,
 ) -> Result<Vec<Value>, FhirError> {
+    let Some(scopes) = scopes else {
+        return Ok(resources);
+    };
     let mut kept = Vec::with_capacity(resources.len());
     for resource in resources {
-        match context_readable(tx, catalog, args, &resource) {
-            Ok(()) => kept.push(resource),
-            Err(FhirError::Forbidden(_)) => {}
-            Err(err) => return Err(err),
+        if readable(tx, catalog, scopes, &resource)? {
+            kept.push(resource);
         }
     }
     Ok(kept)
@@ -700,6 +773,13 @@ fn matches_any(
     for query in queries {
         let mut params = crate::patch::parse_query(query);
         params.retain(|name, _| !name.starts_with("_include") && !name.starts_with("_revinclude"));
+        // A query that names ids finds this one only if it is among them: putting this id in its
+        // place would find it whatever the query named.
+        if let Some(named) = params.get("_id") {
+            if !named.split(',').any(|named| named.trim() == id) {
+                continue;
+            }
+        }
         params.insert("_id".into(), id.to_string());
         let bundle = search::search(tx, catalog, model, &params)?;
         let found = bundle
