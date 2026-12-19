@@ -897,6 +897,35 @@ A de-identified resource says what was done to it, in `meta`:
   as they apply.
 - `meta.tag` has `SUBSETTED`: this is not the whole resource.
 
+### What the view is not
+
+The view hides who a record is about from whoever reads it. It does not make the data anonymous,
+and it is not de-identification under HIPAA's Safe Harbor method or an anonymisation under GDPR:
+
+- **Dates of care are kept exactly** (an observation's time, an encounter's period). Safe Harbor
+  removes every date about a person except its year. With a birth year, a state and exact dates, a
+  rare condition can be enough to tell who someone is.
+- **Resource ids and references are kept**, so anyone reading the view can follow one patient's
+  records from request to request, whatever their pseudonyms. Where ids carry meaning (a medical
+  record number used as a `Patient` id, or ids loaded from another system with update-as-create),
+  they say who the patient is.
+- **`meta` is returned as stored**, apart from the labels the view adds: a `meta.source` or a tag
+  that names a person is not removed.
+
+Treat what the view returns as you would a limited data set: share it under an agreement that says
+what may be done with it, and with whom. Where the data has to be anonymous, export it and
+de-identify it with a method made for that.
+
+The view also changes what is there in ways a reader should know about:
+
+- **Missing is not absent.** An `Observation` whose value was text (`valueString`), or a
+  `Condition` coded only in `code.text`, comes back without it. Do not read the gap as "no value"
+  or "no diagnosis".
+- **Extensions are removed** unless kept by url, including US Core race, ethnicity and birth sex.
+- **Pseudonyms hold within one answer only.** Each page of a search is its own request, so the
+  same identifier has another pseudonym on the next page; match records across pages by their
+  ids.
+
 ### What the view refuses
 
 Some requests would find or return what the view hides. They are refused with `403` and an

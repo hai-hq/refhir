@@ -111,13 +111,17 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   Each resource is labelled `REDACTED`/`PSEUDED` and `SUBSETTED`. Searches by what the view hides,
   `$match`, `$export`, transactions and Subscriptions are refused. The `deidentified` SMART scope
   holds a client's tokens to the view everywhere. `[deidentify]` in the configuration file changes
-  the policy. See [FHIR API](docs/fhir-api.md#de-identified-view).
+  the policy. The view hides who a record is about from its reader; it keeps dates of care and
+  resource ids, so it is not anonymous data or HIPAA Safe Harbor de-identification. See
+  [FHIR API](docs/fhir-api.md#de-identified-view).
 - **An MCP endpoint at `/mcp`** for AI clients (Streamable HTTP): `fhir_read`, `fhir_search` and
   `fhir_everything` tools, `fhir://` resources a client can subscribe to and is told of when they
   change, and the same tokens and scopes as REST, with RFC 9728 metadata for clients that sign in.
   Writes are off; with `[mcp] writes = true` and `write_types`, write tools are offered that need
   approval, validate first (`dryRun`), label what they write `AIAST` and record a Provenance
-  naming the connection. See [MCP](docs/mcp.md).
+  naming the connection. Each tool call is audited as the operation it ran, and a refused one as
+  a refusal. A session may hold `max_watches` subscriptions and a caller `max_sessions_per_caller`
+  sessions. See [MCP](docs/mcp.md).
 - **Stale-safe writes.** Every MCP read returns the `Type/id@versionId` basis of what it returned,
   and an MCP write or a `/sync` mutation that gives `_basis` is refused with `409` and the names of
   what changed when any of it has changed since. The check runs inside the write's transaction. MCP

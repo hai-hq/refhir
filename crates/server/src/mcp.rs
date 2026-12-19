@@ -18,9 +18,9 @@
 //!   validated, as a dry run), is labelled as written by an AI client (`AIAST`), and is stored
 //!   with a Provenance naming the connection, in the same transaction.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::convert::Infallible;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -35,6 +35,7 @@ use refhir_database::{Database, Invalidation, SubToken};
 use refhir_fhir::{Catalog, ConformanceStore, FhirError, RunError, RunResult};
 use serde_json::{json, Map, Value};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
+use tokio::sync::Notify;
 
 use crate::auth::SyncSession;
 use crate::http::{execute, AppState};
@@ -76,6 +77,12 @@ pub struct McpConfig {
     pub approval: bool,
     /// The most sessions open at once. An idle one is let go to make room.
     pub max_sessions: usize,
+    /// The most sessions one client and user may hold. Past it, their own session idle longest
+    /// is let go, so one caller cannot push everyone else's out. Not applied where SMART is off,
+    /// where every caller is the same one.
+    pub max_sessions_per_caller: usize,
+    /// The most resources one session may watch at once (lower where `max_live_queries` is).
+    pub max_watches: usize,
     /// How long a session that is not used, and has no stream open, is kept.
     pub session_idle: Duration,
 }
@@ -89,6 +96,8 @@ impl Default for McpConfig {
             require_basis: true,
             approval: true,
             max_sessions: 1000,
+            max_sessions_per_caller: 16,
+            max_watches: 100,
             session_idle: Duration::from_secs(30 * 60),
         }
     }
@@ -112,7 +121,7 @@ struct Session {
     auth: SyncSession,
     last_used: Mutex<Instant>,
     /// The stream a `GET` holds open, while it is.
-    events: Mutex<Option<UnboundedSender<Value>>>,
+    events: Mutex<Option<Arc<Listener>>>,
     watches: Mutex<HashMap<u64, Watch>>,
     next_query: AtomicU64,
     inv_tx: UnboundedSender<Invalidation>,
@@ -129,6 +138,35 @@ struct Watch {
     key: String,
     token: SubToken,
     basis: Vec<String>,
+    /// Something it read changed while no stream was open to tell the client. It is run again,
+    /// and the client told, when a stream opens.
+    dirty: bool,
+}
+
+/// The open `GET /mcp` stream of a session. What it has to tell is a set of uris, not a queue:
+/// `notifications/resources/updated` says only "read this again", so a uri that changes twice
+/// before the client takes it is told once, and what waits is never more than the watches.
+#[derive(Default)]
+struct Listener {
+    pending: Mutex<BTreeSet<String>>,
+    wake: Notify,
+    gone: AtomicBool,
+}
+
+impl Listener {
+    fn end(&self) {
+        self.gone.store(true, Ordering::SeqCst);
+        self.wake.notify_one();
+    }
+}
+
+/// The stream's hold on its listener: when the client goes, the listener is gone too.
+struct Listening(Arc<Listener>);
+
+impl Drop for Listening {
+    fn drop(&mut self) {
+        self.0.gone.store(true, Ordering::SeqCst);
+    }
 }
 
 impl Session {
@@ -137,24 +175,43 @@ impl Session {
     }
 
     fn idle_for(&self) -> Duration {
-        if self
-            .events
-            .lock()
-            .expect("mcp session")
-            .as_ref()
-            .is_some_and(|sender| !sender.is_closed())
-        {
+        if self.listener().is_some() {
             return Duration::ZERO;
         }
         self.last_used.lock().expect("mcp session").elapsed()
     }
 
-    fn notify(&self, message: Value) {
+    /// The stream the client is listening on, if one is open.
+    fn listener(&self) -> Option<Arc<Listener>> {
         let mut events = self.events.lock().expect("mcp session");
-        if let Some(sender) = events.as_ref() {
-            if sender.send(message).is_err() {
-                *events = None;
-            }
+        if events
+            .as_ref()
+            .is_some_and(|listener| listener.gone.load(Ordering::SeqCst))
+        {
+            *events = None;
+        }
+        events.clone()
+    }
+
+    /// Tell the client `uri` changed. Returns false when no stream is open to tell it on.
+    fn notify(&self, uri: &str) -> bool {
+        let Some(listener) = self.listener() else {
+            return false;
+        };
+        listener
+            .pending
+            .lock()
+            .expect("mcp listener")
+            .insert(uri.to_string());
+        listener.wake.notify_one();
+        true
+    }
+
+    /// The session is over: its watches stop and its stream closes.
+    fn end(&self) {
+        self.end_watches();
+        if let Some(listener) = self.events.lock().expect("mcp session").take() {
+            listener.end();
         }
     }
 
@@ -167,7 +224,7 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        self.end_watches();
+        self.end();
     }
 }
 
@@ -276,13 +333,50 @@ pub(crate) async fn get(
         Err(response) => return response,
     };
     session.touch();
-    let (sender, receiver) = unbounded_channel::<Value>();
-    *session.events.lock().expect("mcp session") = Some(sender);
+    let listener = Arc::new(Listener::default());
+    // The watches are held while the stream is put in place, so a change the watcher is marking
+    // as unheard is either marked before the loop below or sees the new stream.
+    let mut watches = session.watches.lock().expect("mcp session");
+    // A session has one stream: a new one ends the one before.
+    if let Some(previous) = session
+        .events
+        .lock()
+        .expect("mcp session")
+        .replace(listener.clone())
+    {
+        previous.end();
+    }
+    // What may have changed while nobody listened is run again now: the client is told of each
+    // whose answer did change (against the versions it last answered with), and it is watched
+    // again.
+    for (id, watch) in watches.iter_mut() {
+        if watch.dirty {
+            watch.dirty = false;
+            let _ = session.inv_tx.send(Invalidation {
+                query_id: *id,
+                write_ts: refhir_types::Timestamp::ZERO,
+            });
+        }
+    }
+    drop(watches);
     let stop = app.stop.clone();
-    let stream = futures_util::stream::unfold(receiver, |mut receiver| async move {
-        let message = receiver.recv().await?;
-        let event = Event::default().event("message").data(message.to_string());
-        Some((Ok::<_, Infallible>(event), receiver))
+    let stream = futures_util::stream::unfold(Listening(listener), |state| async move {
+        loop {
+            if state.0.gone.load(Ordering::SeqCst) {
+                return None;
+            }
+            let next = state.0.pending.lock().expect("mcp listener").pop_first();
+            if let Some(uri) = next {
+                let message = json!({
+                    "jsonrpc": "2.0",
+                    "method": "notifications/resources/updated",
+                    "params": {"uri": uri}
+                });
+                let event = Event::default().event("message").data(message.to_string());
+                return Some((Ok::<_, Infallible>(event), state));
+            }
+            state.0.wake.notified().await;
+        }
     })
     .take_until(Box::pin(async move { stop.stopped().await }));
     Sse::new(stream)
@@ -312,7 +406,7 @@ pub(crate) async fn delete(
         .lock()
         .expect("mcp sessions")
         .remove(&session.id);
-    session.end_watches();
+    session.end();
     StatusCode::NO_CONTENT.into_response()
 }
 
@@ -455,7 +549,7 @@ fn find_session(
                 .lock()
                 .expect("mcp sessions")
                 .remove(&session.id);
-            session.end_watches();
+            session.end();
             Err(rpc(
                 StatusCode::NOT_FOUND,
                 Value::Null,
@@ -511,6 +605,21 @@ fn initialize(
         let mut sessions = app.mcp.sessions.lock().expect("mcp sessions");
         let idle = app.config.mcp.session_idle;
         sessions.retain(|_, session| session.idle_for() < idle);
+        // A caller past their own limit makes room from their own sessions, idle longest first.
+        if let Some(caller) = session.owner.as_deref() {
+            let theirs: Vec<(String, Duration)> = sessions
+                .iter()
+                .filter(|(_, other)| other.owner.as_deref() == Some(caller))
+                .map(|(id, other)| (id.clone(), other.idle_for()))
+                .collect();
+            if theirs.len() >= app.config.mcp.max_sessions_per_caller {
+                if let Some((oldest, _)) = theirs.into_iter().max_by_key(|(_, idle)| *idle) {
+                    if let Some(ended) = sessions.remove(&oldest) {
+                        ended.end();
+                    }
+                }
+            }
+        }
         if sessions.len() >= app.config.mcp.max_sessions {
             // Room is made by letting the one idle longest go.
             let oldest = sessions
@@ -1006,15 +1115,25 @@ fn prepare(
     if session.deidentify {
         args.insert(refhir_fhir::DEIDENTIFY.into(), json!("true"));
     }
+    let asked = Value::Object(args);
     let args = auth
-        .prepare(path, &Value::Object(args), subscribe)
-        .map_err(|why| outcome("forbidden", &why))?;
+        .prepare(path, &asked, subscribe)
+        .map_err(|why| refused(path, &asked, &why))?;
     if let Some(patient) = auth.patient() {
         let catalog = app.catalog.read().expect("catalog");
         crate::auth::guard_patient_operation(&app.db, &catalog, patient, path, &args)
-            .map_err(|why| outcome("forbidden", &why))?;
+            .map_err(|why| refused(path, &asked, &why))?;
     }
     Ok(args)
+}
+
+/// A call the caller's token does not allow: recorded in the audit trail as a refusal, as a
+/// `/sync` message's is, and answered with the reason.
+fn refused(path: &str, args: &Value, why: &str) -> Value {
+    if let Some(scope) = crate::governance::current() {
+        crate::governance::audit_denied(&scope, path, args, 403, why);
+    }
+    outcome("forbidden", why)
 }
 
 async fn run_prepared(
@@ -1104,16 +1223,22 @@ async fn write(
         (type_name, id, Some(resource))
     };
     if !config.write_types.contains(&type_name) {
-        return Ok(tool_error(outcome(
-            "forbidden",
-            &format!(
-                "this server lets MCP clients write only {}",
-                if config.write_types.is_empty() {
-                    "nothing".to_string()
-                } else {
-                    config.write_types.join(", ")
-                }
-            ),
+        let why = format!(
+            "this server lets MCP clients write only {}",
+            if config.write_types.is_empty() {
+                "nothing".to_string()
+            } else {
+                config.write_types.join(", ")
+            }
+        );
+        let mut asked = Map::new();
+        if let Some(id) = &id {
+            asked.insert("id".into(), json!(id));
+        }
+        return Ok(tool_error(refused(
+            &format!("{type_name}/{interaction}"),
+            &Value::Object(asked),
+            &why,
         )));
     }
     let dry_run = arguments
@@ -1342,6 +1467,19 @@ async fn subscribe(
     {
         return Ok(json!({}));
     }
+    let cap = crate::governance::current()
+        .and_then(|scope| scope.governance().live_query_cap())
+        .map_or(app.config.mcp.max_watches, |cap| {
+            cap.min(app.config.mcp.max_watches)
+        });
+    if session.watches.lock().expect("mcp session").len() >= cap {
+        return Err(RpcError::new(
+            -32000,
+            format!(
+                "too many watched resources: a session may watch {cap}; unsubscribe from one first"
+            ),
+        ));
+    }
     let failed = |outcome: Value| {
         let mut error = RpcError::new(-32603, format!("{uri} cannot be watched"));
         error.data = Some(outcome);
@@ -1372,6 +1510,7 @@ async fn subscribe(
                     key: key.clone(),
                     token,
                     basis: refhir_fhir::basis_tokens(&result.value),
+                    dirty: false,
                 },
             );
             return Ok(json!({}));
@@ -1411,18 +1550,22 @@ async fn watch_changes(
             return;
         };
         if !session.auth.is_live().await {
-            session.end_watches();
+            session.end();
             continue;
         }
         for id in ids {
-            let Some(watch) = session
-                .watches
-                .lock()
-                .expect("mcp session")
-                .get(&id)
-                .cloned()
-            else {
-                continue;
+            let watch = {
+                let mut watches = session.watches.lock().expect("mcp session");
+                let Some(watch) = watches.get_mut(&id) else {
+                    continue;
+                };
+                // Nobody is listening: running it again would be work nobody hears of. It is
+                // marked, and run when a stream opens (the watches lock keeps that from racing).
+                if session.listener().is_none() {
+                    watch.dirty = true;
+                    continue;
+                }
+                watch.clone()
             };
             let changed = match rerun(&served, &session, id, &watch).await {
                 Some(basis) => {
@@ -1444,12 +1587,10 @@ async fn watch_changes(
                     true
                 }
             };
-            if changed {
-                session.notify(json!({
-                    "jsonrpc": "2.0",
-                    "method": "notifications/resources/updated",
-                    "params": {"uri": watch.uri}
-                }));
+            if changed && !session.notify(&watch.uri) {
+                if let Some(current) = session.watches.lock().expect("mcp session").get_mut(&id) {
+                    current.dirty = true;
+                }
             }
         }
     }

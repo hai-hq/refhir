@@ -368,6 +368,8 @@ pub struct McpSection {
     pub require_basis: Option<bool>,
     pub approval: Option<bool>,
     pub max_sessions: Option<usize>,
+    pub max_sessions_per_caller: Option<usize>,
+    pub max_watches: Option<usize>,
     pub session_idle_seconds: Option<u64>,
 }
 
@@ -820,6 +822,15 @@ impl ResolvedConfig {
                 return Err("[mcp] max_sessions must be at least 1".into());
             }
             mcp.max_sessions = v;
+        }
+        if let Some(v) = section.max_sessions_per_caller {
+            if v == 0 {
+                return Err("[mcp] max_sessions_per_caller must be at least 1".into());
+            }
+            mcp.max_sessions_per_caller = v;
+        }
+        if let Some(v) = section.max_watches {
+            mcp.max_watches = v;
         }
         if let Some(v) = section.session_idle_seconds {
             mcp.session_idle = std::time::Duration::from_secs(v);
@@ -1800,13 +1811,17 @@ mod tests {
 
         let cfg = resolved(
             "[mcp]\nwrites = true\nwrite_types = [\"Observation\"]\nrequire_basis = false\n\
-             session_idle_seconds = 60\n\
+             session_idle_seconds = 60\nmax_watches = 5\nmax_sessions_per_caller = 3\n\
              [deidentify.data_types]\nAddress = \"remove\"\n\
              [deidentify.types.Patient.elements]\nbirthDate = \"keep\"\n",
         );
         assert!(cfg.mcp.writes && !cfg.mcp.require_basis);
         assert_eq!(cfg.mcp.write_types, ["Observation"]);
         assert_eq!(cfg.mcp.session_idle, std::time::Duration::from_secs(60));
+        assert_eq!(
+            (cfg.mcp.max_watches, cfg.mcp.max_sessions_per_caller),
+            (5, 3)
+        );
         let policy = cfg.deidentify.expect("a policy");
         assert_eq!(
             policy.data_types.get("Address"),

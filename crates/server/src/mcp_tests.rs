@@ -648,3 +648,127 @@ async fn a_subscribed_resource_is_announced_when_it_changes() {
         .call("resources/unsubscribe", json!({"uri": uri}))
         .await;
 }
+
+#[tokio::test]
+async fn a_session_may_watch_only_so_many_resources() {
+    let mut config = crate::ServerConfig::default();
+    config.mcp.max_watches = 2;
+    let (app, _db) = seeded(config).await;
+    let mut client = Client::new(&app, None);
+    client.initialize("").await;
+    for uri in ["fhir://Patient/p1", "fhir://Observation/o1"] {
+        let watched = client
+            .call("resources/subscribe", json!({"uri": uri}))
+            .await;
+        assert!(watched.get("error").is_none(), "{watched}");
+    }
+    let refused = client
+        .call(
+            "resources/subscribe",
+            json!({"uri": "fhir://Observation?patient=p1"}),
+        )
+        .await;
+    assert_eq!(refused["error"]["code"], -32000, "{refused}");
+    // Watching one already watched is not another.
+    let again = client
+        .call("resources/subscribe", json!({"uri": "fhir://Patient/p1"}))
+        .await;
+    assert!(again.get("error").is_none(), "{again}");
+    client
+        .call("resources/unsubscribe", json!({"uri": "fhir://Patient/p1"}))
+        .await;
+    let room = client
+        .call(
+            "resources/subscribe",
+            json!({"uri": "fhir://Observation?patient=p1"}),
+        )
+        .await;
+    assert!(room.get("error").is_none(), "{room}");
+}
+
+#[tokio::test]
+async fn a_caller_past_their_session_limit_loses_their_own_oldest_not_anyone_elses() {
+    let mut config = with_auth(Default::default());
+    config.mcp.max_sessions_per_caller = 2;
+    let (app, _db) = seeded(config).await;
+    let mut other = Client::new(&app, Some("other"));
+    other.initialize("").await;
+    let mut first = Client::new(&app, Some("full"));
+    first.initialize("").await;
+    let mut second = Client::new(&app, Some("full"));
+    second.initialize("").await;
+    let mut third = Client::new(&app, Some("full"));
+    third.initialize("").await;
+
+    let gone = first.post("/mcp", "ping", json!({})).await;
+    assert_eq!(
+        gone.status,
+        StatusCode::NOT_FOUND,
+        "the caller's oldest made room"
+    );
+    for client in [&mut second, &mut third, &mut other] {
+        let kept = client.post("/mcp", "ping", json!({})).await;
+        assert_eq!(kept.status, StatusCode::OK);
+    }
+}
+
+#[tokio::test]
+async fn a_change_while_no_stream_is_open_is_told_when_one_opens() {
+    let (app, _db) = seeded(Default::default()).await;
+    let mut client = Client::new(&app, None);
+    client.initialize("").await;
+    let uri = "fhir://Observation/o1";
+    client
+        .call("resources/subscribe", json!({"uri": uri}))
+        .await;
+
+    // Changed twice with nobody listening: the watched read is not run again for it.
+    for value in [150, 151] {
+        let mut observation = send(&app, "GET", "/Observation/o1", None, None).await.body;
+        observation["valueQuantity"]["value"] = json!(value);
+        let changed = send(&app, "PUT", "/Observation/o1", Some(observation), None).await;
+        assert!(changed.status.is_success());
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let stream = app
+        .clone()
+        .oneshot(client.request("GET", "/mcp").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let mut events = stream.into_body().into_data_stream();
+    let mut seen = String::new();
+    let told = tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(chunk) = events.next().await {
+            seen.push_str(&String::from_utf8_lossy(&chunk.unwrap()));
+            if seen.contains(uri) {
+                return true;
+            }
+        }
+        false
+    })
+    .await;
+    assert_eq!(told, Ok(true), "{seen}");
+    assert_eq!(
+        seen.matches("notifications/resources/updated").count(),
+        1,
+        "two changes are one thing to read again: {seen}"
+    );
+
+    // Once told, it is watched again: the next change reaches the open stream.
+    let mut observation = send(&app, "GET", "/Observation/o1", None, None).await.body;
+    observation["valueQuantity"]["value"] = json!(152);
+    send(&app, "PUT", "/Observation/o1", Some(observation), None).await;
+    let again = tokio::time::timeout(Duration::from_secs(10), async {
+        let mut more = String::new();
+        while let Some(chunk) = events.next().await {
+            more.push_str(&String::from_utf8_lossy(&chunk.unwrap()));
+            if more.contains(uri) {
+                return true;
+            }
+        }
+        false
+    })
+    .await;
+    assert_eq!(again, Ok(true));
+}

@@ -54,8 +54,13 @@ there (`/.well-known/oauth-authorization-server` answers the same as
 
 A token's scopes hold for every tool and resource exactly as they do over REST: a
 `patient/*.rs` token reads only its patient's compartment, and a token without `Observation.s`
-cannot search observations. A token that is revoked or expires ends its watches, and its next
-message is refused.
+cannot search observations. A token that is revoked or expires ends its session's watches and
+stream, and its next message is refused.
+
+Each tool call and resource read is recorded in the [audit trail](governance.md) as the operation
+it ran: a read of `Patient/123`, a search of `Observation` with its parameters, a write, each with
+the client and user. A call the token does not allow, or a write of a type outside the list, is
+recorded as a refusal with its reason.
 
 ## Tools
 
@@ -93,6 +98,14 @@ updated or deleted, or a search finds something new), the server sends
 reads it again. Watches use the same machinery as [`/sync` live queries](sync-protocol.md), so a
 notification follows the commit that caused it. `resources/unsubscribe` stops one, and they all
 stop when the session ends.
+
+- A session has one stream; opening another closes the first.
+- A URI that changes several times before the client takes its notification is announced once.
+- While no stream is open, nothing is run for a watch: a write is only noted. When a stream opens,
+  each noted watch is run again and announced if its answer changed.
+- A session may watch `max_watches` resources (100), or fewer where the server holds `/sync`
+  connections to `max_live_queries`. Past it, `resources/subscribe` is refused until the client
+  unsubscribes from one.
 
 ## The de-identified view
 
@@ -157,6 +170,8 @@ cannot update a resource whose stored form has elements the view hides.
 | `require_basis` | `true` | Refuse a write that gives no basis. |
 | `approval` | `true` | Mark write tools as needing a person's approval. |
 | `max_sessions` | `1000` | Open sessions; the one idle longest is ended to make room. |
+| `max_sessions_per_caller` | `16` | Sessions one client and user may hold; past it, their own idle longest is ended. Not applied with SMART off. |
+| `max_watches` | `100` | Resources one session may watch. |
 | `session_idle_seconds` | `1800` | A session unused this long is ended. |
 
 Requests to `/mcp` are metered, logged and rate limited as operations (see
