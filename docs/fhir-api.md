@@ -135,7 +135,10 @@ as base64.
 **`securityContext` decides who reaches a `Binary`** (R4 binary.html#security). With SMART, a
 `Binary` whose `securityContext` names a resource here is read (`read`, `vread`, history) only by a
 token that may read that resource, and created, changed or deleted only by one that may update it,
-in a transaction too; a search leaves out the ones the token could not read one by one. A token
+in a transaction too; a search, a type's `_history`, a `$document`, a `$summary` and an
+`$export` leave out the ones the token could not read one by one. A conditional create, update or
+delete is judged on the `Binary` it matches, a patch on what it would store, and `$meta` as a read
+or, when it adds or removes tags, a change. A token
 limited to one patient reaches a `Binary` whose context is in that patient's compartment. A
 context that no longer exists admits only a token that may read every resource of its type. A
 `Binary` with no `securityContext` is reached by the token's scopes for `Binary` alone.
@@ -907,6 +910,182 @@ is written:
 Every element that can hold a reference is checked, the ones that may hold something else instead as well: `ChargeItem.productReference`, `Invoice.lineItem.chargeItemReference` and `MedicationRequest.medicationReference` are refused when what they name does not exist, and an element that holds a `CodeableConcept` (`productCodeableConcept`) or nothing is not asked for a reference. That is every such element of every resource, not only the billing ones: `Task.input.valueReference`, `Communication.payload.contentReference`, `QuestionnaireResponse.item.answer.valueReference` and `Parameters.parameter.valueReference` must name something on this server too (or, under `fhir`, anything). 
 
 A reference may name a resource held in the same resource's `contained` as `#id`, under either policy: a `MedicationRequest` with its `Medication` inside it and `"medicationReference": {"reference": "#med1"}`, or an `ActivityDefinition` that keeps its `SpecimenDefinition` inside it. The contained resource has to be there with that id, of a type the element may point at, and every contained resource has to be referred to from the resource that holds it, or refer to it with a bare `#`; anything else is a `400`. Each contained resource names its `resourceType`, no two have the same id, and its own references are checked as if it were written by itself, so under `strict` it names resources on this server, another contained resource (`#id`) or the one that holds it (`#`). A contained resource cannot have `contained`, a `meta.versionId`, a `meta.lastUpdated` or `meta.security` of its own. It is kept exactly as it was sent, read and searched with the resource that holds it, and is not a resource on the server of its own: a search by reference does not find the resource that holds it (`subject=Patient/p` does not match `"subject": {"reference": "#p"}`), and `_include` adds nothing for it.
+
+## De-identified view
+
+Add `_deidentify=true` to a read, a search or another operation and the answer leaves out who the
+record is about while keeping what happened to them: codes, values, units, statuses, the year a
+date of birth falls in, and the references that tie a record together.
+
+```http
+GET /Patient/p1?_deidentify=true
+GET /Observation?code=http://loinc.org|8480-6&_deidentify=true
+GET /Patient/p1/$everything?_deidentify=true
+```
+
+The view is asked for with a request parameter, not a header or a different address, so that it
+travels with the request everywhere a FHIR request goes: in a page link (the `next` link of a
+de-identified search keeps `_deidentify`), in a batch entry's `url`, in a `/sync` live query's
+arguments and in an MCP connection. The same flag works on all of them, and a request without it
+is answered as before. A token can also be held to the view: see
+[A token limited to the view](#a-token-limited-to-the-view).
+
+### What the view does
+
+Each element is handled by the policy for its resource type and element, then by the policy for
+its data type, and otherwise kept. The built-in policy:
+
+| Where | What is done |
+|-------|--------------|
+| `HumanName`, `ContactPoint` (names, phone numbers, email addresses) | removed |
+| `Address` | generalised: only `use`, `type`, `state` and `country` are kept |
+| `Identifier` | masked: `system`, `use` and `type` are kept and `value` becomes a pseudonym |
+| `Attachment` | generalised: the content and its address are removed; `contentType`, `language`, `size` and `creation` are kept |
+| `Narrative`, `Annotation`, `Signature` (the `text` of a resource, notes, signatures) | removed |
+| `Patient.birthDate`, `RelatedPerson.birthDate`, `Practitioner.birthDate`, `Patient.deceased[x]` | generalised to the year; a birth date more than 90 years ago is removed |
+| `Patient.photo`, `Patient.contact`, `RelatedPerson.photo`, `Practitioner.photo` | removed |
+| `Binary.data` | removed |
+| Free text (`string` and `markdown` elements the policy does not name) | removed, except `Coding.display`, `Quantity.unit`, `Reference.reference` and `linkId` |
+| `MedicationRequest.dosageInstruction.text`, `QuestionnaireResponse.item.text` | kept |
+| `QuestionnaireResponse.item.answer.value[x]` | dates to the year; free-text answers removed |
+| Extensions | removed, unless the configuration keeps them by url |
+| Element ids, `modifierExtension` | kept |
+
+Resource ids and references are kept, so a de-identified `Observation` still points at its
+`Patient/p1`, and the two can be read and searched together. Definitions that describe no one
+(`Questionnaire`, `ValueSet`, `CodeSystem`, `StructureDefinition`, `Medication`, `OperationOutcome`
+and the like) are returned as they are stored.
+
+Free text is the hard part of de-identification: a note, a `CodeableConcept.text` or a free-text
+answer can say anything. The view leaves it out rather than try to find names in it. That is why
+`code.text` is gone while `code.coding` stays, and why a type whose free text you know to be safe
+has to be kept by configuration.
+
+A pseudonym is `pseudonym-` followed by 24 hex digits, made with a keyed hash (HMAC-SHA256) under
+a key the server makes for each request and never sends. Within one answer, the same value always
+has the same pseudonym, so two resources with the same MRN can be matched up. In the next request
+it has another, so pseudonyms cannot be collected across requests, and they cannot be reversed by
+hashing a list of likely values. A `/sync` live query keeps one key for as long as it is
+subscribed, so a value has the same pseudonym in every push.
+
+A de-identified resource says what was done to it, in `meta`:
+
+- `meta.security` has `REDACTED` (something was removed or generalised) and `PSEUDED` (something
+  was replaced by a pseudonym) from `http://terminology.hl7.org/CodeSystem/v3-ObservationValue`,
+  as they apply.
+- `meta.tag` has `SUBSETTED`: this is not the whole resource.
+
+### What the view is not
+
+The view hides who a record is about from whoever reads it. It does not make the data anonymous,
+and it is not de-identification under HIPAA's Safe Harbor method or an anonymisation under GDPR:
+
+- **Dates of care are kept exactly** (an observation's time, an encounter's period). Safe Harbor
+  removes every date about a person except its year. With a birth year, a state and exact dates, a
+  rare condition can be enough to tell who someone is.
+- **Resource ids and references are kept**, so anyone reading the view can follow one patient's
+  records from request to request, whatever their pseudonyms. Where ids carry meaning (a medical
+  record number used as a `Patient` id, or ids loaded from another system with update-as-create),
+  they say who the patient is.
+- **`meta` is returned as stored**, apart from the labels the view adds: a `meta.source` or a tag
+  that names a person is not removed.
+
+Treat what the view returns as you would a limited data set: share it under an agreement that says
+what may be done with it, and with whom. Where the data has to be anonymous, export it and
+de-identify it with a method made for that.
+
+The view also changes what is there in ways a reader should know about:
+
+- **Missing is not absent.** An `Observation` whose value was text (`valueString`), or a
+  `Condition` coded only in `code.text`, comes back without it. Do not read the gap as "no value"
+  or "no diagnosis".
+- **Extensions are removed** unless kept by url, including US Core race, ethnicity and birth sex.
+- **Pseudonyms hold within one answer only.** Each page of a search is its own request, so the
+  same identifier has another pseudonym on the next page; match records across pages by their
+  ids.
+
+### What the view refuses
+
+Some requests would find or return what the view hides. They are refused with `403` and an
+`OperationOutcome` that says why:
+
+- **A search by a hidden element**: `Patient?name=`, `Patient?birthdate=`, `Patient?identifier=`,
+  `Patient?address-postalcode=`, a chain through one (`Observation?subject.name=`,
+  `Observation?subject:Patient.family=`), `_has` or `_filter` that reaches one, `_sort` on one,
+  `:text`, `_text`, `_content` and `_query`. A search by what the view keeps (`gender`, `code`,
+  `date`, `value-quantity`, `subject=Patient/p1`, `_id`, `_lastUpdated`) is answered.
+- **Operations that would match or export people**: `Patient/$match`, `RelatedPerson/$match`,
+  `$export` and any other operation not listed below.
+- **A transaction.** A batch is answered entry by entry, each in the view.
+- **A change that would overwrite what the view hides**: an update or patch of a resource whose
+  stored form has elements the view removed or changed. The client has not seen them, so it cannot
+  send them back. Creating a resource, or changing one that has nothing hidden, is allowed.
+- **A Subscription**, which would send resources as they are stored.
+
+The view answers reads, `vread`, history, searches, `$everything`, `$summary`, `$document`,
+`$meta`, terminology operations, `$validate` of a resource sent with it, create, update, patch and
+delete.
+
+### A token limited to the view
+
+Give a SMART client the `deidentified` scope and every request its tokens make is answered in the
+view, whether it says `_deidentify` or not, and `_deidentify=false` does not turn it off. Register
+the client with `deidentified` in its allowed scopes; it is then added to every token the client
+is given, so the client cannot leave it out. Such a token is also refused, with `403`:
+
+- `$export` and its files, which would hand over whole records;
+- `/_audit`, `/_usage` and `/_requests`, which say who did what;
+- issuing a SMART Health Card, which signs the whole record.
+
+Over `/sync` and MCP the same token gets the same view, on every query, push and tool call.
+
+### Changing the policy
+
+The policy can be changed in the configuration file, under `[deidentify]`; each entry replaces the
+built-in one of the same name:
+
+```toml
+[deidentify]
+keep_extensions = ["http://hl7.org/fhir/StructureDefinition/patient-genderIdentity"]
+
+[deidentify.data_types]
+Address = "remove"
+
+[deidentify.types.Patient.elements]
+birthDate = "remove"
+
+[deidentify.types.Observation]
+free_text = "keep"
+```
+
+An action is `remove`, `mask` (a pseudonym; a date has none, so it is removed), `generalise` (a
+date to its year, an address to its state and country, an attachment to what it is) or `keep`. An
+element is named by its path below the type (`item.answer.value`), without the `[x]` of a choice;
+a repeated element is named by the path it repeats. `free_text` and `extensions` are `remove` or
+`keep`. `keep_types` replaces the list of types returned as stored, and `keep_extensions` lists
+the extension urls kept everywhere. A setting the server does not know stops it from starting.
+
+## Stale-safe writes
+
+A client that reads, decides and then writes can be wrong by the time it writes: someone else may
+have changed what it read in between. A write can say what it rested on, and is refused if any of
+it has changed.
+
+Every MCP read returns a basis: the `Type/id@versionId` of each resource it returned. A write
+over MCP, or a `/sync` mutation, gives the basis it decided on as `_basis` (an array of tokens, or
+one comma-separated string; `Type/id/_history/versionId` is read the same way):
+
+```json
+{"type": "Mutation", "requestId": 7, "udfPath": "Observation/create",
+ "args": {"resource": {"resourceType": "Observation", "...": "..."},
+          "_basis": ["Patient/p1@4", "Condition/c9@2"]}}
+```
+
+The versions are checked inside the write's own database transaction, so nothing can change them
+between the check and the commit; a change that commits first makes the write fail its check when
+it runs again. A write whose basis has changed is refused with `409 Conflict` and an
+`OperationOutcome` that names each resource and the version it is at now (or that it was deleted).
+The client should read again and decide on what is there now.
 
 ## Resource ids
 

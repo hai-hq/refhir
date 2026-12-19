@@ -100,6 +100,11 @@ pub struct ServerConfig {
     /// search the write runs, so a write with more is refused (`400`) before any of them runs.
     /// `0` refuses every write that carries one.
     pub max_assumptions: usize,
+    /// What the de-identified view hides, and how. `None` is the built-in policy
+    /// (`refhir_fhir::DeidentifyPolicy::builtin`).
+    pub deidentify: Option<Arc<refhir_fhir::DeidentifyPolicy>>,
+    /// The MCP endpoint at `/mcp`: whether it is served, and what its write tools may do.
+    pub mcp: crate::mcp::McpConfig,
 }
 
 /// What [`ServerConfig::max_assumptions`] is unless it is set.
@@ -163,6 +168,8 @@ impl Default for ServerConfig {
             max_request_bytes: DEFAULT_MAX_REQUEST_BYTES,
             subscription_private_endpoints: false,
             max_assumptions: DEFAULT_MAX_ASSUMPTIONS,
+            deidentify: None,
+            mcp: crate::mcp::McpConfig::default(),
         }
     }
 }
@@ -185,6 +192,8 @@ pub struct AppState {
     pub(crate) stop: Stop,
     /// The address the server is reached at now (see [`ServerConfig::public_url`]).
     pub(crate) public_url: PublicUrl,
+    /// The sessions of the MCP endpoint.
+    pub(crate) mcp: Arc<crate::mcp::McpState>,
 }
 
 impl AppState {
@@ -323,10 +332,13 @@ pub fn tenant_app(
     store: Arc<dyn ConformanceStore>,
     config: ServerConfig,
 ) -> TenantApp {
-    catalog
-        .write()
-        .expect("catalog")
-        .set_sdc_archiver(config.sdc_archiver);
+    {
+        let mut current = catalog.write().expect("catalog");
+        current.set_sdc_archiver(config.sdc_archiver);
+        if let Some(policy) = &config.deidentify {
+            current.set_deidentify_policy(policy.clone());
+        }
+    }
     let router = Router::new()
         .route("/healthz", get(crate::cluster::healthz))
         .route("/metadata", get(metadata))
@@ -350,6 +362,21 @@ pub fn tenant_app(
         .route("/oauth/style.json", get(oauth_style))
         .route("/graphql", post(graphql_route))
         .route("/sync", get(sync_ws))
+        .route(
+            "/mcp",
+            post(crate::mcp::post)
+                .get(crate::mcp::get)
+                .delete(crate::mcp::delete),
+        )
+        .route(
+            "/.well-known/oauth-protected-resource",
+            get(crate::mcp::protected_resource),
+        )
+        .route(
+            "/.well-known/oauth-protected-resource/mcp",
+            get(crate::mcp::protected_resource),
+        )
+        .route("/.well-known/oauth-authorization-server", get(smart_config))
         .route("/_history", get(system_history))
         .route("/_audit", get(crate::governance::audit_events))
         .route("/_audit/verify", get(crate::governance::audit_verify))
@@ -493,6 +520,7 @@ pub fn tenant_app(
         sockets: Arc::default(),
         stop: Stop::default(),
         public_url: PublicUrl::new(config.public_url.clone()),
+        mcp: Arc::default(),
     };
     let (sockets, stop) = (state.sockets.clone(), state.stop.clone());
     let public_url = state.public_url.clone();
@@ -515,6 +543,8 @@ pub fn tenant_app(
             state.clone(),
             crate::governance::gate,
         ))
+        // Inside the guard, so the view a request runs in is there for everything it runs.
+        .layer(middleware::from_fn(crate::view::view_layer))
         .layer(middleware::from_fn_with_state(state.clone(), smart_guard))
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -707,6 +737,8 @@ async fn run_engine(
             object.insert("_readScopes".into(), json!(*scopes));
         }
     }
+    // The pseudonym key is the server's; see `crate::view`.
+    crate::view::stamp(&mut args);
     // Whoever is running this is attributed in the audit trail by what the engine reports it
     // did, not by what the request said it would.
     let audit = crate::governance::begin_audit(path, &args);
@@ -969,7 +1001,7 @@ async fn smart_guard(
             // A token that is not cached is read from the database: keep that off the async
             // worker threads. A cached one is a mutex and a clone, so it is checked in place.
             let cheap = crate::auth::lookup_is_cheap(&app, request.headers(), query.as_deref());
-            if path == "/sync" {
+            if path == "/sync" || path == "/mcp" {
                 let opened = if cheap {
                     crate::auth::open_sync_session(&app, request.headers(), query.as_deref())
                 } else {
@@ -988,6 +1020,9 @@ async fn smart_guard(
                     Ok(session) => {
                         note_identity(&app, request.headers(), query.as_deref());
                         request.extensions_mut().insert(session);
+                    }
+                    Err(response) if path == "/mcp" => {
+                        return crate::mcp::unauthorized(&app, request.headers(), response);
                     }
                     Err(response) => return response,
                 }
@@ -1035,6 +1070,17 @@ async fn smart_guard(
                 };
                 caller = crate::auth::token_scopes(&app, request.headers(), query.as_deref())
                     .map(std::sync::Arc::new);
+                // What is not answered by the engine is not de-identified, so a token held to that
+                // view may not ask for it.
+                if let Some(why) = caller
+                    .as_deref()
+                    .filter(|scopes| crate::view::is_deidentified(scopes))
+                    .and_then(|_| crate::view::refused_path(&path))
+                {
+                    return forbidden_response(&format!(
+                        "this token is limited to the de-identified view, and {why}"
+                    ));
+                }
                 if let Some(patient) = patient {
                     // The body is read and parsed below, so the caller's limits come first: a
                     // refusal must not cost the work it is meant to spare.

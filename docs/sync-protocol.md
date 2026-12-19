@@ -39,7 +39,7 @@ The token is checked when the socket opens, and only when the server runs with `
 
 | Server mode | What happens |
 |-------------|--------------|
-| SMART off | No token is needed, and any token sent is ignored, not validated. The connection has no scopes and every operation is allowed, except `ImplementationGuide/$install`, which `/sync` refuses unless the connection is SMART-authenticated (so always, with SMART off). A client's `_readScopes`, `_sdcArchiver`, `_patientCompartment`, `_handling` and `_defaultCount` arguments are stripped. |
+| SMART off | No token is needed, and any token sent is ignored, not validated. The connection has no scopes and every operation is allowed, except `ImplementationGuide/$install`, which `/sync` refuses unless the connection is SMART-authenticated (so always, with SMART off). A client's `_readScopes`, `_sdcArchiver`, `_patientCompartment`, `_handling`, `_defaultCount`, `_pseudonymKey` and `_provenance` arguments are stripped. |
 | SMART on, no token | The upgrade is refused with HTTP 401 (`a bearer token is required`). |
 | SMART on, unknown, expired, or scopeless token | HTTP 401 (`unknown token`, `token expired`, `token has no scopes`). |
 | SMART on, valid token | The upgrade succeeds. The token's scopes are copied into the connection. |
@@ -51,7 +51,7 @@ With SMART on, scopes are checked per message, not at the upgrade. A token that 
 - Each `udfPath` is mapped to an interaction (`search`, `read`, `create`, `update`, `delete`, `install`) and checked against the token's scopes. `search` needs `search`. The read-type operations (`read`, `vread`, `history` and the `$` operations such as `$everything`) need `read`. `create` and `conditional-create` need `create`. `update`, `patch`, `conditional-update`, `$meta-add` and `$meta-delete` need `update`.
 - `Bundle/transaction` and `Bundle/batch` are checked entry by entry, from each entry's resource type and `request.method`.
 - A patient-scoped token is limited to its patient's compartment: operations on another patient's data are refused, and a pushed result that falls outside the compartment removes the query (see [Errors](#errors)).
-- The server never trusts the arguments it sets itself from a client: `_readScopes`, `_sdcArchiver`, `_patientCompartment` (the compartment of a patient-scoped token), `_handling` (the `Prefer: handling=lenient` of a REST search) and `_defaultCount` (the page size of a REST search). It removes them from every message and, with SMART on, sets `_readScopes` (and `_patientCompartment`, for a patient-scoped token) itself. A live query is not paged unless its own arguments say `_count`.
+- The server never trusts the arguments it sets itself from a client: `_readScopes`, `_sdcArchiver`, `_patientCompartment` (the compartment of a patient-scoped token), `_handling` (the `Prefer: handling=lenient` of a REST search), `_defaultCount` (the page size of a REST search), `_pseudonymKey` (the key de-identified answers make pseudonyms with) and `_provenance` (the Provenance an MCP write records). It removes them from every message and, with SMART on, sets `_readScopes` (and `_patientCompartment`, for a patient-scoped token) itself. A live query is not paged unless its own arguments say `_count`.
 
 ### Token lifetime
 
@@ -223,6 +223,24 @@ It cannot be subscribed. Each run signs a new card, so a live query would issue 
 A `Mutation` is not limited to writes: any name above is accepted and returns its result with a `ts`. An unknown operation fails with a message such as `unsupported operation Patient/frobnicate`. With SMART on, a name the scope table does not know is refused as `unsupported operation {op}`, and a name with no `/` as `bad operation {path}`.
 
 Only read-only names can be subscribed. A write name, or a Bundle, is refused before it runs, with SMART on or off (`{op} writes and cannot be subscribed`, `bundle cannot be subscribed`), and nothing is written. An operation that is read-only by name but writes anyway is answered `QueryFailed` (`{path} writes and cannot be subscribed`) after it ran, and its write is not undone. One read-only name is never subscribed: `Patient/$health-cards-issue`, which signs a new card each time it runs, is refused before it runs with `code` `not-supported` (see [Health Cards over /sync](#health-cards-over-sync)), and a query the client held under the same `queryId` is kept.
+
+### De-identified queries and stale-safe mutations
+
+A query or a mutation with `"_deidentify": "true"` in its `args` is answered in the
+[de-identified view](fhir-api.md#de-identified-view), as the REST parameter is. A connection whose
+token has the `deidentified` scope gets the view on every message, whether its arguments say so or
+not. A live query keeps one pseudonym key for as long as it is subscribed, so a value has the same
+pseudonym in every `QueryUpdated` of that query; another query, or the same query added again,
+gets another key.
+
+```json
+{"type": "Add", "queryId": 3, "udfPath": "Observation/search",
+ "args": {"code": "http://loinc.org|8480-6", "_deidentify": "true"}}
+```
+
+A mutation can carry `_basis`: the `Type/id@versionId` of each resource it was decided on. The
+write is refused if any of them has changed since, with the `conflict` code and a message that
+names what changed; see [Stale-safe writes](fhir-api.md#stale-safe-writes).
 
 ## Server-to-client messages
 

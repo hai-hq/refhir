@@ -692,6 +692,8 @@ fn serve(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
             max_request_bytes: cfg.max_request_bytes,
             max_assumptions: cfg.max_assumptions,
             subscription_private_endpoints: cfg.subscription_private_endpoints,
+            deidentify: cfg.deidentify,
+            mcp: cfg.mcp,
             // Export jobs are rows in the same database, so they outlive a restart.
             jobs: Some(refhir_server::SharedJobStore::new(job_store)),
             // So are usage, the request log and the audit trail.

@@ -225,17 +225,36 @@ fn apply_entry(
         .ok_or_else(|| FhirError::Invalid("entry.request.url is required".into()))?;
     if let Some(scopes) = crate::scopes::caller_scopes(args) {
         authorize_entry(catalog, &scopes, entry, method, url)?;
-        let (path, _) = url.split_once('?').unwrap_or((url, ""));
+        let (path, query) = match url.split_once('?') {
+            Some((path, query)) => (path, Some(query)),
+            None => (url, None),
+        };
         if let Ok((type_name, id)) = parse_url(path) {
             if type_name == "Binary" {
-                let op = match method {
-                    "POST" => "create",
-                    "PUT" => "update",
-                    "PATCH" => "patch",
-                    "DELETE" => "delete",
+                // The operation the entry stands for; a GET is checked on what it returns.
+                let if_none_exist = request.get("ifNoneExist").and_then(Value::as_str);
+                let mut call = serde_json::json!({});
+                let op = match (method, query) {
+                    ("POST", _) => match if_none_exist {
+                        Some(found) => {
+                            call["ifNoneExist"] = json!(found);
+                            "conditional-create"
+                        }
+                        None => "create",
+                    },
+                    ("PUT", Some(found)) => {
+                        call["query"] = json!(found);
+                        "conditional-update"
+                    }
+                    ("DELETE", Some(found)) => {
+                        call["query"] = json!(found);
+                        "conditional-delete"
+                    }
+                    ("PUT", None) => "update",
+                    ("PATCH", _) => "patch",
+                    ("DELETE", None) => "delete",
                     _ => "read",
                 };
-                let mut call = serde_json::json!({});
                 if let Some(id) = id {
                     call["id"] = Value::String(id);
                 }
@@ -243,7 +262,7 @@ fn apply_entry(
                     call["resource"] = resource.clone();
                 }
                 let model = catalog.get("Binary")?;
-                crate::run::binary_change_within_scopes(tx, catalog, model, &scopes, op, &call)?;
+                crate::run::binary_within_scopes(tx, catalog, model, &scopes, op, &call)?;
             }
         }
     }
@@ -334,6 +353,7 @@ fn apply_entry(
             let id = id.ok_or_else(|| FhirError::Invalid("GET url requires an id".into()))?;
             catalog.deny_response_read(&model.name)?;
             let resource = ops::read(tx, model, &id)?;
+            crate::run::context_readable(tx, catalog, args, &resource)?;
             let version = resource
                 .pointer("/meta/versionId")
                 .and_then(|value| value.as_str())
@@ -456,7 +476,19 @@ fn conditional_entry(
         "GET" => {
             let mut params = crate::patch::parse_query(query);
             crate::run::limit_to_caller(&mut params, args)?;
-            let bundle = crate::search::search(tx, catalog, model, &params)?;
+            let mut bundle = crate::search::search(tx, catalog, model, &params)?;
+            // The entry's scopes reach all of its type (see `authorize_entry`); what it includes
+            // and the Binaries it finds are held to them as a search on its own is.
+            if let Some(scopes) = crate::scopes::caller_scopes(args) {
+                crate::run::keep_within_scopes(
+                    tx,
+                    catalog,
+                    &scopes,
+                    &crate::scopes::Reach::All,
+                    false,
+                    &mut bundle,
+                )?;
+            }
             Ok(json!({
                 "response": {"status": "200 OK"},
                 "resource": bundle
@@ -640,7 +672,12 @@ fn batch_entry(
         for name in crate::run::CONTROL_ARGS {
             object.remove(name);
         }
-        for name in ["_readScopes", crate::search::PATIENT_COMPARTMENT] {
+        for name in [
+            "_readScopes",
+            crate::search::PATIENT_COMPARTMENT,
+            crate::deidentify::DEIDENTIFY,
+            crate::deidentify::PSEUDONYM_KEY,
+        ] {
             if let Some(value) = controls.get(name) {
                 object.insert(name.into(), value.clone());
             }

@@ -58,6 +58,7 @@ pub use config::{
 
 pub(crate) use admin::{audit_events, audit_verify, requests, usage};
 pub(crate) use audit::begin as begin_audit;
+pub(crate) use audit::denied as audit_denied;
 pub(crate) use classify::{classify, classify_operation, Class};
 pub(crate) use message::{json_len, SyncMessage};
 pub(crate) use middleware::{gate, govern};

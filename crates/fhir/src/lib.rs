@@ -4,12 +4,14 @@
 
 mod apply;
 mod assume;
+mod basis;
 mod builtin;
 mod bundle;
 mod cards;
 mod catalog;
 mod compartment;
 mod conform;
+mod deidentify;
 mod document;
 mod error;
 mod extract;
@@ -40,6 +42,7 @@ mod tests;
 
 pub use apply::apply_reads;
 pub use assume::{fingerprint, ASSUMPTIONS};
+pub use basis::{basis_arg, token as basis_token, tokens as basis_tokens, BASIS};
 pub use builtin::{install_builtin_terminology, BUILTIN_PACKAGE};
 pub use bundle::transaction;
 pub use catalog::{
@@ -47,6 +50,11 @@ pub use catalog::{
     ReferencePolicy,
 };
 pub use conform::{commit_operation, repair_conformance};
+pub use deidentify::{
+    new_pseudonym_key, Action as DeidentifyAction, DeidentifyPolicy, PolicyOverride,
+    TypePolicy as DeidentifyTypePolicy, DEIDENTIFIED_SCOPE, DEIDENTIFY, OBSERVATION_VALUE,
+    PSEUDONYM_KEY,
+};
 pub use error::{outcome_code, FhirError};
 pub use memory::release_unused_memory;
 pub use npm::{
@@ -64,8 +72,8 @@ pub use package::{
 pub use prepared::{install_prepared, write_prepared, PreparedBundle, BUNDLE_FILE};
 pub use refhir_persistence::ConformanceStore;
 pub use run::{
-    dispatch, import_resource, run, stamp_stored_json, RunError, RunResult, CONTROL_ARGS,
-    MAX_OCC_FAILURES,
+    binary_readable, dispatch, import_resource, run, stamp_stored_json, RunError, RunResult,
+    CONTROL_ARGS, MAX_OCC_FAILURES, PROVENANCE,
 };
 pub use scopes::scope_allows;
 pub use search::{

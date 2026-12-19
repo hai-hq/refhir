@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use refhir_database::{CommitError, Database, DocumentWrite, ReadSet};
 use refhir_types::Timestamp;
 use refhir_validate::validate;
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use crate::bundle;
 use crate::catalog::Catalog;
@@ -27,14 +27,26 @@ use crate::search;
 /// this name only once it has checked how many there are. They are not the client's, so a search
 /// does not take them for search parameters, and the code that adds them (and the code that makes
 /// sure a client did not) uses this same list.
-pub const CONTROL_ARGS: [&str; 6] = [
+///
+/// The key de-identified answers make their pseudonyms with (`_pseudonymKey`) and the Provenance a
+/// write made for an AI client records (`_provenance`) are the server's too: a client that set the
+/// key could work pseudonyms back to names, and one that set the Provenance could name someone
+/// else as the writer.
+pub const CONTROL_ARGS: [&str; 8] = [
     "_readScopes",
     "_sdcArchiver",
     search::PATIENT_COMPARTMENT,
     search::HANDLING,
     search::DEFAULT_COUNT,
     crate::assume::ASSUMPTIONS,
+    crate::deidentify::PSEUDONYM_KEY,
+    PROVENANCE,
 ];
+
+/// The argument the server puts on a write to have the engine record a Provenance for it in the
+/// same transaction: a Provenance with its `agent` (and anything else the server knows) filled
+/// in. The engine adds the `target`, `recorded` and `activity`.
+pub const PROVENANCE: &str = "_provenance";
 
 /// Retries after an OCC conflict. The first attempt is not counted.
 pub const MAX_OCC_FAILURES: usize = 4;
@@ -240,6 +252,149 @@ pub fn dispatch(
         }
         return dispatch(tx, catalog, path, &rest);
     }
+    let scopes = crate::scopes::caller_scopes(args);
+    let deidentifier = if crate::deidentify::requested(args, scopes.as_deref())? {
+        Some(crate::deidentify::Deidentifier::new(catalog, args))
+    } else {
+        None
+    };
+    let (type_name, op) = path.split_once('/').unwrap_or((path, ""));
+    if let Some(deidentifier) = &deidentifier {
+        before_deidentified(tx, catalog, deidentifier, path, args)?;
+    }
+    let write = WRITES.contains(&op);
+    if write {
+        crate::basis::check(tx, catalog, args)?;
+    }
+    let provenance = if write { args.get(PROVENANCE) } else { None };
+    // A deleted resource cannot be pointed at, so its Provenance is written while it is there.
+    if op == "delete" {
+        if let Some(template) = provenance {
+            record_provenance(tx, catalog, template, type_name, &id_arg(args)?, "DELETE")?;
+        }
+    }
+    let mut value = dispatch_inner(tx, catalog, path, args)?;
+    if let Some(template) = provenance.filter(|_| op != "delete") {
+        if let (Some(written_type), Some(id)) = (
+            value.get("resourceType").and_then(Value::as_str),
+            value.get("id").and_then(Value::as_str),
+        ) {
+            let activity = if op == "create" || take_peek_status() == 201 {
+                "CREATE"
+            } else {
+                "UPDATE"
+            };
+            let (written_type, id) = (written_type.to_string(), id.to_string());
+            record_provenance(tx, catalog, template, &written_type, &id, activity)?;
+        }
+    }
+    if let Some(deidentifier) = &deidentifier {
+        deidentifier.apply(&mut value);
+    }
+    Ok(value)
+}
+
+/// The operations that write the resource they name, which a basis and a Provenance apply to.
+const WRITES: [&str; 7] = [
+    "create",
+    "update",
+    "patch",
+    "delete",
+    "conditional-create",
+    "conditional-update",
+    "conditional-delete",
+];
+
+/// The status the operation set so far, left in place for the route.
+fn take_peek_status() -> u16 {
+    STATUS.get()
+}
+
+/// Write the Provenance `template` describes for a write of `type_name/id`, in the write's own
+/// transaction: whoever reads the resource can find who wrote it, and the two are stored together
+/// or not at all.
+fn record_provenance(
+    tx: &mut refhir_database::Transaction,
+    catalog: &Catalog,
+    template: &Value,
+    type_name: &str,
+    id: &str,
+    activity: &str,
+) -> Result<(), FhirError> {
+    let mut provenance = template.clone();
+    let Some(object) = provenance.as_object_mut() else {
+        return Err(FhirError::Invalid(format!("{PROVENANCE} is a Provenance")));
+    };
+    object.insert("resourceType".into(), json!("Provenance"));
+    object.remove("id");
+    object.insert(
+        "target".into(),
+        json!([{"reference": format!("{type_name}/{id}")}]),
+    );
+    object.insert(
+        "recorded".into(),
+        json!(crate::instant::format(crate::instant::now_ms())),
+    );
+    object.insert(
+        "activity".into(),
+        json!({"coding": [{
+            "system": "http://terminology.hl7.org/CodeSystem/v3-DataOperation",
+            "code": activity
+        }]}),
+    );
+    let model = catalog.get("Provenance")?;
+    ops::create(tx, catalog, model, provenance)?;
+    Ok(())
+}
+
+/// Refuse what the de-identified view cannot answer: an operation that would find or hand out
+/// what it hides, a search by what it hides, and a change to a resource it does not show whole.
+fn before_deidentified(
+    tx: &mut refhir_database::Transaction,
+    catalog: &Catalog,
+    deidentifier: &crate::deidentify::Deidentifier<'_>,
+    path: &str,
+    args: &Value,
+) -> Result<(), FhirError> {
+    use crate::deidentify::Gate;
+    if path == "Bundle/transaction" {
+        return Err(FhirError::Forbidden(
+            "a transaction is not available in the de-identified view; send its entries one at \
+             a time, or as a batch"
+                .into(),
+        ));
+    }
+    if path == "system/history" {
+        return Ok(());
+    }
+    let (type_name, op) = path
+        .split_once('/')
+        .ok_or_else(|| FhirError::Invalid(format!("bad operation {path}")))?;
+    match crate::deidentify::gate(type_name, op, args.get("resource").is_some()) {
+        Gate::Refused(why) => return Err(FhirError::Forbidden(why)),
+        Gate::Search => {
+            let params = search_args(args)?;
+            crate::deidentify::check_search(deidentifier, catalog, type_name, &params)?;
+        }
+        Gate::Answer => {}
+    }
+    if matches!(op, "update" | "patch") {
+        let model = catalog.get(type_name)?;
+        match ops::read(tx, model, &id_arg(args)?) {
+            Ok(stored) => crate::deidentify::check_change(deidentifier, &stored, type_name)?,
+            Err(FhirError::NotFound(_) | FhirError::Gone(_)) => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
+fn dispatch_inner(
+    tx: &mut refhir_database::Transaction,
+    catalog: &Catalog,
+    path: &str,
+    args: &Value,
+) -> Result<Value, FhirError> {
     if path == "Bundle/transaction" {
         let bundle = args.get("resource").unwrap_or(args);
         return bundle::transaction(tx, catalog, bundle, args);
@@ -274,7 +429,23 @@ pub fn dispatch(
     };
     if type_name == "Binary" {
         if let Some(scopes) = &scopes {
-            binary_change_within_scopes(tx, catalog, model, scopes, op, args)?;
+            binary_within_scopes(tx, catalog, model, scopes, op, args)?;
+        }
+    }
+    // An operation on one resource reads it, so it is held to the part of its type the caller's
+    // scopes reach, as a read is. (`$summary` may find its patient by identifier, and checks the
+    // one it finds.)
+    if matches!(
+        op,
+        "$meta" | "$everything" | "$document" | "$health-cards-issue"
+    ) || (op == "$validate" && args.get("resource").is_none())
+    {
+        if let Some(id) = args
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+        {
+            within_reach(tx, catalog, model, id, &reach)?;
         }
     }
     match op {
@@ -325,6 +496,10 @@ pub fn dispatch(
                 .ok_or_else(|| FhirError::Invalid("patch is required".into()))?;
             let mut resource = ops::read(tx, model, &id)?;
             crate::patch::apply(&mut resource, &patch)?;
+            // What the patch would store is judged as an update's body is.
+            if let Some(scopes) = &scopes {
+                context_within_scopes(tx, catalog, scopes, &resource, "update")?;
+            }
             let resource = crate::sdc::prepare_store(tx, catalog, args, resource)?;
             ops::update(
                 tx,
@@ -412,13 +587,17 @@ pub fn dispatch(
                      resource at a time"
                 )));
             }
-            history::type_history(
+            let mut bundle = history::type_history(
                 tx,
                 model,
                 since_arg(args)?,
                 optional_usize(args, "_count")?.map(|count| count.min(MAX_PAGE)),
                 optional_usize(args, "_offset")?.unwrap_or(0),
-            )
+            )?;
+            if let Some(scopes) = &scopes {
+                keep_within_scopes(tx, catalog, scopes, &reach, false, &mut bundle)?;
+            }
+            Ok(bundle)
         }
         "search" => {
             let mut params = search_args(args)?;
@@ -546,7 +725,7 @@ fn within_reach(
 
 /// A Binary with a `securityContext` is reached as that resource is (R4 binary.html#security): a
 /// token that may not read (or change) the resource it names may not read (or change) the Binary.
-fn context_within_scopes(
+pub(crate) fn context_within_scopes(
     tx: &mut refhir_database::Transaction,
     catalog: &Catalog,
     scopes: &[String],
@@ -589,9 +768,12 @@ fn context_within_scopes(
     }
 }
 
-/// Changing a Binary with a `securityContext` needs leave to change the resource it names: the
-/// one it has now, and the one a new version would give it.
-pub(crate) fn binary_change_within_scopes(
+/// What an operation on a Binary with a `securityContext` reaches, checked before it runs, for
+/// the operations that are not checked on what they return (read, vread, history and search are):
+/// a change needs leave to change the resource the Binary names now and the one a new version
+/// would name, and reading its tags or validating it needs leave to read it. A conditional
+/// operation is judged on the Binary its query matches, when it matches the one it would act on.
+pub(crate) fn binary_within_scopes(
     tx: &mut refhir_database::Transaction,
     catalog: &Catalog,
     model: &crate::catalog::ResourceModel,
@@ -599,22 +781,159 @@ pub(crate) fn binary_change_within_scopes(
     op: &str,
     args: &Value,
 ) -> Result<(), FhirError> {
-    if !matches!(op, "create" | "update" | "patch" | "delete") {
-        return Ok(());
+    let named = || {
+        args.get("id")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .into_iter()
+            .collect::<Vec<_>>()
+    };
+    let text = |name: &str| args.get(name).and_then(Value::as_str).unwrap_or("");
+    let (stored, interaction) = match op {
+        "create" => (Vec::new(), "update"),
+        "update" | "patch" | "delete" | "$meta-add" | "$meta-delete" => (named(), "update"),
+        "$meta" => (named(), "read"),
+        "$validate" if args.get("resource").is_none() => (named(), "read"),
+        "conditional-update" | "conditional-delete" => {
+            (only_match(tx, catalog, model, text("query"))?, "update")
+        }
+        // A match is handed back instead of created: that is a read of it.
+        "conditional-create" => (only_match(tx, catalog, model, text("ifNoneExist"))?, "read"),
+        _ => return Ok(()),
+    };
+    for id in stored {
+        match ops::read(tx, model, &id) {
+            Ok(found) => context_within_scopes(tx, catalog, scopes, &found, interaction)?,
+            Err(FhirError::NotFound(_) | FhirError::Gone(_)) => {}
+            Err(err) => return Err(err),
+        }
     }
-    if op != "create" {
-        if let Some(id) = args.get("id").and_then(Value::as_str) {
-            match ops::read(tx, model, id) {
-                Ok(stored) => context_within_scopes(tx, catalog, scopes, &stored, "update")?,
-                Err(FhirError::NotFound(_) | FhirError::Gone(_)) => {}
-                Err(err) => return Err(err),
+    if matches!(
+        op,
+        "create" | "update" | "conditional-create" | "conditional-update"
+    ) {
+        if let Some(resource) = args.get("resource") {
+            context_within_scopes(tx, catalog, scopes, resource, "update")?;
+        }
+    }
+    Ok(())
+}
+
+/// The id a conditional operation with `query` acts on: its one match. With none or several, it
+/// acts on no stored resource.
+fn only_match(
+    tx: &mut refhir_database::Transaction,
+    catalog: &Catalog,
+    model: &crate::catalog::ResourceModel,
+    query: &str,
+) -> Result<Vec<String>, FhirError> {
+    let found = ops::search_ids(tx, catalog, model, query)?;
+    Ok(if found.len() == 1 { found } else { Vec::new() })
+}
+
+/// Refuse `resource` to the caller whose scopes are on `args` where they may not read it, as far
+/// as a Binary's `securityContext` goes. Without scopes on the arguments, nothing is refused.
+pub(crate) fn context_readable(
+    tx: &mut refhir_database::Transaction,
+    catalog: &Catalog,
+    args: &Value,
+    resource: &Value,
+) -> Result<(), FhirError> {
+    match crate::scopes::caller_scopes(args) {
+        Some(scopes) => context_within_scopes(tx, catalog, &scopes, resource, "read"),
+        None => Ok(()),
+    }
+}
+
+/// What a token's scopes let it read or find of a type: `None` where they reach none of it.
+fn read_reach(scopes: &[String], type_name: &str) -> Option<crate::scopes::Reach> {
+    use crate::scopes::Reach;
+    match (
+        crate::scopes::reach(scopes, type_name, "read"),
+        crate::scopes::reach(scopes, type_name, "search"),
+    ) {
+        (Ok(Reach::All), _) | (_, Ok(Reach::All)) => Some(Reach::All),
+        (Ok(Reach::Matching(mut read)), Ok(Reach::Matching(search))) => {
+            read.extend(search);
+            Some(Reach::Matching(read))
+        }
+        (Ok(found), Err(_)) | (Err(_), Ok(found)) => Some(found),
+        (Err(_), Err(_)) => None,
+    }
+}
+
+/// Whether `scopes` reach only part of a type: a scope for it is limited by a search.
+pub(crate) fn reach_is_limited(scopes: &[String], type_name: &str) -> bool {
+    matches!(
+        read_reach(scopes, type_name),
+        Some(crate::scopes::Reach::Matching(_))
+    )
+}
+
+/// Whether `scopes` let their holder read `resource`, for what an operation gathers on its own
+/// (a document, a summary, `$everything`, a form's reads) rather than through a read or a search:
+/// its type, the part of the type a scope limited by a search reaches, and, for a Binary, the
+/// resource its `securityContext` names.
+pub(crate) fn readable(
+    tx: &mut refhir_database::Transaction,
+    catalog: &Catalog,
+    scopes: &[String],
+    resource: &Value,
+) -> Result<bool, FhirError> {
+    let Some(type_name) = resource.get("resourceType").and_then(Value::as_str) else {
+        return Ok(false);
+    };
+    match read_reach(scopes, type_name) {
+        None => return Ok(false),
+        Some(crate::scopes::Reach::All) => {}
+        Some(crate::scopes::Reach::Matching(queries)) => {
+            let (Ok(model), Some(id)) = (
+                catalog.get(type_name),
+                resource.get("id").and_then(Value::as_str),
+            ) else {
+                return Ok(false);
+            };
+            if !matches_any(tx, catalog, model, id, &queries)? {
+                return Ok(false);
             }
         }
     }
-    if let Some(resource) = args.get("resource") {
-        context_within_scopes(tx, catalog, scopes, resource, "update")?;
+    binary_readable(tx, catalog, scopes, resource)
+}
+
+/// `resources` without those `scopes` do not let their holder read; all of them without scopes.
+pub(crate) fn keep_readable(
+    tx: &mut refhir_database::Transaction,
+    catalog: &Catalog,
+    scopes: Option<&[String]>,
+    resources: Vec<Value>,
+) -> Result<Vec<Value>, FhirError> {
+    let Some(scopes) = scopes else {
+        return Ok(resources);
+    };
+    let mut kept = Vec::with_capacity(resources.len());
+    for resource in resources {
+        if readable(tx, catalog, scopes, &resource)? {
+            kept.push(resource);
+        }
     }
-    Ok(())
+    Ok(kept)
+}
+
+/// Whether `scopes` let their holder read `resource`, as far as a Binary's `securityContext`
+/// goes (R4 binary.html#security): for what reads stored resources outside an operation, such as
+/// an export.
+pub fn binary_readable(
+    tx: &mut refhir_database::Transaction,
+    catalog: &Catalog,
+    scopes: &[String],
+    resource: &Value,
+) -> Result<bool, FhirError> {
+    match context_within_scopes(tx, catalog, scopes, resource, "read") {
+        Ok(()) => Ok(true),
+        Err(FhirError::Forbidden(_)) => Ok(false),
+        Err(err) => Err(err),
+    }
 }
 
 /// Whether the resource of `model` with `id` is found by one of `queries`.
@@ -628,6 +947,13 @@ fn matches_any(
     for query in queries {
         let mut params = crate::patch::parse_query(query);
         params.retain(|name, _| !name.starts_with("_include") && !name.starts_with("_revinclude"));
+        // A query that names ids finds this one only if it is among them: putting this id in its
+        // place would find it whatever the query named.
+        if let Some(named) = params.get("_id") {
+            if !named.split(',').any(|named| named.trim() == id) {
+                continue;
+            }
+        }
         params.insert("_id".into(), id.to_string());
         let bundle = search::search(tx, catalog, model, &params)?;
         let found = bundle
@@ -650,7 +976,7 @@ fn matches_any(
 /// scopes do not reach (or outside the part they reach), and, where `filter_matches`, matches
 /// outside the part of the searched type they reach. A page that lost a match no longer says how
 /// many there are in all, since that count would tell of the ones taken out.
-fn keep_within_scopes(
+pub(crate) fn keep_within_scopes(
     tx: &mut refhir_database::Transaction,
     catalog: &Catalog,
     scopes: &[String],

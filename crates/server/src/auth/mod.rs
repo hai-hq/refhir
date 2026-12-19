@@ -241,8 +241,10 @@ pub fn open_sync_session(
     query: Option<&str>,
 ) -> Result<SyncSession, Response> {
     if !app.config.auth {
+        // Where SMART is off any caller may do anything, as over REST.
         return Ok(SyncSession {
-            scopes: vec!["*/*.*".into()],
+            scopes: vec!["system/*.cruds".into()],
+            update_create: app.catalog.read().expect("catalog").update_create(),
             ..SyncSession::default()
         });
     }
@@ -283,6 +285,16 @@ pub fn open_sync_session(
 impl SyncSession {
     pub fn patient(&self) -> Option<&str> {
         self.patient.as_deref()
+    }
+
+    /// The scopes of the token the session was opened with.
+    pub(crate) fn scopes(&self) -> &[String] {
+        &self.scopes
+    }
+
+    /// Whether the token may perform `interaction` on some of `resource_type`.
+    pub(crate) fn may(&self, resource_type: &str, interaction: &str) -> bool {
+        self.allows(resource_type, interaction)
     }
 
     /// How often an open socket looks at its token again, and when the token runs out of its own

@@ -134,6 +134,54 @@ impl Extractor {
         matches!(self.source, Source::Near)
     }
 
+    /// The resource types a reference parameter can point at, as its `SearchParameter` lists them.
+    pub(crate) fn targets(&self) -> &[String] {
+        &self.targets
+    }
+
+    /// The elements of a `base` resource this parameter reads, as paths below it (`name`,
+    /// `telecom`, `value`), each with the type a cast narrows it to (`(Observation.value as
+    /// Quantity)` reads `value` as a `Quantity`). `None` when that cannot be told from the
+    /// expression: a parameter that reads every string (`_content`), one that runs a search of its
+    /// own (`_query`, `_filter`), or one with no branch that starts at `base`.
+    ///
+    /// A de-identified search uses it to refuse a parameter that would find resources by what
+    /// the de-identified view hides: `Patient?name=Smith` tells whether a Smith is there, whatever
+    /// the answer shows of the name.
+    pub(crate) fn read_paths(&self, base: &str) -> Option<Vec<(String, Option<String>)>> {
+        let mut paths = Vec::new();
+        match &self.source {
+            Source::Path(expr) => rooted_paths(expr, base, &mut paths),
+            Source::Composite { focus, parts } => {
+                let mut focus_paths = Vec::new();
+                rooted_paths(focus, base, &mut focus_paths);
+                for (focus_path, _) in &focus_paths {
+                    for part in parts {
+                        let mut relative = Vec::new();
+                        relative_paths(&part.expr, &mut relative);
+                        if relative.is_empty() {
+                            // A part that reads the focus itself, or what it cannot follow.
+                            paths.push((focus_path.clone(), None));
+                        }
+                        for (path, cast) in relative {
+                            if path.is_empty() {
+                                paths.push((focus_path.clone(), cast));
+                            } else {
+                                paths.push((format!("{focus_path}.{path}"), cast));
+                            }
+                        }
+                    }
+                }
+            }
+            Source::Narrative => paths.push(("text".to_string(), None)),
+            Source::Age => paths.push(("birthDate".to_string(), None)),
+            Source::MultipleBirth => paths.push(("multipleBirth".to_string(), None)),
+            Source::Near => paths.push(("position".to_string(), None)),
+            Source::Content | Source::Filter | Source::Query => return None,
+        }
+        (!paths.is_empty()).then_some(paths)
+    }
+
     /// How a search can order its matches by this parameter.
     pub fn sorting(&self) -> Sorting {
         let text = |kind: SearchKind| {
@@ -2169,6 +2217,96 @@ fn nodes_at<'a>(root: &'a Value, path: &[String]) -> Vec<&'a Value> {
         }
     }
     flat
+}
+
+/// The member paths of `expr` that start at the resource type `base`, below it, with the type a
+/// cast narrows each to; see [`Extractor::read_paths`].
+fn rooted_paths(expr: &Expr, base: &str, out: &mut Vec<(String, Option<String>)>) {
+    let mut chains = Vec::new();
+    member_chains(expr, &mut chains);
+    for (chain, cast) in chains {
+        if chain.first().map(String::as_str) == Some(base) && chain.len() > 1 {
+            out.push((chain[1..].join("."), cast));
+        }
+    }
+}
+
+/// The member paths of `expr` read from the node it is evaluated on (a composite's part, read
+/// from its focus): `code`, `value.as(Quantity)`. A path that reads the node itself is empty.
+fn relative_paths(expr: &Expr, out: &mut Vec<(String, Option<String>)>) {
+    let mut chains = Vec::new();
+    member_chains(expr, &mut chains);
+    for (chain, cast) in chains {
+        out.push((chain.join("."), cast));
+    }
+}
+
+/// Every chain of members in `expr` that reads from a name (or `$this`), with the cast that
+/// narrows its last member. A function keeps the chain it is called on (`telecom.where(..)` reads
+/// `telecom`) and its arguments, read from what it filters, are left out: they choose among what
+/// the chain reads, they do not read further.
+fn member_chains(expr: &Expr, out: &mut Vec<(Vec<String>, Option<String>)>) {
+    if let Some(chain) = chain_of(expr) {
+        out.push(chain);
+        return;
+    }
+    match expr {
+        Expr::Binary(_, left, right) => {
+            member_chains(left, out);
+            member_chains(right, out);
+        }
+        Expr::Unary(_, inner) | Expr::Is(inner, _) => member_chains(inner, out),
+        Expr::Call {
+            focus: Some(focus), ..
+        } => member_chains(focus, out),
+        _ => {}
+    }
+}
+
+fn chain_of(expr: &Expr) -> Option<(Vec<String>, Option<String>)> {
+    match expr {
+        Expr::Ident(name) | Expr::TypeName(name) => Some((vec![name.clone()], None)),
+        Expr::This => Some((Vec::new(), None)),
+        Expr::Member(inner, name) => {
+            let (mut chain, _) = chain_of(inner)?;
+            chain.push(name.clone());
+            Some((chain, None))
+        }
+        Expr::Index(inner, _) => chain_of(inner),
+        Expr::As(inner, type_name) => {
+            let (chain, _) = chain_of(inner)?;
+            Some((chain, Some(simple_type(type_name))))
+        }
+        Expr::Call {
+            focus: Some(focus),
+            name,
+            args,
+        } => {
+            let (mut chain, cast) = chain_of(focus)?;
+            match name.as_str() {
+                "as" | "ofType" => {
+                    let type_name = match args.first() {
+                        Some(Expr::Ident(type_name) | Expr::TypeName(type_name)) => {
+                            Some(simple_type(type_name))
+                        }
+                        _ => None,
+                    };
+                    Some((chain, type_name))
+                }
+                "extension" => {
+                    chain.push("extension".to_string());
+                    Some((chain, None))
+                }
+                _ => Some((chain, cast)),
+            }
+        }
+        _ => None,
+    }
+}
+
+/// `FHIR.Quantity` is `Quantity`.
+fn simple_type(name: &str) -> String {
+    name.rsplit('.').next().unwrap_or(name).to_string()
 }
 
 /// The JSON files of the R4 package in `fixtures/r4` whose names start with `prefix`.

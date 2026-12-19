@@ -37,6 +37,11 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   what they read or write, so a token for one type can no longer reach another through them.
   A scope limited by a query (`user/Observation.rs?category=…`) limits reads and searches to what
   that query finds, and is refused for writes. `$meta-add` and `$meta-delete` need update.
+  The query limit also holds for the resource `$everything`, `$document`, `$summary`,
+  `$health-cards-issue`, `$meta` and `$validate` run on, and for what a document, summary, health
+  card, `$everything` page or form (`$populate` and the other SDC operations) gathers. Before, those
+  checked the type alone. A query that names ids (`?_id=p2`) now finds only those ids: before, a
+  read of any other id matched it.
 - **A patient token cannot read another patient's old version.** `vread` and instance history
   check every version they return, so a resource moved from one patient to another does not
   show the first patient's data to the second.
@@ -59,7 +64,11 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   comes with `X-Content-Type-Options: nosniff` and `Content-Security-Policy: sandbox`, and HTML,
   XML, SVG, script and PDF as attachments. A Binary whose `securityContext` names a resource is
   read, changed and found by search exactly as that resource may be, in transactions too; a
-  patient token reads one whose context is in its compartment.
+  patient token reads one whose context is in its compartment. That holds on every way to a
+  Binary (#90): a transaction's `GET` entries, read or search; conditional create, update and
+  delete, judged on the Binary they match; a patch, judged on what it would store; adding or
+  reading its tags; a type's `_history`; a `$document` or `$summary` that refers to one; and
+  `$export`.
 - **A tenant host follows `x-refhir-tenant` only when the path and host name name no tenant.**
   Behind a proxy that passed headers on, a client could add it to reach a tenant the proxy would
   not send it to.
@@ -119,6 +128,29 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   (TypeScript) and `Watch.Assumption` (Go) capture what a live query holds when a decision is made,
   and `create`, `update`, `delete`, `transaction` and `mutate` take them: `{ assume: [basis] }`, or
   `refhir.Assume(basis)` in Go. `fingerprint` computes one for a result read some other way.
+- **A de-identified view.** `_deidentify=true` on a read, a search, `$everything`, history, a
+  batch, a `/sync` live query or an MCP connection answers without who the record is about: names,
+  contact details and photos are removed, addresses keep only their state and country, a date of
+  birth keeps its year, identifiers become pseudonyms that hold within one answer (or one live
+  query), and free text is left out. Codes, values, units, dates of care and references are kept.
+  Each resource is labelled `REDACTED`/`PSEUDED` and `SUBSETTED`. Searches by what the view hides,
+  `$match`, `$export`, transactions and Subscriptions are refused. The `deidentified` SMART scope
+  holds a client's tokens to the view everywhere. `[deidentify]` in the configuration file changes
+  the policy. The view hides who a record is about from its reader; it keeps dates of care and
+  resource ids, so it is not anonymous data or HIPAA Safe Harbor de-identification. See
+  [FHIR API](docs/fhir-api.md#de-identified-view).
+- **An MCP endpoint at `/mcp`** for AI clients (Streamable HTTP): `fhir_read`, `fhir_search` and
+  `fhir_everything` tools, `fhir://` resources a client can subscribe to and is told of when they
+  change, and the same tokens and scopes as REST, with RFC 9728 metadata for clients that sign in.
+  Writes are off; with `[mcp] writes = true` and `write_types`, write tools are offered that need
+  approval, validate first (`dryRun`), label what they write `AIAST` and record a Provenance
+  naming the connection. Each tool call is audited as the operation it ran, and a refused one as
+  a refusal. A session may hold `max_watches` subscriptions and a caller `max_sessions_per_caller`
+  sessions. See [MCP](docs/mcp.md).
+- **Stale-safe writes.** Every MCP read returns the `Type/id@versionId` basis of what it returned,
+  and an MCP write or a `/sync` mutation that gives `_basis` is refused with `409` and the names of
+  what changed when any of it has changed since. The check runs inside the write's transaction. MCP
+  writes need a basis unless `[mcp] require_basis = false`.
 - **`refhir migrate --apply`** brings a Postgres database to this build's schema and exits, for a
   deployment where one role owns the schema and the servers connect as another.
 
