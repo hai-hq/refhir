@@ -238,14 +238,16 @@ type mutationResult struct {
 type command struct {
 	// ctx is the caller's. A command whose context ended before the session reached it is dropped
 	// unsent: its caller has given up and cannot know it was run.
-	ctx   context.Context
-	kind  string
-	path  string
-	args  map[string]any
-	id    uint64
-	watch *Watch
-	resp  chan mutationResult
-	errc  chan error
+	ctx  context.Context
+	kind string
+	path string
+	args map[string]any
+	// assumptions is the JSON array a mutation carries, or nil.
+	assumptions json.RawMessage
+	id          uint64
+	watch       *Watch
+	resp        chan mutationResult
+	errc        chan error
 }
 
 const (
@@ -329,8 +331,12 @@ func (c *Client) Connected() bool {
 // ErrDisconnected: it was sent and the socket dropped before the answer, so it may have been
 // applied. A call whose ctx has ended is not sent either, and returns the ctx's error; that holds
 // for a call that was already queued when the client began to dial again.
-func (c *Client) Mutate(ctx context.Context, path string, args map[string]any) (json.RawMessage, error) {
+func (c *Client) Mutate(ctx context.Context, path string, args map[string]any, opts ...WriteOption) (json.RawMessage, error) {
 	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	assumptions, err := applyWriteOptions(opts)
+	if err != nil {
 		return nil, err
 	}
 	if c.root.Err() != nil {
@@ -341,7 +347,7 @@ func (c *Client) Mutate(ctx context.Context, path string, args map[string]any) (
 	}
 	resp := make(chan mutationResult, 1)
 	select {
-	case c.cmds <- command{ctx: ctx, kind: kindMutate, path: path, args: args, resp: resp}:
+	case c.cmds <- command{ctx: ctx, kind: kindMutate, path: path, args: args, assumptions: assumptions, resp: resp}:
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	case <-c.root.Done():
@@ -360,6 +366,7 @@ func (c *Client) Mutate(ctx context.Context, path string, args map[string]any) (
 // Watch subscribes to a read-only operation and waits for the first result.
 func (c *Client) Watch(ctx context.Context, path string, args map[string]any) (*Watch, error) {
 	watch := newWatch(c)
+	watch.path, watch.args = path, args
 	select {
 	case c.cmds <- command{ctx: ctx, kind: kindAdd, path: path, args: args, watch: watch}:
 	case <-ctx.Done():
@@ -512,10 +519,11 @@ func (c *Client) mutate(cmd command) {
 	c.nextReq++
 	c.pending[id] = cmd.resp
 	msg := mutationMessage{
-		Type:      "Mutation",
-		RequestID: id,
-		UdfPath:   cmd.path,
-		Args:      raw,
+		Type:        "Mutation",
+		RequestID:   id,
+		UdfPath:     cmd.path,
+		Args:        raw,
+		Assumptions: cmd.assumptions,
 	}
 	if err := c.writeJSON(msg); err != nil {
 		delete(c.pending, id)

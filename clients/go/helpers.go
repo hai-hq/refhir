@@ -32,13 +32,14 @@ func (c *Client) Query(ctx context.Context, path string, args map[string]any) (j
 	return watch.Latest(), nil
 }
 
-// Create calls {resourceType}/create.
-func (c *Client) Create(ctx context.Context, resourceType string, resource json.RawMessage) (json.RawMessage, error) {
-	return c.Mutate(ctx, resourceType+"/create", map[string]any{"resource": resource})
+// Create calls {resourceType}/create. Pass Assume(watches...) to have the server refuse it if what
+// those live queries returned has changed by the time it commits.
+func (c *Client) Create(ctx context.Context, resourceType string, resource json.RawMessage, opts ...WriteOption) (json.RawMessage, error) {
+	return c.Mutate(ctx, resourceType+"/create", map[string]any{"resource": resource}, opts...)
 }
 
 // Update calls {resourceType}/update. An empty ifMatch omits the field.
-func (c *Client) Update(ctx context.Context, resourceType, id string, resource json.RawMessage, ifMatch string) (json.RawMessage, error) {
+func (c *Client) Update(ctx context.Context, resourceType, id string, resource json.RawMessage, ifMatch string, opts ...WriteOption) (json.RawMessage, error) {
 	args := map[string]any{
 		"id":       id,
 		"resource": resource,
@@ -46,15 +47,15 @@ func (c *Client) Update(ctx context.Context, resourceType, id string, resource j
 	if ifMatch != "" {
 		args["ifMatch"] = ifMatch
 	}
-	return c.Mutate(ctx, resourceType+"/update", args)
+	return c.Mutate(ctx, resourceType+"/update", args, opts...)
 }
 
 // Delete calls {resourceType}/delete.
-func (c *Client) Delete(ctx context.Context, resourceType, id string) (json.RawMessage, error) {
-	return c.Mutate(ctx, resourceType+"/delete", map[string]any{"id": id})
+func (c *Client) Delete(ctx context.Context, resourceType, id string, opts ...WriteOption) (json.RawMessage, error) {
+	return c.Mutate(ctx, resourceType+"/delete", map[string]any{"id": id}, opts...)
 }
 
-// Transaction calls Bundle/transaction.
-func (c *Client) Transaction(ctx context.Context, bundle json.RawMessage) (json.RawMessage, error) {
-	return c.Mutate(ctx, "Bundle/transaction", map[string]any{"resource": bundle})
+// Transaction calls Bundle/transaction. With Assume, every entry commits or none does.
+func (c *Client) Transaction(ctx context.Context, bundle json.RawMessage, opts ...WriteOption) (json.RawMessage, error) {
+	return c.Mutate(ctx, "Bundle/transaction", map[string]any{"resource": bundle}, opts...)
 }

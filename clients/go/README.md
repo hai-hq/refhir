@@ -206,6 +206,31 @@ bundle, err := client.Transaction(ctx, transactionBundleJSON)
 
 `Update` passes `ifMatch` only when non-empty (maps to `meta.versionId` / OCC on the server).
 
+### Writes that rest on a live query
+
+Every write takes `WriteOption`s last. `Assume` makes the write rest on what live queries returned:
+the server refuses it if any of their results has changed by the time it commits, even when the
+change is a resource that newly matches, which `ifMatch` cannot catch. Take the assumption with
+`Watch.Assumption` when the decision is made, from the result it is made on:
+
+```go
+allergies, err := client.Search(ctx, "AllergyIntolerance", map[string]string{"patient": "Patient/123"})
+basis, err := allergies.Assumption() // what the decision rests on, captured now
+
+// ... decide ...
+
+_, err = client.Create(ctx, "MedicationRequest", prescription, refhir.Assume(basis))
+var refused *refhir.OutcomeError
+if errors.As(err, &refused) {
+	// issue code "conflict": the allergies changed after the decision was made. Decide again.
+}
+```
+
+Taking the assumption at the write instead, from whatever the watch holds then, would rest the
+write on a change the decision never saw. `Fingerprint` computes one for a result read some other
+way, for an `Assumption` you build yourself. The
+[FHIR API](../../docs/fhir-api.md#writes-that-rest-on-what-a-query-returned-assumptions) has the rules.
+
 One-shot read without staying subscribed:
 
 ```go

@@ -30,6 +30,81 @@ which is what lets [live queries](sync-protocol.md) move from one consistent sna
 `PUT` does not create a resource under an id the client chooses unless you opt in; see
 [Resource ids](#resource-ids).
 
+### Writes that rest on what a query returned: assumptions
+
+`If-Match` protects the one resource a write changes. A decision usually rests on more than that:
+a prescription written because `AllergyIntolerance?patient=Patient/123` found nothing has no
+version to match, and an allergy recorded while the decision was being made would not stop it. A
+write can say what it rests on, as **assumptions**, and the server refuses it if any of them no
+longer holds when it commits.
+
+An assumption is a query and the fingerprint of the result the client relied on:
+
+| Field | Meaning |
+|-------|---------|
+| `udfPath` | `{type}/search` or `{type}/read`, as a [live query](sync-protocol.md) names it |
+| `args` | The query's arguments as a JSON object, as a live query takes them: `{"patient": "Patient/123"}`, or `{"id": "123"}` for a read. A parameter given more than once is an array |
+| `fingerprint` | The SHA-256, as 64 hex digits, of the result's resources (below) |
+
+The **fingerprint** is computed from one line per resource in the result,
+`{resourceType}/{id}@{meta.versionId}`. Sort the lines, join them with a newline (`\n`, none after
+the last), and take the SHA-256. The resources of a search Bundle are those of its entries,
+`_include`d ones too, but not an `OperationOutcome` entry (`search.mode` `outcome`). A read's
+result is the one resource. A read of a resource that is not there, and a search that found
+nothing, have no lines: their fingerprint is the SHA-256 of nothing,
+`e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855`. The
+[TypeScript](../clients/ts/README.md) and [Go](../clients/go/README.md) clients compute it for you
+from a live query.
+
+Over REST, a write carries its assumptions in the `X-Refhir-Assumptions` header, as a JSON array:
+
+```bash
+curl -X POST http://127.0.0.1:8080/MedicationRequest \
+  -H 'Content-Type: application/fhir+json' \
+  -H 'X-Refhir-Assumptions: [{"udfPath": "AllergyIntolerance/search", "args": {"patient": "Patient/123"}, "fingerprint": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"}]' \
+  -d @prescription.json
+```
+
+The header works on a create (with or without `If-None-Exist`), an update, a conditional update, a
+`PATCH`, a delete, a conditional delete, a `transaction` Bundle, `$submit`, and `$meta` with
+`POST` (`$meta-add` and `$meta-delete`). Any other request that carries it is refused with `400`,
+a `batch` Bundle included (each of its entries commits on its own), rather than run unchecked.
+Send the header once, in ASCII: write other characters as JSON escapes (`\u00e9`). A header that
+is not ASCII is refused with `400`.
+
+When the write commits:
+
+- The server runs each query again inside the write's own transaction, before the write, and
+  compares the fingerprint of what it finds with the one sent. If any differs, the write is
+  refused with `412` and an `OperationOutcome` whose code is `conflict` and whose diagnostics name
+  the query: `assumption 1 no longer holds: the result of AllergyIntolerance?patient=Patient/123 has
+  changed since it was read`. Nothing is written, and in a transaction no entry is.
+- If every fingerprint matches, the write goes ahead, and there is no gap between the check and
+  the commit. A commit by someone else into what the queries read, landing in between, makes the
+  server run the whole write again, checks included. It is then refused if a result changed and
+  committed if none did. A write that keeps losing this way ends as a `409`, like any write that
+  keeps conflicting.
+- Each query runs as the caller: with the token's scopes and, for a patient token, only inside its
+  patient's compartment. A query the token may not run is refused with `403`, whatever the
+  fingerprint, so an assumption cannot tell a caller anything its own search could not.
+- A search that names no `_count` is run as a live query is, without the REST default page, so the
+  fingerprint is of every match, up to 1000. One that matches more than 1000 is refused with `400`
+  (narrow it, or name the page). A search that names `_count` rests on that page: if you read a page
+  of a REST search (a `GET` with no `_count` is paged at `[server].default_page_size`), put that
+  page's `_count` in `args`.
+- A write may carry at most 16 assumptions; `[server].max_assumptions` changes the limit, and `0`
+  refuses every write that carries one. More is refused with `400` before any query runs. Where
+  [metering](governance.md) is on, each query counts as a search by the caller, and the
+  [audit trail](governance.md) records each as a search by the caller beside the write.
+
+Why a header: FHIR has no standard way to say this. A header fits every kind of write and leaves
+the resource as it is, where an extension in the body would be stored with the resource and a
+Bundle extension would cover transactions only. It carries the same JSON as the `assumptions` of a
+`/sync` [`Mutation`](sync-protocol.md#mutation).
+
+Assumptions refuse a write after a change; they do not stop the data from changing. What to do
+after a refusal (read again and decide again, or ask a person) is the client's to decide.
+
 A request body (or a `/sync` message) may be up to 32 MiB, which takes a 10 MB file sent as a
 `Binary` in JSON; `[server].max_request_bytes` changes it. A larger one is refused with `413` and an
 `OperationOutcome` whose code is `too-costly`, and nothing is written.

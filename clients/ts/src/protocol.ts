@@ -26,11 +26,15 @@ export function mutationMessage(
   requestId: number,
   udfPath: string,
   args: JsonValue,
+  assumptions?: JsonValue[],
 ): JsonValue {
-  return {
+  const message: { [key: string]: JsonValue } = {
     type: "Mutation",
     requestId,
     udfPath,
     args,
   };
+  // The server checks them in the mutation's own transaction.
+  if (assumptions) message.assumptions = assumptions;
+  return message;
 }

@@ -12,6 +12,9 @@ import (
 type Watch struct {
 	client *Client
 	id     uint64
+	// path and args are the query's, for Assumption.
+	path string
+	args map[string]any
 
 	mu     sync.Mutex
 	latest json.RawMessage

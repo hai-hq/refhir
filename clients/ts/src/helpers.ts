@@ -1,4 +1,4 @@
-import type { Client } from "./client.js"; // type-only
+import type { Client, WriteOptions } from "./client.js"; // type-only
 import type { Args, JsonValue } from "./types.js";
 import type { Watch } from "./watch.js";
 
@@ -43,8 +43,9 @@ export async function create(
   client: Client,
   resourceType: string,
   resource: JsonValue,
+  options?: WriteOptions,
 ): Promise<JsonValue> {
-  return client.mutate(`${resourceType}/create`, { resource });
+  return client.mutate(`${resourceType}/create`, { resource }, options);
 }
 
 export async function update(
@@ -53,23 +54,26 @@ export async function update(
   id: string,
   resource: JsonValue,
   ifMatch?: string,
+  options?: WriteOptions,
 ): Promise<JsonValue> {
   const args: Args = { id, resource };
   if (ifMatch) args.ifMatch = ifMatch;
-  return client.mutate(`${resourceType}/update`, args);
+  return client.mutate(`${resourceType}/update`, args, options);
 }
 
 export async function deleteResource(
   client: Client,
   resourceType: string,
   id: string,
+  options?: WriteOptions,
 ): Promise<JsonValue> {
-  return client.mutate(`${resourceType}/delete`, { id });
+  return client.mutate(`${resourceType}/delete`, { id }, options);
 }
 
 export async function transaction(
   client: Client,
   bundle: JsonValue,
+  options?: WriteOptions,
 ): Promise<JsonValue> {
-  return client.mutate("Bundle/transaction", { resource: bundle });
+  return client.mutate("Bundle/transaction", { resource: bundle }, options);
 }

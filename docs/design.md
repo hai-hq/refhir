@@ -54,7 +54,7 @@ ReFHIR shifts generic sync into the healthcare data layer so runtimes can ask **
 
 **Long-running work.** Agents may span many steps while clinicians, devices, or other agents change the same data. ReFHIR assumes **the world can change while software is acting.**
 
-**Commit-time revalidation (direction).** For consequential actions, the same dependency tracking that drives query sync can eventually support “assumptions at read time still hold at commit time” (not required in the first server release).
+**Commit-time revalidation.** For consequential actions, a write can carry the queries it rests on and the fingerprints of the results it relied on. The write's own transaction runs each query again before it writes; a changed result refuses the write, and an unchanged one puts the query's reads in the transaction's read set, so a commit that lands in them before this one is caught by the same optimistic concurrency check that drives query sync, and the write runs again. See [Writes that rest on what a query returned](fhir-api.md#writes-that-rest-on-what-a-query-returned-assumptions).
 
 ## Product goals
 

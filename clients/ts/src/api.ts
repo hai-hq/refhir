@@ -5,7 +5,9 @@
  * WebSocket and `?access_token=` on `/sync`.
  */
 export { Client } from "./client.js";
-export type { CallOptions, DialOptions, TokenSource } from "./client.js";
+export type { CallOptions, DialOptions, TokenSource, WriteOptions } from "./client.js";
+export { fingerprint } from "./assume.js";
+export type { Assumption } from "./assume.js";
 export { attachAccessToken } from "./url.js";
 export {
   OutcomeError,

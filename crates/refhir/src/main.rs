@@ -690,6 +690,7 @@ fn serve(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
             sync_token_recheck: Duration::from_secs(30),
             default_page_size: cfg.default_page_size,
             max_request_bytes: cfg.max_request_bytes,
+            max_assumptions: cfg.max_assumptions,
             subscription_private_endpoints: cfg.subscription_private_endpoints,
             deidentify: cfg.deidentify,
             mcp: cfg.mcp,

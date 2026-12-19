@@ -112,6 +112,22 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
 
 ### Added
 
+- **A write can rest on what queries returned, and is refused if they changed** (commit-time
+  revalidation, #94). A write carries assumptions, each a query (`udfPath` and `args`, as a live
+  query names it) and the fingerprint of the result the client relied on: in the
+  `X-Refhir-Assumptions` header over REST, or `assumptions` on a `/sync` `Mutation`. The server runs
+  each query again in the write's own transaction and refuses the write with `412` (`conflict`,
+  naming the query) if a result changed, which catches a resource that newly joins a result, like
+  an allergy recorded while an agent decided to prescribe. A commit into what the queries read,
+  between the check and the write's commit, makes the write run again, so there is no window.
+  Queries run with the caller's scopes and compartment. `[server].max_assumptions`
+  (`REFHIR_MAX_ASSUMPTIONS`, 16 by default) limits how many one write carries. A search that names
+  no `_count` is held to 1000 matches. Each is metered as a search and recorded in the audit trail
+  as a search by the caller, beside the write. A `batch` Bundle cannot carry them.
+- **The TypeScript and Go clients take assumptions from live queries.** `watch.assumption()`
+  (TypeScript) and `Watch.Assumption` (Go) capture what a live query holds when a decision is made,
+  and `create`, `update`, `delete`, `transaction` and `mutate` take them: `{ assume: [basis] }`, or
+  `refhir.Assume(basis)` in Go. `fingerprint` computes one for a result read some other way.
 - **A de-identified view.** `_deidentify=true` on a read, a search, `$everything`, history, a
   batch, a `/sync` live query or an MCP connection answers without who the record is about: names,
   contact details and photos are removed, addresses keep only their state and country, a date of
@@ -140,6 +156,13 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
 
 ### Changed
 
+- **The Go client's writes take options last**: `Create`, `Update`, `Delete`, `Transaction` and
+  `Mutate` end in `...WriteOption`. Calls compile as before, but an interface of your own that
+  lists the old methods (a mock, say) no longer matches `*Client`: add `opts ...refhir.WriteOption`
+  to it.
+- **A REST request with `X-Refhir-Assumptions` is refused where assumptions are not checked.** Only
+  writes check them, so a read, an operation or GraphQL that carries the header answers `400`
+  rather than running as if it had none.
 - **The Go client needs Go 1.27 or later** (it needed 1.23), and takes coder/websocket 1.8.17.
 - Requests the scope checks above refuse used to succeed: a conditional `PUT` now needs search of
   its type as well as update (and create when it may create), a batch or transaction entry needs

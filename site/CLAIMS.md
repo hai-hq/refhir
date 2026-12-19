@@ -25,7 +25,7 @@ claim below has a source.
 
 | Do not claim | Why | Source |
 |---|---|---|
-| Commit-time revalidation exists | It is not built | `README.md` (Status), `docs/design.md` ("Commit-time revalidation (direction)") |
+| That ReFHIR holds or locks data while an agent decides | Assumptions refuse a write after a change; nothing is held | `docs/fhir-api.md` ("Writes that rest on what a query returned") |
 | ReFHIR is certified or "SMART conformant" | It is "not a certified product"; SMART validation is a CI smoke run | `README.md` (Status) |
 | Stable APIs | 0.x, no stability promise | `README.md` (Status) |
 | Any throughput, latency or capacity figure | The measurements come from one loaded laptop and say they are "not capacity" | `docs/perf/baseline.md` (Setup) |
@@ -49,7 +49,7 @@ claim below has a source.
 | Run it, watch it | `git clone`, `docker compose up --build`; the image build downloads and prepares the FHIR packages, so the first start needs no network; the printed lines | `README.md` ("Quick start", read at build time), `docs/tutorial` run against a live server |
 
 | Run it, watch it | TypeScript, React, Go and raw `/sync` examples, read at build time | `README.md`, `clients/ts/README.md`, `clients/go/README.md` |
-| AI agents | The four-step loop, and that a write is refused if the record moved; the printed lines | `docs/concepts/agents` (run against a live server) |
+| AI agents | The four-step loop, and that a write is refused if what it rests on changed; the printed lines | `docs/concepts/agents` (run against a live server), `docs/fhir-api.md` ("Writes that rest on what a query returned") |
 | Features | R4, search, transactions, `$everything`, `$export`, GraphQL, Subscriptions, SMART 2.2, validation, SDC, SQLite or Postgres with TLS and forward-only migrations, Docker, Helm, binary, health probes, standby and replicas, audit trail, metering, every version kept | `README.md` ("What is in it"), `docs/fhir-api.md`, `docs/clustering.md`, `docs/governance.md`, `docs/migrations.md`, `docs/design.md` |
 | Closing | Open source under Apache-2.0, from HAIHQ, a nonprofit | `LICENSE`, haihq.org |
 | Footer | Copyright line and the FHIR trademark sentence | `NOTICE`, `README.md` (License) |

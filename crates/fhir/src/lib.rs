@@ -3,6 +3,7 @@
 //! Handlers are Rust functions on `Transaction`. Operation names look like `Patient/read`.
 
 mod apply;
+mod assume;
 mod basis;
 mod builtin;
 mod bundle;
@@ -40,6 +41,7 @@ mod terms;
 mod tests;
 
 pub use apply::apply_reads;
+pub use assume::{fingerprint, ASSUMPTIONS};
 pub use basis::{basis_arg, token as basis_token, tokens as basis_tokens, BASIS};
 pub use builtin::{install_builtin_terminology, BUILTIN_PACKAGE};
 pub use bundle::transaction;

@@ -32,7 +32,8 @@ pub use governance::{
 pub use health_cards::{IssuerKey, RotateError, Rotated};
 pub use http::{
     app, app_parts, app_with, tenant_app, AppState, ServerConfig, SharedGovernanceStore, Stop,
-    TenantApp, DEFAULT_MAX_REQUEST_BYTES, DEFAULT_PAGE_SIZE,
+    TenantApp, ASSUMPTIONS_HEADER, DEFAULT_MAX_ASSUMPTIONS, DEFAULT_MAX_REQUEST_BYTES,
+    DEFAULT_PAGE_SIZE,
 };
 pub use jobs::{export_everything, SharedJobStore};
 pub use mcp::McpConfig;
@@ -138,6 +139,8 @@ pub async fn shutdown_signal() {
     }
 }
 
+#[cfg(test)]
+mod assume_tests;
 #[cfg(test)]
 mod billing_tests;
 #[cfg(test)]
