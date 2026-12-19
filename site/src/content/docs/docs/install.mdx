@@ -42,10 +42,10 @@ file, and each page has a Markdown copy at its address with `.md` in place of th
 
     ```bash
     docker run --rm -p 127.0.0.1:8080:8080 -e REFHIR_ALLOW_UNAUTHENTICATED=1 \
-      -v refhir-data:/data ghcr.io/hai-hq/refhir:0.0.15
+      -v refhir-data:/data ghcr.io/hai-hq/refhir:0.1.0
     ```
 
-    The tags are `0.0.15`, `0.0` and `latest`. Pin a version in anything you keep.
+    The tags are `0.1.0`, `0.1` and `latest`. Pin a version in anything you keep.
 
     The image's default configuration listens on `0.0.0.0:8080`, keeps a SQLite database at
     `/data/refhir.sqlite` and caches packages in `/data/package-cache`, so mount a volume at `/data`
@@ -57,7 +57,7 @@ file, and each page has a Markdown copy at its address with `.md` in place of th
     holds one folder with the `refhir` binary, `LICENSE`, `NOTICE`, `README.md` and `CHANGELOG.md`.
 
     ```bash
-    VERSION=0.0.15
+    VERSION=0.1.0
     PLATFORM=linux-amd64        # or linux-arm64, or macos-arm64
     BASE=https://github.com/hai-hq/refhir/releases/download/v$VERSION
 
