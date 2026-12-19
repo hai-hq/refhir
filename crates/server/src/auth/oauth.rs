@@ -57,7 +57,8 @@ pub fn configuration(app: &AppState, headers: &HeaderMap) -> Response {
             "system/*.rs",
             "system/*.cruds",
             "offline_access",
-            "online_access"
+            "online_access",
+            refhir_fhir::DEIDENTIFIED_SCOPE
         ],
         "response_types_supported": ["code"],
         "management_endpoint": format!("{issuer}/oauth/manage"),
@@ -584,7 +585,10 @@ pub fn register(app: &AppState, headers: &HeaderMap, body: &[u8]) -> Response {
                 )
             }
             Some(items)
-                if items.is_empty() || items.iter().any(|scope| !is_system_scope(scope)) =>
+                if items.is_empty()
+                    || items.iter().any(|scope| {
+                        !is_system_scope(scope) && scope != refhir_fhir::DEIDENTIFIED_SCOPE
+                    }) =>
             {
                 return oauth_error(
                     StatusCode::BAD_REQUEST,
@@ -597,10 +601,10 @@ pub fn register(app: &AppState, headers: &HeaderMap, body: &[u8]) -> Response {
     }
     if interactive {
         if let Some(items) = &scopes {
-            if items
-                .iter()
-                .any(|scope| is_system_scope(scope) || !is_app_scope(scope))
-            {
+            if items.iter().any(|scope| {
+                scope != refhir_fhir::DEIDENTIFIED_SCOPE
+                    && (is_system_scope(scope) || !is_app_scope(scope))
+            }) {
                 return oauth_error(
                     StatusCode::BAD_REQUEST,
                     "invalid_client_metadata",
@@ -1424,15 +1428,35 @@ pub(crate) fn scopes_need_encounter(scopes: &[String]) -> bool {
 }
 
 fn grant_scopes(client: &Client, requested: &str, grant: &str) -> Vec<String> {
-    requested
+    let mut scopes: Vec<String> = requested
         .split_whitespace()
         .filter(|item| !item.is_empty())
         .filter(|scope| scope_permitted(client, scope, grant))
         .map(|item| (*item).to_string())
-        .collect()
+        .collect();
+    // A client registered for the de-identified view gets only that view, whether or not it asks:
+    // a token without the scope would read the full record.
+    let limited = client.allowed_scopes.as_ref().is_some_and(|allowed| {
+        allowed
+            .iter()
+            .any(|scope| scope == refhir_fhir::DEIDENTIFIED_SCOPE)
+    });
+    if limited
+        && !scopes.is_empty()
+        && !scopes
+            .iter()
+            .any(|scope| scope == refhir_fhir::DEIDENTIFIED_SCOPE)
+    {
+        scopes.push(refhir_fhir::DEIDENTIFIED_SCOPE.to_string());
+    }
+    scopes
 }
 
 fn scope_permitted(client: &Client, scope: &str, grant: &str) -> bool {
+    // Limits what any grant reads, so it may be asked for with any.
+    if scope == refhir_fhir::DEIDENTIFIED_SCOPE {
+        return true;
+    }
     if grant == "client_credentials" {
         if !is_system_scope(scope) {
             return false;

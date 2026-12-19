@@ -851,7 +851,7 @@ pub(crate) fn publish(
     store: &dyn ConformanceStore,
     catalog: &RwLock<Catalog>,
 ) -> Result<(), FhirError> {
-    let (policy, archiver, update_create, in_place, detach_deferred, warmth) = {
+    let (policy, archiver, update_create, in_place, detach_deferred, warmth, deidentify) = {
         let current = catalog.read().expect("catalog");
         (
             current.reference_policy(),
@@ -861,6 +861,7 @@ pub(crate) fn publish(
             current.detach_deferred(),
             // Nothing is being answered while a server starts, so there is nothing to keep warm.
             (!current.rebuild_in_place()).then(|| current.warmth()),
+            current.deidentify_policy_shared(),
         )
     };
     if in_place {
@@ -873,6 +874,7 @@ pub(crate) fn publish(
     loaded.set_detach_deferred(detach_deferred);
     loaded.set_reference_policy(policy);
     loaded.set_sdc_archiver(archiver);
+    loaded.set_deidentify_policy(deidentify);
     let stable = !loaded.has_pending_parameters();
     loaded.set_update_create(update_create);
     // The requests that are being answered used definitions and terminology beyond what every
@@ -966,6 +968,7 @@ pub fn reload_catalog(
         let current = catalog.read().expect("catalog");
         fresh.set_reference_policy(current.reference_policy());
         fresh.set_sdc_archiver(current.sdc_archiver());
+        fresh.set_deidentify_policy(current.deidentify_policy_shared());
         fresh.set_update_create(current.update_create());
         fresh.set_rebuild_in_place(current.rebuild_in_place());
         // What the requests being answered use beyond what every catalog holds is read now, while

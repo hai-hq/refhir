@@ -1348,6 +1348,9 @@ fn is_control(name: &str) -> bool {
             | "_revinclude:iterate"
             | "_compartment"
             | PATIENT_COMPARTMENT
+            // Asks for the de-identified view: kept on the page's links, so the next page is
+            // asked for in the same view.
+            | crate::deidentify::DEIDENTIFY
     )
 }
 
@@ -3122,7 +3125,7 @@ fn query_url(type_name: &str, params: &BTreeMap<String, String>, offset: usize) 
 }
 
 #[derive(Debug)]
-enum Filter {
+pub(crate) enum Filter {
     And(Vec<Filter>),
     Or(Vec<Filter>),
     Cmp {
@@ -3132,7 +3135,7 @@ enum Filter {
     },
 }
 
-fn parse_filter(input: &str) -> Result<Filter, String> {
+pub(crate) fn parse_filter(input: &str) -> Result<Filter, String> {
     let tokens = filter_tokens(input)?;
     let mut parser = FilterParser { tokens, pos: 0 };
     let filter = parser.parse_or()?;
@@ -3208,7 +3211,10 @@ impl FilterParser {
 }
 
 /// Every comparison in a `_filter` expression, as (parameter, operator, value).
-fn filter_comparisons<'a>(filter: &'a Filter, found: &mut Vec<(&'a str, &'a str, &'a str)>) {
+pub(crate) fn filter_comparisons<'a>(
+    filter: &'a Filter,
+    found: &mut Vec<(&'a str, &'a str, &'a str)>,
+) {
     match filter {
         Filter::And(parts) | Filter::Or(parts) => {
             for part in parts {

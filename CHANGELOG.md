@@ -103,6 +103,25 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
 
 ### Added
 
+- **A de-identified view.** `_deidentify=true` on a read, a search, `$everything`, history, a
+  batch, a `/sync` live query or an MCP connection answers without who the record is about: names,
+  contact details and photos are removed, addresses keep only their state and country, a date of
+  birth keeps its year, identifiers become pseudonyms that hold within one answer (or one live
+  query), and free text is left out. Codes, values, units, dates of care and references are kept.
+  Each resource is labelled `REDACTED`/`PSEUDED` and `SUBSETTED`. Searches by what the view hides,
+  `$match`, `$export`, transactions and Subscriptions are refused. The `deidentified` SMART scope
+  holds a client's tokens to the view everywhere. `[deidentify]` in the configuration file changes
+  the policy. See [FHIR API](docs/fhir-api.md#de-identified-view).
+- **An MCP endpoint at `/mcp`** for AI clients (Streamable HTTP): `fhir_read`, `fhir_search` and
+  `fhir_everything` tools, `fhir://` resources a client can subscribe to and is told of when they
+  change, and the same tokens and scopes as REST, with RFC 9728 metadata for clients that sign in.
+  Writes are off; with `[mcp] writes = true` and `write_types`, write tools are offered that need
+  approval, validate first (`dryRun`), label what they write `AIAST` and record a Provenance
+  naming the connection. See [MCP](docs/mcp.md).
+- **Stale-safe writes.** Every MCP read returns the `Type/id@versionId` basis of what it returned,
+  and an MCP write or a `/sync` mutation that gives `_basis` is refused with `409` and the names of
+  what changed when any of it has changed since. The check runs inside the write's transaction. MCP
+  writes need a basis unless `[mcp] require_basis = false`.
 - **`refhir migrate --apply`** brings a Postgres database to this build's schema and exits, for a
   deployment where one role owns the schema and the servers connect as another.
 

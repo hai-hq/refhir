@@ -144,6 +144,37 @@ enabled = false
 # REFHIR_HEALTH_CARDS_EXTRA_KEYS_FILE sets the same file.
 # extra_keys_file = "/etc/refhir/health-cards-retired.json"
 
+# The MCP endpoint at /mcp, for AI clients: read, search and $everything tools, and resources a
+# client can subscribe to. It uses the same tokens and scopes as REST. See docs/mcp.md.
+[mcp]
+enabled = true
+# Writes are off. To let MCP clients write, list the resource types they may write. Every write is
+# validated, labelled as written by an AI client and recorded with a Provenance.
+writes = false
+# write_types = ["Observation", "Task"]
+# A write must say what it rested on (the basis its reads returned) and is refused if any of it
+# changed since. Leave this on unless every client sends a basis anyway.
+require_basis = true
+# Write tools say they need a person's approval before they run.
+approval = true
+# max_sessions = 1000
+# session_idle_seconds = 1800
+
+# The de-identified view (?_deidentify=true, and every request of a token with the
+# `deidentified` scope). The built-in policy removes names, contact details, photos, narrative
+# and notes, keeps only the state and country of an address and the year of a date of birth,
+# and replaces identifiers with pseudonyms. Free text is left out unless a type keeps it. Each
+# entry here replaces the built-in one of the same name. See docs/fhir-api.md.
+# [deidentify]
+# Extensions are left out unless kept here by url (or by a type's extensions = "keep").
+# keep_extensions = ["http://hl7.org/fhir/StructureDefinition/patient-genderIdentity"]
+# [deidentify.data_types]
+# Address = "remove"                 # remove | mask | generalise | keep
+# [deidentify.types.Patient.elements]
+# birthDate = "remove"
+# [deidentify.types.Observation]
+# free_text = "keep"
+
 [export]
 # Local NDJSON output for $export jobs.
 dir = "/data/export"

@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use refhir_database::{CommitError, Database, DocumentWrite, ReadSet};
 use refhir_types::Timestamp;
 use refhir_validate::validate;
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use crate::bundle;
 use crate::catalog::Catalog;
@@ -25,13 +25,25 @@ use crate::search;
 /// value it cannot read (`_handling`, from the `Prefer` header of a `GET`). They are not the
 /// client's, so a search does not take them for search parameters, and the code that adds them (and
 /// the code that makes sure a client did not) uses this same list.
-pub const CONTROL_ARGS: [&str; 5] = [
+///
+/// The key de-identified answers make their pseudonyms with (`_pseudonymKey`) and the Provenance a
+/// write made for an AI client records (`_provenance`) are the server's too: a client that set the
+/// key could work pseudonyms back to names, and one that set the Provenance could name someone
+/// else as the writer.
+pub const CONTROL_ARGS: [&str; 7] = [
     "_readScopes",
     "_sdcArchiver",
     search::PATIENT_COMPARTMENT,
     search::HANDLING,
     search::DEFAULT_COUNT,
+    crate::deidentify::PSEUDONYM_KEY,
+    PROVENANCE,
 ];
+
+/// The argument the server puts on a write to have the engine record a Provenance for it in the
+/// same transaction: a Provenance with its `agent` (and anything else the server knows) filled
+/// in. The engine adds the `target`, `recorded` and `activity`.
+pub const PROVENANCE: &str = "_provenance";
 
 /// Retries after an OCC conflict. The first attempt is not counted.
 pub const MAX_OCC_FAILURES: usize = 4;
@@ -216,6 +228,149 @@ pub fn stamp_stored_json(json: &mut String, ts: Timestamp) {
 }
 
 pub fn dispatch(
+    tx: &mut refhir_database::Transaction,
+    catalog: &Catalog,
+    path: &str,
+    args: &Value,
+) -> Result<Value, FhirError> {
+    let scopes = crate::scopes::caller_scopes(args);
+    let deidentifier = if crate::deidentify::requested(args, scopes.as_deref())? {
+        Some(crate::deidentify::Deidentifier::new(catalog, args))
+    } else {
+        None
+    };
+    let (type_name, op) = path.split_once('/').unwrap_or((path, ""));
+    if let Some(deidentifier) = &deidentifier {
+        before_deidentified(tx, catalog, deidentifier, path, args)?;
+    }
+    let write = WRITES.contains(&op);
+    if write {
+        crate::basis::check(tx, catalog, args)?;
+    }
+    let provenance = if write { args.get(PROVENANCE) } else { None };
+    // A deleted resource cannot be pointed at, so its Provenance is written while it is there.
+    if op == "delete" {
+        if let Some(template) = provenance {
+            record_provenance(tx, catalog, template, type_name, &id_arg(args)?, "DELETE")?;
+        }
+    }
+    let mut value = dispatch_inner(tx, catalog, path, args)?;
+    if let Some(template) = provenance.filter(|_| op != "delete") {
+        if let (Some(written_type), Some(id)) = (
+            value.get("resourceType").and_then(Value::as_str),
+            value.get("id").and_then(Value::as_str),
+        ) {
+            let activity = if op == "create" || take_peek_status() == 201 {
+                "CREATE"
+            } else {
+                "UPDATE"
+            };
+            let (written_type, id) = (written_type.to_string(), id.to_string());
+            record_provenance(tx, catalog, template, &written_type, &id, activity)?;
+        }
+    }
+    if let Some(deidentifier) = &deidentifier {
+        deidentifier.apply(&mut value);
+    }
+    Ok(value)
+}
+
+/// The operations that write the resource they name, which a basis and a Provenance apply to.
+const WRITES: [&str; 7] = [
+    "create",
+    "update",
+    "patch",
+    "delete",
+    "conditional-create",
+    "conditional-update",
+    "conditional-delete",
+];
+
+/// The status the operation set so far, left in place for the route.
+fn take_peek_status() -> u16 {
+    STATUS.get()
+}
+
+/// Write the Provenance `template` describes for a write of `type_name/id`, in the write's own
+/// transaction: whoever reads the resource can find who wrote it, and the two are stored together
+/// or not at all.
+fn record_provenance(
+    tx: &mut refhir_database::Transaction,
+    catalog: &Catalog,
+    template: &Value,
+    type_name: &str,
+    id: &str,
+    activity: &str,
+) -> Result<(), FhirError> {
+    let mut provenance = template.clone();
+    let Some(object) = provenance.as_object_mut() else {
+        return Err(FhirError::Invalid(format!("{PROVENANCE} is a Provenance")));
+    };
+    object.insert("resourceType".into(), json!("Provenance"));
+    object.remove("id");
+    object.insert(
+        "target".into(),
+        json!([{"reference": format!("{type_name}/{id}")}]),
+    );
+    object.insert(
+        "recorded".into(),
+        json!(crate::instant::format(crate::instant::now_ms())),
+    );
+    object.insert(
+        "activity".into(),
+        json!({"coding": [{
+            "system": "http://terminology.hl7.org/CodeSystem/v3-DataOperation",
+            "code": activity
+        }]}),
+    );
+    let model = catalog.get("Provenance")?;
+    ops::create(tx, catalog, model, provenance)?;
+    Ok(())
+}
+
+/// Refuse what the de-identified view cannot answer: an operation that would find or hand out
+/// what it hides, a search by what it hides, and a change to a resource it does not show whole.
+fn before_deidentified(
+    tx: &mut refhir_database::Transaction,
+    catalog: &Catalog,
+    deidentifier: &crate::deidentify::Deidentifier<'_>,
+    path: &str,
+    args: &Value,
+) -> Result<(), FhirError> {
+    use crate::deidentify::Gate;
+    if path == "Bundle/transaction" {
+        return Err(FhirError::Forbidden(
+            "a transaction is not available in the de-identified view; send its entries one at \
+             a time, or as a batch"
+                .into(),
+        ));
+    }
+    if path == "system/history" {
+        return Ok(());
+    }
+    let (type_name, op) = path
+        .split_once('/')
+        .ok_or_else(|| FhirError::Invalid(format!("bad operation {path}")))?;
+    match crate::deidentify::gate(type_name, op, args.get("resource").is_some()) {
+        Gate::Refused(why) => return Err(FhirError::Forbidden(why)),
+        Gate::Search => {
+            let params = search_args(args)?;
+            crate::deidentify::check_search(deidentifier, catalog, type_name, &params)?;
+        }
+        Gate::Answer => {}
+    }
+    if matches!(op, "update" | "patch") {
+        let model = catalog.get(type_name)?;
+        match ops::read(tx, model, &id_arg(args)?) {
+            Ok(stored) => crate::deidentify::check_change(deidentifier, &stored, type_name)?,
+            Err(FhirError::NotFound(_) | FhirError::Gone(_)) => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
+fn dispatch_inner(
     tx: &mut refhir_database::Transaction,
     catalog: &Catalog,
     path: &str,

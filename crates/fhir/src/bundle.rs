@@ -640,7 +640,12 @@ fn batch_entry(
         for name in crate::run::CONTROL_ARGS {
             object.remove(name);
         }
-        for name in ["_readScopes", crate::search::PATIENT_COMPARTMENT] {
+        for name in [
+            "_readScopes",
+            crate::search::PATIENT_COMPARTMENT,
+            crate::deidentify::DEIDENTIFY,
+            crate::deidentify::PSEUDONYM_KEY,
+        ] {
             if let Some(value) = controls.get(name) {
                 object.insert(name.into(), value.clone());
             }

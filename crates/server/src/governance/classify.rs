@@ -102,7 +102,7 @@ pub fn classify(method: &str, path: &str) -> Class {
     match first {
         "metadata" | ".well-known" | "healthz" => return Class::Discovery,
         "oauth" => return Class::Auth,
-        "graphql" => return Class::Operation,
+        "graphql" | "mcp" => return Class::Operation,
         "sync" => return Class::Sync,
         "_audit" | "_usage" | "_requests" => return Class::Admin,
         "_history" => return Class::Search,

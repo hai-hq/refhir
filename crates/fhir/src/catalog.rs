@@ -419,6 +419,8 @@ pub struct Catalog {
     /// Whether a change to the tenant's own terminology is applied without first making the catalog
     /// one that reads the tenant's own rows. See [`Catalog::set_detach_deferred`].
     detach_deferred: bool,
+    /// What the de-identified view hides, and how. See [`crate::DeidentifyPolicy`].
+    deidentify: Arc<crate::DeidentifyPolicy>,
 }
 
 impl Catalog {
@@ -497,6 +499,7 @@ impl Catalog {
             update_create: false,
             rebuild_in_place: false,
             detach_deferred: false,
+            deidentify: Arc::new(crate::DeidentifyPolicy::builtin()),
         }
     }
 
@@ -721,6 +724,7 @@ impl Catalog {
             update_create: false,
             rebuild_in_place: false,
             detach_deferred: false,
+            deidentify: Arc::new(crate::DeidentifyPolicy::builtin()),
         }
     }
 
@@ -824,6 +828,20 @@ impl Catalog {
 
     pub fn set_update_create(&mut self, enabled: bool) {
         self.update_create = enabled;
+    }
+
+    /// What the de-identified view hides, and how.
+    pub fn deidentify_policy(&self) -> &crate::DeidentifyPolicy {
+        &self.deidentify
+    }
+
+    /// The policy shared by reference, to hand to a catalog that replaces this one.
+    pub fn deidentify_policy_shared(&self) -> Arc<crate::DeidentifyPolicy> {
+        self.deidentify.clone()
+    }
+
+    pub fn set_deidentify_policy(&mut self, policy: Arc<crate::DeidentifyPolicy>) {
+        self.deidentify = policy;
     }
 
     /// Form Archiver may store a QuestionnaireResponse and must not return one.
