@@ -10,7 +10,7 @@ use crate::evalexpr::{bind_variables, eval_text, json_value};
 use crate::ext::{
     value_of, ANSWER_EXPR, CALCULATED, CANDIDATE, CONTEXT_EXPR, ENABLE_EXPR, INITIAL, LAUNCH,
 };
-use crate::items::{answer_for, answer_values, answers, each_item, set_answers};
+use crate::items::{answer_for, answer_values, answers, set_answers};
 
 pub fn apply_behavior(
     chart: &mut dyn Chart,
@@ -33,7 +33,7 @@ pub fn apply_behavior(
     let mut candidates = serde_json::Map::new();
     let mut contexts = serde_json::Map::new();
     let items = collect_items(questionnaire);
-    for item in &items {
+    for (item, parent) in &items {
         let link_id = item
             .get("linkId")
             .and_then(|value| value.as_str())
@@ -43,7 +43,11 @@ pub fn apply_behavior(
             continue;
         }
         bind_variables(chart, item, &response, &mut vars)?;
-        let on = item_enabled(chart, item, &response, &vars)?;
+        // R4: when an item is disabled, so are all its descendants.
+        let parent_on = parent
+            .as_ref()
+            .is_none_or(|parent| enabled.get(parent) != Some(&false));
+        let on = parent_on && item_enabled(chart, item, &response, &vars)?;
         enabled.insert(link_id.clone(), on);
         if !on {
             continue;
@@ -124,9 +128,20 @@ pub fn enabled_map(view: &Json) -> BTreeMap<String, bool> {
         .unwrap_or_default()
 }
 
-fn collect_items(questionnaire: &Json) -> Vec<Json> {
+/// Every item in document order, each with the linkId of the item that contains it.
+fn collect_items(questionnaire: &Json) -> Vec<(Json, Option<String>)> {
+    fn walk(node: &Json, parent: Option<&str>, items: &mut Vec<(Json, Option<String>)>) {
+        let Some(children) = node.get("item").and_then(|value| value.as_array()) else {
+            return;
+        };
+        for item in children {
+            items.push((item.clone(), parent.map(str::to_string)));
+            let link_id = item.get("linkId").and_then(|value| value.as_str());
+            walk(item, link_id.or(parent), items);
+        }
+    }
     let mut items = Vec::new();
-    each_item(questionnaire, &mut |item| items.push(item.clone()));
+    walk(questionnaire, None, &mut items);
     items
 }
 
