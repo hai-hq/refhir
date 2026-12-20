@@ -32,6 +32,13 @@ pub trait Chart {
         let _ = (map_url, system, code);
         None
     }
+
+    /// The resources of `type_name` with this `url` that the installed packages define, every
+    /// version of them.
+    fn package_resources(&mut self, type_name: &str, url: &str) -> Vec<Json> {
+        let _ = (type_name, url);
+        Vec::new()
+    }
 }
 
 pub struct NullChart;
@@ -64,6 +71,7 @@ pub struct MemoryChart {
     model: Model,
     repeating: Vec<String>,
     translations: Vec<(String, Option<String>, String, Json)>,
+    packages: Vec<Json>,
 }
 
 impl MemoryChart {
@@ -74,7 +82,14 @@ impl MemoryChart {
             model: Model::new(),
             repeating: Vec::new(),
             translations: Vec::new(),
+            packages: Vec::new(),
         }
+    }
+
+    /// Resources the chart's installed packages define.
+    pub fn with_packages(mut self, packages: Vec<Json>) -> Self {
+        self.packages = packages;
+        self
     }
 
     /// The type model `path_model` answers with, and the elements of it that repeat; the others
@@ -164,6 +179,20 @@ impl Chart for MemoryChart {
                         .is_none_or(|item| system == Some(item))
             })
             .map(|(_, _, _, value)| value.clone())
+    }
+
+    fn package_resources(&mut self, type_name: &str, url: &str) -> Vec<Json> {
+        if !self.allows(type_name) {
+            return Vec::new();
+        }
+        self.packages
+            .iter()
+            .filter(|row| {
+                row.get("resourceType").and_then(|value| value.as_str()) == Some(type_name)
+                    && row.get("url").and_then(|value| value.as_str()) == Some(url)
+            })
+            .cloned()
+            .collect()
     }
 }
 

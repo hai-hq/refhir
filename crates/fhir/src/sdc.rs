@@ -77,6 +77,13 @@ impl Chart for Bridge<'_> {
         }
     }
 
+    fn package_resources(&mut self, type_name: &str, url: &str) -> Vec<Value> {
+        if !self.allows(type_name) {
+            return Vec::new();
+        }
+        self.catalog.package_resources(type_name, url)
+    }
+
     fn path_model(&self) -> Model {
         self.catalog.path_model().clone()
     }

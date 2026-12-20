@@ -380,6 +380,22 @@ is every parameter of the type: `date` on an `Encounter` or an `Observation`, `c
 | `$apply` | `ChargeItemDefinition/[id]` | Prices a ChargeItem under a definition. See [Pricing a charge item](#pricing-a-charge-item-chargeitemdefinitionapply) |
 | `$submit` | `Claim`, `CoverageEligibilityRequest` | Stores a claim, pre-authorisation or eligibility request and answers with a response that says it is queued. See [Submitting a claim](#submitting-a-claim-or-an-eligibility-request) |
 
+### Checking a completed QuestionnaireResponse
+
+When you write a `QuestionnaireResponse` with `status` `completed`, ReFHIR checks its answers against the
+Questionnaire that `questionnaire` names. `$validate` on a `QuestionnaireResponse` runs the same check.
+
+ReFHIR finds the Questionnaire by its canonical. `url|version` names one version, and a `url` alone names
+the latest version. ReFHIR looks in two places:
+
+- The Questionnaires that you wrote through the API.
+- The Questionnaires in the installed packages. A newer version of a package replaces the Questionnaires of
+  the older version.
+
+When a stored Questionnaire and a package Questionnaire have the same `url` and `version`, ReFHIR uses the
+stored one. A Questionnaire from a package is used only for this check and for the SDC operations. It
+has no id, and `GET /Questionnaire` does not return it.
+
 ### Pricing a charge item: `ChargeItemDefinition/$apply`
 
 `POST [base]/ChargeItemDefinition/[id]/$apply` takes the FHIR R4 `Parameters` `chargeItem` (a
