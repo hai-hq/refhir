@@ -896,7 +896,11 @@ fn sync_expansions(store: &dyn ConformanceStore) -> Result<(), FhirError> {
     let mut resources = Vec::new();
     let mut packages = Vec::new();
     let mut by_package: BTreeMap<i64, Vec<NewExpansion>> = BTreeMap::new();
-    for row in &terminology {
+    // A package's Questionnaires are stored with its terminology, and are no part of it.
+    for row in terminology
+        .iter()
+        .filter(|row| row.resource_type != "Questionnaire")
+    {
         by_package.entry(row.package_id).or_default();
         let value: Value = serde_json::from_str(&row.json)
             .map_err(|err| FhirError::Invalid(format!("terminology json: {err}")))?;

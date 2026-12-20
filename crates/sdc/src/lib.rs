@@ -426,6 +426,46 @@ mod tests {
         );
     }
 
+    /// A canonical names a Questionnaire wherever the server holds it: a package's is found by
+    /// `url|version` and by `url` alone (the latest), and a stored one with the same
+    /// `url|version` wins.
+    #[test]
+    fn a_canonical_finds_a_package_questionnaire() {
+        let form = |version: &str, origin: &str| json!({"resourceType": "Questionnaire", "url": "urn:forms:history", "version": version, "title": origin});
+        let mut chart = MemoryChart::new(vec![form("1.0.0", "stored")])
+            .with_packages(vec![form("1.0.0", "package"), form("2.0.0", "package")]);
+        let title = |chart: &mut MemoryChart, canonical: &str| {
+            find_canonical(chart, "Questionnaire", canonical)
+                .unwrap()
+                .map(|found| {
+                    format!(
+                        "{} {}",
+                        found["version"].as_str().unwrap(),
+                        found["title"].as_str().unwrap()
+                    )
+                })
+        };
+        assert_eq!(
+            title(&mut chart, "urn:forms:history|1.0.0").as_deref(),
+            Some("1.0.0 stored")
+        );
+        assert_eq!(
+            title(&mut chart, "urn:forms:history|2.0.0").as_deref(),
+            Some("2.0.0 package")
+        );
+        assert_eq!(
+            title(&mut chart, "urn:forms:history").as_deref(),
+            Some("2.0.0 package")
+        );
+        assert_eq!(title(&mut chart, "urn:forms:history|3.0.0"), None);
+        chart.scopes = Some(vec!["user/Patient.read".into()]);
+        assert_eq!(
+            title(&mut chart, "urn:forms:history|2.0.0"),
+            None,
+            "scopes apply to packages too"
+        );
+    }
+
     /// R4 `open-choice`: a Coding from the options, or free text in `valueString`. `choice`
     /// takes only its options. The same whether the Questionnaire is contained or canonical.
     #[test]

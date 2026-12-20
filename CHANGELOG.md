@@ -23,6 +23,12 @@ These changes ship in 0.2.0.
   token that fails a check gets `401`, also on a tenant with SMART off. Such a tenant serves a
   request with no token as before. See
   [A trusted authorization server](docs/clustering.md#a-trusted-authorization-server).
+- **A package's Questionnaires are kept and resolved.** A package install keeps its Questionnaires, and
+  the install log counts them. A completed `QuestionnaireResponse` and `$validate` find a package's
+  Questionnaire by `url|version`, or by `url` alone for the latest version. Before, they refused the
+  response with "questionnaire … was not found". A stored Questionnaire with the same `url|version`
+  wins. See
+  [Checking a completed QuestionnaireResponse](docs/fhir-api.md#checking-a-completed-questionnaireresponse).
 
 ## [0.1.1] - 2026-12-20
 

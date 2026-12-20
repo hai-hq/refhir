@@ -4387,6 +4387,134 @@ fn validate_checks_a_response_against_its_questionnaire_as_create_does() {
     }
 }
 
+/// A package `name@version` whose files are these Questionnaires, each with a required string
+/// item named by `item`.
+fn questionnaire_package(name: &str, version: &str, forms: &[(&str, &str, &str)]) -> PathBuf {
+    let dir = dep_package(name, version, &[]);
+    for (url, form_version, item) in forms {
+        let questionnaire = json!({
+            "resourceType": "Questionnaire",
+            "id": format!("form-{form_version}"),
+            "url": url,
+            "version": form_version,
+            "status": "active",
+            "item": [{"linkId": item, "type": "string", "required": true}]
+        });
+        std::fs::write(
+            dir.join(format!("Questionnaire-form-{form_version}.json")),
+            questionnaire.to_string(),
+        )
+        .unwrap();
+    }
+    dir
+}
+
+/// What `$validate` and a create of a completed response to `canonical` that answers `items`
+/// refuse it for, as (diagnostics, expression) pairs, after checking the two agree.
+fn response_errors(harness: &Harness, canonical: &str, items: &[&str]) -> Vec<(String, String)> {
+    let item: Vec<Value> = items
+        .iter()
+        .map(|link_id| json!({"linkId": link_id, "answer": [{"valueString": "x"}]}))
+        .collect();
+    let response = json!({
+        "resourceType": "QuestionnaireResponse",
+        "status": "completed",
+        "questionnaire": canonical,
+        "item": item
+    });
+    let validated = run_op(
+        harness,
+        "QuestionnaireResponse/$validate",
+        &json!({"resource": response}),
+    );
+    let created = match run_op(
+        harness,
+        "QuestionnaireResponse/create",
+        &json!({"resource": response}),
+    ) {
+        Ok(_) => Vec::new(),
+        Err(RunError::Fhir(FhirError::Outcome(outcome))) => error_issues(&outcome),
+        Err(other) => panic!("create {canonical}: {other}"),
+    };
+    match validated {
+        Ok(result) => assert_eq!(
+            error_issues(&result.value),
+            created,
+            "$validate {canonical}"
+        ),
+        Err(other) => panic!("$validate {canonical}: {other}"),
+    }
+    created
+}
+
+/// R4: a canonical names a Questionnaire wherever the server holds it. One that an installed
+/// package defines is found by `url|version` and by `url` alone (the latest version), for a
+/// create and for `$validate`; a version the package does not have is not. A newer version of
+/// the package replaces the older one's forms, and a stored Questionnaire with the same
+/// `url|version` wins over the package's.
+#[test]
+fn a_package_questionnaire_is_resolved_by_its_canonical() {
+    let harness = r4_ready();
+    let url = "https://forms.example.org/Questionnaire/history";
+    let missing = |item: &str| {
+        vec![(
+            "required item is missing an answer".to_string(),
+            format!("item.where(linkId='{item}')"),
+        )]
+    };
+    let not_found = |canonical: &str| {
+        vec![(
+            format!("questionnaire {canonical} was not found"),
+            String::new(),
+        )]
+    };
+    let first = questionnaire_package(
+        "example.forms",
+        "1.0.0",
+        &[(url, "0.1.0", "name"), (url, "0.2.0", "complaint")],
+    );
+    install_package_dir(&harness.store, &harness.db, &harness.catalog, &first).unwrap();
+
+    let v1 = format!("{url}|0.1.0");
+    assert_eq!(response_errors(&harness, &v1, &["name"]), vec![]);
+    assert_eq!(response_errors(&harness, &v1, &[]), missing("name"));
+    // With no version, the latest one the package has.
+    assert_eq!(response_errors(&harness, url, &["complaint"]), vec![]);
+    assert_eq!(response_errors(&harness, url, &["name"]), {
+        let mut expected = vec![(
+            "unknown linkId".to_string(),
+            "item.where(linkId='name')".to_string(),
+        )];
+        expected.extend(missing("complaint"));
+        expected
+    });
+    let unknown = format!("{url}|9.9.9");
+    assert_eq!(
+        response_errors(&harness, &unknown, &["name"]),
+        not_found(&unknown)
+    );
+
+    let newer = questionnaire_package("example.forms", "1.1.0", &[(url, "0.3.0", "reason")]);
+    install_package_dir(&harness.store, &harness.db, &harness.catalog, &newer).unwrap();
+    assert_eq!(response_errors(&harness, &v1, &["name"]), not_found(&v1));
+    let v3 = format!("{url}|0.3.0");
+    assert_eq!(response_errors(&harness, &v3, &["reason"]), vec![]);
+
+    apply(
+        &harness,
+        "Questionnaire/create",
+        json!({"resource": {
+            "resourceType": "Questionnaire",
+            "url": url,
+            "version": "0.3.0",
+            "status": "active",
+            "item": [{"linkId": "own", "type": "string", "required": true}]
+        }}),
+    );
+    assert_eq!(response_errors(&harness, &v3, &["own"]), vec![]);
+    assert_eq!(response_errors(&harness, url, &["own"]), vec![]);
+}
+
 #[test]
 fn patch_checks_completed_responses_and_archiver_rejects_it() {
     let harness = ready();

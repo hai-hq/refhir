@@ -220,6 +220,9 @@ struct Core {
     schema: Schema,
     terms: MemoryTerminology,
     compartments: BTreeMap<String, Compartment>,
+    /// The Questionnaires the installed packages define, which `QuestionnaireResponse` resolves
+    /// by canonical.
+    questionnaires: Vec<Value>,
     /// Whether any stored expansion was made under other rules than the current ones, so that it
     /// may be wrong and the stored expansions need rebuilding.
     stale_expansions: bool,
@@ -491,6 +494,7 @@ impl Catalog {
                 schema: Schema::default(),
                 terms: MemoryTerminology::default(),
                 compartments: compartment::load(&[]),
+                questionnaires: Vec::new(),
                 stale_expansions: false,
                 reads_shared_rows: false,
             }),
@@ -561,6 +565,7 @@ impl Catalog {
         let core = Arc::make_mut(&mut self.core);
         core.terms = part.terms;
         core.compartments = part.compartments;
+        core.questionnaires = part.questionnaires;
         core.stale_expansions = part.stale_expansions;
     }
 
@@ -710,6 +715,7 @@ impl Catalog {
             schema: definitions.schema,
             terms: terminology.terms,
             compartments: terminology.compartments,
+            questionnaires: terminology.questionnaires,
             stale_expansions: terminology.stale_expansions,
             reads_shared_rows: false,
         }))
@@ -857,6 +863,20 @@ impl Catalog {
 
     pub fn compartment(&self, code: &str) -> Option<&Compartment> {
         self.core.compartments.get(code)
+    }
+
+    /// The resources of `type_name` with this `url` that the installed packages define, every
+    /// version of them. Only Questionnaires are held this way.
+    pub fn package_resources(&self, type_name: &str, url: &str) -> Vec<Value> {
+        if type_name != "Questionnaire" {
+            return Vec::new();
+        }
+        self.core
+            .questionnaires
+            .iter()
+            .filter(|item| item.get("url").and_then(Value::as_str) == Some(url))
+            .cloned()
+            .collect()
     }
 
     pub fn resource_models(&self) -> impl Iterator<Item = &ResourceModel> {
@@ -1259,6 +1279,7 @@ fn add_parameters(
 pub(crate) struct CompiledTerminology {
     terms: MemoryTerminology,
     compartments: BTreeMap<String, Compartment>,
+    questionnaires: Vec<Value>,
     stale_expansions: bool,
 }
 
@@ -1287,6 +1308,7 @@ impl CompiledTerminology {
 struct TerminologyCompiler {
     builder: TerminologyBuilder,
     compartment_definitions: Vec<Value>,
+    questionnaires: Vec<Value>,
     stale_expansions: bool,
     /// Set when terminology is to be read from the store when used: then the builder is told
     /// what each row is stored under, and keeps no more than an index.
@@ -1304,6 +1326,7 @@ impl TerminologyCompiler {
                 None => TerminologyBuilder::for_stored(fhir_version),
             },
             compartment_definitions: Vec::new(),
+            questionnaires: Vec::new(),
             stale_expansions: false,
         }
     }
@@ -1315,10 +1338,11 @@ impl TerminologyCompiler {
         for batch in batches(rows, |row| row.json.len()) {
             let parsed = parse_all(batch, |row| &row.json, "terminology json")?;
             for (row, json) in batch.iter().zip(parsed) {
-                if json.get("resourceType").and_then(|value| value.as_str())
-                    == Some("CompartmentDefinition")
-                {
+                let resource_type = json.get("resourceType").and_then(|value| value.as_str());
+                if resource_type == Some("CompartmentDefinition") {
                     self.compartment_definitions.push(json);
+                } else if resource_type == Some("Questionnaire") {
+                    self.questionnaires.push(json);
                 } else if self.stored {
                     self.builder
                         .add_stored_resource(row.package_id, &row.url, json);
@@ -1353,6 +1377,7 @@ impl TerminologyCompiler {
         CompiledTerminology {
             terms: self.builder.finish(),
             compartments: compartment::load(&self.compartment_definitions),
+            questionnaires: self.questionnaires,
             stale_expansions: self.stale_expansions,
         }
     }
@@ -1581,6 +1606,7 @@ mod shared_core_tests {
         replaced.replace_terminology(CompiledTerminology {
             terms: MemoryTerminology::default(),
             compartments: compartment::load(&[]),
+            questionnaires: Vec::new(),
             stale_expansions: true,
         });
         assert!(!replaced.shares_definitions_with(&first));

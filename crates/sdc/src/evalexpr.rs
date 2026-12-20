@@ -226,10 +226,26 @@ pub fn find_canonical(
         Some((url, version)) => (url, Some(version)),
         None => (canonical, None),
     };
-    let rows = chart.search_type(type_name, &[("url", url.to_string())])?;
-    let mut rows = rows
+    let version_of = |row: &Json| {
+        row.get("version")
+            .and_then(|value| value.as_str())
+            .map(str::to_string)
+    };
+    let mut rows: Vec<Json> = chart
+        .search_type(type_name, &[("url", url.to_string())])?
         .into_iter()
-        .filter(|row| row.get("url").and_then(|value| value.as_str()) == Some(url));
+        .filter(|row| row.get("url").and_then(|value| value.as_str()) == Some(url))
+        .collect();
+    // A canonical names the resource wherever the server holds it, so the installed packages
+    // are asked too. A stored resource wins over a package's with the same url and version.
+    let stored: Vec<Option<String>> = rows.iter().map(version_of).collect();
+    rows.extend(
+        chart
+            .package_resources(type_name, url)
+            .into_iter()
+            .filter(|row| !stored.contains(&version_of(row))),
+    );
+    let mut rows = rows.into_iter();
     Ok(match version {
         Some(version) => {
             rows.find(|row| row.get("version").and_then(|value| value.as_str()) == Some(version))

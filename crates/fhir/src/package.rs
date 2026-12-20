@@ -335,10 +335,16 @@ pub(crate) fn stage_new_package(
     let version = package.version.clone();
     let outcome = store.install_package(&package).map_err(install_error)?;
     let stored = started.elapsed();
+    let questionnaires = package
+        .terminology
+        .iter()
+        .filter(|row| row.resource_type == "Questionnaire")
+        .count();
     let counts = (
         package.structure_definitions.len(),
         package.search_parameters.len(),
-        package.terminology.len(),
+        package.terminology.len() - questionnaires,
+        questionnaires,
     );
     // The catalog rebuild below reads everything back from the store. The package's own copy of
     // it, which is as large as the package, is not needed any more, so it is not kept alive
@@ -371,6 +377,7 @@ struct Counting<'a> {
     definitions: usize,
     parameters: usize,
     terminology: usize,
+    questionnaires: usize,
 }
 
 impl PackageRows for Counting<'_> {
@@ -388,7 +395,12 @@ impl PackageRows for Counting<'_> {
     }
 
     fn terminology(&mut self, rows: &[NewTerminology]) -> Result<(), InstallError> {
-        self.terminology += rows.len();
+        let questionnaires = rows
+            .iter()
+            .filter(|row| row.resource_type == "Questionnaire")
+            .count();
+        self.questionnaires += questionnaires;
+        self.terminology += rows.len() - questionnaires;
         self.rows.terminology(rows)
     }
 
@@ -415,19 +427,21 @@ pub(crate) fn stage_package_in_pieces(
     publish_now: bool,
 ) -> Result<Option<PendingBackfill>, FhirError> {
     let started = std::time::Instant::now();
-    let mut counts = (0, 0, 0);
+    let mut counts = (0, 0, 0, 0);
     let mut counting_feed = |rows: &mut dyn PackageRows| {
         let mut counting = Counting {
             rows,
             definitions: 0,
             parameters: 0,
             terminology: 0,
+            questionnaires: 0,
         };
         let fed = feed(&mut counting);
         counts = (
             counting.definitions,
             counting.parameters,
             counting.terminology,
+            counting.questionnaires,
         );
         fed
     };
@@ -486,7 +500,7 @@ pub(crate) fn stage_given_package(
         db,
         catalog,
         (name, version),
-        (0, 0, 0),
+        (0, 0, 0, 0),
         &format!("linked {stored:.1?}"),
         (started, stored),
         outcome,
@@ -503,7 +517,7 @@ fn finish_staging(
     db: &Database,
     catalog: &RwLock<Catalog>,
     (name, version): (&str, &str),
-    counts: (usize, usize, usize),
+    counts: (usize, usize, usize, usize),
     stored_note: &str,
     (started, stored): (std::time::Instant, std::time::Duration),
     outcome: InstallOutcome,
@@ -532,10 +546,11 @@ fn finish_staging(
     } else {
         tracing::info!(
             target: "refhir_engine",
-            "installed {name}@{version}: {} definitions, {} search parameters, {} terminology resources; {stored_note}{catalog_time}",
+            "installed {name}@{version}: {} definitions, {} search parameters, {} terminology resources, {} questionnaires; {stored_note}{catalog_time}",
             counts.0,
             counts.1,
             counts.2,
+            counts.3,
         );
     }
     if !outcome.inserted {
@@ -1255,6 +1270,7 @@ fn is_kept(resource_type: Option<&str>) -> bool {
             | Some("ValueSet")
             | Some("ConceptMap")
             | Some("CompartmentDefinition")
+            | Some("Questionnaire")
     )
 }
 
@@ -1298,6 +1314,7 @@ pub(crate) fn read_package(path: &Path) -> Result<NewPackage, FhirError> {
     let mut parameters = Vec::new();
     let mut terminology_rows = Vec::new();
     let mut terminology_error = None;
+    let mut questionnaire_keys = BTreeSet::new();
     let mut expanded = TerminologyBuilder::for_package(None);
     for entry in fs::read_dir(&root).map_err(|err| FhirError::Invalid(err.to_string()))? {
         let entry = entry.map_err(|err| FhirError::Invalid(err.to_string()))?;
@@ -1362,6 +1379,18 @@ pub(crate) fn read_package(path: &Path) -> Result<NewPackage, FhirError> {
                     }
                 }
                 expanded.add_resource(0, value);
+                continue;
+            }
+            // Kept with the terminology, which is stored per package and per tenant, but never
+            // compiled into it: the catalog holds them for `QuestionnaireResponse.questionnaire`.
+            // One with no url cannot be named, and a second with the same url and version is
+            // never chosen; neither stops the install, as an unkept resource never did.
+            Some("Questionnaire") => {
+                if let Some(row) = questionnaire_row(&value) {
+                    if questionnaire_keys.insert(row.url.clone()) {
+                        terminology_rows.push(row);
+                    }
+                }
                 continue;
             }
             _ => continue,
@@ -1473,6 +1502,16 @@ pub(crate) fn terminology_row(resource: &Value) -> Result<NewTerminology, FhirEr
         url: required_str(resource, "url")?,
         json: resource.to_string(),
     })
+}
+
+/// A Questionnaire's row, under `url|version` when it has a version, so that a package may carry
+/// more than one version of a form.
+fn questionnaire_row(resource: &Value) -> Option<NewTerminology> {
+    let mut row = terminology_row(resource).ok()?;
+    if let Some(version) = resource.get("version").and_then(Value::as_str) {
+        row.url = format!("{}|{version}", row.url);
+    }
+    Some(row)
 }
 
 fn structure_row(definition: &Value) -> Result<NewStructureDefinition, FhirError> {
