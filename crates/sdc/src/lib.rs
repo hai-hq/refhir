@@ -258,6 +258,174 @@ mod tests {
         assert!(prepare_completed(&mut chart, &present).is_ok());
     }
 
+    /// A sheet like a pre-visit history: `plain` is an optional group, `gated` shows when `any` is
+    /// yes, `ne` when `any` is not no, and `both` (repeating) when `any` is yes and `flag` is true.
+    /// Each group has a required name and an optional note.
+    fn gated_sheet() -> Json {
+        let group = |id: &str, extra: Json| {
+            let mut item = json!({
+                "linkId": id,
+                "type": "group",
+                "item": [
+                    {"linkId": format!("{id}-name"), "type": "string", "required": true},
+                    {"linkId": format!("{id}-note"), "type": "string"}
+                ]
+            });
+            for (key, value) in extra.as_object().unwrap() {
+                item[key] = value.clone();
+            }
+            item
+        };
+        let any = |operator: &str, code: &str| json!({"question": "any", "operator": operator, "answerCoding": {"system": "urn:t", "code": code}});
+        json!({
+            "resourceType": "Questionnaire",
+            "url": "urn:probe:q",
+            "version": "1",
+            "status": "active",
+            "item": [
+                {"linkId": "any", "type": "choice", "answerOption": [
+                    {"valueCoding": {"system": "urn:t", "code": "yes"}},
+                    {"valueCoding": {"system": "urn:t", "code": "no"}}
+                ]},
+                {"linkId": "flag", "type": "boolean"},
+                group("plain", json!({})),
+                group("gated", json!({"enableWhen": [any("=", "yes")]})),
+                group("ne", json!({"enableWhen": [any("!=", "no")]})),
+                group("both", json!({
+                    "repeats": true,
+                    "enableBehavior": "all",
+                    "enableWhen": [
+                        any("=", "yes"),
+                        {"question": "flag", "operator": "=", "answerBoolean": true}
+                    ]
+                }))
+            ]
+        })
+    }
+
+    /// The linkIds a completed response with `items` is refused as missing a required answer.
+    fn missing_required(items: Json) -> Vec<String> {
+        let mut chart = MemoryChart::new(vec![gated_sheet()]);
+        let response = json!({
+            "resourceType": "QuestionnaireResponse",
+            "questionnaire": "urn:probe:q|1",
+            "status": "completed",
+            "item": items
+        });
+        let Err(outcome) = prepare_completed(&mut chart, &response) else {
+            return Vec::new();
+        };
+        outcome["issue"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|issue| {
+                assert_eq!(
+                    issue["diagnostics"], "required item is missing an answer",
+                    "{issue}"
+                );
+                let expression = issue["expression"][0].as_str().unwrap();
+                expression
+                    .trim_start_matches("item.where(linkId='")
+                    .trim_end_matches("')")
+                    .to_string()
+            })
+            .collect()
+    }
+
+    fn any_is(code: &str) -> Json {
+        json!({"linkId": "any", "answer": [{"valueCoding": {"system": "urn:t", "code": code}}]})
+    }
+
+    fn flag_is(on: bool) -> Json {
+        json!({"linkId": "flag", "answer": [{"valueBoolean": on}]})
+    }
+
+    fn note_only(group: &str) -> Json {
+        json!({"linkId": group, "item": [
+            {"linkId": format!("{group}-note"), "answer": [{"valueString": "n"}]}
+        ]})
+    }
+
+    fn named(group: &str) -> Json {
+        json!({"linkId": group, "item": [
+            {"linkId": format!("{group}-name"), "answer": [{"valueString": "x"}]}
+        ]})
+    }
+
+    /// R4: a required item nested in a group is asked for only when the group is present, and
+    /// never when the group, or an item that contains it, is disabled by `enableWhen`.
+    #[test]
+    fn a_required_item_in_an_absent_or_disabled_group_is_not_required() {
+        let none: Vec<String> = Vec::new();
+        // An optional group left out, and every gate closed: `any` unanswered, `!=` unanswered.
+        assert_eq!(missing_required(json!([])), none);
+        // `any` is no: `gated` and `both` are off, and `ne` is off because `any` equals no.
+        assert_eq!(missing_required(json!([any_is("no")])), none);
+        // `both` needs `any` yes and `flag` true; with `flag` false it is off.
+        assert_eq!(
+            missing_required(json!([any_is("yes"), flag_is(false)])),
+            none
+        );
+        // Enabled groups that are not required may still be left out.
+        assert_eq!(
+            missing_required(json!([any_is("yes"), flag_is(true)])),
+            none
+        );
+        // A disabled group's answers are dropped, so a half-filled one does not count.
+        assert_eq!(
+            missing_required(json!([any_is("no"), note_only("gated"), note_only("ne")])),
+            none
+        );
+        let mut chart = MemoryChart::new(vec![]);
+        let view =
+            apply_behavior(&mut chart, &gated_sheet(), &json!({"item": [any_is("no")]})).unwrap();
+        assert_eq!(view["enabled"]["gated"], false);
+        assert_eq!(
+            view["enabled"]["gated-name"], false,
+            "descendants of a disabled item"
+        );
+        assert_eq!(view["enabled"]["plain-name"], true);
+    }
+
+    #[test]
+    fn a_required_item_in_a_present_and_enabled_group_is_still_required() {
+        assert_eq!(
+            missing_required(json!([note_only("plain")])),
+            ["plain-name"]
+        );
+        assert_eq!(
+            missing_required(json!([any_is("yes"), note_only("gated"), note_only("ne")])),
+            ["gated-name", "ne-name"]
+        );
+        assert_eq!(
+            missing_required(json!([any_is("yes"), flag_is(true), note_only("both")])),
+            ["both-name"]
+        );
+        // Every instance of a repeating group needs its own required answer.
+        assert_eq!(
+            missing_required(json!([
+                any_is("yes"),
+                flag_is(true),
+                named("both"),
+                note_only("both")
+            ])),
+            ["both-name"]
+        );
+        assert_eq!(
+            missing_required(json!([
+                any_is("yes"),
+                flag_is(true),
+                named("plain"),
+                named("gated"),
+                named("ne"),
+                named("both"),
+                named("both")
+            ])),
+            Vec::<String>::new()
+        );
+    }
+
     /// R4 `open-choice`: a Coding from the options, or free text in `valueString`. `choice`
     /// takes only its options. The same whether the Questionnaire is contained or canonical.
     #[test]

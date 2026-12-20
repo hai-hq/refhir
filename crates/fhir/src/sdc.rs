@@ -232,6 +232,37 @@ pub fn prepare_store(
     }
 }
 
+/// The issues `prepare_store` would refuse a QuestionnaireResponse for, so `$validate` reports
+/// what a create refuses.
+pub fn store_issues(
+    tx: &mut Transaction,
+    catalog: &Catalog,
+    args: &Value,
+    resource: &Value,
+) -> Vec<Value> {
+    if resource
+        .get("resourceType")
+        .and_then(|value| value.as_str())
+        != Some("QuestionnaireResponse")
+        || catalog.sdc_archiver()
+    {
+        return Vec::new();
+    }
+    let mut chart = Bridge {
+        tx,
+        catalog,
+        scopes: scopes_of(args),
+    };
+    match refhir_sdc::prepare_completed(&mut chart, resource) {
+        Ok(_) => Vec::new(),
+        Err(outcome) => outcome
+            .get("issue")
+            .and_then(|value| value.as_array())
+            .cloned()
+            .unwrap_or_default(),
+    }
+}
+
 fn expect(actual: &str, wanted: &str) -> Result<(), FhirError> {
     if actual == wanted {
         Ok(())
