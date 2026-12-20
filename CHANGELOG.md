@@ -10,7 +10,7 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
 
 ## [Unreleased]
 
-These changes ship in 0.2.0.
+## [0.1.2] - 2026-12-20
 
 ### Added
 
@@ -1372,7 +1372,8 @@ The first release. Everything below is new.
   Docker Compose cluster behind HAProxy, and an Inferno profile for SMART conformance runs.
 - `refhir --version`.
 
-[Unreleased]: https://github.com/hai-hq/refhir/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/hai-hq/refhir/compare/v0.1.2...HEAD
+[0.1.2]: https://github.com/hai-hq/refhir/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/hai-hq/refhir/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/hai-hq/refhir/compare/v0.0.15...v0.1.0
 [0.0.15]: https://github.com/hai-hq/refhir/compare/v0.0.14...v0.0.15
