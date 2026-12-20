@@ -305,6 +305,7 @@ fn execute(parsed: Parsed) -> Result<(), Box<dyn std::error::Error>> {
                     },
                     limits: settings.limits,
                     public_url: None,
+                    smart_trust: None,
                 };
                 let settings = serde_json::to_value(settings)?;
                 match refhir_postgres::create_tenant_with(&url, &name, &settings)? {

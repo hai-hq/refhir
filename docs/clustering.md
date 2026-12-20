@@ -294,7 +294,7 @@ or to a request with the admin token; anyone else gets only `status` and `role`.
 | `POST /admin/tenants` | Creates a tenant and opens it before it answers: `201` with the tenant. Idempotent: the same body again is `200` with the tenant that is there, and a different body for an existing name is `409`. A tenant that cannot be opened is not kept (`422`), so the request can be sent again once it is fixed |
 | `GET /admin/tenants` | Every tenant, with its status and how this process serves it |
 | `GET /admin/tenants/{name}` | One tenant: status, settings, its public URL, the packages and versions it holds, its size (documents and index rows, in rows and bytes), whether it holds the compiled catalog that tenants with the same definitions share (`served.shared_catalog`), and this process's counters for it |
-| `PATCH /admin/tenants/{name}` | Changes what the body names of a tenant that exists, and leaves the rest. Today that is `packages`, `health_cards` and `public_url` (below). The change is kept in the registry and every process that serves the tenant applies it within moments, with no restart; a request that is not valid is a `400` and changes nothing |
+| `PATCH /admin/tenants/{name}` | Changes what the body names of a tenant that exists, and leaves the rest. Today that is `packages`, `health_cards`, `public_url` and `smart_trust` (below). The change is kept in the registry and every process that serves the tenant applies it within moments, with no restart; a request that is not valid is a `400` and changes nothing |
 | `POST /admin/tenants/{name}/health-cards/rotate` | Makes a new Health Cards signing key for the tenant, which signs from then on, and keeps the replaced key's public half in the tenant's key set: `200` with `{"tenant", "kid", "replaced_kid", "keys"}`. `409` for a tenant that does not issue cards or whose key was changed by a request at the same time (ask again), `404` for no such tenant |
 | `DELETE /admin/tenants/{name}` | Soft delete: the tenant is not served from then on, and its rows are removed once the grace period is over. `?grace=24h` (`30s`, `15m`, `24h`, `7d`; default `[tenants] delete_grace`, 7 days) and `?export=false` change that. `grace=0` removes it at once |
 | `POST /admin/tenants/{name}/restore` | Brings back a deleted tenant whose rows have not been removed |
@@ -310,7 +310,8 @@ or to a request with the admin token; anyone else gets only `status` and `role`.
   "smart": true,
   "health_cards": {"enabled": true, "issuer": "https://cards.example.com"},
   "limits": {"requests_per_second": 200, "burst": 400, "storage_bytes": 53687091200, "connections": 4},
-  "public_url": "https://gw.example.com/fhir/acme"
+  "public_url": "https://gw.example.com/fhir/acme",
+  "smart_trust": null
 }
 ```
 
@@ -407,6 +408,71 @@ a new authorization's `aud` and a `private_key_jwt` assertion have to name the n
 `[address]/oauth/oidc/callback`, so it moves too: register the new one with the identity provider
 before the change, or sign-ins fail.
 
+#### A trusted authorization server
+
+`smart_trust` names an authorization server whose access tokens the tenant accepts. The tenant
+checks each such token and then enforces it as one of its own tokens. Use it when sign-in happens
+on another server, for example behind a gateway. Give it when you create the tenant, or set it
+later:
+
+```bash
+curl -X PATCH "$REFHIR/admin/tenants/acme" -H "authorization: Bearer $ADMIN_TOKEN" \
+  -H 'content-type: application/json' -d '{"smart_trust": {
+    "issuer": "https://auth.example.com/api/auth",
+    "jwks_uri": "https://auth.example.com/api/auth/jwks",
+    "audience": "https://gw.example.com/fhir/acme",
+    "authorization_endpoint": "https://auth.example.com/api/auth/oauth2/authorize",
+    "token_endpoint": "https://auth.example.com/api/auth/oauth2/token",
+    "revocation_endpoint": "https://auth.example.com/api/auth/oauth2/revoke",
+    "scopes_supported": ["openid", "fhirUser", "launch/patient", "patient/*.rs"],
+    "capabilities": ["launch-standalone", "client-public", "context-standalone-patient", "permission-v2"]
+  }}'
+```
+
+| Member | Required | Meaning |
+|--------|----------|---------|
+| `issuer` | Yes | The `iss` of the tokens. The tenant compares it exactly. |
+| `jwks_uri` | Yes | The key set that signs the tokens. It must be `https`, or `http` on a loopback host. |
+| `audience` | No | The `aud` that the tokens must name. The default is the tenant's public URL. |
+| `authorization_endpoint` | Yes | Named in discovery. |
+| `token_endpoint` | Yes | Named in discovery. |
+| `revocation_endpoint` | No | Named in discovery. |
+| `scopes_supported` | No | Named in discovery. The default is an empty list. |
+| `capabilities` | No | Named in discovery. The default is an empty list. |
+
+`"smart_trust": null` removes the setting. A setting that is not valid gets a `400` and changes
+nothing. The tenant applies a change from its next request, with no restart. When the
+[audit trail](governance.md) is on, the trail records the change with the subtype `smart-trust`.
+
+The tenant accepts a token when all of these are true:
+
+- The token is a JWT signed with `RS256`, `ES256`, or `EdDSA` by a key in the key set. The tenant
+  refuses `none` and `HS*`.
+- `iss` is `issuer`, and `aud` (a string or a list of strings) names the audience.
+- `exp` is in the future and `nbf`, if present, is in the past, with 30 seconds of clock skew.
+- `sub`, `client_id`, and `scope` are strings. Each claim has its correct type.
+- `scope` has no `system/` scope. A `patient/` scope comes with a `patient` claim.
+
+The tenant then enforces `scope`, `patient`, and `fhirUser` as it enforces its own tokens: on each
+entry of a batch or transaction, GraphQL, `_include`, `_revinclude`, `_has`, chains, conditional
+writes, the patient compartment (with `vread` and history), query-limited scopes, the
+`deidentified` scope, each `/sync` message and live query, and MCP. The audit trail records the
+token's `client_id` and `sub`.
+
+The tenant keeps the key set for one hour. A token with an unknown `kid` makes the tenant fetch the
+key set again, at most once in 10 seconds.
+
+A tenant with `smart` off keeps its behavior for a request with no `Authorization` header and no
+`access_token`: it serves the request with full access. A request with a credential is different.
+If the token fails a check, the tenant answers `401` with
+`WWW-Authenticate: Bearer error="invalid_token"`. The tenant never serves such a request as one with
+no token. An `Authorization` header that is not a bearer token also gets `401`.
+
+Discovery names the trusted server. `/.well-known/smart-configuration` and the CapabilityStatement's
+`rest.security` (the `SMART-on-FHIR` service and the `oauth-uris` extension) give its endpoints,
+scopes, and capabilities, and they need no token. The tenant does not offer its own `/oauth/*`, and
+`/.well-known/oauth-authorization-server` answers `404`.
+
 With `smart` on, the response also carries the tenant's `registration_token` and the
 `confidential` client's secret, which are the only time the API hands them out (they can be made
 again from the process's two secrets and the name). A tenant name is lowercase letters, digits and
@@ -427,9 +493,9 @@ On a replica, a request that changes tenants is sent on to the primary (`--prima
 write is; a standby answers `503` until it has taken over.
 
 `refhir tenant` does the same against the database, without the process: `create` takes the same
-settings as flags (except a tenant's own `public_url`, which only the admin API sets), `delete` the
-grace period, an export directory and `--yes`, and the processes
-that serve every tenant follow what it changes. (It does not open the tenant, so a `create` that
+settings as flags (except a tenant's own `public_url` and `smart_trust`, which only the admin API
+sets), `delete` the grace period, an export directory and `--yes`, and the processes that serve
+every tenant follow what it changes. (It does not open the tenant, so a `create` that
 names a package the process cannot install shows up as the tenant being `unavailable` instead of
 being refused.)
 

@@ -6,6 +6,7 @@ mod oidc;
 mod scopes;
 mod signing;
 mod store;
+mod trust;
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -24,6 +25,8 @@ use store::normalize_patient_id;
 
 pub use oidc::{FhirUserLookup, Oidc, OidcConfig};
 pub use store::SmartStore;
+pub use trust::SmartTrust;
+pub(crate) use trust::TrustCell;
 
 #[cfg(test)]
 pub(crate) use interact::patient_exists;
@@ -75,7 +78,9 @@ pub struct SyncSession {
 /// The bearer token a socket was opened with, and where to ask whether it still stands.
 #[derive(Clone)]
 struct Credential {
-    smart: std::sync::Arc<SmartStore>,
+    /// Where the server's own tokens are revoked. `None` for a trusted issuer's token, which
+    /// stands until it expires.
+    smart: Option<std::sync::Arc<SmartStore>>,
     token: String,
     /// When the token expires, in seconds since the epoch.
     expires_at: u64,
@@ -106,18 +111,11 @@ pub fn check(
     path: &str,
     _patient: Option<&str>,
 ) -> Option<Response> {
-    if !app.config.auth {
-        return None;
-    }
-    let Some(token) = resolve_token(headers, query) else {
-        return Some(unauthorized("a bearer token is required"));
+    let record = match caller(app, headers, query) {
+        Caller::Open => return None,
+        Caller::Refused(why) => return Some(unauthorized(&why)),
+        Caller::Known { record, .. } => record,
     };
-    let Some(record) = app.smart.token(&token) else {
-        return Some(unauthorized("unknown token"));
-    };
-    if record.exp <= now() {
-        return Some(unauthorized("token expired"));
-    }
     let interaction = http_interaction(method, path);
     // Where a PUT may create what it names, the scope that lets it update must let it create too:
     // the request cannot be told apart beforehand from one that only updates.
@@ -179,10 +177,15 @@ pub(crate) fn require_scopes(
     query: Option<&str>,
     needs: &[(String, &str)],
 ) -> Option<Response> {
-    if !app.config.auth {
-        return None;
-    }
-    let scopes = token_scopes(app, headers, query).unwrap_or_default();
+    let scopes = match caller(app, headers, query) {
+        // The guard checked this request's token already; its scopes hold here too.
+        Caller::Open => match CALLER_SCOPES.try_with(|scopes| scopes.to_vec()) {
+            Ok(scopes) => scopes,
+            Err(_) => return None,
+        },
+        Caller::Refused(why) => return Some(unauthorized(&why)),
+        Caller::Known { record, .. } => record.scopes,
+    };
     for (resource_type, interaction) in needs {
         if !scopes
             .iter()
@@ -213,14 +216,9 @@ pub fn patient_compartment(
     headers: &HeaderMap,
     query: Option<&str>,
 ) -> Option<String> {
-    if !app.config.auth {
+    let Caller::Known { record, .. } = caller(app, headers, query) else {
         return None;
-    }
-    let token = resolve_token(headers, query)?;
-    let record = app.smart.token(&token)?;
-    if record.exp <= now() {
-        return None;
-    }
+    };
     let patient_scope = record
         .scopes
         .iter()
@@ -240,30 +238,29 @@ pub fn open_sync_session(
     headers: &HeaderMap,
     query: Option<&str>,
 ) -> Result<SyncSession, Response> {
-    if !app.config.auth {
-        // Where SMART is off any caller may do anything, as over REST.
-        return Ok(SyncSession {
-            scopes: vec!["system/*.cruds".into()],
-            update_create: app.catalog.read().expect("catalog").update_create(),
-            ..SyncSession::default()
-        });
-    }
-    let Some(token) = resolve_token(headers, query) else {
-        return Err(unauthorized("a bearer token is required"));
+    let (token, record, trusted) = match caller(app, headers, query) {
+        // Where SMART is off any caller with no token may do anything, as over REST.
+        Caller::Open => {
+            return Ok(SyncSession {
+                scopes: vec!["system/*.cruds".into()],
+                update_create: app.catalog.read().expect("catalog").update_create(),
+                ..SyncSession::default()
+            })
+        }
+        Caller::Refused(why) => return Err(unauthorized(&why)),
+        Caller::Known {
+            token,
+            record,
+            trusted,
+        } => (token, record, trusted),
     };
-    let Some(record) = app.smart.token(&token) else {
-        return Err(unauthorized("unknown token"));
-    };
-    if record.exp <= now() {
-        return Err(unauthorized("token expired"));
-    }
     if record.scopes.is_empty() {
         return Err(unauthorized("token has no scopes"));
     }
     Ok(SyncSession {
         update_create: app.catalog.read().expect("catalog").update_create(),
         credential: Some(Credential {
-            smart: app.smart.clone(),
+            smart: (!trusted).then(|| app.smart.clone()),
             token,
             expires_at: record.exp,
         }),
@@ -316,7 +313,9 @@ impl SyncSession {
         if credential.expires_at <= now() {
             return false;
         }
-        let smart = credential.smart.clone();
+        let Some(smart) = credential.smart.clone() else {
+            return true;
+        };
         let token = credential.token.clone();
         let cached = smart.token_is_cached(&token);
         let lookup = move || smart.token(&token).is_some_and(|record| record.exp > now());
@@ -857,7 +856,81 @@ pub fn resolve_token(headers: &HeaderMap, query: Option<&str>) -> Option<String>
 /// True when checking this request needs no database read: there is no token to look up, or
 /// it is cached.
 pub fn lookup_is_cheap(app: &AppState, headers: &HeaderMap, query: Option<&str>) -> bool {
-    resolve_token(headers, query).is_none_or(|token| app.smart.token_is_cached(&token))
+    let Some(token) = resolve_token(headers, query) else {
+        return true;
+    };
+    if let Some(issuer) = app.trust.get() {
+        if trust::looks_like_jwt(&token) {
+            let audience = issuer.audience(app.public_url().as_deref());
+            return issuer.is_cached(&token, audience.as_deref());
+        }
+    }
+    app.smart.token_is_cached(&token)
+}
+
+/// Who a request comes from, by the token it carries.
+pub(crate) enum Caller {
+    /// SMART is off and the request carries no credential: it may do anything.
+    Open,
+    /// A token that checks out: one the server issued, or one its trusted issuer did (`trusted`).
+    Known {
+        token: String,
+        record: Box<Token>,
+        trusted: bool,
+    },
+    /// A credential that does not check out, or none where one is needed.
+    Refused(String),
+}
+
+/// The caller of a request. A request that carries a credential is never [`Caller::Open`]: where
+/// SMART is off but an issuer is trusted, its token is checked, and refused if it fails.
+pub(crate) fn caller(app: &AppState, headers: &HeaderMap, query: Option<&str>) -> Caller {
+    let presented = resolve_token(headers, query);
+    if let Some(issuer) = app.trust.get() {
+        match &presented {
+            None if headers.contains_key(header::AUTHORIZATION) => {
+                return Caller::Refused("the Authorization header is not a bearer token".into());
+            }
+            Some(token) if trust::looks_like_jwt(token) => {
+                let audience = issuer.audience(app.public_url().as_deref());
+                return match issuer.verify(token, audience.as_deref()) {
+                    Ok(record) => Caller::Known {
+                        token: token.clone(),
+                        record: Box::new(record),
+                        trusted: true,
+                    },
+                    Err(why) => Caller::Refused(why),
+                };
+            }
+            Some(_) if !app.config.auth => {
+                return Caller::Refused("the token is not one of the trusted issuer's".into());
+            }
+            _ => {}
+        }
+    }
+    if !app.config.auth {
+        return Caller::Open;
+    }
+    let Some(token) = presented else {
+        return Caller::Refused("a bearer token is required".into());
+    };
+    match app.smart.token(&token) {
+        None => Caller::Refused("unknown token".into()),
+        Some(record) if record.exp <= now() => Caller::Refused("token expired".into()),
+        Some(record) => Caller::Known {
+            token,
+            record: Box::new(record),
+            trusted: false,
+        },
+    }
+}
+
+/// Whether this request's token is checked: SMART is on, or an issuer is trusted and the request
+/// carries a credential.
+pub(crate) fn enforced(app: &AppState, headers: &HeaderMap, query: Option<&str>) -> bool {
+    app.config.auth
+        || (app.trust.get().is_some()
+            && (headers.contains_key(header::AUTHORIZATION) || query_token(query).is_some()))
 }
 
 /// Whether these scopes may read what the server recorded about its callers: a `system/` scope
@@ -878,13 +951,9 @@ pub(crate) fn identity(
     headers: &HeaderMap,
     query: Option<&str>,
 ) -> Option<crate::governance::Identity> {
-    if !app.config.auth {
+    let Caller::Known { record, .. } = caller(app, headers, query) else {
         return None;
-    }
-    let record = app.smart.token(&resolve_token(headers, query)?)?;
-    if record.exp <= now() {
-        return None;
-    }
+    };
     Some(crate::governance::Identity {
         client_id: record.client_id,
         user: record.sub,
@@ -897,8 +966,10 @@ pub fn token_scopes(
     headers: &HeaderMap,
     query: Option<&str>,
 ) -> Option<Vec<String>> {
-    let token = resolve_token(headers, query)?;
-    app.smart.token(&token).map(|record| record.scopes)
+    match caller(app, headers, query) {
+        Caller::Known { record, .. } => Some(record.scopes),
+        _ => None,
+    }
 }
 
 fn bearer(headers: &HeaderMap) -> Option<&str> {

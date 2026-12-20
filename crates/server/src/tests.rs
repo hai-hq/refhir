@@ -7454,6 +7454,7 @@ mod cluster {
             stop: Default::default(),
             public_url: Default::default(),
             mcp: Default::default(),
+            trust: Default::default(),
         };
         assert!(
             !crate::auth::patient_exists(&app, "fresh-patient"),

@@ -10,6 +10,20 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
 
 ## [Unreleased]
 
+These changes ship in 0.2.0.
+
+### Added
+
+- **A tenant can trust another authorization server.** `POST` and `PATCH /admin/tenants/{name}`
+  take `smart_trust`: the issuer, its key set, the audience, and the endpoints, scopes, and
+  capabilities to name in discovery. `null` removes it. The tenant accepts the issuer's RFC 9068
+  JWT access tokens (`RS256`, `ES256`, or `EdDSA`) and enforces their `scope`, `patient`, and
+  `fhirUser` as it enforces its own tokens, over REST, `/sync`, and MCP. The audit trail records
+  their `client_id` and `sub`. Discovery and the CapabilityStatement name the trusted server. A
+  token that fails a check gets `401`, also on a tenant with SMART off. Such a tenant serves a
+  request with no token as before. See
+  [A trusted authorization server](docs/clustering.md#a-trusted-authorization-server).
+
 ## [0.1.0] - 2026-12-19
 
 ### Security
