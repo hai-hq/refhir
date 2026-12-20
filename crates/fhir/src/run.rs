@@ -637,7 +637,10 @@ fn dispatch_inner(
                 ops::read(tx, model, &id_arg(args)?)?
             };
             let profiles = profile_arg(args);
-            Ok(validation_with_profile(tx, catalog, &resource, &profiles))
+            let mut outcome = validation_with_profile(tx, catalog, &resource, &profiles);
+            let issues = crate::sdc::store_issues(tx, catalog, args, &resource);
+            merge_issues(&mut outcome, issues);
+            Ok(outcome)
         }
         "$meta" => {
             catalog.deny_response_read(type_name)?;
@@ -1185,6 +1188,21 @@ fn validation_with_profile(
 ) -> Value {
     let host = TxHost::new(tx, catalog);
     validate(resource, profiles, catalog.schema(), catalog.terms(), &host).operation_outcome()
+}
+
+/// Add `issues` to an OperationOutcome, in place of its lone "validation succeeded".
+fn merge_issues(outcome: &mut Value, issues: Vec<Value>) {
+    if issues.is_empty() {
+        return;
+    }
+    let Some(list) = outcome.get_mut("issue").and_then(Value::as_array_mut) else {
+        outcome["issue"] = Value::Array(issues);
+        return;
+    };
+    list.retain(|issue| {
+        issue.get("diagnostics").and_then(Value::as_str) != Some("validation succeeded")
+    });
+    list.extend(issues);
 }
 
 /// A history's `_since`: a moment (`2026-01-01T00:00:00Z`, as FHIR has it), or, as the server's

@@ -24,6 +24,16 @@ These changes ship in 0.2.0.
   request with no token as before. See
   [A trusted authorization server](docs/clustering.md#a-trusted-authorization-server).
 
+### Fixed
+
+- **A required item in an absent or disabled group is no longer required.** In a completed
+  `QuestionnaireResponse`, a required item nested in a group is required only when the response
+  has that group. When `enableWhen` disables an item, all of its descendants are disabled too, as
+  FHIR R4 says. Before, ReFHIR refused such a response with "required item is missing an answer".
+  Each instance of a repeating group now needs its own answer to a required item.
+- **`QuestionnaireResponse/$validate` checks the response against its Questionnaire.** It reports
+  the same issues that a create refuses, such as an unknown `linkId` or a missing required answer.
+
 ## [0.1.0] - 2026-12-19
 
 ### Security

@@ -4270,6 +4270,123 @@ fn bundle_store_uses_caller_read_scopes() {
     );
 }
 
+/// The error issues of an OperationOutcome, as (diagnostics, expression) pairs.
+fn error_issues(outcome: &Value) -> Vec<(String, String)> {
+    outcome["issue"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|issue| issue["severity"] == "error")
+        .map(|issue| {
+            (
+                issue["diagnostics"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string(),
+                issue["expression"][0]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string(),
+            )
+        })
+        .collect()
+}
+
+/// `$validate` checks a QuestionnaireResponse against its Questionnaire as a create does: a
+/// required item in an absent or disabled group passes both, and one missing from a present,
+/// enabled group, or an unknown linkId, fails both with the same issues.
+#[test]
+fn validate_checks_a_response_against_its_questionnaire_as_create_does() {
+    let harness = r4_ready();
+    install_package_dir(&harness.store, &harness.db, &harness.catalog, sdc_dir()).unwrap();
+    let any = |operator: &str, code: &str| json!({"question": "any", "operator": operator, "answerCoding": {"system": "urn:t", "code": code}});
+    let group = |id: &str, enable_when: Vec<Value>| {
+        let mut item = json!({"linkId": id, "type": "group", "item": [
+            {"linkId": format!("{id}-name"), "type": "string", "required": true},
+            {"linkId": format!("{id}-note"), "type": "string"}
+        ]});
+        if !enable_when.is_empty() {
+            item["enableWhen"] = json!(enable_when);
+            item["enableBehavior"] = json!("all");
+        }
+        item
+    };
+    apply(
+        &harness,
+        "Questionnaire/create",
+        json!({"resource": {
+            "resourceType": "Questionnaire",
+            "url": "urn:probe:q",
+            "version": "1",
+            "status": "active",
+            "item": [
+                {"linkId": "any", "type": "choice", "answerOption": [
+                    {"valueCoding": {"system": "urn:t", "code": "yes"}},
+                    {"valueCoding": {"system": "urn:t", "code": "no"}}
+                ]},
+                group("plain", vec![]),
+                group("gated", vec![any("=", "yes")]),
+                group("ne", vec![any("!=", "no"), any("!=", "maybe")])
+            ]
+        }}),
+    );
+    let answer = |code: &str| json!({"linkId": "any", "answer": [{"valueCoding": {"system": "urn:t", "code": code}}]});
+    let note = |id: &str| json!({"linkId": id, "item": [{"linkId": format!("{id}-note"), "answer": [{"valueString": "n"}]}]});
+    let missing = |id: &str| {
+        (
+            "required item is missing an answer".to_string(),
+            format!("item.where(linkId='{id}-name')"),
+        )
+    };
+    let cases = [
+        (json!([]), vec![]),
+        (json!([answer("no")]), vec![]),
+        (json!([answer("no"), note("gated"), note("ne")]), vec![]),
+        (json!([answer("yes")]), vec![]),
+        (json!([note("plain")]), vec![missing("plain")]),
+        (
+            json!([answer("yes"), note("gated"), note("ne")]),
+            vec![missing("gated"), missing("ne")],
+        ),
+        (
+            json!([{"linkId": "nowhere", "answer": [{"valueString": "x"}]}]),
+            vec![(
+                "unknown linkId".to_string(),
+                "item.where(linkId='nowhere')".to_string(),
+            )],
+        ),
+    ];
+    for (items, expected) in cases {
+        let response = json!({
+            "resourceType": "QuestionnaireResponse",
+            "status": "completed",
+            "questionnaire": "urn:probe:q|1",
+            "item": items
+        });
+        let validated = run_op(
+            &harness,
+            "QuestionnaireResponse/$validate",
+            &json!({"resource": response}),
+        )
+        .expect("validate");
+        assert_eq!(
+            error_issues(&validated.value),
+            expected,
+            "$validate {items}"
+        );
+        let created = match run_op(
+            &harness,
+            "QuestionnaireResponse/create",
+            &json!({"resource": response}),
+        ) {
+            Ok(_) => Vec::new(),
+            Err(RunError::Fhir(FhirError::Outcome(outcome))) => error_issues(&outcome),
+            Err(other) => panic!("create {items}: {other}"),
+        };
+        assert_eq!(created, expected, "create {items}");
+    }
+}
+
 #[test]
 fn patch_checks_completed_responses_and_archiver_rejects_it() {
     let harness = ready();

@@ -1,12 +1,14 @@
 //! QuestionnaireResponse validation against its Questionnaire.
 
+use std::collections::BTreeMap;
+
 use serde_json::{json, Value as Json};
 
 use crate::behavior::{apply_behavior, enabled_map};
 use crate::chart::Chart;
 use crate::evalexpr::eval_text;
 use crate::ext::{value_of, CONSTRAINT, MAX_VALUE, MIN_VALUE, REGEX};
-use crate::items::{answer_values, answers, each_item, item_by_link};
+use crate::items::{answer_values, each_item, item_by_link};
 
 pub fn validate_response(
     chart: &mut dyn Chart,
@@ -37,27 +39,7 @@ pub fn validate_response(
         check_item(chart, definition, item, response, &mut issues);
     });
     if response.get("status").and_then(|value| value.as_str()) == Some("completed") {
-        each_item(questionnaire, &mut |item| {
-            let Some(link_id) = item.get("linkId").and_then(|value| value.as_str()) else {
-                return;
-            };
-            if item.get("type").and_then(|value| value.as_str()) == Some("display") {
-                return;
-            }
-            if item.get("required").and_then(|value| value.as_bool()) != Some(true) {
-                return;
-            }
-            if enabled.get(link_id) == Some(&false) {
-                return;
-            }
-            if answers(response, link_id).is_empty() {
-                issues.push(issue(
-                    "error",
-                    "required item is missing an answer",
-                    link_id,
-                ));
-            }
-        });
+        check_required(questionnaire, &[response], &enabled, &mut issues);
     }
     for ext in crate::ext::extensions(questionnaire, CONSTRAINT) {
         let expression = crate::ext::nested(ext, "expression")
@@ -107,6 +89,77 @@ pub fn has_errors(outcome: &Json) -> bool {
                 .any(|item| item.get("severity").and_then(|value| value.as_str()) == Some("error"))
         })
         .unwrap_or(false)
+}
+
+/// Refuse a required item left out of a completed response. `containers` are the response
+/// nodes that hold the items `definition` defines: the response itself, each instance of a
+/// group, or each answer to a question. R4 asks for a nested required item only inside a
+/// parent that is present, and never for a disabled item or its descendants.
+fn check_required(
+    definition: &Json,
+    containers: &[&Json],
+    enabled: &BTreeMap<String, bool>,
+    issues: &mut Vec<Json>,
+) {
+    let Some(items) = definition.get("item").and_then(|value| value.as_array()) else {
+        return;
+    };
+    for item in items {
+        let Some(link_id) = item.get("linkId").and_then(|value| value.as_str()) else {
+            continue;
+        };
+        let item_type = item.get("type").and_then(|value| value.as_str());
+        if item_type == Some("display") || enabled.get(link_id) == Some(&false) {
+            continue;
+        }
+        let required = item.get("required").and_then(|value| value.as_bool()) == Some(true);
+        let mut missing = false;
+        let mut nested = Vec::new();
+        for container in containers {
+            let present: Vec<&Json> = container
+                .get("item")
+                .and_then(|value| value.as_array())
+                .into_iter()
+                .flatten()
+                .filter(|node| node.get("linkId").and_then(|value| value.as_str()) == Some(link_id))
+                .collect();
+            if required && !present.iter().any(|node| is_filled(item_type, node)) {
+                missing = true;
+            }
+            for node in present {
+                nested.push(node);
+                nested.extend(
+                    node.get("answer")
+                        .and_then(|value| value.as_array())
+                        .into_iter()
+                        .flatten(),
+                );
+            }
+        }
+        if missing {
+            issues.push(issue(
+                "error",
+                "required item is missing an answer",
+                link_id,
+            ));
+        }
+        if !nested.is_empty() {
+            check_required(item, &nested, enabled, issues);
+        }
+    }
+}
+
+/// A question is filled by an answer. A group is filled by an item, as R4 requires a required
+/// group to contain at least one.
+fn is_filled(item_type: Option<&str>, node: &Json) -> bool {
+    let key = if item_type == Some("group") {
+        "item"
+    } else {
+        "answer"
+    };
+    node.get(key)
+        .and_then(|value| value.as_array())
+        .is_some_and(|list| !list.is_empty())
 }
 
 fn check_item(
