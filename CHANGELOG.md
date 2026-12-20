@@ -24,6 +24,8 @@ These changes ship in 0.2.0.
   request with no token as before. See
   [A trusted authorization server](docs/clustering.md#a-trusted-authorization-server).
 
+## [0.1.1] - 2026-12-20
+
 ### Fixed
 
 - **A required item in an absent or disabled group is no longer required.** In a completed
@@ -1364,7 +1366,8 @@ The first release. Everything below is new.
   Docker Compose cluster behind HAProxy, and an Inferno profile for SMART conformance runs.
 - `refhir --version`.
 
-[Unreleased]: https://github.com/hai-hq/refhir/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/hai-hq/refhir/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/hai-hq/refhir/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/hai-hq/refhir/compare/v0.0.15...v0.1.0
 [0.0.15]: https://github.com/hai-hq/refhir/compare/v0.0.14...v0.0.15
 [0.0.14]: https://github.com/hai-hq/refhir/compare/v0.0.13...v0.0.14
