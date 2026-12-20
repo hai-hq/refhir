@@ -23,7 +23,7 @@ use refhir_database::Database;
 use refhir_fhir::{Catalog, ConformanceStore};
 use tokio::net::TcpListener;
 
-pub use auth::{FhirUserLookup, OidcConfig, SmartStore};
+pub use auth::{FhirUserLookup, OidcConfig, SmartStore, SmartTrust};
 pub use cluster::{bootstrap_router, serve_bootstrap, Bootstrap};
 pub use governance::{
     AuditConfig, Cidr, ClientRate, Costs, Governance, GovernanceConfig, ProxyConfig, QuotaConfig,
@@ -159,3 +159,5 @@ mod near_tests;
 mod related_person_match_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod trust_tests;

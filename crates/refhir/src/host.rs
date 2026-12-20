@@ -600,6 +600,7 @@ impl Manager {
             return;
         }
         opened.app.set_public_url(self.address(name, &settings));
+        opened.app.set_smart_trust(settings.smart_trust.clone());
         self.warn_of_cards_address(name, &settings);
         let Some(cards) = &opened.cards else {
             *applied = tenant.updated_at;
@@ -1006,6 +1007,7 @@ impl Manager {
             ))),
             deidentify: self.cfg.deidentify.clone(),
             mcp: self.cfg.mcp.clone(),
+            smart_trust: settings.smart_trust.clone(),
         };
         // Opened: the lease is the tenant's now.
         lease_guard.0 = None;
@@ -1288,6 +1290,15 @@ fn checked_public_url(url: Option<&str>) -> Result<Option<String>, AdminError> {
         .map_err(|message| AdminError::new(StatusCode::BAD_REQUEST, message))
 }
 
+/// A `smart_trust` the admin API was given, checked: one that is not complete is a `400`.
+fn checked_smart_trust(trust: Option<&refhir_server::SmartTrust>) -> Result<(), AdminError> {
+    trust
+        .map(refhir_server::SmartTrust::validate)
+        .transpose()
+        .map(|_| ())
+        .map_err(|message| AdminError::new(StatusCode::BAD_REQUEST, message))
+}
+
 /// A change of a tenant's settings, for the audit trail: its subtype and what it was.
 type Change = (&'static str, Value);
 
@@ -1358,6 +1369,7 @@ impl TenantAdmin for Manager {
             .resolve(&HealthCardsSettings::default(), true)
             .map_err(|message| AdminError::new(StatusCode::BAD_REQUEST, message))?;
         let public_url = checked_public_url(request.public_url.as_deref())?;
+        checked_smart_trust(request.smart_trust.as_ref())?;
         let settings = TenantSettings {
             packages: request.packages,
             update_as_create: request.update_as_create,
@@ -1365,6 +1377,7 @@ impl TenantAdmin for Manager {
             health_cards,
             limits: request.limits,
             public_url,
+            smart_trust: request.smart_trust,
         };
         if settings.smart && !self.login {
             return Err(AdminError::invalid(
@@ -1778,6 +1791,28 @@ impl Manager {
                     None => {
                         if let Some(members) = raw.as_object_mut() {
                             members.remove("public_url");
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(change) = &request.smart_trust {
+            checked_smart_trust(change.as_ref())?;
+            if *change != current.smart_trust {
+                changes.push((
+                    "smart-trust",
+                    json!({
+                        "tenant": name,
+                        "smart_trust": {"from": current.smart_trust, "to": change},
+                    }),
+                ));
+                match change {
+                    Some(trust) => {
+                        raw["smart_trust"] = serde_json::to_value(trust).expect("settings json")
+                    }
+                    None => {
+                        if let Some(members) = raw.as_object_mut() {
+                            members.remove("smart_trust");
                         }
                     }
                 }

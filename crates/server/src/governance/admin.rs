@@ -46,7 +46,7 @@ fn invalid(message: impl AsRef<str>) -> Response {
 /// a scope to read `AuditEvent`, which a user's `user/*.read` satisfies; this is the stricter
 /// part.
 fn require_system_scope(app: &AppState, headers: &HeaderMap, uri: &Uri) -> Option<Response> {
-    if !app.config.auth {
+    if !crate::auth::enforced(app, headers, uri.query()) {
         return None;
     }
     let scopes = crate::auth::token_scopes(app, headers, uri.query()).unwrap_or_default();

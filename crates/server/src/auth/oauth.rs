@@ -25,8 +25,26 @@ const BACKEND_TTL: u64 = 300;
 const REFRESH_TTL: u64 = 60 * 60 * 24 * 30;
 
 pub fn configuration(app: &AppState, headers: &HeaderMap) -> Response {
-    let issuer = issuer(app, headers);
-    let mut document = json!({
+    // Where another server issues the tokens, it is the one named, and this one's `/oauth/*` is
+    // not offered.
+    let mut document = match app.trust.get() {
+        Some(trusted) => trusted.settings.configuration(),
+        None => own_configuration(&issuer(app, headers)),
+    };
+    // A server with a signing key issues SMART Health Cards, and says so here.
+    if app.config.health_cards.is_some() {
+        if let Some(capabilities) = document
+            .get_mut("capabilities")
+            .and_then(|capabilities| capabilities.as_array_mut())
+        {
+            capabilities.push(json!("health-cards"));
+        }
+    }
+    json_response(StatusCode::OK, document)
+}
+
+fn own_configuration(issuer: &str) -> Value {
+    json!({
         "issuer": issuer,
         "jwks_uri": format!("{issuer}/.well-known/jwks.json"),
         "authorization_endpoint": format!("{issuer}/oauth/authorize"),
@@ -86,17 +104,7 @@ pub fn configuration(app: &AppState, headers: &HeaderMap) -> Response {
             "permission-v1",
             "permission-v2"
         ]
-    });
-    // A server with a signing key issues SMART Health Cards, and says so here.
-    if app.config.health_cards.is_some() {
-        if let Some(capabilities) = document
-            .get_mut("capabilities")
-            .and_then(|capabilities| capabilities.as_array_mut())
-        {
-            capabilities.push(json!("health-cards"));
-        }
-    }
-    json_response(StatusCode::OK, document)
+    })
 }
 
 pub fn jwks(app: &AppState) -> Response {
@@ -1663,6 +1671,9 @@ pub(crate) fn oauth_error(status: StatusCode, error: &str, description: &str) ->
 }
 
 pub fn security_extension(app: &AppState, headers: &HeaderMap) -> Value {
+    if let Some(trusted) = app.trust.get() {
+        return trusted.settings.security_extension();
+    }
     let issuer = issuer(app, headers);
     json!({
         "cors": true,

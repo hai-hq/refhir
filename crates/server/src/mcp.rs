@@ -417,9 +417,14 @@ pub(crate) async fn protected_resource(
     headers: HeaderMap,
 ) -> Response {
     let base = crate::auth::issuer(&app, &headers);
+    // Where another server issues the tokens, it is the one a client is sent to.
+    let authorization_server = app
+        .trust
+        .get()
+        .map_or_else(|| base.clone(), |trusted| trusted.settings.issuer.clone());
     Json(json!({
         "resource": format!("{base}/mcp"),
-        "authorization_servers": [base],
+        "authorization_servers": [authorization_server],
         "bearer_methods_supported": ["header"],
         "scopes_supported": [
             "system/*.rs",
@@ -461,7 +466,9 @@ fn caller(
 ) -> Result<SyncSession, Response> {
     match auth {
         Some(Extension(session)) => Ok(session),
-        None if !app.config.auth => crate::auth::open_sync_session(app, headers, query),
+        None if !crate::auth::enforced(app, headers, query) => {
+            crate::auth::open_sync_session(app, headers, query)
+        }
         None => Err(unauthorized(
             app,
             headers,
