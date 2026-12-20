@@ -731,6 +731,9 @@ struct Recorder {
     /// The Health Cards settings each create resolved to, and the changes `update` was given.
     cards: std::sync::Mutex<Vec<Value>>,
     rotated: std::sync::Mutex<Vec<String>>,
+    /// The `smart_trust` each create and update was given: `"unchanged"` when an update left it
+    /// out.
+    trust: std::sync::Mutex<Vec<Value>>,
 }
 
 impl TenantAdmin for Recorder {
@@ -741,6 +744,10 @@ impl TenantAdmin for Recorder {
             .resolve(&HealthCardsSettings::default(), true)
             .unwrap();
         self.cards.lock().unwrap().push(cards.report());
+        self.trust
+            .lock()
+            .unwrap()
+            .push(serde_json::to_value(&request.smart_trust).unwrap());
         Ok((json!({"name": request.name}), true))
     }
     fn list(&self) -> Result<Vec<Value>, AdminError> {
@@ -762,6 +769,10 @@ impl TenantAdmin for Recorder {
         Ok(json!({"name": name}))
     }
     fn update(&self, name: &str, request: UpdateTenant) -> Result<Value, AdminError> {
+        self.trust.lock().unwrap().push(match &request.smart_trust {
+            None => json!("unchanged"),
+            Some(trust) => serde_json::to_value(trust).unwrap(),
+        });
         let change = request.health_cards.unwrap_or_default();
         self.cards.lock().unwrap().push(json!({
             "enabled": change.enabled,
@@ -1406,4 +1417,85 @@ async fn the_admin_api_keeps_to_its_listener_and_shuts_out_guessing() {
     )
     .await;
     assert_eq!(shut.status, StatusCode::TOO_MANY_REQUESTS, "{}", shut.body);
+}
+
+#[tokio::test]
+async fn the_admin_api_takes_a_trusted_issuer_and_null_takes_it_away() {
+    let host = two_tenants();
+    let recorder = Arc::new(Recorder::default());
+    host.set_admin(recorder.clone());
+    let router = host.router();
+    let bearer = format!("Bearer {ADMIN_TOKEN}");
+    let headers = [("authorization", bearer.as_str())];
+    let trust = json!({
+        "issuer": "https://auth.example.com/api/auth",
+        "jwks_uri": "https://auth.example.com/api/auth/jwks",
+        "audience": "https://gw.example.com/fhir/fs_abc",
+        "authorization_endpoint": "https://auth.example.com/api/auth/oauth2/authorize",
+        "token_endpoint": "https://auth.example.com/api/auth/oauth2/token",
+        "revocation_endpoint": "https://auth.example.com/api/auth/oauth2/revoke",
+        "scopes_supported": ["openid", "fhirUser", "patient/*.rs"],
+        "capabilities": ["launch-standalone", "client-public"]
+    });
+    let created = call(
+        &router,
+        "POST",
+        "/admin/tenants",
+        &headers,
+        Some(json!({"name": "c", "smart": false, "smart_trust": trust})),
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    for body in [
+        json!({"smart_trust": trust}),
+        json!({"smart_trust": null}),
+        json!({"public_url": null}),
+    ] {
+        let patched = call(&router, "PATCH", "/admin/tenants/a", &headers, Some(body)).await;
+        assert_eq!(patched.status, StatusCode::OK, "{}", patched.body);
+    }
+    assert_eq!(
+        *recorder.trust.lock().unwrap(),
+        [
+            trust.clone(),
+            trust.clone(),
+            Value::Null,
+            json!("unchanged")
+        ]
+    );
+
+    let mut bad = Vec::new();
+    for (member, value) in [
+        ("jwks_uri", json!("http://auth.example.com/jwks")),
+        ("jwks_uri", json!("not a url")),
+        ("issuer", json!("")),
+        ("token_endpoint", json!(null)),
+        ("unknown", json!("x")),
+        ("capabilities", json!(["two words"])),
+    ] {
+        let mut given = trust.clone();
+        given[member] = value;
+        bad.push(given);
+    }
+    for given in bad {
+        let created = call(
+            &router,
+            "POST",
+            "/admin/tenants",
+            &headers,
+            Some(json!({"name": "d", "smart_trust": given})),
+        )
+        .await;
+        assert_eq!(created.status, StatusCode::BAD_REQUEST, "{given}");
+        let patched = call(
+            &router,
+            "PATCH",
+            "/admin/tenants/a",
+            &headers,
+            Some(json!({"smart_trust": given})),
+        )
+        .await;
+        assert_eq!(patched.status, StatusCode::BAD_REQUEST, "{given}");
+    }
+    assert_eq!(recorder.trust.lock().unwrap().len(), 4, "nothing was asked");
 }

@@ -105,6 +105,10 @@ pub struct ServerConfig {
     pub deidentify: Option<Arc<refhir_fhir::DeidentifyPolicy>>,
     /// The MCP endpoint at `/mcp`: whether it is served, and what its write tools may do.
     pub mcp: crate::mcp::McpConfig,
+    /// An authorization server whose access tokens the server accepts as its own. A request that
+    /// carries a token is checked against it even where `auth` is off. A tenant's can be changed
+    /// while it is served ([`TenantApp::set_smart_trust`]).
+    pub smart_trust: Option<crate::auth::SmartTrust>,
 }
 
 /// What [`ServerConfig::max_assumptions`] is unless it is set.
@@ -170,6 +174,7 @@ impl Default for ServerConfig {
             max_assumptions: DEFAULT_MAX_ASSUMPTIONS,
             deidentify: None,
             mcp: crate::mcp::McpConfig::default(),
+            smart_trust: None,
         }
     }
 }
@@ -194,6 +199,8 @@ pub struct AppState {
     pub(crate) public_url: PublicUrl,
     /// The sessions of the MCP endpoint.
     pub(crate) mcp: Arc<crate::mcp::McpState>,
+    /// The authorization server whose tokens are accepted (see [`ServerConfig::smart_trust`]).
+    pub(crate) trust: crate::auth::TrustCell,
 }
 
 impl AppState {
@@ -261,6 +268,7 @@ pub struct TenantApp {
     pub governance: Arc<crate::governance::Governance>,
     pub stop: Stop,
     public_url: PublicUrl,
+    trust: crate::auth::TrustCell,
 }
 
 impl TenantApp {
@@ -269,6 +277,12 @@ impl TenantApp {
     /// does not change.
     pub fn set_public_url(&self, url: Option<String>) {
         self.public_url.set(url);
+    }
+
+    /// Changes the authorization server whose tokens the server accepts, from its next request
+    /// on. Unchanged settings keep the keys already fetched.
+    pub fn set_smart_trust(&self, trust: Option<crate::auth::SmartTrust>) {
+        self.trust.set(trust);
     }
 
     /// Ends its sockets and background work and writes what governance buffered. Requests already
@@ -376,7 +390,10 @@ pub fn tenant_app(
             "/.well-known/oauth-protected-resource/mcp",
             get(crate::mcp::protected_resource),
         )
-        .route("/.well-known/oauth-authorization-server", get(smart_config))
+        .route(
+            "/.well-known/oauth-authorization-server",
+            get(oauth_server_metadata),
+        )
         .route("/_history", get(system_history))
         .route("/_audit", get(crate::governance::audit_events))
         .route("/_audit/verify", get(crate::governance::audit_verify))
@@ -508,6 +525,7 @@ pub fn tenant_app(
         // The address is read from `public_url` below, which can change; a copy here would not.
         config: ServerConfig {
             public_url: None,
+            smart_trust: None,
             ..config.clone()
         },
         smart,
@@ -521,9 +539,11 @@ pub fn tenant_app(
         stop: Stop::default(),
         public_url: PublicUrl::new(config.public_url.clone()),
         mcp: Arc::default(),
+        trust: crate::auth::TrustCell::new(config.smart_trust.clone()),
     };
     let (sockets, stop) = (state.sockets.clone(), state.stop.clone());
     let public_url = state.public_url.clone();
+    let trust = state.trust.clone();
     // Outermost first: cors, the legacy request line (silent once governance logs instead),
     // governance's scope, authentication, the caller's own limits, and then what a replica does
     // with a request it cannot serve. The limits come before that, so that a request is turned
@@ -567,6 +587,7 @@ pub fn tenant_app(
         governance,
         stop,
         public_url,
+        trust,
     }
 }
 
@@ -769,7 +790,7 @@ async fn run_engine(
 
 async fn metadata(State(app): State<AppState>, headers: HeaderMap) -> Response {
     let mut statement = app.catalog.read().expect("catalog").capability_statement();
-    if app.config.auth {
+    if app.config.auth || app.trust.get().is_some() {
         if let Some(rest) = statement
             .pointer_mut("/rest/0")
             .and_then(|value| value.as_object_mut())
@@ -980,7 +1001,7 @@ async fn smart_guard(
     next: Next,
 ) -> Response {
     let mut caller = None;
-    if app.config.auth {
+    if crate::auth::enforced(&app, request.headers(), request.uri().query()) {
         let path = request.uri().path().to_string();
         // `/healthz` stays open for a load balancer. Its `verbose` form shows commit counts,
         // timings and pool use, and takes a token like any other path.
@@ -1265,7 +1286,7 @@ async fn sync_ws(
     if let Some(refusal) = crate::cluster::tenant_mismatch(&app, &headers) {
         return refusal;
     }
-    if app.config.auth && session.is_none() {
+    if crate::auth::enforced(&app, &headers, query.as_deref()) && session.is_none() {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let session = session.map(|Extension(session)| session);
@@ -1701,7 +1722,7 @@ async fn submit_op(
     };
     let update_creates = app.catalog.read().expect("catalog").update_create();
     let writes = refhir_fhir::submission_writes(&resource_type, &resource, update_creates);
-    if let Some(response) = crate::auth::require_scopes(&app, &headers, None, &writes) {
+    if let Some(response) = crate::auth::require_scopes(&app, &headers, uri.query(), &writes) {
         return response;
     }
     match execute_write(
@@ -1731,6 +1752,7 @@ async fn apply_op(
     State(app): State<AppState>,
     Path((resource_type, id)): Path<(String, String)>,
     headers: HeaderMap,
+    uri: axum::http::Uri,
     body: Bytes,
 ) -> Response {
     if body.first() == Some(&b'<') {
@@ -1744,9 +1766,12 @@ async fn apply_op(
         Ok(value) => value,
         Err(response) => return response,
     };
-    if let Some(response) =
-        crate::auth::require_scopes(&app, &headers, None, &refhir_fhir::apply_reads(&resource))
-    {
+    if let Some(response) = crate::auth::require_scopes(
+        &app,
+        &headers,
+        uri.query(),
+        &refhir_fhir::apply_reads(&resource),
+    ) {
         return response;
     }
     // The conditions of a definition follow references, and only what the token may read is theirs
@@ -2221,7 +2246,7 @@ async fn subscription_socket(
         Ok(result) => result.value,
         Err(err) => return error_response(err),
     };
-    if app.config.auth {
+    if crate::auth::enforced(&app, &headers, uri.query()) {
         let query = uri.query();
         if crate::auth::patient_compartment(&app, &headers, query).is_some() {
             return forbidden_response(
@@ -2644,6 +2669,15 @@ async fn smart_config(State(app): State<AppState>, headers: HeaderMap) -> Respon
     crate::auth::configuration(&app, &headers)
 }
 
+/// RFC 8414 metadata, at the issuer's own address. Where another server issues the tokens, its
+/// metadata is at its own address, not here.
+async fn oauth_server_metadata(State(app): State<AppState>, headers: HeaderMap) -> Response {
+    if app.trust.get().is_some() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    crate::auth::configuration(&app, &headers)
+}
+
 async fn jwks(State(app): State<AppState>) -> Response {
     run_blocking(move || crate::auth::jwks(&app)).await
 }
@@ -2835,7 +2869,7 @@ fn export_caller(
         owner: crate::auth::identity(app, headers, query).map(|identity| {
             json!({"client": identity.client_id, "user": identity.user}).to_string()
         }),
-        scopes: if app.config.auth {
+        scopes: if crate::auth::enforced(app, headers, query) {
             Some(crate::auth::token_scopes(app, headers, query).unwrap_or_default())
         } else {
             None
@@ -2943,7 +2977,7 @@ pub(crate) fn stamp_sdc(app: &AppState, headers: &HeaderMap, args: &mut Value) {
     if app.config.sdc_archiver {
         args["_sdcArchiver"] = json!(true);
     }
-    if app.config.auth {
+    if crate::auth::enforced(app, headers, None) {
         args["_readScopes"] =
             json!(crate::auth::token_scopes(app, headers, None).unwrap_or_default());
     }

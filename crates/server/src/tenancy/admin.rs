@@ -53,6 +53,10 @@ pub struct TenantSettings {
     /// Left out when there is none, so releases without it still read the tenant.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public_url: Option<String>,
+    /// An authorization server whose access tokens the tenant accepts and enforces as its own.
+    /// Left out when there is none, so releases without it still read the tenant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smart_trust: Option<crate::auth::SmartTrust>,
 }
 
 /// A tenant's SMART Health Cards settings.
@@ -187,13 +191,17 @@ pub struct UpdateTenant {
     /// the list is kept as given. A package left out of the list is not taken away.
     #[serde(default)]
     pub packages: Option<Vec<String>>,
+    /// The authorization server whose tokens the tenant accepts (see
+    /// [`TenantSettings::smart_trust`]); `Some(None)`, from `null`, takes it away.
+    #[serde(default, deserialize_with = "present")]
+    pub smart_trust: Option<Option<crate::auth::SmartTrust>>,
 }
 
 /// A member that is there, as `Some`, whether it is `null` (`Some(None)`) or not.
-fn present<'de, D: serde::Deserializer<'de>>(
+fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
     deserializer: D,
-) -> Result<Option<Option<String>>, D::Error> {
-    Option::<String>::deserialize(deserializer).map(Some)
+) -> Result<Option<Option<T>>, D::Error> {
+    Option::<T>::deserialize(deserializer).map(Some)
 }
 
 /// The body of `POST /admin/tenants`.
@@ -216,6 +224,9 @@ pub struct CreateTenant {
     /// makes it.
     #[serde(default)]
     pub public_url: Option<String>,
+    /// See [`TenantSettings::smart_trust`].
+    #[serde(default)]
+    pub smart_trust: Option<crate::auth::SmartTrust>,
 }
 
 /// How `DELETE /admin/tenants/{name}` was asked to delete.
@@ -521,6 +532,9 @@ async fn create(
     {
         return error(&AdminError::new(StatusCode::BAD_REQUEST, message));
     }
+    if let Some(Err(message)) = request.smart_trust.as_ref().map(|trust| trust.validate()) {
+        return error(&AdminError::new(StatusCode::BAD_REQUEST, message));
+    }
     let admin = match admin(&host) {
         Ok(admin) => admin,
         Err(response) => return response,
@@ -601,6 +615,11 @@ async fn update(
             issuer: None,
         };
         if let Err(message) = change.resolve(&enabled, false) {
+            return error(&AdminError::new(StatusCode::BAD_REQUEST, message));
+        }
+    }
+    if let Some(Some(trust)) = &request.smart_trust {
+        if let Err(message) = trust.validate() {
             return error(&AdminError::new(StatusCode::BAD_REQUEST, message));
         }
     }

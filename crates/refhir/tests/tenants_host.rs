@@ -1834,3 +1834,89 @@ fn a_tenant_is_given_a_package_and_its_newer_versions_without_being_made_again()
     host.wait_serving("broken");
     assert!(finds_tariff_code(&host, "broken", "NEW-1"));
 }
+
+#[test]
+fn a_tenant_trusts_an_authorization_server_set_and_taken_away_without_a_restart() {
+    let Some(admin) = admin_url("tenants host: a trusted authorization server") else {
+        return;
+    };
+    let (_database, app) = database_of_an_ordinary_role(&admin, "hosttrust");
+    let mut host = Host::start("trust", &app, &[]);
+    host.wait_ready();
+
+    let issuer = "https://auth.example.com/api/auth";
+    let trust = json!({
+        "issuer": issuer,
+        "jwks_uri": "https://auth.example.com/api/auth/jwks",
+        "authorization_endpoint": format!("{issuer}/oauth2/authorize"),
+        "token_endpoint": format!("{issuer}/oauth2/token"),
+        "scopes_supported": ["openid", "patient/*.rs"],
+        "capabilities": ["launch-standalone"]
+    });
+    let mut body = create_body("gated");
+    body["smart_trust"] = trust.clone();
+    let (status, created) = host.admin("POST", "/admin/tenants", Some(body.clone()));
+    assert_eq!(status, 201, "{created}");
+    assert_eq!(created["settings"]["smart_trust"], trust, "{created}");
+    // The same body again is the tenant that is there.
+    assert_eq!(host.admin("POST", "/admin/tenants", Some(body)).0, 200);
+    host.wait_serving("gated");
+
+    let base = format!("{}/t/gated", host.base());
+    let discovery = || {
+        let (status, document) = call(
+            "GET",
+            &format!("{base}/.well-known/smart-configuration"),
+            &[],
+            None,
+        );
+        assert_eq!(status, 200, "{document}");
+        document
+    };
+    let patients = |token: Option<&str>| {
+        let bearer = token.map(|token| format!("Bearer {token}"));
+        let headers: Vec<(&str, &str)> = bearer
+            .iter()
+            .map(|value| ("authorization", value.as_str()))
+            .collect();
+        call("GET", &format!("{base}/Patient"), &headers, None).0
+    };
+    assert_eq!(
+        discovery()["authorization_endpoint"],
+        trust["authorization_endpoint"]
+    );
+    assert_eq!(patients(None), 200);
+    assert_eq!(patients(Some("not-a-token")), 401);
+
+    // `null` takes it away from the next request: discovery names the tenant's own server, and
+    // SMART off ignores a token again.
+    let (status, body) = host.admin(
+        "PATCH",
+        "/admin/tenants/gated",
+        Some(json!({"smart_trust": null})),
+    );
+    assert_eq!(status, 200, "{body}");
+    assert!(body["settings"].get("smart_trust").is_none(), "{body}");
+    assert_eq!(discovery()["issuer"], base);
+    assert_eq!(patients(Some("not-a-token")), 200);
+
+    let (status, body) = host.admin(
+        "PATCH",
+        "/admin/tenants/gated",
+        Some(json!({"smart_trust": trust})),
+    );
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(discovery()["issuer"], issuer);
+    assert_eq!(patients(Some("not-a-token")), 401);
+
+    // A setting that is not valid is refused, and the one there stays.
+    let mut plain_http = trust.clone();
+    plain_http["jwks_uri"] = json!("http://auth.example.com/jwks");
+    let (status, body) = host.admin(
+        "PATCH",
+        "/admin/tenants/gated",
+        Some(json!({"smart_trust": plain_http})),
+    );
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(discovery()["jwks_uri"], trust["jwks_uri"]);
+}
