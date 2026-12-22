@@ -790,7 +790,7 @@ async fn run_engine(
 
 async fn metadata(State(app): State<AppState>, headers: HeaderMap) -> Response {
     let mut statement = app.catalog.read().expect("catalog").capability_statement();
-    if app.config.auth || app.trust.get().is_some() {
+    if crate::auth::advertised(&app) {
         if let Some(rest) = statement
             .pointer_mut("/rest/0")
             .and_then(|value| value.as_object_mut())
@@ -2666,13 +2666,16 @@ async fn subsumes_op(
 }
 
 async fn smart_config(State(app): State<AppState>, headers: HeaderMap) -> Response {
+    if !crate::auth::advertised(&app) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     crate::auth::configuration(&app, &headers)
 }
 
 /// RFC 8414 metadata, at the issuer's own address. Where another server issues the tokens, its
 /// metadata is at its own address, not here.
 async fn oauth_server_metadata(State(app): State<AppState>, headers: HeaderMap) -> Response {
-    if app.trust.get().is_some() {
+    if !app.config.auth || app.trust.get().is_some() {
         return StatusCode::NOT_FOUND.into_response();
     }
     crate::auth::configuration(&app, &headers)

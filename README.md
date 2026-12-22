@@ -102,6 +102,7 @@ TypeScript client (`npm install @haihq/refhir`).
 | [Configuration](docs/configuration.md) | The config file and every flag |
 | [FHIR API](docs/fhir-api.md) | What the server supports, resource ids, terminology |
 | [Live sync protocol](docs/sync-protocol.md) | The `/sync` WebSocket, for client authors |
+| [MCP](docs/mcp.md) | Connect an AI client to `/mcp`, and [try a first query](docs/mcp-first-query.md) |
 | [SMART on FHIR](docs/smart.md) | Authorization, sign-in, [SMART support](docs/smart-compliance.md) |
 | [Rate limits, quotas, metering and audit](docs/governance.md) | Governing and recording access |
 | [Operations](docs/operations.md) | Health probes, Postgres and TLS, export jobs |

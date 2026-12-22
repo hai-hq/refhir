@@ -10,6 +10,34 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
 
 ## [Unreleased]
 
+### Added
+
+- **MCP protocol 2026-07-28.** `/mcp` answers a request that names `2026-07-28` in its
+  `MCP-Protocol-Version` header and `_meta`, with no session. It serves `server/discover`, the
+  tools, the resources, and `subscriptions/listen`, whose stream carries
+  `notifications/resources/updated` for the URIs it names. Claude Code connects in this version.
+  The 2025 versions and their sessions work as before. See
+  [Transport and sessions](docs/mcp.md#transport-and-sessions).
+- **MCP events.** In protocol `2026-07-28`, `/mcp` offers the events extension
+  (`io.modelcontextprotocol/events`) with one event type, `fhir.resource.changed`. A client gets
+  the event on an `events/stream` stream or with `events/poll`, and gives it to the agent. Event
+  streams and listen streams have the scopes, audit, and limits of a session. See
+  [Events](docs/mcp.md#events).
+
+### Changed
+
+- A `/mcp` request in a protocol version that the server does not speak now gets the error
+  `-32022`, with the supported versions in `data.supported`. Before, it got `-32600`.
+
+### Fixed
+
+- **With SMART off, discovery names no authorization server.** `/.well-known/oauth-protected-resource`
+  (also under `/mcp`), `/.well-known/oauth-authorization-server`, and
+  `/.well-known/smart-configuration` answer `404`. Before, they answered `200` and named `/oauth/*`
+  endpoints that answer `404`. An MCP client such as Codex then started a sign-in that failed. A
+  tenant that trusts another authorization server still names it. See
+  [Authorization](docs/mcp.md#authorization).
+
 ## [0.1.2] - 2026-12-20
 
 ### Added

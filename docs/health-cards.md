@@ -46,7 +46,8 @@ With a key, the server:
 - signs cards for `iss` = `[public_url]/health-cards`, or the [issuer you set](#an-issuer-of-your-own);
 - publishes the public key at `[public_url]/health-cards/.well-known/jwks.json`, which needs no
   token and can be read from any origin, as a card verifier running in a browser needs;
-- lists `health-cards` among the `capabilities` of `/.well-known/smart-configuration`, and
+- lists `health-cards` among the `capabilities` of `/.well-known/smart-configuration` when that
+  document is served (SMART on, or a trusted authorization server), and
   `health-cards-issue` among the operations of `Patient` in the CapabilityStatement.
 
 Without a key, it issues no cards, and `$health-cards-issue` answers `501`.
