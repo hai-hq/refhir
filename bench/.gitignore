@@ -1,0 +1,8 @@
+/results/
+/report-out/
+/data/sets/
+/data/cache/
+/agents/node_modules/
+/infra/hosts.env
+/infra/*.pem
+/targets.json

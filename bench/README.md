@@ -1,0 +1,141 @@
+# bench: the benchmark harness
+
+This folder measures ReFHIR for published results. It has three suites:
+
+| Suite | Question | Program |
+| --- | --- | --- |
+| A | How fast is ReFHIR on a standard FHIR workload? | [`rest/`](rest) |
+| B | How fresh and how correct is a view from a live query, an R4 Subscription, or polling, and what does each cost? | [`sync/`](sync) |
+| C | What does an AI agent do when the data changes while it works? | [`agents/`](agents), [`replay/`](replay) |
+
+It compares **patterns** that ReFHIR serves side by side. It does not run another FHIR server.
+
+To compare two builds of ReFHIR during development, use [`docs/perf`](../docs/perf/README.md) instead. It is quicker, and its numbers are not for publication.
+
+## Try it on one machine
+
+You need Go, Java 17 or later, Docker (for the Postgres backends) and a release build of ReFHIR.
+
+```bash
+cargo build --release -p refhir
+cd bench
+data/build.sh XS
+go run ./rest --local --dataset data/sets/XS --repeats 1 --window 10s --rate 50
+```
+
+The program prints one line for each cell and writes `results/<date>-rest-<commit>/run.json`. To turn a result into tables and charts:
+
+```bash
+go run ./report --draft --out report-out results/<folder>
+```
+
+`--local` puts the server, the database and the load on one machine, where they take time from each other. The run is marked `"local": true`, and the report refuses it without `--draft`.
+
+## Rules for a published result
+
+The harness checks these rules, and `report` refuses a run that breaks one:
+
+- The server, the database and the load generator each have a machine of their own.
+- The database is durable: `fsync`, `synchronous_commit` and `full_page_writes` are on, or SQLite runs with `synchronous=FULL`.
+- Each cell ran at least 5 times.
+- The offset of every machine's clock is known at the start and at the end.
+- The commits of ReFHIR and of the harness are known, and the harness had no uncommitted changes.
+
+Load is **open loop**: requests go out at a fixed rate, whether or not the server keeps up, and latency runs from the *planned* send time. A server that falls behind cannot hide it. A success with the wrong content counts as an error: every search of the data set has a known number of matches.
+
+## Data sets
+
+```bash
+data/build.sh S
+```
+
+| Scale | Patients | Use |
+| --- | --: | --- |
+| XS | 10 | development, and the CI job |
+| S | 1,000 | |
+| M | 100,000 | |
+| L | 1,000,000 | optional |
+
+The data comes from [Synthea](https://github.com/synthetichealth/synthea) at a fixed version, seed, date and time zone, so the same script gives the same data everywhere. [`data/synthea.properties`](data/synthea.properties) holds the settings. The script writes these files to `data/sets/<scale>/`:
+
+- `manifest.json`: the number of resources of each type, the size, and every benchmark search with its number of matches. The matches are counted in the files, not asked of the server.
+- `refhir.sqlite` and `refhir.dump`: a prepared database for each backend, checked against the manifest. A `.packages` file beside each one names the FHIR packages it holds. A run has to use the same packages.
+- `load-<backend>.json`: how the load went, with every Bundle the server refused and why. ReFHIR refuses none.
+
+A patient is about 1,400 resources and 2 MB. Plan for the time a load takes: divide the number of resources by the ingest rate that Suite A reports. A large set needs hours or days. `--no-prepare` makes the data without the databases, and `--jobs` sets how many shards are generated at once. To pass options to the server that prepares the databases, put them after `--`, such as `-- --package-bundle refhir-packages.bundle`.
+
+## Set up the machines
+
+[`infra/`](infra) has scripts for AWS. **The machines cost money until you remove them.**
+
+```bash
+bench/infra/aws.sh up          # server, database and load machines in one zone
+bench/infra/setup.sh --refhir ./refhir --refhir-commit abc1234 \
+    --packages refhir-packages.bundle --dataset bench/data/sets/S --backend postgres
+```
+
+`refhir` is a Linux build, and `refhir package-bundle --out refhir-packages.bundle` makes the packages file. A release image holds both. Before a published run, write the hourly price of each machine to `infra/hosts.env`, for the cost column. For replicas, use `REPLICAS=2` with `aws.sh up` and `--backend postgres-replicas`.
+
+The default is 8 vCPU and 32 GB with a local NVMe disk for the server and for Postgres 17, and 16 vCPU for the load machine. [`infra/postgres.conf`](infra/postgres.conf) holds the Postgres settings. On another provider, write `hosts.env` yourself: `aws.sh` shows its lines.
+
+`setup.sh` ends with the commands to run on the load machine. `--reset ./reset.sh` lets a suite put the prepared database back and change the server's configuration between cells.
+
+```bash
+bench/infra/aws.sh down        # removes every machine that `up` made
+```
+
+## Suite A: a standard FHIR workload
+
+| Workload | What it sends |
+| --- | --- |
+| `search` | Token, string, date, reference, quantity and composite searches, `_count=20` |
+| `complex` | Chain, `_has`, `_include`, `_revinclude`, `_include:iterate`, `_sort`, `_total=accurate`, and a patient compartment |
+| `everything` | `Patient/$everything`, to its last page |
+| `crud` | Create, read, vread, update, patch and delete on nine types |
+| `transactions` | Transaction Bundles of 1, 10 and 100 entries |
+| `mixed` | `read=60,search=25,write=15` |
+| `saturation` | The mixed workload at a rising rate, until p99 or errors pass a limit. The knee is the highest rate the server held. |
+| `export` | One system `$export`, with its file |
+| `ingest` | The data set into an empty server, on 1, 8, 20 and 64 connections |
+| `features` | The mixed workload with audit and metering on and off, and with SMART on and off |
+| `coldstart` | Time to `/readyz` with an empty database, a prepared one, and from the Docker image |
+
+`--workloads` chooses some of them. `--rate` and `--rates` set the arrival rates. Choose rates below the knee for latency: past it, latency only shows how long the cell ran. With `--local`, `--backends sqlite,postgres,postgres-replicas` runs all three backends.
+
+Two workloads have no arrival rate. `ingest` sends the next Bundle on a connection when the last one is stored, as an import does, and `export` is one long job.
+
+`coldstart` starts the server itself, so run it on the server machine: `--local --on-server --workloads coldstart --image <image>`.
+
+**Why the load generator is written in Go and not in k6.** k6 also has open-loop executors. But a check of every response in a k6 script runs in its JavaScript engine, which costs the load machine more than the request does. Suite B needs a Go client anyway, since it holds tens of thousands of `/sync` sockets through `clients/go`. One load generator means one definition of planned time, one histogram and one result format for all suites.
+
+## Results
+
+Each run makes a folder `results/<date>-<suite>-<commit>/`. The folder is not committed. `run.json` holds everything, so that a result can be read without a monitoring system. This is **schema version 1**:
+
+| Field | Meaning |
+| --- | --- |
+| `schema_version`, `id`, `suite`, `started_at`, `ended_at` | What the file is |
+| `local` | The parts of the run shared a machine |
+| `problems` | The rules the run broke. The report checks them again from the data. |
+| `harness` | The commit of this folder, and whether it had uncommitted changes (`dirty`) |
+| `server` | The version, commit, backend, variant, flags and config file of ReFHIR, with secrets removed |
+| `database` | Every Postgres setting, or SQLite's `journal_mode` and `synchronous`, and the size before and after |
+| `dataset` | The scale, seed and checksum of the manifest, and the number of resources of each type |
+| `machines` | For each role: type, cores, memory, disk, kernel, region, zone, price, and `clock_offset_start_s` and `clock_offset_end_s` |
+| `settings` | The options of the suite |
+| `cells` | The measurements. A cell that ran five times is five items with one `name` and a different `repeat`. |
+
+In a cell:
+
+| Field | Meaning |
+| --- | --- |
+| `workload`, `params` | What ran |
+| `warmup_s`, `window_s` | The time that was not measured, and the time that was |
+| `ops.<name>.planned` | Requests that were due in the window |
+| `ops.<name>.count`, `unfinished` | Requests that got an answer, and requests that had none 30 seconds after the window |
+| `ops.<name>.in_window` | Correct answers that came back before the window closed. Throughput is made from these. |
+| `ops.<name>.errors`, `wrong` | Requests with no correct answer, and the part of them that claimed success |
+| `ops.<name>.latency` | The latency of correct answers. `hdr_v2` is the HdrHistogram in microseconds (V2 compressed, base64), and the percentiles beside it are in milliseconds. |
+| `metrics` | Single numbers, each with its unit in its name |
+| `samples` | The monitors, every 5 seconds: `/healthz?verbose=1` of each server, the CPU and memory of each process, the node exporter, and `pg_stat_database` with the totals of `pg_stat_statements` |
+| `notes` | Anything a reader should know |
