@@ -1290,6 +1290,17 @@ struct ResourceKind {
     resource_type: Option<Value>,
 }
 
+/// The version of what [`read_package`] makes of a package's files. Bump it when the rows change:
+/// a shared copy is matched by [`content_identity`], so a copy an older release read is not reused.
+/// 1: 0.1.1 and before. 2: keeps Questionnaires.
+pub(crate) const ROWS: u32 = 2;
+
+/// What a store keeps one copy of a package by: the digest of its source, the prepared format, and
+/// [`ROWS`].
+pub(crate) fn content_identity(source: &str) -> String {
+    format!("{source}:{}:{ROWS}", crate::prepared::FORMAT)
+}
+
 pub(crate) fn read_package(path: &Path) -> Result<NewPackage, FhirError> {
     let root = package_root(path)?;
     let manifest = read_manifest(&root)?;
@@ -1754,5 +1765,70 @@ fn install_error(err: InstallError) -> FhirError {
             "search parameter {base}.{code} expression conflicts with an installed package"
         )),
         InstallError::Persist(err) => FhirError::Storage(err.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod rows_tests {
+    use std::path::Path;
+
+    use refhir_persistence::NewPackage;
+    use sha2::{Digest, Sha256};
+
+    use super::{read_package, ROWS};
+
+    /// The digest of what `read_package` makes of `fixtures/rows-format`, for each value of
+    /// [`ROWS`], oldest first. Add an entry for each bump, and keep the old ones.
+    const ROWS_DIGESTS: &[(u32, &str)] = &[(
+        2,
+        "5da61e5c88537e85b1ed8a76370738d21286f4f3c5828dd527afd8d8c0a64a2e",
+    )];
+
+    fn rows_digest(mut package: NewPackage) -> String {
+        package
+            .structure_definitions
+            .sort_by(|a, b| a.url.cmp(&b.url));
+        package
+            .search_parameters
+            .sort_by(|a, b| (&a.base, &a.code, &a.url).cmp(&(&b.base, &b.code, &b.url)));
+        package
+            .terminology
+            .sort_by(|a, b| (&a.resource_type, &a.url).cmp(&(&b.resource_type, &b.url)));
+        package.expansions.sort_by(|a, b| a.url.cmp(&b.url));
+        Sha256::digest(serde_json::to_vec(&package).unwrap())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
+
+    #[test]
+    fn a_change_to_read_package_needs_a_bump_of_rows() {
+        let fixture = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/rows-format"));
+        let package = read_package(fixture).unwrap();
+        assert!(
+            package
+                .terminology
+                .iter()
+                .any(|row| row.resource_type == "Questionnaire"),
+            "the fixture has a Questionnaire"
+        );
+        assert!(!package.expansions.is_empty());
+        let digest = rows_digest(package);
+        assert!(
+            ROWS_DIGESTS.windows(2).all(|pair| pair[0].0 < pair[1].0),
+            "each value of ROWS has one digest"
+        );
+        let next = ROWS + 1;
+        match ROWS_DIGESTS.iter().find(|(_, known)| *known == digest) {
+            Some((rows, _)) => assert_eq!(
+                *rows, ROWS,
+                "read_package makes the rows of ROWS = {rows} again: bump ROWS to {next} \
+                 and add ({next}, \"{digest}\") to ROWS_DIGESTS"
+            ),
+            None => panic!(
+                "read_package makes other rows: bump ROWS to {next} and add \
+                 ({next}, \"{digest}\") to ROWS_DIGESTS"
+            ),
+        }
     }
 }

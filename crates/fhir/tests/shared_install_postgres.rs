@@ -195,3 +195,105 @@ fn a_tenant_made_after_the_first_reads_no_package_and_compiles_no_catalog() {
         "a package that is not stored yet is read from the file, which here cannot be read"
     );
 }
+
+/// A shared copy that an older release made from the same tarball, before `read_package` kept a
+/// package's Questionnaires, is not given to a tenant of this release: it lacks rows this release
+/// reads.
+#[test]
+fn a_shared_copy_an_older_release_read_is_not_given_to_a_new_tenant() {
+    let admin_url = match std::env::var("REFHIR_TEST_POSTGRES_URL") {
+        Ok(url) => url,
+        Err(_) if std::env::var("REFHIR_REQUIRE_POSTGRES").is_ok() => {
+            panic!("REFHIR_REQUIRE_POSTGRES is set but REFHIR_TEST_POSTGRES_URL is not")
+        }
+        Err(_) => {
+            eprintln!("REFHIR_TEST_POSTGRES_URL unset, skipping the older shared copy test");
+            return;
+        }
+    };
+    let scratch = std::env::temp_dir().join(format!("refhir-older-copy-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&scratch);
+    let form = "http://example.org/Questionnaire/intake";
+    let package = scratch.join("package");
+    copy_dir(minir4_dir(), &package);
+    std::fs::write(
+        package.join("Questionnaire-intake.json"),
+        format!(
+            r#"{{"resourceType":"Questionnaire","id":"intake","url":"{form}","version":"1","status":"active","item":[{{"linkId":"a","type":"string"}}]}}"#
+        ),
+    )
+    .unwrap();
+    std::fs::write(package.join(".complete"), "ef".repeat(32)).unwrap();
+    let bundle = scratch.join("packages.bundle");
+    let names = write_prepared(
+        &bundle,
+        &[package.to_str().unwrap().to_string()],
+        &NoNetwork,
+        &scratch.join("cache"),
+    )
+    .unwrap();
+    let specs: Vec<&str> = names.iter().map(String::as_str).collect();
+
+    let database = format!("refhir_older_copy_{}", std::process::id());
+    let mut admin = Client::connect(&admin_url, NoTls).expect("admin connection");
+    admin
+        .batch_execute(&format!("DROP DATABASE IF EXISTS {database}"))
+        .unwrap();
+    admin
+        .batch_execute(&format!("CREATE DATABASE {database}"))
+        .unwrap();
+    let url = database_url(&admin_url, &database);
+    for name in ["a", "b"] {
+        refhir_postgres::create_tenant(&url, name).unwrap();
+    }
+    let shared = SharedConnections::connect(
+        &url,
+        &SharedOptions {
+            pool_size: 4,
+            create_schema: false,
+        },
+    )
+    .unwrap();
+
+    // Tenant a builds the shared copy. Then the copy is made into what 0.1.1 built from the same
+    // tarball: its digest, no Questionnaire rows, and counts that match what it holds.
+    let a = starting(&shared, "a");
+    install_prepared(&a.store, &a.db, &a.catalog, &bundle, &specs).unwrap();
+    let mut db = Client::connect(&url, NoTls).unwrap();
+    db.batch_execute(&format!(
+        "BEGIN; SET LOCAL refhir.shared_writer = 'on'; \
+         DELETE FROM terminology WHERE instance_id = 0 AND resource_type = 'Questionnaire'; \
+         UPDATE packages SET digest = '{}:2', row_counts = \
+           (SELECT count(*) FROM structure_definitions s \
+              WHERE s.instance_id = 0 AND s.package_id = packages.id)::text || ',' || \
+           (SELECT count(*) FROM terminology t \
+              WHERE t.instance_id = 0 AND t.package_id = packages.id)::text || ',' || \
+           (SELECT count(*) FROM base_search_parameters p WHERE p.package_id = packages.id)::text \
+           || ',' || \
+           (SELECT count(*) FROM base_expansions e WHERE e.package_id = packages.id)::text \
+         WHERE instance_id = 0; \
+         COMMIT;",
+        "ef".repeat(32)
+    ))
+    .unwrap();
+    drop(a);
+
+    let b = starting(&shared, "b");
+    install_prepared(&b.store, &b.db, &b.catalog, &bundle, &specs).unwrap();
+    share_catalog(&b.store, &b.catalog).unwrap();
+    assert_eq!(
+        b.catalog
+            .read()
+            .unwrap()
+            .package_resources("Questionnaire", form)
+            .len(),
+        1,
+        "tenant b was given a copy without the package's Questionnaire"
+    );
+    drop(b);
+    drop(shared);
+    admin
+        .batch_execute(&format!("DROP DATABASE IF EXISTS {database} WITH (FORCE)"))
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&scratch);
+}

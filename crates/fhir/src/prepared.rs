@@ -35,7 +35,7 @@ use crate::catalog::Catalog;
 use crate::error::FhirError;
 use crate::npm::{materialize, parse_package_spec, source_digest, Node, PackageFetcher, Resolver};
 use crate::package::{
-    finish_install, held_at_least, package_identity, read_package, run_backfills,
+    content_identity, finish_install, held_at_least, package_identity, read_package, run_backfills,
     stage_given_package, stage_package_in_pieces, PackageHead, PendingBackfill,
 };
 
@@ -48,7 +48,7 @@ pub const BUNDLE_FILE: &str = "refhir-packages.bundle";
 /// which is why a test below freezes them: a file made by one build is read by another (a
 /// release's archive beside a newer binary, an image layer), and a field added to those without a
 /// bump would make every such file unreadable.
-const FORMAT: u32 = 2;
+pub(crate) const FORMAT: u32 = 2;
 
 /// About how much JSON text one value of rows holds. It bounds what installing a package from the
 /// file holds at once; a row larger than that is a value of its own.
@@ -349,17 +349,14 @@ impl PreparedBundle {
         &self.names
     }
 
-    /// A digest of what the package `name@version` was made from and the format it was prepared
-    /// in, when the file says. It identifies the package's content: two files that give the same
-    /// digest for a package were made from the same source in the same format, so a store may
-    /// keep one copy for both. A new format is a new identity, so what a release prepares
-    /// differently is not served from a copy an older release prepared.
+    /// The [`content_identity`] of the package `name@version`, when the file says what it was made
+    /// from. Two files that give the same one hold the same rows, so a store may keep one copy.
     pub(crate) fn content_of(&self, name: &str, version: &str) -> Option<String> {
         let spec = format!("{name}@{version}");
         self.sources
             .iter()
             .find(|source| source.package == spec)
-            .map(|source| format!("{}:{FORMAT}", source.sha256))
+            .map(|source| content_identity(&source.sha256))
     }
 
     /// Whether every one of `specs` (`name@version`) is in the file.
@@ -651,6 +648,8 @@ pub fn install_prepared(
 mod tests {
     use refhir_persistence::ParamStatus;
 
+    use crate::package::ROWS;
+
     use super::*;
 
     fn text(len: usize) -> NewTerminology {
@@ -845,12 +844,11 @@ mod tests {
         assert_eq!(written.sources.len(), 1);
         assert_eq!(written.sources[0].package, "example.pkg@1.0.0");
         assert_eq!(written.sources[0].sha256, "ab".repeat(32));
-        // What a store keeps one copy by: the source and the format it was prepared in, so a
-        // format a later release writes is not served from a copy this one made.
+        // What a store keeps one copy by: the source, the format, and the rows read from it.
         let bundle = PreparedBundle::open(&out).unwrap();
         assert_eq!(
             bundle.content_of("example.pkg", "1.0.0"),
-            Some(format!("{}:{FORMAT}", "ab".repeat(32)))
+            Some(format!("{}:{FORMAT}:{ROWS}", "ab".repeat(32)))
         );
         assert_eq!(bundle.content_of("example.pkg", "2.0.0"), None);
         let _ = fs::remove_dir_all(scratch);

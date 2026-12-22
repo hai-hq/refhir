@@ -37,6 +37,11 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   endpoints that answer `404`. An MCP client such as Codex then started a sign-in that failed. A
   tenant that trusts another authorization server still names it. See
   [Authorization](docs/mcp.md#authorization).
+- **A new tenant gets a package's Questionnaires on a shared database that was upgraded from
+  0.1.1.** In the shared Postgres layout, 0.1.2 gave a new tenant the copy of a package that 0.1.1
+  stored, which has no Questionnaires. Now a new tenant gets that package as a copy of its own,
+  and the log says so. A tenant that already has the package keeps the copy it has. A process of
+  0.1.2 or before still uses the old copy.
 
 ## [0.1.2] - 2026-12-20
 
