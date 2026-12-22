@@ -103,20 +103,25 @@ resource that the answer used, at its version.
 
 ## 4. Watch a result change
 
-ReFHIR tells a client when a result that it subscribed to changes. An agent hears of the change only if its
-client calls `resources/subscribe` and passes the update to the model. Many AI clients read MCP
-resources but do not subscribe to them yet. If your client does not, use the watch script at the end
-of this section.
+ReFHIR tells a client when a result that it watches changes. An agent hears of the change only if
+its client watches the URI and gives the change to the model. Claude Code can do this with the MCP
+events extension, which is in beta. Many other AI clients read MCP resources but do not watch them
+yet. If your client does not, use the watch script at the end of this section.
 
-1. Paste this prompt:
+1. If you use Claude Code, start it again with the events extension on:
 
-   ```text
-   Use the refhir MCP server. Subscribe to the resource
-   fhir://Observation?patient=Patient/sam. When the server says that it changed, read it again
-   and tell me which observation is new.
+   ```bash
+   CLAUDE_CODE_EXPERIMENTAL_MCP_EVENTS=1 claude
    ```
 
-2. In the second terminal, record a new heart rate:
+2. Paste this prompt:
+
+   ```text
+   Use the refhir MCP server. Watch fhir://Observation?patient=Patient/sam. When the server says
+   that it changed, read it again and tell me which observation is new.
+   ```
+
+3. In the second terminal, record a new heart rate:
 
    ```bash
    curl -s -X POST http://127.0.0.1:8080/Observation -H 'Content-Type: application/fhir+json' \
@@ -126,12 +131,13 @@ of this section.
           "valueQuantity": {"value": 128, "unit": "/min", "system": "http://unitsofmeasure.org", "code": "/min"}}'
    ```
 
-3. The server sends `notifications/resources/updated` for
-   `fhir://Observation?patient=Patient/sam` on the session's `GET /mcp` stream. The client reads
-   the URI again, and the agent reports the new heart rate.
+4. The server tells the client that the result changed. A client with the events extension
+   receives a `fhir.resource.changed` event. A client that watches with `subscriptions/listen` or
+   `resources/subscribe` receives `notifications/resources/updated`. The client reads the URI
+   again, and the agent reports the new heart rate.
 
 To see the stream without a client that subscribes, run the watch script from a clone of the
-repository. Then repeat step 2.
+repository. Then repeat step 3.
 
 ```bash
 node docs/examples/mcp-watch.mjs 'fhir://Observation?patient=Patient/sam'
