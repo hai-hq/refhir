@@ -10,6 +10,15 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
 
 ## [Unreleased]
 
+### Fixed
+
+- **With SMART off, discovery names no authorization server.** `/.well-known/oauth-protected-resource`
+  (also under `/mcp`), `/.well-known/oauth-authorization-server`, and
+  `/.well-known/smart-configuration` answer `404`. Before, they answered `200` and named `/oauth/*`
+  endpoints that answer `404`. An MCP client such as Codex then started a sign-in that failed. A
+  tenant that trusts another authorization server still names it. See
+  [Authorization](docs/mcp.md#authorization).
+
 ## [0.1.2] - 2026-12-20
 
 ### Added

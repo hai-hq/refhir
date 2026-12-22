@@ -416,6 +416,9 @@ pub(crate) async fn protected_resource(
     State(app): State<AppState>,
     headers: HeaderMap,
 ) -> Response {
+    if !crate::auth::advertised(&app) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     let base = crate::auth::issuer(&app, &headers);
     // Where another server issues the tokens, it is the one a client is sent to.
     let authorization_server = app

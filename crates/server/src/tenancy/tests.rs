@@ -288,28 +288,22 @@ async fn tenants_are_named_by_path_host_name_or_what_a_replica_forwards() {
     let tenant_health = call(&router, "GET", "/t/a/healthz", &[], None).await;
     assert_eq!(tenant_health.body["tenant"], "a", "{}", tenant_health.body);
 
-    // Each tenant names its own address in SMART discovery, whichever Host the request came in on,
-    // and publishes its own health card key.
+    // A tenant with SMART off names no authorization server. Each publishes its own health card key.
     let mut keys = Vec::new();
     for tenant in ["a", "b"] {
         let discovery = call(
             &router,
             "GET",
             &format!("/t/{tenant}/.well-known/smart-configuration"),
-            &[("host", "internal.cluster:8080")],
+            &[],
             None,
         )
         .await;
-        assert_eq!(discovery.status, StatusCode::OK, "{}", discovery.body);
-        let issuer = format!("https://fhir.example.com/t/{tenant}");
-        assert_eq!(discovery.body["issuer"], issuer);
         assert_eq!(
-            discovery.body["token_endpoint"],
-            format!("{issuer}/oauth/token")
-        );
-        assert_eq!(
-            discovery.body["jwks_uri"],
-            format!("{issuer}/.well-known/jwks.json")
+            discovery.status,
+            StatusCode::NOT_FOUND,
+            "{}",
+            discovery.body
         );
         let jwks = call(
             &router,
@@ -323,6 +317,45 @@ async fn tenants_are_named_by_path_host_name_or_what_a_replica_forwards() {
         keys.push(jwks.body["keys"][0]["kid"].clone());
     }
     assert_ne!(keys[0], keys[1], "two tenants publish one key");
+
+    // A tenant with SMART on names its own address, whichever Host the request came in on.
+    let (db, catalog, store) = subscription_parts();
+    let smart = tenant_app(
+        db,
+        catalog,
+        store,
+        ServerConfig {
+            tenant: Some("c".into()),
+            public_url: Some("https://fhir.example.com/t/c".into()),
+            auth: true,
+            smart: Some(Arc::new(crate::auth::SmartStore::with_defaults())),
+            ..ServerConfig::default()
+        },
+    );
+    host.set(
+        "c",
+        TenantState::Ready(Arc::new(smart)),
+        TenantLimits::default(),
+    );
+    let discovery = call(
+        &router,
+        "GET",
+        "/t/c/.well-known/smart-configuration",
+        &[("host", "internal.cluster:8080")],
+        None,
+    )
+    .await;
+    assert_eq!(discovery.status, StatusCode::OK, "{}", discovery.body);
+    let issuer = "https://fhir.example.com/t/c";
+    assert_eq!(discovery.body["issuer"], issuer);
+    assert_eq!(
+        discovery.body["token_endpoint"],
+        format!("{issuer}/oauth/token")
+    );
+    assert_eq!(
+        discovery.body["jwks_uri"],
+        format!("{issuer}/.well-known/jwks.json")
+    );
 }
 
 #[tokio::test]

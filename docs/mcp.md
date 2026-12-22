@@ -103,9 +103,6 @@ The command adds this to `~/.codex/config.toml`:
 url = "http://localhost:8080/mcp"
 ```
 
-With SMART off, Codex can report that it found OAuth support and that registration failed. Codex
-still adds the server, and the server works without sign-in.
-
 With a token, Codex reads `REFHIR_TOKEN` from the environment:
 
 ```toml
@@ -218,6 +215,12 @@ authorization server. A client that supports MCP authorization finds the SMART e
 there (`/.well-known/oauth-authorization-server` answers the same as
 `/.well-known/smart-configuration`), registers if the server allows it, and signs the user in. See
 [SMART on FHIR](smart.md).
+
+With SMART off, the server names no authorization server. `/.well-known/oauth-protected-resource`,
+`/.well-known/oauth-authorization-server`, and `/.well-known/smart-configuration` answer `404`. A
+client then connects without sign-in. A tenant that
+[trusts another authorization server](clustering.md#a-trusted-authorization-server) names that
+server, also with SMART off.
 
 A token's scopes hold for every tool and resource exactly as they do over REST: a
 `patient/*.rs` token reads only its patient's compartment, and a token without `Observation.s`

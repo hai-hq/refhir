@@ -925,6 +925,12 @@ pub(crate) fn caller(app: &AppState, headers: &HeaderMap, query: Option<&str>) -
     }
 }
 
+/// Whether the server names an authorization server: SMART is on, or an issuer is trusted. Where
+/// neither is, OAuth and SMART discovery answer `404`.
+pub(crate) fn advertised(app: &AppState) -> bool {
+    app.config.auth || app.trust.get().is_some()
+}
+
 /// Whether this request's token is checked: SMART is on, or an issuer is trusted and the request
 /// carries a credential.
 pub(crate) fn enforced(app: &AppState, headers: &HeaderMap, query: Option<&str>) -> bool {

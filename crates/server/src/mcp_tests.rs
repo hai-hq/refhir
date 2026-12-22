@@ -605,6 +605,41 @@ async fn a_session_belongs_to_the_caller_that_opened_it() {
         .contains(&"fhir_create".to_string()));
 }
 
+const DISCOVERY: [&str; 4] = [
+    "/.well-known/oauth-protected-resource",
+    "/.well-known/oauth-protected-resource/mcp",
+    "/.well-known/oauth-authorization-server",
+    "/.well-known/smart-configuration",
+];
+
+#[tokio::test]
+async fn without_smart_no_authorization_server_is_named() {
+    let (app, _db) = seeded(writes_on(&[])).await;
+    for path in DISCOVERY {
+        let found = send(&app, "GET", path, None, None).await;
+        assert_eq!(
+            found.status,
+            StatusCode::NOT_FOUND,
+            "{path}: {}",
+            found.body
+        );
+    }
+    let metadata = send(&app, "GET", "/metadata", None, None).await;
+    assert!(
+        metadata.body["rest"][0].get("security").is_none(),
+        "{}",
+        metadata.body
+    );
+    let mut anonymous = Client::new(&app, None);
+    assert_eq!(anonymous.initialize("").await.status, StatusCode::OK);
+
+    let (app, _db) = seeded(with_auth(writes_on(&[]))).await;
+    for path in DISCOVERY {
+        let found = send(&app, "GET", path, None, None).await;
+        assert_eq!(found.status, StatusCode::OK, "{path}: {}", found.body);
+    }
+}
+
 #[tokio::test]
 async fn a_subscribed_resource_is_announced_when_it_changes() {
     let (app, _db) = seeded(Default::default()).await;
