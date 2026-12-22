@@ -772,3 +772,462 @@ async fn a_change_while_no_stream_is_open_is_told_when_one_opens() {
     .await;
     assert_eq!(again, Ok(true));
 }
+
+/// A 2026-07-28 client: no session, its version and capabilities on every request.
+struct Modern {
+    app: axum::Router,
+    token: Option<String>,
+    next_id: u64,
+}
+
+impl Modern {
+    fn new(app: &axum::Router, token: Option<&str>) -> Modern {
+        Modern {
+            app: app.clone(),
+            token: token.map(str::to_string),
+            next_id: 1,
+        }
+    }
+
+    fn message(&mut self, method: &str, mut params: Value) -> (u64, Value) {
+        let id = self.next_id;
+        self.next_id += 1;
+        params["_meta"] = json!({
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientInfo": {"name": "test", "version": "1"},
+            "io.modelcontextprotocol/clientCapabilities": {}
+        });
+        (
+            id,
+            json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}),
+        )
+    }
+
+    /// A POST with the headers a 2026-07-28 client sends for `message`.
+    fn request(&self, message: &Value) -> axum::http::request::Builder {
+        let method = message["method"].as_str().unwrap();
+        let mut builder = Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header("accept", "application/json, text/event-stream")
+            .header("content-type", "application/json")
+            .header("mcp-protocol-version", "2026-07-28")
+            .header("mcp-method", method);
+        let name = match method {
+            "resources/read" => message["params"]["uri"].as_str(),
+            _ => message["params"]["name"].as_str(),
+        };
+        if let Some(name) = name {
+            builder = builder.header("mcp-name", name);
+        }
+        if let Some(token) = &self.token {
+            builder = builder.header("authorization", format!("Bearer {token}"));
+        }
+        builder
+    }
+
+    async fn send(&self, request: axum::http::request::Builder, message: &Value) -> Answer {
+        let response = self
+            .app
+            .clone()
+            .oneshot(request.body(Body::from(message.to_string())).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let headers = response.headers().clone();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        Answer {
+            status,
+            headers,
+            body: serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        }
+    }
+
+    async fn post(&mut self, method: &str, params: Value) -> Answer {
+        let (_, message) = self.message(method, params);
+        let request = self.request(&message);
+        self.send(request, &message).await
+    }
+
+    async fn result(&mut self, method: &str, params: Value) -> Value {
+        let answer = self.post(method, params).await;
+        assert_eq!(answer.status, StatusCode::OK, "{}", answer.body);
+        assert!(answer.headers.get("mcp-session-id").is_none());
+        assert_eq!(
+            answer.body["result"]["resultType"], "complete",
+            "{}",
+            answer.body
+        );
+        answer.body["result"].clone()
+    }
+
+    /// A long-lived request: its id, and its event stream (or the JSON error it was refused with).
+    async fn open(&mut self, method: &str, params: Value) -> (u64, Result<Events, Value>) {
+        let (id, message) = self.message(method, params);
+        let request = self
+            .request(&message)
+            .body(Body::from(message.to_string()))
+            .unwrap();
+        let response = self.app.clone().oneshot(request).await.unwrap();
+        let sse = response
+            .headers()
+            .get("content-type")
+            .is_some_and(|value| value.to_str().unwrap().starts_with("text/event-stream"));
+        if !sse {
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            return (id, Err(serde_json::from_slice(&bytes).unwrap()));
+        }
+        let stream = response.into_body().into_data_stream();
+        (
+            id,
+            Ok(Events {
+                stream: Box::pin(stream),
+                buffer: String::new(),
+            }),
+        )
+    }
+}
+
+/// The messages of an SSE stream, one at a time.
+struct Events {
+    stream: std::pin::Pin<
+        Box<dyn futures_util::Stream<Item = Result<axum::body::Bytes, axum::Error>> + Send>,
+    >,
+    buffer: String,
+}
+
+impl Events {
+    async fn next(&mut self) -> Value {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(end) = self.buffer.find("\n\n") {
+                    let frame: String = self.buffer.drain(..end + 2).collect();
+                    let data: String = frame
+                        .lines()
+                        .filter_map(|line| line.strip_prefix("data:"))
+                        .map(str::trim_start)
+                        .collect();
+                    if !data.is_empty() {
+                        return serde_json::from_str(&data).unwrap();
+                    }
+                    continue;
+                }
+                let chunk = self.stream.next().await.expect("stream ended").unwrap();
+                self.buffer.push_str(&String::from_utf8_lossy(&chunk));
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("no message; seen {}", self.buffer))
+    }
+
+    /// The next message that is not a heartbeat.
+    async fn next_told(&mut self) -> Value {
+        loop {
+            let message = self.next().await;
+            if message["method"] != "notifications/events/heartbeat" {
+                return message;
+            }
+        }
+    }
+}
+
+async fn change_observation(app: &axum::Router, value: u64) {
+    let mut observation = send(app, "GET", "/Observation/o1", None, None).await.body;
+    observation["valueQuantity"]["value"] = json!(value);
+    let changed = send(app, "PUT", "/Observation/o1", Some(observation), None).await;
+    assert!(changed.status.is_success());
+}
+
+#[tokio::test]
+async fn a_modern_client_discovers_the_server_and_calls_it_without_a_session() {
+    let (app, _db) = seeded(Default::default()).await;
+    let mut client = Modern::new(&app, None);
+    let discovered = client.result("server/discover", json!({})).await;
+    assert_eq!(discovered["supportedVersions"], json!(["2026-07-28"]));
+    assert_eq!(discovered["capabilities"]["resources"]["subscribe"], true);
+    assert!(discovered["capabilities"]["extensions"]
+        .get("io.modelcontextprotocol/events")
+        .is_some());
+    assert_eq!(
+        discovered["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
+        "refhir"
+    );
+    assert!(discovered["ttlMs"].is_u64() && discovered["cacheScope"] == "private");
+    assert!(discovered["instructions"]
+        .as_str()
+        .unwrap()
+        .contains("basis"));
+
+    let tools = client.result("tools/list", json!({})).await;
+    assert_eq!(tools["tools"][0]["name"], "fhir_read");
+    assert!(tools["ttlMs"].is_u64());
+    let read = client
+        .result(
+            "tools/call",
+            json!({"name": "fhir_read", "arguments": {"resourceType": "Patient", "id": "p1"}}),
+        )
+        .await;
+    assert_eq!(read["structuredContent"]["basis"], json!(["Patient/p1@1"]));
+    let resource = client
+        .result("resources/read", json!({"uri": "fhir://Observation/o1"}))
+        .await;
+    assert_eq!(resource["ttlMs"], 0);
+    assert_eq!(resource["contents"][0]["uri"], "fhir://Observation/o1");
+    let missing = client
+        .post("resources/read", json!({"uri": "fhir://Observation/none"}))
+        .await;
+    assert_eq!(missing.body["error"]["code"], -32602, "{}", missing.body);
+
+    // Methods of the 2025 versions only are not found here.
+    for method in ["ping", "resources/subscribe"] {
+        let gone = client
+            .post(method, json!({"uri": "fhir://Patient/p1"}))
+            .await;
+        assert_eq!(gone.status, StatusCode::NOT_FOUND);
+        assert_eq!(gone.body["error"]["code"], -32601);
+    }
+}
+
+#[tokio::test]
+async fn the_version_is_negotiated_per_request_and_2025_sessions_still_work() {
+    let (app, _db) = seeded(Default::default()).await;
+    let mut client = Modern::new(&app, None);
+
+    let (_, message) = client.message("tools/list", json!({}));
+    let mut request = client.request(&message);
+    request
+        .headers_mut()
+        .unwrap()
+        .insert("mcp-protocol-version", "2099-01-01".parse().unwrap());
+    let mut wrong = message.clone();
+    wrong["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"] = json!("2099-01-01");
+    let unsupported = client.send(request, &wrong).await;
+    assert_eq!(unsupported.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        unsupported.body["error"]["code"], -32022,
+        "{}",
+        unsupported.body
+    );
+    let supported = &unsupported.body["error"]["data"]["supported"];
+    assert!(supported.as_array().unwrap().contains(&json!("2026-07-28")));
+    assert!(supported.as_array().unwrap().contains(&json!("2025-11-25")));
+
+    // The header and the body must say the same.
+    let mut request = client.request(&message);
+    request
+        .headers_mut()
+        .unwrap()
+        .insert("mcp-method", "tools/call".parse().unwrap());
+    let mismatch = client.send(request, &message).await;
+    assert_eq!(mismatch.status, StatusCode::BAD_REQUEST);
+    assert_eq!(mismatch.body["error"]["code"], -32020);
+
+    let mut bare = message.clone();
+    bare["params"]["_meta"]
+        .as_object_mut()
+        .unwrap()
+        .remove("io.modelcontextprotocol/clientCapabilities");
+    let incomplete = client.send(client.request(&bare), &bare).await;
+    assert_eq!(incomplete.status, StatusCode::BAD_REQUEST);
+    assert_eq!(incomplete.body["error"]["code"], -32602);
+
+    // A 2025 client opens a session as before, and is answered in its own version.
+    let mut legacy = Client::new(&app, None);
+    let opened = legacy.initialize("").await;
+    assert_eq!(opened.body["result"]["protocolVersion"], "2025-11-25");
+    assert!(opened.body["result"]["capabilities"]
+        .get("extensions")
+        .is_none());
+    assert!(legacy.session.is_some());
+    let tools = legacy.call("tools/list", json!({})).await;
+    assert!(tools["result"].get("resultType").is_none());
+    let ping = legacy.post("/mcp", "ping", json!({})).await;
+    assert_eq!(ping.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_listen_stream_tells_of_a_change_after_a_write() {
+    let (app, _db) = seeded(Default::default()).await;
+    let mut client = Modern::new(&app, None);
+    let uri = "fhir://Observation?patient=p1";
+    let (id, opened) = client
+        .open(
+            "subscriptions/listen",
+            json!({"notifications": {"resourceSubscriptions": [uri], "toolsListChanged": true}}),
+        )
+        .await;
+    let mut events = opened.unwrap();
+    let ack = events.next().await;
+    assert_eq!(ack["method"], "notifications/subscriptions/acknowledged");
+    assert_eq!(
+        ack["params"]["_meta"]["io.modelcontextprotocol/subscriptionId"],
+        id
+    );
+    // Only what is honoured is acknowledged: the tool list never changes.
+    assert_eq!(
+        ack["params"]["notifications"],
+        json!({"resourceSubscriptions": [uri]})
+    );
+
+    change_observation(&app, 150).await;
+    let updated = events.next().await;
+    assert_eq!(
+        updated["method"], "notifications/resources/updated",
+        "{updated}"
+    );
+    assert_eq!(updated["params"]["uri"], uri);
+    assert_eq!(
+        updated["params"]["_meta"]["io.modelcontextprotocol/subscriptionId"],
+        id
+    );
+}
+
+#[tokio::test]
+async fn an_event_is_pushed_and_polled_when_a_watched_resource_changes() {
+    let (app, _db) = seeded(Default::default()).await;
+    let mut client = Modern::new(&app, None);
+    let listed = client.result("events/list", json!({})).await;
+    let event = &listed["events"][0];
+    assert_eq!(event["name"], "fhir.resource.changed");
+    assert_eq!(event["delivery"], json!(["push", "poll"]));
+
+    let uri = "fhir://Observation/o1";
+    let subscription = json!({"name": "fhir.resource.changed", "arguments": {"uri": uri}});
+    let mut poll = subscription.clone();
+    poll["cursor"] = Value::Null;
+    let first = client.result("events/poll", poll.clone()).await;
+    assert_eq!(first["events"], json!([]));
+    let start = first["cursor"].as_str().unwrap().to_string();
+    assert!(first["nextPollMs"].is_u64());
+
+    let (id, opened) = client.open("events/stream", subscription.clone()).await;
+    let mut events = opened.unwrap();
+    let active = events.next().await;
+    assert_eq!(active["method"], "notifications/events/active", "{active}");
+    assert_eq!(active["params"]["cursor"], start.as_str());
+    assert_eq!(
+        active["params"]["_meta"]["io.modelcontextprotocol/subscriptionId"],
+        id
+    );
+
+    change_observation(&app, 150).await;
+    let pushed = events.next_told().await;
+    assert_eq!(pushed["method"], "notifications/events/event", "{pushed}");
+    assert_eq!(pushed["params"]["name"], "fhir.resource.changed");
+    assert_eq!(pushed["params"]["data"]["uri"], uri);
+    let basis = pushed["params"]["data"]["basis"].as_array().unwrap();
+    assert_eq!(basis.len(), 1);
+    assert!(
+        basis[0].as_str().unwrap().starts_with("Observation/o1@"),
+        "{pushed}"
+    );
+    let now = pushed["params"]["cursor"].as_str().unwrap().to_string();
+    assert_ne!(now, start);
+
+    // A poll from where the client last stood is told the same change, once.
+    poll["cursor"] = json!(start);
+    let polled = client.result("events/poll", poll.clone()).await;
+    assert_eq!(polled["events"].as_array().unwrap().len(), 1, "{polled}");
+    assert_eq!(polled["events"][0]["eventId"], pushed["params"]["eventId"]);
+    assert_eq!(polled["cursor"], now.as_str());
+    poll["cursor"] = json!(now);
+    let quiet = client.result("events/poll", poll).await;
+    assert_eq!(quiet["events"], json!([]));
+
+    // A stream resumed from an old cursor is told what it missed.
+    let mut resumed = subscription.clone();
+    resumed["cursor"] = json!(start);
+    let (_, opened) = client.open("events/stream", resumed).await;
+    let mut again = opened.unwrap();
+    assert_eq!(again.next().await["method"], "notifications/events/active");
+    let missed = again.next().await;
+    assert_eq!(missed["params"]["cursor"], now.as_str(), "{missed}");
+
+    let (_, unknown) = client
+        .open(
+            "events/stream",
+            json!({"name": "fhir.other", "arguments": {"uri": uri}}),
+        )
+        .await;
+    assert_eq!(unknown.err().unwrap()["error"]["code"], -32023);
+}
+
+#[tokio::test]
+async fn streams_are_held_to_the_callers_scopes_and_limits() {
+    let smart = tokens();
+    smart.install_client_token("delta", "patients", &["system/Patient.rs"], None, u64::MAX);
+    let mut config = crate::ServerConfig {
+        auth: true,
+        smart: Some(smart),
+        ..writes_on(&["Observation"])
+    };
+    config.mcp.max_watches = 1;
+    config.mcp.max_sessions_per_caller = 1;
+    let (app, _db) = seeded(config).await;
+
+    let mut anonymous = Modern::new(&app, None);
+    let refused = anonymous.post("server/discover", json!({})).await;
+    assert_eq!(refused.status, StatusCode::UNAUTHORIZED);
+
+    // A resource the token may not read is not watched, by stream or by poll.
+    let mut patients = Modern::new(&app, Some("patients"));
+    let (_, forbidden) = patients
+        .open(
+            "subscriptions/listen",
+            json!({"notifications": {"resourceSubscriptions": ["fhir://Observation/o1"]}}),
+        )
+        .await;
+    assert_eq!(forbidden.err().unwrap()["error"]["code"], -32024);
+    let polled = patients
+        .post(
+            "events/poll",
+            json!({"name": "fhir.resource.changed", "arguments": {"uri": "fhir://Observation/o1"}}),
+        )
+        .await;
+    assert_eq!(polled.body["error"]["code"], -32024, "{}", polled.body);
+
+    let mut full = Modern::new(&app, Some("full"));
+    let (_, too_many) = full
+        .open(
+            "subscriptions/listen",
+            json!({"notifications": {"resourceSubscriptions": ["fhir://Patient/p1", "fhir://Observation/o1"]}}),
+        )
+        .await;
+    assert_eq!(too_many.err().unwrap()["error"]["code"], -32025);
+
+    // One stream is all this caller may hold. It is not ended to make room for another.
+    let listen = json!({"notifications": {"resourceSubscriptions": ["fhir://Patient/p1"]}});
+    let (_, first) = full.open("subscriptions/listen", listen.clone()).await;
+    let mut first = first.unwrap();
+    first.next().await;
+    let (_, second) = full.open("subscriptions/listen", listen.clone()).await;
+    assert_eq!(second.err().unwrap()["error"]["code"], -32025);
+    drop(first);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let (_, third) = full.open("subscriptions/listen", listen).await;
+    assert!(third.is_ok(), "a closed stream makes room");
+
+    // A write made without a session names the request in its Provenance.
+    let created = full
+        .result(
+            "tools/call",
+            json!({"name": "fhir_create", "arguments": {"resource": new_observation(), "basis": ["Patient/p1@1"]}}),
+        )
+        .await;
+    assert_eq!(created["isError"], false, "{created}");
+    let id = created["structuredContent"]["result"]["id"]
+        .as_str()
+        .unwrap();
+    let provenance = full
+        .result(
+            "tools/call",
+            json!({"name": "fhir_search", "arguments": {"resourceType": "Provenance", "query": format!("target=Observation/{id}")}}),
+        )
+        .await;
+    let bundle = &provenance["structuredContent"]["result"];
+    let display = bundle["entry"][0]["resource"]["agent"][0]["who"]["display"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    assert!(display.starts_with("MCP request "), "{bundle}");
+}

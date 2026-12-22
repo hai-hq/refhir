@@ -17,6 +17,9 @@
 //!   it lists, and only for a token that may write. Each is validated before it is stored (or only
 //!   validated, as a dry run), is labelled as written by an AI client (`AIAST`), and is stored
 //!   with a Provenance naming the connection, in the same transaction.
+//!
+//! A client that speaks protocol 2025-11-25, 2025-06-18 or 2025-03-26 opens a session with
+//! `initialize`. A client that speaks 2026-07-28 needs no session: see [`modern`].
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::convert::Infallible;
@@ -41,7 +44,9 @@ use crate::auth::SyncSession;
 use crate::http::{execute, AppState};
 use crate::view::{RequestView, REQUEST_VIEW};
 
-/// The protocol versions this server speaks, newest first.
+mod modern;
+
+/// The protocol versions a session is opened in, newest first.
 const PROTOCOL_VERSIONS: [&str; 3] = ["2025-11-25", "2025-06-18", "2025-03-26"];
 
 /// The header a session is named by.
@@ -112,6 +117,8 @@ pub(crate) struct McpState {
 /// One MCP connection: who opened it, what it watches, and where its notifications go.
 struct Session {
     id: String,
+    /// Opened for one 2026-07-28 request or stream, not by `initialize`.
+    modern: bool,
     /// The client (and user) whose token opened it. A request with another's token is not let
     /// into it.
     owner: Option<String>,
@@ -151,6 +158,8 @@ struct Listener {
     pending: Mutex<BTreeSet<String>>,
     wake: Notify,
     gone: AtomicBool,
+    /// The token that opened the session no longer holds.
+    revoked: AtomicBool,
 }
 
 impl Listener {
@@ -160,12 +169,21 @@ impl Listener {
     }
 }
 
-/// The stream's hold on its listener: when the client goes, the listener is gone too.
-struct Listening(Arc<Listener>);
+/// The stream's hold on its listener: when the client goes, the listener is gone too, and a
+/// session that lives only as long as its stream is let go.
+struct Listening(Arc<Listener>, Option<(Arc<McpState>, Arc<Session>)>);
 
 impl Drop for Listening {
     fn drop(&mut self) {
         self.0.gone.store(true, Ordering::SeqCst);
+        if let Some((state, session)) = self.1.take() {
+            state
+                .sessions
+                .lock()
+                .expect("mcp sessions")
+                .remove(&session.id);
+            session.end();
+        }
     }
 }
 
@@ -300,6 +318,9 @@ pub(crate) async fn post(
     if method == "initialize" {
         return initialize(&app, &headers, query.as_deref(), auth, id, &params);
     }
+    if modern::asks_for(&headers, &params) {
+        return modern::post(&app, &headers, query.as_deref(), auth, id, method, &params).await;
+    }
     if let Some(refusal) = check_version(&headers) {
         return refusal;
     }
@@ -360,7 +381,7 @@ pub(crate) async fn get(
     }
     drop(watches);
     let stop = app.stop.clone();
-    let stream = futures_util::stream::unfold(Listening(listener), |state| async move {
+    let stream = futures_util::stream::unfold(Listening(listener, None), |state| async move {
         loop {
             if state.0.gone.load(Ordering::SeqCst) {
                 return None;
@@ -503,12 +524,21 @@ fn check_version(headers: &HeaderMap) -> Option<Response> {
     Some(rpc(
         StatusCode::BAD_REQUEST,
         Value::Null,
-        Err(RpcError::new(
-            -32600,
-            format!("protocol version {version} is not supported"),
-        )),
+        Err(unsupported_version(version)),
         None,
     ))
+}
+
+/// `UnsupportedProtocolVersion`: what a client asked for, and every version spoken here.
+fn unsupported_version(requested: &str) -> RpcError {
+    let mut supported = vec![modern::VERSION];
+    supported.extend(PROTOCOL_VERSIONS);
+    let mut error = RpcError::new(
+        -32022,
+        format!("protocol version {requested} is not supported"),
+    );
+    error.data = Some(json!({"supported": supported, "requested": requested}));
+    error
 }
 
 /// The client and user a token belongs to, which a session is bound to.
@@ -564,7 +594,9 @@ fn find_session(
                 None,
             ))
         }
-        Some(session) if session.owner == owner(app, headers, query) => Ok(session),
+        Some(session) if !session.modern && session.owner == owner(app, headers, query) => {
+            Ok(session)
+        }
         _ => Err(rpc(
             StatusCode::NOT_FOUND,
             Value::Null,
@@ -591,13 +623,34 @@ fn initialize(
     } else {
         PROTOCOL_VERSIONS[0]
     };
-    let deidentify = match crate::view::query_flag(query).as_deref() {
-        None | Some("false") => false,
-        Some(_) => true,
-    } || crate::view::is_deidentified(auth.scopes());
+    let (session, changes) = new_session(app, headers, query, auth, false);
+    if let Err(error) = register(app, &session, false) {
+        return rpc(StatusCode::SERVICE_UNAVAILABLE, id, Err(error), None);
+    }
+    spawn_watcher(app, &session, changes);
+    let result = json!({
+        "protocolVersion": version,
+        "capabilities": capabilities(false),
+        "serverInfo": server_info(),
+        "instructions": instructions(session.deidentify)
+    });
+    rpc(StatusCode::OK, id, Ok(result), Some(&session.id))
+}
+
+/// A session for the caller, not yet in the table, and the channel its watches are told of
+/// changes on.
+fn new_session(
+    app: &AppState,
+    headers: &HeaderMap,
+    query: Option<&str>,
+    auth: SyncSession,
+    modern: bool,
+) -> (Arc<Session>, UnboundedReceiver<Invalidation>) {
+    let deidentify = deidentified(query, &auth);
     let (inv_tx, inv_rx) = unbounded_channel();
     let session = Arc::new(Session {
         id: uuid::Uuid::new_v4().to_string(),
+        modern,
         owner: owner(app, headers, query),
         deidentify,
         auth,
@@ -608,51 +661,81 @@ fn initialize(
         inv_tx,
         db: app.db.clone(),
     });
-    {
-        let mut sessions = app.mcp.sessions.lock().expect("mcp sessions");
-        let idle = app.config.mcp.session_idle;
-        sessions.retain(|_, session| session.idle_for() < idle);
-        // A caller past their own limit makes room from their own sessions, idle longest first.
-        if let Some(caller) = session.owner.as_deref() {
-            let theirs: Vec<(String, Duration)> = sessions
-                .iter()
-                .filter(|(_, other)| other.owner.as_deref() == Some(caller))
-                .map(|(id, other)| (id.clone(), other.idle_for()))
-                .collect();
-            if theirs.len() >= app.config.mcp.max_sessions_per_caller {
-                if let Some((oldest, _)) = theirs.into_iter().max_by_key(|(_, idle)| *idle) {
+    (session, inv_rx)
+}
+
+/// Whether the caller sees the de-identified view: they asked for it (`?_deidentify=true`), or
+/// their token allows only it.
+fn deidentified(query: Option<&str>, auth: &SyncSession) -> bool {
+    let asked = !matches!(
+        crate::view::query_flag(query).as_deref(),
+        None | Some("false")
+    );
+    asked || crate::view::is_deidentified(auth.scopes())
+}
+
+/// Put a session in the table, making room as the limits say. A session opened by `initialize`
+/// makes room from the caller's own, idle longest first. A stream never ends another that is in
+/// use: where no session is idle to let go, it is refused.
+fn register(app: &AppState, session: &Arc<Session>, stream: bool) -> Result<(), RpcError> {
+    let mut sessions = app.mcp.sessions.lock().expect("mcp sessions");
+    let idle = app.config.mcp.session_idle;
+    sessions.retain(|_, session| session.idle_for() < idle);
+    // A caller past their own limit makes room from their own sessions, idle longest first.
+    if let Some(caller) = session.owner.as_deref() {
+        let theirs: Vec<(String, Duration)> = sessions
+            .iter()
+            .filter(|(_, other)| other.owner.as_deref() == Some(caller))
+            .map(|(id, other)| (id.clone(), other.idle_for()))
+            .filter(|(_, idle)| !stream || *idle > Duration::ZERO)
+            .collect();
+        let limit = app.config.mcp.max_sessions_per_caller;
+        let held = sessions
+            .values()
+            .filter(|other| other.owner.as_deref() == Some(caller))
+            .count();
+        if held >= limit {
+            match theirs.into_iter().max_by_key(|(_, idle)| *idle) {
+                Some((oldest, _)) => {
                     if let Some(ended) = sessions.remove(&oldest) {
                         ended.end();
                     }
                 }
+                None if stream => return Err(exhausted("sessions", limit)),
+                None => {}
             }
         }
-        if sessions.len() >= app.config.mcp.max_sessions {
-            // Room is made by letting the one idle longest go.
-            let oldest = sessions
-                .iter()
-                .filter(|(_, session)| session.idle_for() > Duration::ZERO)
-                .max_by_key(|(_, session)| session.idle_for())
-                .map(|(id, _)| id.clone());
-            match oldest {
-                Some(oldest) => {
-                    sessions.remove(&oldest);
-                }
-                None => {
-                    return rpc(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        id,
-                        Err(RpcError::new(-32000, "too many MCP sessions are open")),
-                        None,
-                    )
-                }
-            }
-        }
-        sessions.insert(session.id.clone(), session.clone());
     }
+    if sessions.len() >= app.config.mcp.max_sessions {
+        // Room is made by letting the one idle longest go.
+        let oldest = sessions
+            .iter()
+            .filter(|(_, session)| session.idle_for() > Duration::ZERO)
+            .max_by_key(|(_, session)| session.idle_for())
+            .map(|(id, _)| id.clone());
+        match oldest {
+            Some(oldest) => {
+                sessions.remove(&oldest);
+            }
+            None if stream => return Err(exhausted("sessions", app.config.mcp.max_sessions)),
+            None => return Err(RpcError::new(-32000, "too many MCP sessions are open")),
+        }
+    }
+    sessions.insert(session.id.clone(), session.clone());
+    Ok(())
+}
+
+/// `ResourceExhausted`: a limit of this server was reached.
+fn exhausted(limit: &str, max: usize) -> RpcError {
+    let mut error = RpcError::new(-32025, format!("too many {limit}: at most {max}"));
+    error.data = Some(json!({"limit": limit, "max": max}));
+    error
+}
+
+fn spawn_watcher(app: &AppState, session: &Arc<Session>, changes: UnboundedReceiver<Invalidation>) {
     tokio::spawn(watch_changes(
-        Arc::downgrade(&session),
-        inv_rx,
+        Arc::downgrade(session),
+        changes,
         Served {
             db: app.db.clone(),
             catalog: app.catalog.clone(),
@@ -660,6 +743,28 @@ fn initialize(
         },
         app.stop.clone(),
     ));
+}
+
+fn server_info() -> Value {
+    json!({
+        "name": "refhir",
+        "title": "ReFHIR",
+        "version": env!("CARGO_PKG_VERSION")
+    })
+}
+
+fn capabilities(modern: bool) -> Value {
+    let mut capabilities = json!({
+        "tools": {"listChanged": false},
+        "resources": {"subscribe": true, "listChanged": false}
+    });
+    if modern {
+        capabilities["extensions"] = json!({modern::EVENTS: {}});
+    }
+    capabilities
+}
+
+fn instructions(deidentify: bool) -> String {
     let mut instructions = String::from(
         "Tools and resources over a FHIR R4 server. Search with FHIR search parameters. Every \
          read returns `basis`: the Type/id@versionId of each resource it returned. Pass the basis \
@@ -673,20 +778,7 @@ fn initialize(
              left out. A pseudonym is the same for the same value within one call only.",
         );
     }
-    let result = json!({
-        "protocolVersion": version,
-        "capabilities": {
-            "tools": {"listChanged": false},
-            "resources": {"subscribe": true, "listChanged": false}
-        },
-        "serverInfo": {
-            "name": "refhir",
-            "title": "ReFHIR",
-            "version": env!("CARGO_PKG_VERSION")
-        },
-        "instructions": instructions
-    });
-    rpc(StatusCode::OK, id, Ok(result), Some(&session.id))
+    instructions
 }
 
 /// A JSON-RPC answer as an HTTP response, with the session's id where one was just made.
@@ -1361,6 +1453,11 @@ fn label_ai_asserted(resource: &mut Value) {
 
 /// The Provenance a write through this connection is stored with: the connection is its author.
 fn provenance(session: &Session) -> Value {
+    let kind = if session.modern {
+        "request"
+    } else {
+        "connection"
+    };
     let client = session
         .owner
         .as_deref()
@@ -1379,7 +1476,7 @@ fn provenance(session: &Session) -> Value {
                     "system": "urn:ietf:rfc:3986",
                     "value": format!("urn:uuid:{}", session.id)
                 },
-                "display": format!("MCP connection {} of client {client}", session.id)
+                "display": format!("MCP {kind} {} of client {client}", session.id)
             }
         }]
     })
@@ -1474,11 +1571,7 @@ async fn subscribe(
     {
         return Ok(json!({}));
     }
-    let cap = crate::governance::current()
-        .and_then(|scope| scope.governance().live_query_cap())
-        .map_or(app.config.mcp.max_watches, |cap| {
-            cap.min(app.config.mcp.max_watches)
-        });
+    let cap = watch_cap(app);
     if session.watches.lock().expect("mcp session").len() >= cap {
         return Err(RpcError::new(
             -32000,
@@ -1526,6 +1619,16 @@ async fn subscribe(
     Err(RpcError::new(-32603, format!("{uri} kept changing")))
 }
 
+/// The most resources one session may watch: the server's limit, or the tenant's live query
+/// limit where that is lower.
+fn watch_cap(app: &AppState) -> usize {
+    crate::governance::current()
+        .and_then(|scope| scope.governance().live_query_cap())
+        .map_or(app.config.mcp.max_watches, |cap| {
+            cap.min(app.config.mcp.max_watches)
+        })
+}
+
 /// What a session's watcher runs its queries against.
 struct Served {
     db: Arc<Database>,
@@ -1557,6 +1660,9 @@ async fn watch_changes(
             return;
         };
         if !session.auth.is_live().await {
+            if let Some(listener) = session.listener() {
+                listener.revoked.store(true, Ordering::SeqCst);
+            }
             session.end();
             continue;
         }
