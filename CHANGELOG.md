@@ -10,6 +10,25 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
 
 ## [Unreleased]
 
+### Added
+
+- **MCP protocol 2026-07-28.** `/mcp` answers a request that names `2026-07-28` in its
+  `MCP-Protocol-Version` header and `_meta`, with no session. It serves `server/discover`, the
+  tools, the resources, and `subscriptions/listen`, whose stream carries
+  `notifications/resources/updated` for the URIs it names. Claude Code connects in this version.
+  The 2025 versions and their sessions work as before. See
+  [Transport and sessions](docs/mcp.md#transport-and-sessions).
+- **MCP events.** In protocol `2026-07-28`, `/mcp` offers the events extension
+  (`io.modelcontextprotocol/events`) with one event type, `fhir.resource.changed`. A client gets
+  the event on an `events/stream` stream or with `events/poll`, and gives it to the agent. Event
+  streams and listen streams have the scopes, audit, and limits of a session. See
+  [Events](docs/mcp.md#events).
+
+### Changed
+
+- A `/mcp` request in a protocol version that the server does not speak now gets the error
+  `-32022`, with the supported versions in `data.supported`. Before, it got `-32600`.
+
 ## [0.1.2] - 2026-12-20
 
 ### Added
