@@ -39,6 +39,14 @@ func (w *Watch) Latest() json.RawMessage {
 	return cloneRaw(w.latest)
 }
 
+// Updates is how many results the server has sent for this query, the first one included. Next
+// returns only the latest, so a caller that is slower than the server sees fewer than this.
+func (w *Watch) Updates() uint64 {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.seq
+}
+
 // Next waits for a committed result that Watch or a previous Next has not returned.
 func (w *Watch) Next(ctx context.Context) (json.RawMessage, error) {
 	w.mu.Lock()

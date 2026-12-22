@@ -28,6 +28,9 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   the reference to the one resource that the search finds, and answers `412` when it finds none or
   more than one. Synthea writes its transaction Bundles this way. Before, the server refused them
   with "must be a relative reference". See [Resource ids](docs/fhir-api.md#resource-ids).
+- **Go client: `WithHTTPClient` and `Watch.Updates`.** `WithHTTPClient` sets the HTTP client that
+  dials `/sync` and makes REST calls. `Updates` gives the number of results that the server has
+  sent for a live query.
 
 ### Changed
 
