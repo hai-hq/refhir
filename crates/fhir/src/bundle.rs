@@ -30,6 +30,7 @@ pub fn transaction(
         .cloned()
         .unwrap_or_default();
     assign_ids(&mut entries);
+    resolve_conditional_references(tx, catalog, args, &mut entries)?;
     let references: Vec<Vec<(String, String)>> = entries
         .iter()
         .map(|entry| referenced_resources(catalog, entry))
@@ -53,6 +54,123 @@ pub fn transaction(
         "type": "transaction-response",
         "entry": response_entries
     }))
+}
+
+/// Points every conditional reference (`Practitioner?identifier=...`) in the entries' resources at
+/// the one resource its search finds, as R4 defines for a transaction. The searches see what was
+/// stored before the transaction, not what its own entries write: those are named by `fullUrl`. A
+/// search that finds nothing, or more than one resource, fails the transaction.
+///
+/// A reference tells the caller whether something matches, so it needs what the search itself
+/// would: a scope that reaches all of the type. A caller limited to one patient, or to the
+/// de-identified view, is refused, as it is for the other conditional requests of a transaction.
+fn resolve_conditional_references(
+    tx: &mut Transaction,
+    catalog: &Catalog,
+    args: &Value,
+    entries: &mut [Value],
+) -> Result<(), FhirError> {
+    // Many entries name the same few resources, so each search runs once.
+    let mut resolved = HashMap::new();
+    for (index, entry) in entries.iter_mut().enumerate() {
+        let Some(resource) = entry.get_mut("resource") else {
+            continue;
+        };
+        resolve_in(tx, catalog, args, &mut resolved, resource)
+            .map_err(|err| annotate(index, err))?;
+    }
+    Ok(())
+}
+
+fn resolve_in(
+    tx: &mut Transaction,
+    catalog: &Catalog,
+    args: &Value,
+    resolved: &mut HashMap<String, String>,
+    value: &mut Value,
+) -> Result<(), FhirError> {
+    match value {
+        Value::Array(items) => {
+            for item in items {
+                resolve_in(tx, catalog, args, resolved, item)?;
+            }
+        }
+        Value::Object(map) => {
+            for (key, item) in map.iter_mut() {
+                let Value::String(text) = item else {
+                    resolve_in(tx, catalog, args, resolved, item)?;
+                    continue;
+                };
+                let Some((type_name, query)) = conditional_reference(key, text) else {
+                    continue;
+                };
+                let found = match resolved.get(text.as_str()) {
+                    Some(found) => found.clone(),
+                    None => {
+                        let found = find_referenced(tx, catalog, args, type_name, query)?;
+                        resolved.insert(text.clone(), found.clone());
+                        found
+                    }
+                };
+                *text = found;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// The type and the search of `text`, when it is the `reference` of a Reference and a relative
+/// search URI rather than the address of a resource.
+fn conditional_reference<'a>(key: &str, text: &'a str) -> Option<(&'a str, &'a str)> {
+    if key != "reference" {
+        return None;
+    }
+    let (type_name, query) = text.split_once('?')?;
+    let named =
+        !type_name.is_empty() && type_name.chars().all(|letter| letter.is_ascii_alphabetic());
+    named.then_some((type_name, query))
+}
+
+fn find_referenced(
+    tx: &mut Transaction,
+    catalog: &Catalog,
+    args: &Value,
+    type_name: &str,
+    query: &str,
+) -> Result<String, FhirError> {
+    let limited = [
+        crate::search::PATIENT_COMPARTMENT,
+        crate::deidentify::DEIDENTIFY,
+    ];
+    if limited.iter().any(|name| args.get(name).is_some()) {
+        return Err(FhirError::Forbidden(
+            "a conditional reference searches the whole server, which this token may not do".into(),
+        ));
+    }
+    if let Some(scopes) = crate::scopes::caller_scopes(args) {
+        let reach = crate::scopes::reach(&scopes, type_name, "search")?;
+        if type_name == "Binary" || reach != crate::scopes::Reach::All {
+            return Err(FhirError::Forbidden(format!(
+                "a conditional reference needs a scope that may search every {type_name}"
+            )));
+        }
+    }
+    if query.trim().is_empty() {
+        return Err(FhirError::Invalid(format!(
+            "the conditional reference {type_name}? names no search parameter"
+        )));
+    }
+    let model = catalog.get(type_name)?;
+    let found = ops::search_ids(tx, catalog, model, query)?;
+    match found.as_slice() {
+        [id] => Ok(format!("{type_name}/{id}")),
+        _ => Err(FhirError::Precondition(format!(
+            "the conditional reference {type_name}?{query} matched {} resources, and it must \
+             match one",
+            found.len()
+        ))),
+    }
 }
 
 /// Reads every resource the entries write or name by id, in one request to storage, as each entry

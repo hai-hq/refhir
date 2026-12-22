@@ -424,6 +424,123 @@ fn transaction_bundle_is_one_commit() {
     );
 }
 
+/// R4 lets a transaction name a resource by a search (`Patient?identifier=...`). It stands for the
+/// one resource the search finds among what was stored before.
+#[test]
+fn a_transaction_resolves_conditional_references() {
+    let db = ready();
+    for (id, family) in [("p1", "Ann"), ("p2", "Bea"), ("p3", "Bea")] {
+        apply(
+            &db,
+            "Patient/create",
+            json!({"resource": patient(id, true, family)}),
+        );
+    }
+    let observation = |reference: &str| {
+        json!({
+            "request": {"method": "POST", "url": "Observation"},
+            "resource": {
+                "resourceType": "Observation",
+                "subject": {"reference": reference},
+                // Only a Reference is resolved: this is text that looks like one.
+                "code": {"text": reference}
+            }
+        })
+    };
+    let bundle = |entries: Vec<Value>| json!({"resource": {"resourceType": "Bundle", "type": "transaction", "entry": entries}});
+    let by_mrn = "Patient?identifier=http://hospital.example|mrn-p1";
+
+    let stored = apply(
+        &db,
+        "Bundle/transaction",
+        bundle(vec![observation(by_mrn), observation(by_mrn)]),
+    );
+    for index in 0..2 {
+        let resource = &stored["entry"][index]["resource"];
+        assert_eq!(resource["subject"]["reference"], "Patient/p1");
+        assert_eq!(resource["code"]["text"], by_mrn);
+    }
+    let count = || apply(&db, "Observation/search", json!({}))["total"].clone();
+    assert_eq!(count(), 2);
+
+    // No match, several matches, a match that only this transaction makes: nothing is stored.
+    let creates = json!({
+        "request": {"method": "POST", "url": "Patient"},
+        "resource": patient("new", true, "Cam")
+    });
+    for (reference, matched) in [
+        ("Patient?identifier=http://hospital.example|none", "0"),
+        ("Patient?name=Bea", "2"),
+        ("Patient?name=Cam", "0"),
+    ] {
+        let err = run_op(
+            &db,
+            "Bundle/transaction",
+            &bundle(vec![
+                creates.clone(),
+                observation(by_mrn),
+                observation(reference),
+            ]),
+        )
+        .unwrap_err();
+        let RunError::Fhir(FhirError::Precondition(message)) = err else {
+            panic!("{reference}: {err}");
+        };
+        assert!(message.starts_with("entry 2:"), "{message}");
+        assert!(
+            message.contains(&format!("matched {matched} resources")),
+            "{message}"
+        );
+    }
+    assert_eq!(count(), 2);
+    assert_eq!(patient_count(&db), 3);
+
+    // A search that cannot be run is refused, not read as one that finds nothing.
+    for reference in ["Patient?", "Patient?nonsense=1", "Nothing?name=Ann"] {
+        let err = run_op(
+            &db,
+            "Bundle/transaction",
+            &bundle(vec![observation(reference)]),
+        )
+        .unwrap_err();
+        assert!(
+            !matches!(err, RunError::Fhir(FhirError::Precondition(_))),
+            "{reference}: {err}"
+        );
+    }
+
+    // Whether something matches is what a search says, so it takes the scope to search.
+    let with = |name: &str, value: Value| {
+        let mut args = bundle(vec![observation(by_mrn)]);
+        args[name] = value;
+        args
+    };
+    let may_not = [
+        with("_readScopes", json!(["system/Observation.cruds"])),
+        with(
+            "_readScopes",
+            json!(["system/Observation.cruds", "system/Patient.rs?name=Bea"]),
+        ),
+        with("_patientCompartment", json!("Patient/p1")),
+        with("_deidentify", json!("true")),
+    ];
+    for args in may_not {
+        let err = run_op(&db, "Bundle/transaction", &args).unwrap_err();
+        assert!(
+            matches!(err, RunError::Fhir(FhirError::Forbidden(_))),
+            "{args}: {err}"
+        );
+    }
+    apply(
+        &db,
+        "Bundle/transaction",
+        with(
+            "_readScopes",
+            json!(["system/Observation.cruds", "system/Patient.rs"]),
+        ),
+    );
+}
+
 fn patient_count(harness: &Harness) -> u64 {
     apply(harness, "Patient/search", json!({}))["total"]
         .as_u64()

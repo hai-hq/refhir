@@ -23,6 +23,11 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   the event on an `events/stream` stream or with `events/poll`, and gives it to the agent. Event
   streams and listen streams have the scopes, audit, and limits of a session. See
   [Events](docs/mcp.md#events).
+- **Conditional references in a transaction.** A reference in a transaction Bundle can be a search,
+  such as `Practitioner?identifier=http://hl7.org/fhir/sid/us-npi|9999984591`. The server stores
+  the reference to the one resource that the search finds, and answers `412` when it finds none or
+  more than one. Synthea writes its transaction Bundles this way. Before, the server refused them
+  with "must be a relative reference". See [Resource ids](docs/fhir-api.md#resource-ids).
 
 ### Changed
 

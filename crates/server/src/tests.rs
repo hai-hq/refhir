@@ -3879,6 +3879,26 @@ async fn a_patient_token_cannot_search_outside_its_compartment_inside_a_bundle()
     }
 }
 
+/// A conditional reference answers whether a search finds something, so a token limited to one
+/// patient may not send one, about its own patient or another.
+#[tokio::test]
+async fn a_patient_token_cannot_ask_with_a_conditional_reference() {
+    let app = two_patients_app();
+    for found in ["Patient?_id=p1", "Patient?_id=p2", "Patient?_id=nobody"] {
+        let bundle = json!({"resourceType": "Bundle", "type": "transaction", "entry": [{
+            "request": {"method": "POST", "url": "Observation"},
+            "resource": {
+                "resourceType": "Observation",
+                "subject": {"reference": "Patient/p1"},
+                "performer": [{"reference": found}],
+                "code": {"coding": [{"code": "8462-4"}]}
+            }
+        }]});
+        let (status, body) = post_bundle_as(&app, "p1-writer", &bundle).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{found}: {body}");
+    }
+}
+
 #[tokio::test]
 async fn a_patient_token_cannot_change_another_patients_data_with_a_conditional_entry() {
     let app = two_patients_app();
