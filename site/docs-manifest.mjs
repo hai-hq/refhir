@@ -39,6 +39,12 @@ export const synced = [
     description: 'The MCP endpoint for AI clients: tools, subscribable resources, the de-identified view and guarded, stale-safe writes.',
   },
   {
+    source: 'docs/mcp-first-query.md',
+    slug: 'docs/guides/mcp-first-query',
+    label: 'MCP first query',
+    description: 'Start ReFHIR with sample data, connect an AI client to its MCP endpoint, paste a prompt, and watch a result change.',
+  },
+  {
     source: 'docs/smart.md',
     slug: 'docs/guides/smart',
     label: 'SMART on FHIR',
@@ -215,6 +221,7 @@ export const sidebar = [
       'docs/guides/fhir-api',
       'docs/guides/subscriptions',
       'docs/guides/mcp',
+      'docs/guides/mcp-first-query',
       'docs/guides/smart',
       'docs/guides/register-smart-app',
       'docs/guides/patient-summary',

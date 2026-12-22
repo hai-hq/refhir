@@ -50,6 +50,7 @@ claim below has a source.
 
 | Run it, watch it | TypeScript, React, Go and raw `/sync` examples, read at build time | `README.md`, `clients/ts/README.md`, `clients/go/README.md` |
 | AI agents | The four-step loop, and that a write is refused if what it rests on changed; the printed lines | `docs/concepts/agents` (run against a live server), `docs/fhir-api.md` ("Writes that rest on what a query returned") |
+| AI agents | AI clients connect over MCP at `/mcp`; the link to the first-query page | `docs/mcp.md` ("Connecting"), `docs/mcp-first-query.md` (run against a live server) |
 | Features | R4, search, transactions, `$everything`, `$export`, GraphQL, Subscriptions, SMART 2.2, validation, SDC, SQLite or Postgres with TLS and forward-only migrations, Docker, Helm, binary, health probes, standby and replicas, audit trail, metering, every version kept | `README.md` ("What is in it"), `docs/fhir-api.md`, `docs/clustering.md`, `docs/governance.md`, `docs/migrations.md`, `docs/design.md` |
 | Closing | Open source under Apache-2.0, from HAIHQ, a nonprofit | `LICENSE`, haihq.org |
 | Footer | Copyright line and the FHIR trademark sentence | `NOTICE`, `README.md` (License) |

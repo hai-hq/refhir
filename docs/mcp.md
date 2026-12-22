@@ -6,7 +6,174 @@ tokens, scopes and limits as any other client. Writes are off until you turn the
 are on every write is validated, labelled as written by an AI client, recorded with a Provenance
 and refused if what it was decided on has changed since.
 
-## Connecting
+To try it in a few minutes, see [First query from an AI client](mcp-first-query.md).
+
+## Connect your AI client
+
+These forms connect to a server on your machine at `http://localhost:8080/mcp`, with SMART off.
+For a server with SMART on, use the form with a token. Replace the URL with your server's address.
+
+### Claude Code
+
+```bash
+claude mcp add --transport http refhir http://localhost:8080/mcp
+```
+
+With a token, set `REFHIR_TOKEN` first. The command writes the token into the Claude Code
+configuration.
+
+```bash
+claude mcp add --transport http refhir https://fhir.example.org/mcp \
+  --header "Authorization: Bearer $REFHIR_TOKEN"
+```
+
+### Cursor
+
+Add the server to `.cursor/mcp.json` in your project, or to `~/.cursor/mcp.json` for all projects:
+
+```json
+{
+  "mcpServers": {
+    "refhir": {"url": "http://localhost:8080/mcp"}
+  }
+}
+```
+
+With a token, Cursor reads `REFHIR_TOKEN` from the environment:
+
+```json
+{
+  "mcpServers": {
+    "refhir": {
+      "url": "https://fhir.example.org/mcp",
+      "headers": {"Authorization": "Bearer ${env:REFHIR_TOKEN}"}
+    }
+  }
+}
+```
+
+### Claude Desktop
+
+Claude Desktop starts local servers as commands. Use [`mcp-remote`](https://www.npmjs.com/package/mcp-remote)
+to connect it to the HTTP endpoint. You need Node.js. Add this to `claude_desktop_config.json`, and
+then restart Claude Desktop:
+
+```json
+{
+  "mcpServers": {
+    "refhir": {
+      "command": "npx",
+      "args": ["mcp-remote", "http://localhost:8080/mcp"]
+    }
+  }
+}
+```
+
+The file is in `~/Library/Application Support/Claude/` on macOS, in `%APPDATA%\Claude\` on
+Windows, and in `~/.config/Claude/` on Linux.
+
+With a token, put the whole header value in `env`. Do not put a space after `Authorization:` in
+`args`, because some clients split arguments at spaces.
+
+```json
+{
+  "mcpServers": {
+    "refhir": {
+      "command": "npx",
+      "args": ["mcp-remote", "https://fhir.example.org/mcp", "--header", "Authorization:${AUTH_HEADER}"],
+      "env": {"AUTH_HEADER": "Bearer <token>"}
+    }
+  }
+}
+```
+
+A custom connector in Claude Desktop connects from Anthropic's cloud, so it cannot reach a server
+on `localhost`.
+
+### Codex
+
+```bash
+codex mcp add refhir --url http://localhost:8080/mcp
+```
+
+The command adds this to `~/.codex/config.toml`:
+
+```toml
+[mcp_servers.refhir]
+url = "http://localhost:8080/mcp"
+```
+
+With SMART off, Codex can report that it found OAuth support and that registration failed. Codex
+still adds the server, and the server works without sign-in.
+
+With a token, Codex reads `REFHIR_TOKEN` from the environment:
+
+```toml
+[mcp_servers.refhir]
+url = "https://fhir.example.org/mcp"
+bearer_token_env_var = "REFHIR_TOKEN"
+```
+
+### VS Code
+
+Add the server to `.vscode/mcp.json` in your workspace:
+
+```json
+{
+  "servers": {
+    "refhir": {"type": "http", "url": "http://localhost:8080/mcp"}
+  }
+}
+```
+
+With a token, VS Code asks for it the first time that it starts the server:
+
+```json
+{
+  "inputs": [
+    {"type": "promptString", "id": "refhir-token", "description": "ReFHIR token", "password": true}
+  ],
+  "servers": {
+    "refhir": {
+      "type": "http",
+      "url": "https://fhir.example.org/mcp",
+      "headers": {"Authorization": "Bearer ${input:refhir-token}"}
+    }
+  }
+}
+```
+
+### Without a token
+
+A client that supports MCP authorization can sign in without a token in its configuration. It
+finds the SMART endpoints from the server's metadata (see [Authorization](#authorization)).
+
+## Why the event stream matters
+
+An agent reads data, reasons about it, and acts later. Reasoning can take seconds or minutes. In
+that time, a person or another system can change the record.
+
+Many MCP servers answer each request once and open no event stream. An agent that uses such a
+server reads the data once. It acts on that copy, and it does not know when the copy stops being
+true.
+
+ReFHIR gives the agent two protections:
+
+- **It tells the client what changed.** A client subscribes to a resource URI with
+  `resources/subscribe`. When the result of that URI changes, the server sends
+  `notifications/resources/updated` on the session's `GET /mcp` stream. The client then reads the
+  URI again. See [Resources](#resources).
+- **It refuses a stale write.** Each write gives the basis that the agent decided on. If a resource
+  in the basis changed after the agent read it, the server refuses the write and names what
+  changed. See [Writes](#writes).
+
+The second protection does not need the first. The server checks the basis of each write, also
+when the client does not subscribe.
+
+Not all AI clients call `resources/subscribe`. To see the notifications from any machine with
+Node.js, run [`mcp-watch.mjs`](examples/mcp-watch.mjs).
+
+## Transport and sessions
 
 The endpoint uses the Streamable HTTP transport, protocol versions `2025-11-25`, `2025-06-18` and
 `2025-03-26`.
@@ -184,4 +351,11 @@ patient's observations, and, where writes are on, records a new one on the basis
 
 ```sh
 REFHIR_URL=http://localhost:8080 PATIENT_ID=p1 node docs/examples/mcp-client.mjs
+```
+
+[`mcp-watch.mjs`](examples/mcp-watch.mjs) reads a resource URI, subscribes to it, and prints the
+new result each time the server sends `notifications/resources/updated`:
+
+```sh
+REFHIR_URL=http://localhost:8080 node docs/examples/mcp-watch.mjs 'fhir://Observation?patient=Patient/sam'
 ```
