@@ -211,10 +211,10 @@ that is shared is not a way across tenants.
 validates and searches with) is held in memory, and tens of megabytes for the R4 core packages.
 Tenants that hold the same definitions, which is every tenant given the release's own packages
 and nothing of its own, share **one compiled copy** in a process, so each adds only what is its
-own: a few megabytes for the connections, caches and search parameters it keeps. A tenant that has
-packages of its own (listed when it was created, or installed through `$install`), or whose
-catalog was changed by writing a SearchParameter, CodeSystem, ValueSet or ConceptMap, holds a catalog
-of its own, and counts the full amount. A change to a shared catalog is made to a copy for the tenant that makes it, so it is
+own: a few megabytes for the connections, caches and search parameters it keeps. Tenants given the
+same packages of their own (listed when they were created, or given with `--package`) also share
+one compiled copy. A tenant whose catalog was changed by writing a SearchParameter, CodeSystem,
+ValueSet or ConceptMap holds a catalog of its own, and counts the full amount. A change to a shared catalog is made to a copy for the tenant that makes it, so it is
 never seen by another tenant. A process opens a few tenants at a time when it starts, so a restart
 does not compile every catalog at once.
 
@@ -246,9 +246,14 @@ What a tenant costs to make after that depends on its packages:
   expansions (a few dozen small transactions and about 20 MB of rows), and it holds the catalog the
   warm-up compiled. **A few seconds**, most of it the database committing; the process uses well
   under a second of CPU. It does not grow with the number of tenants.
-- **Packages of its own** (`"packages": ["name@version", …]`): the tenant holds a catalog of its
-  own, compiled from its definitions, every time: **tens of seconds** for the R4 release, however
-  many tenants there are. Give a tenant packages only when it needs them.
+- **Packages of its own** (`"packages": ["name@version", …]`, a directory or a `.tgz`): the first
+  tenant given a package stores it for the database, and the first tenant in a process given a
+  set of packages compiles a catalog for it: **tens of seconds** for the R4 release. A later
+  tenant given the same files is linked to the stored copy and holds that catalog: **a few
+  seconds**, as with the release's packages only. A package with the same version and other files
+  gets a shared copy of its own, and the first tenant given it compiles a catalog for it. A tenant
+  reads only the shared packages it has. Removing a tenant removes the shared packages that no
+  other tenant has.
 
 Setting the provisioning timeout of a caller to a minute covers every case on a busy machine; the
 common one is a few seconds. `refhir` logs `compiled a catalog for tenants to share` (with the time

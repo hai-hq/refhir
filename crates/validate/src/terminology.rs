@@ -516,8 +516,11 @@ type MapTargets = BTreeMap<(String, String), Vec<Target>>;
 
 /// What the caches of terminology that is read when used may weigh, each. The systems and
 /// expansions a request touches are a few hundred kilobytes; the largest single ones in the R4
-/// packages are a few megabytes and are kept while they are the most recently used.
-const SYSTEM_CACHE_BYTES: usize = 8 << 20;
+/// packages are a few megabytes and are kept while they are the most recently used. Code systems
+/// get more: a classification such as ICD-11 weighs about 11 MB and ICD-10 about 5 MB, and a
+/// budget that cannot hold both reads and indexes one again each time a caller moves between them.
+/// A catalog that tenants share has one such cache for all of them.
+const SYSTEM_CACHE_BYTES: usize = 32 << 20;
 const EXPANSION_CACHE_BYTES: usize = 8 << 20;
 const DEFINITION_CACHE_BYTES: usize = 2 << 20;
 const MAP_CACHE_BYTES: usize = 2 << 20;
@@ -7230,5 +7233,28 @@ mod tests {
         let everything = held(&r4, &stored, None);
         new.warm(&everything.resident());
         assert_eq!(new_shelf.reads.load(Relaxed), reads);
+    }
+
+    /// A code system with `count` concepts, each with a display of a hundred characters.
+    fn large_system(url: &str, count: usize) -> serde_json::Value {
+        let concept: Vec<serde_json::Value> = (0..count)
+            .map(|n| json!({"code": format!("c{n}"), "display": format!("{n:0>100}")}))
+            .collect();
+        json!({"resourceType": "CodeSystem", "url": url, "status": "active",
+               "content": "complete", "concept": concept})
+    }
+
+    #[test]
+    fn two_classifications_used_in_turn_are_each_read_once() {
+        // About the cache weight of ICD-10 (5 MB) and ICD-11 (11 MB).
+        let small = large_system("http://example.org/small", 18_000);
+        let large = large_system("http://example.org/large", 36_000);
+        let (lazy, shelf) = lazily(&[(1, small), (1, large)], &[], None);
+        for _ in 0..3 {
+            for url in ["http://example.org/small", "http://example.org/large"] {
+                assert!(lazy.lookup(url, None, "c17").is_some());
+            }
+        }
+        assert_eq!(shelf.reads.load(Relaxed), 2);
     }
 }

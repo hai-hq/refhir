@@ -1179,9 +1179,7 @@ fn install_extra_packages(
     catalog: &RwLock<Catalog>,
     specs: &[String],
 ) -> Result<(), refhir_fhir::FhirError> {
-    for spec in specs {
-        refhir_fhir::install_package(store, db, catalog, spec)?;
-    }
+    refhir_fhir::install_packages(store, db, catalog, specs)?;
     refhir_fhir::install_builtin_terminology(store, db, catalog)
 }
 

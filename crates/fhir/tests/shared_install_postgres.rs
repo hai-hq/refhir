@@ -78,8 +78,12 @@ fn header_only(bundle: &Path, out: &Path) {
     encoder.finish().unwrap();
 }
 
+/// The tests here count the catalogs this process compiles, so they run one at a time.
+static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn a_tenant_made_after_the_first_reads_no_package_and_compiles_no_catalog() {
+    let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|err| err.into_inner());
     let admin_url = match std::env::var("REFHIR_TEST_POSTGRES_URL") {
         Ok(url) => url,
         Err(_) if std::env::var("REFHIR_REQUIRE_POSTGRES").is_ok() => {
@@ -198,9 +202,10 @@ fn a_tenant_made_after_the_first_reads_no_package_and_compiles_no_catalog() {
 
 /// A shared copy that an older release made from the same tarball, before `read_package` kept a
 /// package's Questionnaires, is not given to a tenant of this release: it lacks rows this release
-/// reads.
+/// reads. The tenant gets a second shared copy, made by this release.
 #[test]
 fn a_shared_copy_an_older_release_read_is_not_given_to_a_new_tenant() {
+    let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|err| err.into_inner());
     let admin_url = match std::env::var("REFHIR_TEST_POSTGRES_URL") {
         Ok(url) => url,
         Err(_) if std::env::var("REFHIR_REQUIRE_POSTGRES").is_ok() => {
@@ -289,6 +294,35 @@ fn a_shared_copy_an_older_release_read_is_not_given_to_a_new_tenant() {
             .len(),
         1,
         "tenant b was given a copy without the package's Questionnaire"
+    );
+    let old = format!("{}:2", "ef".repeat(32));
+    let count = |db: &mut Client, sql: &str| -> i64 { db.query_one(sql, &[&old]).unwrap().get(0) };
+    assert_eq!(
+        count(
+            &mut db,
+            "SELECT count(*) FROM packages \
+             WHERE instance_id = 0 AND name = 'hl7.fhir.r4.minir4' AND digest <> $1"
+        ),
+        1,
+        "this release made a shared copy of its own"
+    );
+    assert_eq!(
+        count(
+            &mut db,
+            "SELECT count(*) FROM tenant_packages l JOIN packages p ON p.id = l.package_id \
+             WHERE l.owner = 0 AND p.name = 'hl7.fhir.r4.minir4' AND p.digest <> $1"
+        ),
+        1,
+        "tenant b links to the new shared copy"
+    );
+    assert_eq!(
+        count(
+            &mut db,
+            "SELECT count(*) FROM terminology t JOIN packages p ON p.id = t.package_id \
+             WHERE t.instance_id = 0 AND p.digest <> $1 AND t.resource_type = 'Questionnaire'"
+        ),
+        1,
+        "the new shared copy holds the Questionnaire"
     );
     drop(b);
     drop(shared);

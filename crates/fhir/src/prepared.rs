@@ -164,6 +164,24 @@ fn pieces_of_package(package: &NewPackage, piece_bytes: usize) -> Vec<PieceRef<'
     pieces
 }
 
+/// Hand the rows of a package that was read whole to `rows`, in the values the file holds them in,
+/// so a package installed from a directory is stored as one installed from the file.
+pub(crate) fn feed_package(
+    package: &NewPackage,
+    rows: &mut dyn PackageRows,
+) -> Result<(), InstallError> {
+    for piece in pieces_of_package(package, PIECE_BYTES) {
+        match piece {
+            PieceRef::Package { .. } => {}
+            PieceRef::StructureDefinitions(batch) => rows.structure_definitions(batch)?,
+            PieceRef::SearchParameters(batch) => rows.search_parameters(batch)?,
+            PieceRef::Terminology(batch) => rows.terminology(batch)?,
+            PieceRef::Expansions(batch) => rows.expansions(batch)?,
+        }
+    }
+    Ok(())
+}
+
 /// Prepare `specs` and everything they depend on, and write them to `out`. Each spec is a
 /// package spec as `$install` takes it (`name@version`, a `.tgz`, or a directory). Returns the
 /// `name@version` of each package written, in the order they are stored.
@@ -580,7 +598,7 @@ pub fn install_prepared(
         staged += 1;
         let content = bundle.content_of(name, version);
         if let Some(content) = content.as_deref() {
-            match stage_given_package(store, db, catalog, (name, version), content) {
+            match stage_given_package(store, db, catalog, (name, version), content, false) {
                 Ok(Some(backfill)) => {
                     pending.extend(backfill);
                     continue;
@@ -610,6 +628,7 @@ pub fn install_prepared(
                 read = true;
                 bundle.feed(rows)
             },
+            None,
             false,
         );
         match stored {

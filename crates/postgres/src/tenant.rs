@@ -478,7 +478,8 @@ impl SharedConnections {
     pub fn remove_warm_tenant(&self) -> Result<u64, PersistError> {
         let there = self.with_registry(|client| any_tenant_id(client, WARM_TENANT))?;
         match there {
-            Some(_) => purge_rows(&self.url, WARM_TENANT, false),
+            // What it was given stays for the tenants made after it.
+            Some(_) => purge_rows(&self.url, WARM_TENANT, false, false),
             None => Ok(0),
         }
     }
@@ -622,11 +623,17 @@ pub fn delete_tenant(url: &str, name: &str) -> Result<u64, PersistError> {
 /// that is deleted and past its grace period.
 fn purge(url: &str, name: &str, only_deleted: bool) -> Result<u64, PersistError> {
     validate_tenant_name(name)?;
-    purge_rows(url, name, only_deleted)
+    purge_rows(url, name, only_deleted, true)
 }
 
-/// [`purge`] for a name that has been checked, or is not one a person chose.
-fn purge_rows(url: &str, name: &str, only_deleted: bool) -> Result<u64, PersistError> {
+/// [`purge`] for a name that has been checked, or is not one a person chose. With `drop_shared`,
+/// a shared package that no other tenant has is removed too.
+fn purge_rows(
+    url: &str,
+    name: &str,
+    only_deleted: bool,
+    drop_shared: bool,
+) -> Result<u64, PersistError> {
     off_runtime(|| {
         let mut client = connect_client(url)?;
         match detect_layout(&mut client)? {
@@ -675,6 +682,15 @@ fn purge_rows(url: &str, name: &str, only_deleted: bool) -> Result<u64, PersistE
                 "tenant `{name}` has a primary running. Stop the tenant's processes first"
             )));
         }
+        let shared: Vec<i64> = client
+            .query(
+                "SELECT package_id FROM tenant_packages WHERE instance_id = $1 AND owner = 0",
+                &[&id],
+            )
+            .map_err(definite)?
+            .iter()
+            .map(|row| row.get(0))
+            .collect();
         let mut removed: u64 = 0;
         for table in TENANT_TABLES {
             let batch = format!(
@@ -688,6 +704,11 @@ fn purge_rows(url: &str, name: &str, only_deleted: bool) -> Result<u64, PersistE
                     break;
                 }
             }
+        }
+        if drop_shared {
+            let mut tx = client.transaction().map_err(definite)?;
+            crate::conformance_store::drop_unlinked_shared(&mut tx, &shared)?;
+            tx.commit().map_err(definite)?;
         }
         client
             .execute(&format!("DELETE FROM {REGISTRY} WHERE id = $1"), &[&id])

@@ -28,6 +28,28 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
 
 - A `/mcp` request in a protocol version that the server does not speak now gets the error
   `-32022`, with the supported versions in `data.supported`. Before, it got `-32600`.
+- **Tenants share a package from a directory, a `.tgz`, or the registry.** The first tenant that
+  installs a package stores it once for the database. Each other tenant that installs the same
+  files links to that copy in milliseconds, and keeps the compiled catalog that tenants share.
+  This also applies to packages given to every tenant with `--package`. Before, each tenant
+  stored its own copy and compiled a catalog of its own, which took 5 to 10 s and about 40 MB for
+  each package. See [How long a new tenant takes](docs/clustering.md#how-long-a-new-tenant-takes).
+- **One package version can have several shared copies.** A package with the same version and
+  other files gets a shared copy of its own, which tenants with the same files share. Before, that
+  tenant stored a copy for itself alone and compiled a catalog of its own.
+- **A tenant reads only the shared packages it has.** Row-level security now hides the
+  definitions, terminology, search parameters, and expansions of a shared package from a tenant
+  that does not have it. Before, every tenant could read every shared package.
+- **Removing a tenant removes the shared packages that only it had.** Before, its packages stayed
+  in the database. The tenant that a host makes to get ready for new tenants keeps them.
+- **A new tenant with an extra package compiles no catalog.** The process kept at most 2 compiled
+  catalogs, and a tenant with an extra package passes through 3. So each such tenant compiled 2
+  catalogs again, 4 to 10 s. A catalog that a tenant holds now does not count toward the 2.
+- **A list of packages loads the catalog once.** A tenant opened with several packages loads its
+  catalog after the last one, not after each.
+- **Large code systems stay in memory together.** The cache of code systems read on use holds
+  32 MB, not 8 MB. ICD-10 and ICD-11 fit together, so a caller that uses both does not read
+  and index one again on each change.
 
 ### Fixed
 
@@ -39,9 +61,13 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   [Authorization](docs/mcp.md#authorization).
 - **A new tenant gets a package's Questionnaires on a shared database that was upgraded from
   0.1.1.** In the shared Postgres layout, 0.1.2 gave a new tenant the copy of a package that 0.1.1
-  stored, which has no Questionnaires. Now a new tenant gets that package as a copy of its own,
-  and the log says so. A tenant that already has the package keeps the copy it has. A process of
-  0.1.2 or before still uses the old copy.
+  stored, which has no Questionnaires. Now a new tenant gets a second shared copy of the package,
+  with its Questionnaires. A tenant that already has the package keeps the copy it has.
+
+### Upgrading
+
+- The shared layout gets migration 7. Upgrade every process of a deployment together. A process
+  of 0.1.2 or earlier that is still running fails to install a package that has two shared copies.
 
 ## [0.1.2] - 2026-12-20
 
