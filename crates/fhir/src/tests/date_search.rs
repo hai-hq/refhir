@@ -1295,3 +1295,145 @@ fn sorting_by_date_orders_moments_and_not_the_text_of_them() {
     latest_first.extend(["edge-open", "edge-before-open", "trap-early"].map(String::from));
     assert_eq!(in_order("-date"), latest_first);
 }
+
+/// A window reads the days between its bounds and the spans that can reach across it, not every
+/// date on one side of it. Three hundred Observations a day apart, one that reaches across the
+/// window from a year before it to a year after, and one that ends long before it.
+#[test]
+fn a_window_reads_its_days_and_not_one_side_of_the_table() {
+    use crate::search::{search_counted, Handling};
+
+    let harness = r4_ready();
+    let first = refhir_fhirpath::days_from_civil(2026, 1, 1);
+    for day in first..first + 300 {
+        let (year, month, day) = refhir_fhirpath::civil_from_days(day);
+        let text = format!("{year:04}-{month:02}-{day:02}");
+        store(
+            &harness,
+            effective(&format!("obs-{text}"), &format!("{text}T12:00:00Z")),
+        );
+    }
+    for (id, start, end) in [
+        ("obs-long", "2025-06-01", "2027-06-01"),
+        ("obs-old", "2020-01-01", "2020-03-01"),
+    ] {
+        store(
+            &harness,
+            json!({"resourceType": "Observation", "id": id, "status": "final",
+                "code": {"text": "vitals"}, "effectivePeriod": {"start": start, "end": end}}),
+        );
+    }
+    let catalog = harness.catalog.read().unwrap();
+    let model = catalog.get("Observation").unwrap();
+    let day = ["obs-2026-06-15"].as_slice();
+    let day_and_long = ["obs-2026-06-15", "obs-long"].as_slice();
+    for (lower, upper, expected) in [
+        (
+            "ge2026-06-15T00:00:00Z",
+            "lt2026-06-16T00:00:00Z",
+            day_and_long,
+        ),
+        (
+            "gt2026-06-14T23:59:59Z",
+            "le2026-06-15T23:59:59Z",
+            day_and_long,
+        ),
+        // `obs-long` starts before the day after the 14th, so it does not start after it.
+        ("sa2026-06-14", "eb2026-06-16", day),
+    ] {
+        let params = BTreeMap::from([
+            ("date".to_string(), format!("{lower}\u{1f}{upper}")),
+            ("_count".to_string(), "20".to_string()),
+        ]);
+        let mut tx = harness.db.begin();
+        let (bundle, work) =
+            search_counted(&mut tx, &catalog, model, &params, Handling::Strict).unwrap();
+        assert_eq!(sorted(matched_ids(&bundle)), expected, "{lower}&{upper}");
+        // Five days of slack round one day, and the span key of `obs-long`. Either bound alone
+        // reads more than half of the table.
+        assert!(work.rows <= 12, "{lower}&{upper} read {} rows", work.rows);
+    }
+}
+
+/// A database made by a release before span keys: the Observations are stored, `date` is ready, and
+/// no resource has a span key. The migration puts `date` back to pending with a backfill, the
+/// backfill writes the span keys, and a window then finds a period that reaches across it.
+#[test]
+fn a_database_made_before_span_keys_has_them_built_when_the_new_release_starts() {
+    use crate::catalog::CatalogClock;
+
+    let path = std::env::temp_dir().join(format!(
+        "refhir-date-spans-{}-{:?}.sqlite",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let remove = || {
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    };
+    remove();
+    let window = ["ge2026-06-15T00:00:00Z", "lt2026-06-16T00:00:00Z"];
+    let search = |harness: &Harness| {
+        matched_ids(&apply(
+            harness,
+            "Observation/search",
+            json!({"date": window.join("\u{1f}")}),
+        ))
+    };
+    {
+        let persistence = SqlitePersistence::open(&path).unwrap();
+        let db = Database::open(Arc::new(persistence.clone())).unwrap();
+        let harness = Harness {
+            store: persistence,
+            db,
+            catalog: std::sync::RwLock::new(Catalog::empty()),
+        };
+        install_package_dir(&harness.store, &harness.db, &harness.catalog, r4_dir()).unwrap();
+        store(&harness, effective("obs-day", "2026-06-15T12:00:00Z"));
+        store(
+            &harness,
+            json!({"resourceType": "Observation", "id": "obs-long", "status": "final",
+                "code": {"text": "vitals"},
+                "effectivePeriod": {"start": "2025-06-01", "end": "2027-06-01"}}),
+        );
+        assert_eq!(sorted(search(&harness)), ["obs-day", "obs-long"]);
+    }
+    // What the release before left: no span key, schema version 3, and nothing owed.
+    {
+        let connection = rusqlite::Connection::open(&path).unwrap();
+        let deleted = connection
+            .execute(
+                "DELETE FROM indexes WHERE index_id = ?1 AND key >= x'7e'",
+                [b"Observation/date".as_slice()],
+            )
+            .unwrap();
+        assert_eq!(deleted, 1, "obs-long had a span key");
+        connection
+            .execute_batch(
+                "DELETE FROM schema_migrations WHERE version >= 4; \
+                 DELETE FROM index_backfills; DELETE FROM backfill_parameter;",
+            )
+            .unwrap();
+    }
+
+    let persistence = SqlitePersistence::open(&path).unwrap();
+    let db = Database::open(Arc::new(persistence.clone())).unwrap();
+    let (loaded, _) = Catalog::open_consistent(&persistence, CatalogClock::Latest).unwrap();
+    let harness = Harness {
+        store: persistence,
+        db,
+        catalog: std::sync::RwLock::new(loaded),
+    };
+    {
+        let catalog = harness.catalog.read().unwrap();
+        let model = catalog.get("Observation").unwrap();
+        assert!(model.ready_param("date").is_none());
+        assert!(model.pending_params().any(|param| param.name == "date"));
+    }
+    run_backfills(&harness.store, &harness.db, &harness.catalog).unwrap();
+    assert!(!harness.catalog.read().unwrap().has_pending_parameters());
+    assert_eq!(sorted(search(&harness)), ["obs-day", "obs-long"]);
+    drop(harness);
+    remove();
+}

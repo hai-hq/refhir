@@ -357,6 +357,10 @@ is every parameter of the type: `date` on an `Encounter` or an `Observation`, `c
   `date=ge2026-10-30T00:00:00Z&date=lt2026-10-31T00:00:00Z`. Write a window as two times, not as
   one day: `date=2026-10-31` finds only the periods wholly inside that day, and `ge2026-10-31`
   leaves out one that ends on it, since neither reaches above the day.
+- **A window reads only its own days.** A search with a lower bound (`gt`, `ge`, or `sa`) and an
+  upper bound (`lt`, `le`, or `eb`) on one parameter reads the dates between the two bounds. It
+  also reads the resources whose dates start before the window and end after it. It does not read
+  every date on one side of a bound. The index widens each bound by one day, to hold every zone.
 - **`_sort`** on a date, `_sort=date` or `_sort=-date`, orders by the moment each one starts, so the
   order is the same whatever zones were written. Dates that start at the same moment are in the
   order of their ids.

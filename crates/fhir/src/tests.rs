@@ -13850,7 +13850,7 @@ mod near_search {
             assert!(deleted > 1000, "the places were indexed: {deleted} keys");
             connection
                 .execute_batch(
-                    "DELETE FROM schema_migrations WHERE version = 3; \
+                    "DELETE FROM schema_migrations WHERE version >= 3; \
                      DELETE FROM index_backfills; DELETE FROM backfill_parameter;",
                 )
                 .unwrap();
