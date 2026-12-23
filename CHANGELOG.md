@@ -53,6 +53,10 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   Subscription and each resource. A database error during delivery is tried again and no longer
   drops the commit. `_count` and `_summary` in the criteria no longer limit what is notified. See
   [Subscriptions](docs/fhir-api.md#subscriptions).
+- **A Subscription endpoint that hangs no longer delays the others.** Each Subscription's `rest-hook`
+  notifications and retries are sent apart from the rest, and endpoints that are failing use at most
+  half of the senders. Before, an endpoint that did not answer held up the next notifications of
+  every Subscription, by five seconds for each attempt.
 
 ## [0.1.2] - 2026-12-20
 

@@ -4328,17 +4328,26 @@ async fn rest_hook_retries_after_a_failure() {
 /// An app whose `Subscription` has the elements a delivery reads (`criteria`, the channel and its
 /// headers) and the ones the server writes back (`status` and `error`), as R4's does.
 pub(crate) fn subscription_app() -> axum::Router {
+    probed_subscription_app().0
+}
+
+/// [`subscription_app`], and what holds its delivery back or says when it is done. Waiting for that
+/// is how a test shows that something did *not* happen, with no fixed sleep.
+pub(crate) fn probed_subscription_app() -> (axum::Router, crate::jobs::DeliveryProbe) {
     let (db, catalog, store) = subscription_parts();
-    // Its receivers listen on this machine.
-    crate::app_with(
+    let delivery = crate::jobs::DeliveryProbe::default();
+    let app = crate::app_with(
         db,
         catalog,
         store,
         crate::ServerConfig {
+            // Its receivers listen on this machine.
             subscription_private_endpoints: true,
+            delivery: delivery.clone(),
             ..Default::default()
         },
-    )
+    );
+    (app, delivery)
 }
 
 /// What [`subscription_app`] serves.
@@ -4431,68 +4440,6 @@ async fn subscription_versions(app: &axum::Router, id: &str) -> usize {
     history.body["entry"].as_array().map_or(0, Vec::len)
 }
 
-/// Delivery is one loop that takes commits in order, a step of one or more at a time. A
-/// Subscription on every patient, answered at once, therefore says when it has got through every
-/// step before the one with the patient the notification is for: including any status it decided to
-/// write about another Subscription.
-/// Waiting on it is how a test shows that something did *not* happen, with no fixed sleep.
-struct Barrier {
-    app: axum::Router,
-    requests: std::sync::mpsc::Receiver<String>,
-    reached: usize,
-}
-
-impl Barrier {
-    async fn new(app: &axum::Router) -> Barrier {
-        let (port, requests) = hook_receiver("204 No Content");
-        let created = put(
-            app,
-            json!({
-                "resourceType": "Subscription",
-                "id": "sub-barrier",
-                "status": "active",
-                "criteria": "Patient",
-                "channel": {"type": "rest-hook", "endpoint": format!("http://127.0.0.1:{port}/barrier")}
-            }),
-        )
-        .await;
-        assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
-        Barrier {
-            app: app.clone(),
-            requests,
-            reached: 0,
-        }
-    }
-
-    /// Return once delivery has got through everything committed so far. What was committed just
-    /// before the first patient can be in the same step as it, still being sent when it is told
-    /// of; the second is written after that, so it is in a later step.
-    async fn caught_up(&mut self) {
-        self.next_step().await;
-        self.next_step().await;
-    }
-
-    /// The patient is not active, so no Subscription on `Patient?active=true` is woken by it.
-    async fn next_step(&mut self) {
-        self.reached += 1;
-        let id = format!("barrier-{}", self.reached);
-        let written = put(
-            &self.app,
-            json!({"resourceType": "Patient", "id": id, "active": false}),
-        )
-        .await;
-        assert_eq!(written.status, StatusCode::CREATED, "{}", written.body);
-        let wanted = format!("\"id\":\"{id}\"");
-        for _ in 0..400 {
-            if self.requests.try_iter().any(|text| text.contains(&wanted)) {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-        panic!("delivery never got to {id}");
-    }
-}
-
 /// The request bodies of everything a receiver has been sent since it was last asked.
 fn bodies(requests: &std::sync::mpsc::Receiver<String>) -> Vec<String> {
     requests.try_iter().collect()
@@ -4578,8 +4525,7 @@ async fn a_channel_header_replaces_the_default_content_type_whatever_its_case() 
 #[tokio::test]
 async fn rest_hook_that_always_fails_ends_in_error() {
     let (port, requests) = hook_receiver("500 Internal Server Error");
-    let app = subscription_app();
-    let mut barrier = Barrier::new(&app).await;
+    let (app, delivery) = probed_subscription_app();
     let created = put(
         &app,
         json!({
@@ -4602,7 +4548,7 @@ async fn rest_hook_that_always_fails_ends_in_error() {
     assert!(error.contains("500"), "{error}");
     assert_eq!(bodies(&requests).len(), 8);
     // The server's own write is a second version, and did not start another round of delivery.
-    barrier.caught_up().await;
+    delivery.caught_up().await;
     assert_eq!(bodies(&requests).len(), 0);
     assert_eq!(subscription_versions(&app, "sub-down").await, 2);
 }
@@ -4639,8 +4585,7 @@ async fn subscription_in_error_returns_to_active_after_a_delivery() {
 
 #[tokio::test]
 async fn invalid_channel_header_ends_in_error_and_is_not_repeated() {
-    let app = subscription_app();
-    let mut barrier = Barrier::new(&app).await;
+    let (app, delivery) = probed_subscription_app();
     let created = put(
         &app,
         json!({
@@ -4672,7 +4617,7 @@ async fn invalid_channel_header_ends_in_error_and_is_not_repeated() {
     // Another matching resource fails the same way, and finds the status already `error`.
     let second = put(&app, patient("bad2")).await;
     assert_eq!(second.status, StatusCode::CREATED, "{}", second.body);
-    barrier.caught_up().await;
+    delivery.caught_up().await;
     assert_eq!(subscription_versions(&app, "sub-bad-header").await, 2);
 }
 
@@ -4701,8 +4646,7 @@ async fn a_rest_hook_without_an_endpoint_ends_in_error() {
 #[tokio::test]
 async fn a_client_edit_wins_over_the_status_write_and_stops_the_retries() {
     let (port, requests) = hook_receiver("500 Internal Server Error");
-    let app = subscription_app();
-    let mut barrier = Barrier::new(&app).await;
+    let (app, delivery) = probed_subscription_app();
     let subscription = json!({
         "resourceType": "Subscription",
         "id": "sub-edited",
@@ -4732,7 +4676,7 @@ async fn a_client_edit_wins_over_the_status_write_and_stops_the_retries() {
     assert_eq!(off.status, StatusCode::OK, "{}", off.body);
     // Long enough for the queue to have run twice, which it would have used to try again.
     tokio::time::sleep(Duration::from_secs(4)).await;
-    barrier.caught_up().await;
+    delivery.caught_up().await;
     assert_eq!(bodies(&requests).len(), 0, "retries went on after `off`");
     let stored = send(&app, "GET", "/Subscription/sub-edited", None, None).await;
     assert_eq!(stored.body["status"], "off", "{}", stored.body);
@@ -4743,8 +4687,7 @@ async fn a_client_edit_wins_over_the_status_write_and_stops_the_retries() {
 #[tokio::test]
 async fn commits_do_not_use_up_the_retries() {
     let (port, requests) = hook_receiver("500 Internal Server Error");
-    let app = subscription_app();
-    let mut barrier = Barrier::new(&app).await;
+    let (app, delivery) = probed_subscription_app();
     let created = put(
         &app,
         json!({
@@ -4773,8 +4716,12 @@ async fn commits_do_not_use_up_the_retries() {
     // Every commit runs the retry queue. A burst of them, which is a busy server, must not spend
     // the attempts that are meant to be spread over about ten seconds. (One may be due on a slow
     // machine; five would be the burst.)
-    for _ in 0..5 {
-        barrier.caught_up().await;
+    for n in 0..10 {
+        // Not active, so the Subscription is not told of it.
+        let other = json!({"resourceType": "Patient", "id": format!("other-{n}"), "active": false});
+        let other = put(&app, other).await;
+        assert_eq!(other.status, StatusCode::CREATED, "{}", other.body);
+        delivery.matched().await;
     }
     let extra = bodies(&requests).len();
     assert!(
@@ -4787,8 +4734,7 @@ async fn commits_do_not_use_up_the_retries() {
 
 #[tokio::test]
 async fn a_subscription_on_subscriptions_is_not_woken_by_its_own_status_write() {
-    let app = subscription_app();
-    let mut barrier = Barrier::new(&app).await;
+    let (app, delivery) = probed_subscription_app();
     // The criteria match every Subscription, so the `error` the server writes is a change this
     // one is for. Its entry cannot be sent, which fails every notification at once.
     let created = put(
@@ -4804,7 +4750,7 @@ async fn a_subscription_on_subscriptions_is_not_woken_by_its_own_status_write() 
     .await;
     assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
     subscription_where(&app, "sub-self", 8, |sub| sub["status"] == "error").await;
-    barrier.caught_up().await;
+    delivery.caught_up().await;
     // Create, then the one write that says what went wrong; the write did not start another.
     assert_eq!(subscription_versions(&app, "sub-self").await, 2);
 }

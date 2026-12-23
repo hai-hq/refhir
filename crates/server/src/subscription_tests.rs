@@ -1,7 +1,7 @@
 //! Subscription delivery that is behind the writes: what is notified is decided at each commit, so
 //! nothing is lost or made up because delivery got to it late.
 
-use std::sync::mpsc::{Receiver, Sender};
+use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
 use axum::http::StatusCode;
@@ -9,7 +9,7 @@ use futures_util::StreamExt;
 use serde_json::{json, Value};
 use tokio_tungstenite::tungstenite::Message;
 
-use crate::tests::{hook_receiver, read_http_request, send, subscription_app};
+use crate::tests::{hook_receiver, probed_subscription_app, send, subscription_app};
 
 async fn put(app: &axum::Router, resource: Value) {
     let uri = format!(
@@ -54,50 +54,6 @@ fn observation(id: &str, subject: &str, code: &str) -> Value {
     })
 }
 
-/// Holds delivery back. Its receiver does not answer the notification of the patient `gate` until
-/// it is told to, and delivery goes no further than the commits it has taken up until then.
-struct Gate {
-    asked: Receiver<()>,
-    closed: Sender<()>,
-}
-
-impl Gate {
-    async fn close(app: &axum::Router) -> Gate {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let (ask, asked) = std::sync::mpsc::channel();
-        let (closed, opened) = std::sync::mpsc::channel::<()>();
-        std::thread::spawn(move || {
-            while let Ok((mut stream, _)) = listener.accept() {
-                read_http_request(&mut stream);
-                let _ = ask.send(());
-                // Until the sender is dropped. If that takes so long that the server gives up on
-                // the request and sends it again, the next one waits here too.
-                let _ = opened.recv_timeout(Duration::from_secs(30));
-                let _ = std::io::Write::write_all(
-                    &mut stream,
-                    b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                );
-            }
-        });
-        put(app, subscription("sub-gate", "Patient?_id=gate", port)).await;
-        put(app, person("gate", false, "Gate")).await;
-        let gate = Gate { asked, closed };
-        tokio::task::spawn_blocking(move || {
-            gate.asked
-                .recv_timeout(Duration::from_secs(8))
-                .expect("delivery got to the gate");
-            gate
-        })
-        .await
-        .unwrap()
-    }
-
-    fn open(self) {
-        drop(self.closed);
-    }
-}
-
 /// The body of a notification.
 fn body(request: &str) -> Value {
     let (_, body) = request.split_once("\r\n\r\n").expect("a request");
@@ -132,10 +88,10 @@ fn ids(resources: &[Value]) -> Vec<&str> {
 
 #[tokio::test]
 async fn late_delivery_tells_of_every_version_that_matched_when_it_was_written() {
-    let app = subscription_app();
+    let (app, delivery) = probed_subscription_app();
     let (port, requests) = hook_receiver("204 No Content");
     put(&app, subscription("sub-late", "Patient?active=true", port)).await;
-    let gate = Gate::close(&app).await;
+    let held = delivery.hold().await;
     // Matches, stops matching, matches again.
     put(&app, person("p1", true, "First")).await;
     put(&app, person("p1", false, "Second")).await;
@@ -146,7 +102,7 @@ async fn late_delivery_tells_of_every_version_that_matched_when_it_was_written()
     // Never matched when it was written.
     put(&app, person("p3", false, "Never")).await;
     put(&app, person("last", true, "Last")).await;
-    gate.open();
+    drop(held);
 
     let told = up_to(requests, "last").await;
     assert_eq!(ids(&told), ["p1", "p1", "p2", "last"], "{told:?}");
@@ -158,7 +114,7 @@ async fn late_delivery_tells_of_every_version_that_matched_when_it_was_written()
 
 #[tokio::test]
 async fn late_delivery_answers_a_chain_and_a_has_as_they_were_at_the_commit() {
-    let app = subscription_app();
+    let (app, delivery) = probed_subscription_app();
     let (port, chained) = hook_receiver("204 No Content");
     put(
         &app,
@@ -175,7 +131,7 @@ async fn late_delivery_answers_a_chain_and_a_has_as_they_were_at_the_commit() {
         ),
     )
     .await;
-    let gate = Gate::close(&app).await;
+    let held = delivery.hold().await;
 
     // The patient is active when o1 is written, and not when o2 is.
     put(&app, person("p1", true, "Ann")).await;
@@ -187,7 +143,7 @@ async fn late_delivery_answers_a_chain_and_a_has_as_they_were_at_the_commit() {
     put(&app, person("p1", true, "Ann, later")).await;
     put(&app, observation("o-last", "Patient/p1", "wanted")).await;
     put(&app, person("p1", true, "Ann, at last")).await;
-    gate.open();
+    drop(held);
 
     let told = up_to(chained, "o-last").await;
     assert_eq!(ids(&told), ["o1", "o-last"], "{told:?}");
@@ -212,7 +168,7 @@ async fn late_delivery_answers_a_chain_and_a_has_as_they_were_at_the_commit() {
 
 #[tokio::test]
 async fn late_delivery_goes_by_what_the_subscription_asked_at_the_commit_and_where_it_is_now() {
-    let app = subscription_app();
+    let (app, delivery) = probed_subscription_app();
     let (old_port, old) = hook_receiver("204 No Content");
     let (new_port, new) = hook_receiver("204 No Content");
     put(
@@ -222,10 +178,7 @@ async fn late_delivery_goes_by_what_the_subscription_asked_at_the_commit_and_whe
     .await;
     put(&app, subscription("sub-off", "Patient", old_port)).await;
     put(&app, subscription("sub-gone", "Patient", old_port)).await;
-    let gate = Gate::close(&app).await;
-    // The gate's own notification can be on its way to the two that ask for every patient.
-    let _ = old.recv_timeout(Duration::from_secs(2));
-    let _ = old.recv_timeout(Duration::from_secs(2));
+    let held = delivery.hold().await;
 
     put(&app, person("before", true, "Before")).await;
     put(&app, person("early", false, "Early")).await;
@@ -244,7 +197,7 @@ async fn late_delivery_goes_by_what_the_subscription_asked_at_the_commit_and_whe
     put(&app, subscription("sub-made", "Patient", made_port)).await;
     put(&app, person("after", true, "After")).await;
     put(&app, person("last", false, "Last")).await;
-    gate.open();
+    drop(held);
 
     assert_eq!(ids(&up_to(new, "last").await), ["before", "last"]);
     assert_eq!(ids(&up_to(made, "last").await), ["after", "last"]);
@@ -283,7 +236,7 @@ async fn frame(
 
 #[tokio::test]
 async fn a_websocket_is_told_late_of_all_a_burst_wrote_however_much_that_is() {
-    let app = subscription_app();
+    let (app, delivery) = probed_subscription_app();
     put(
         &app,
         json!({"resourceType": "Subscription", "id": "sub-ws", "status": "active",
@@ -291,7 +244,7 @@ async fn a_websocket_is_told_late_of_all_a_burst_wrote_however_much_that_is() {
     )
     .await;
     let mut socket = socket(&app, "sub-ws").await;
-    let gate = Gate::close(&app).await;
+    let held = delivery.hold().await;
     put(&app, person("p1", true, "Ann")).await;
     put(&app, person("p1", false, "Ann")).await;
     // More at once than a socket's queue holds.
@@ -316,7 +269,7 @@ async fn a_websocket_is_told_late_of_all_a_burst_wrote_however_much_that_is() {
         assert_eq!(made.status, StatusCode::OK, "{}", made.body);
         expected.extend(ids);
     }
-    gate.open();
+    drop(held);
     let mut told = Vec::new();
     for _ in 0..expected.len() {
         told.push(frame(&mut socket).await["id"].as_str().unwrap().to_string());
@@ -369,4 +322,133 @@ async fn delivery_rate() {
             COMMITS as f64 / told.as_secs_f64(),
         );
     }
+}
+
+/// A rest-hook receiver that takes every request and answers none.
+fn hanging_receiver() -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let mut open = Vec::new();
+        while let Ok((stream, _)) = listener.accept() {
+            open.push(stream);
+        }
+    });
+    port
+}
+
+#[tokio::test]
+async fn an_endpoint_that_hangs_holds_up_only_its_own_notifications() {
+    let app = subscription_app();
+    let hanging = hanging_receiver();
+    // More of them than are sent to at once. They are known to fail, but for the first.
+    for n in 0..20 {
+        let mut stuck = subscription(&format!("sub-stuck-{n:02}"), "Patient?active=true", hanging);
+        if n > 0 {
+            stuck["status"] = json!("error");
+        }
+        put(&app, stuck).await;
+    }
+    let (port, requests) = hook_receiver("204 No Content");
+    put(&app, subscription("sub-fine", "Patient?active=true", port)).await;
+    let mut requests = requests;
+    // Longer than a request to the others takes to be given up on, so their retries run too.
+    let started = Instant::now();
+    let mut n = 0;
+    while started.elapsed() < Duration::from_secs(7) {
+        let id = format!("p{n}");
+        put(&app, person(&id, true, "Ann")).await;
+        requests = tokio::task::spawn_blocking(move || {
+            let request = requests
+                .recv_timeout(Duration::from_secs(3))
+                .unwrap_or_else(|_| panic!("{id} waited for an endpoint that hangs"));
+            assert_eq!(body(&request)["id"], id);
+            requests
+        })
+        .await
+        .unwrap();
+        n += 1;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_receiver_that_falls_far_behind_is_told_of_everything_in_order() {
+    let (app, delivery) = probed_subscription_app();
+    let (port, requests) = hook_receiver("204 No Content");
+    put(&app, subscription("sub-slow", "Patient?active=true", port)).await;
+    put(
+        &app,
+        subscription("sub-other", "Patient?active=false", port),
+    )
+    .await;
+    delivery.hold_sending(true);
+    // More than is held for one Subscription, which is matched again when it gets to it.
+    let mut expected = Vec::new();
+    for bundle in 0..4 {
+        let ids: Vec<String> = (0..350).map(|n| format!("b{bundle}-{n:03}")).collect();
+        let entries: Vec<Value> = ids
+            .iter()
+            .map(|id| {
+                json!({"resource": person(id, true, "Bundle"),
+                       "request": {"method": "PUT", "url": format!("Patient/{id}")}})
+            })
+            .collect();
+        let bundle = json!({"resourceType": "Bundle", "type": "transaction", "entry": entries});
+        let made = send(&app, "POST", "/", Some(bundle), None).await;
+        assert_eq!(made.status, StatusCode::OK, "{}", made.body);
+        delivery.matched().await;
+        expected.extend(ids);
+    }
+    put(&app, person("p1", true, "First")).await;
+    delivery.matched().await;
+    assert!(delivery.is_behind());
+    // Matched again, each version is still judged as it was, and by the criteria there were.
+    put(&app, person("p1", false, "Second")).await;
+    put(&app, person("p2", true, "Gone")).await;
+    delete(&app, "/Patient/p2").await;
+    put(&app, subscription("sub-slow", "Patient?name=wanted", port)).await;
+    put(&app, person("p3", true, "Other")).await;
+    put(&app, person("last", false, "Wanted")).await;
+    delivery.matched().await;
+    expected.extend(["p1", "p2", "last"].map(String::from));
+    delivery.hold_sending(false);
+    delivery.caught_up().await;
+
+    let told: Vec<Value> = requests.try_iter().map(|request| body(&request)).collect();
+    // What the other Subscription is sent comes to the same receiver.
+    let mut other = vec!["last", "p1"];
+    let mut slow = Vec::new();
+    for resource in &told {
+        let id = resource["id"].as_str().unwrap();
+        match other.iter().position(|known| *known == id) {
+            Some(at) if resource["active"] == false => {
+                other.remove(at);
+            }
+            _ => slow.push(id),
+        }
+    }
+    assert_eq!(slow, expected);
+    assert!(other.is_empty(), "{other:?}");
+}
+
+#[tokio::test]
+async fn a_subscription_that_is_turned_off_is_not_sent_what_waited_for_it() {
+    let (app, delivery) = probed_subscription_app();
+    let (port, requests) = hook_receiver("204 No Content");
+    let on = subscription("sub-off", "Patient", port);
+    put(&app, on.clone()).await;
+    delivery.hold_sending(true);
+    put(&app, person("p1", true, "Ann")).await;
+    delivery.matched().await;
+    let mut off = on.clone();
+    off["status"] = json!("off");
+    put(&app, off).await;
+    delivery.hold_sending(false);
+    delivery.caught_up().await;
+    put(&app, on).await;
+    put(&app, person("p2", true, "Ben")).await;
+    delivery.caught_up().await;
+    let told: Vec<Value> = requests.try_iter().map(|request| body(&request)).collect();
+    assert_eq!(ids(&told), ["p2"], "{told:?}");
 }

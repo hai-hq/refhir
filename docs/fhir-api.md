@@ -859,8 +859,14 @@ service, an admin port, the database) fails the delivery with `the endpoint is n
 address`, so whoever may write a Subscription cannot make the server call what only it can reach.
 Set `[features] subscription_private_endpoints = true` where every receiver is on your own
 network. A failed delivery records only `the endpoint could not be reached`, that, or the HTTP
-status, never what the connection said. Notifications for different Subscriptions go out side by
-side, so a receiver that does not answer holds up only its own.
+status, never what the connection said.
+
+Notifications for different Subscriptions go out side by side, so a receiver that is slow or does
+not answer holds up only its own. A tenant's server sends to at most 16 Subscriptions at once, and
+at most 8 of those are ones whose last notification failed, so endpoints that are down do not keep
+the others waiting. A receiver that is behind loses nothing for it: the server holds about 1,024
+notifications for each Subscription in memory, and past that it matches the rest again from its log
+when it gets to them. Only a restart drops what waits.
 
 When the resource is itself a Subscription (a Subscription whose `criteria` are `Subscription` is
 told about every one that is written), its `channel.header` entries are left out of the body: they
@@ -908,9 +914,9 @@ the notification is dropped, and the Subscription is updated as R4 describes:
   change. That cannot start a chain, because a write follows only a delivery result that
   disagrees with the stored `status`.
 
-Pending retries are held **in memory** on the primary, so a restart drops them. The stored
-`status` and `error` are in the database and survive it. (Only [`$export`](operations.md#export-jobs)
-jobs are durable.)
+Notifications that wait to be sent, or to be tried again, are held **in memory** on the primary, so
+a restart drops them. The stored `status` and `error` are in the database and survive it. (Only
+[`$export`](operations.md#export-jobs) jobs are durable.)
 
 **`websocket`.** `GET /{type}/{id}/$websocket` upgrades to a WebSocket, where `{id}` is the id of
 a Subscription with a `websocket` channel. For each matching create or update the server sends the
