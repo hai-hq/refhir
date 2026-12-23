@@ -49,6 +49,9 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   "kept changing", and a URI that was already watched was let go: an event stream ended with "can no
   longer be read", and a session got one last notification. Now the watch stays, and the client is
   told of the last commit.
+- **An MCP session tells of a change though its stream closed.** When the `GET /mcp` stream closed
+  before it took a notification, the notification was lost. It is now sent on the session's next
+  stream.
 - **With SMART off, discovery names no authorization server.** `/.well-known/oauth-protected-resource`
   (also under `/mcp`), `/.well-known/oauth-authorization-server`, and
   `/.well-known/smart-configuration` answer `404`. Before, they answered `200` and named `/oauth/*`

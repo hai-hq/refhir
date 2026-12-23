@@ -130,6 +130,7 @@ struct Session {
     last_used: Mutex<Instant>,
     /// The stream a `GET` holds open, while it is.
     events: Mutex<Option<Arc<Listener>>>,
+    untold: Untold,
     watches: Mutex<HashMap<u64, Watch>>,
     next_query: AtomicU64,
     inv_tx: UnboundedSender<Invalidation>,
@@ -152,12 +153,15 @@ struct Watch {
     dirty: bool,
 }
 
-/// The open `GET /mcp` stream of a session. What it has to tell is a set of uris, not a queue:
+/// The uris that changed and that no stream has taken yet. It is a set, not a queue:
 /// `notifications/resources/updated` says only "read this again", so a uri that changes twice
-/// before the client takes it is told once, and what waits is never more than the watches.
-#[derive(Default)]
+/// before the client takes it is told once. It is the session's, so what a stream did not take
+/// before it closed is told on the next one.
+type Untold = Arc<Mutex<BTreeSet<String>>>;
+
+/// The open `GET /mcp` stream of a session.
 struct Listener {
-    pending: Mutex<BTreeSet<String>>,
+    untold: Untold,
     wake: Notify,
     gone: AtomicBool,
     /// The token that opened the session no longer holds.
@@ -165,6 +169,20 @@ struct Listener {
 }
 
 impl Listener {
+    fn new(session: &Session) -> Self {
+        Self {
+            untold: session.untold.clone(),
+            wake: Notify::new(),
+            gone: AtomicBool::new(false),
+            revoked: AtomicBool::new(false),
+        }
+    }
+
+    /// The next uri to tell the client of.
+    fn take(&self) -> Option<String> {
+        self.untold.lock().expect("mcp session").pop_first()
+    }
+
     fn end(&self) {
         self.gone.store(true, Ordering::SeqCst);
         self.wake.notify_one();
@@ -213,18 +231,16 @@ impl Session {
         events.clone()
     }
 
-    /// Tell the client `uri` changed. Returns false when no stream is open to tell it on.
-    fn notify(&self, uri: &str) -> bool {
-        let Some(listener) = self.listener() else {
-            return false;
-        };
-        listener
-            .pending
+    /// Tell the client `uri` changed: on the open stream, or on the next one when it is closed. It
+    /// is noted before the stream is looked for, so a stream that opens meanwhile finds it.
+    fn notify(&self, uri: &str) {
+        self.untold
             .lock()
-            .expect("mcp listener")
+            .expect("mcp session")
             .insert(uri.to_string());
-        listener.wake.notify_one();
-        true
+        if let Some(listener) = self.listener() {
+            listener.wake.notify_one();
+        }
     }
 
     /// Have the watcher look at a watch, though no commit is known to have changed it.
@@ -387,7 +403,7 @@ pub(crate) async fn get(
         Err(response) => return response,
     };
     session.touch();
-    let listener = Arc::new(Listener::default());
+    let listener = Arc::new(Listener::new(&session));
     // The watches are held while the stream is put in place, so a change the watcher is marking
     // as unheard is either marked before the loop below or sees the new stream.
     let mut watches = session.watches.lock().expect("mcp session");
@@ -416,7 +432,7 @@ pub(crate) async fn get(
             if state.0.gone.load(Ordering::SeqCst) {
                 return None;
             }
-            let next = state.0.pending.lock().expect("mcp listener").pop_first();
+            let next = state.0.take();
             if let Some(uri) = next {
                 let message = json!({
                     "jsonrpc": "2.0",
@@ -689,6 +705,7 @@ fn new_session(
         auth,
         last_used: Mutex::new(Instant::now()),
         events: Mutex::new(None),
+        untold: Untold::default(),
         watches: Mutex::new(HashMap::new()),
         next_query: AtomicU64::new(1),
         inv_tx,
@@ -866,6 +883,7 @@ async fn handle(
                     watch.standing.end(&app.db);
                 }
             }
+            session.untold.lock().expect("mcp session").remove(&uri);
             Ok(json!({}))
         }
         other => Err(RpcError::new(-32601, format!("unknown method {other}"))),
@@ -1746,16 +1764,15 @@ async fn watch_changes(
                 // It can no longer be answered (it was deleted, say): the client is told it
                 // changed, and finds out what happened when it reads it.
                 None => {
-                    if let Some(gone) = session.watches.lock().expect("mcp session").remove(&id) {
+                    let gone = session.watches.lock().expect("mcp session").remove(&id);
+                    if let Some(gone) = &gone {
                         gone.standing.end(&served.db);
                     }
-                    true
+                    gone.is_some()
                 }
             };
-            if changed && !session.notify(&watch.uri) {
-                if let Some(current) = session.watches.lock().expect("mcp session").get_mut(&id) {
-                    current.dirty = true;
-                }
+            if changed {
+                session.notify(&watch.uri);
             }
         }
     }

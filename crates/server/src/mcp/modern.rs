@@ -262,7 +262,7 @@ fn open(
 ) -> Result<(Arc<Session>, Arc<Listener>), RpcError> {
     let (session, changes) = new_session(app, headers, query, auth, true);
     register(app, &session, true)?;
-    let listener = Arc::new(Listener::default());
+    let listener = Arc::new(Listener::new(&session));
     *session.events.lock().expect("mcp session") = Some(listener.clone());
     spawn_watcher(app, &session, changes);
     Ok((session, listener))
@@ -690,13 +690,7 @@ fn respond(
                 state.closing();
                 continue;
             }
-            let next = state
-                .listener
-                .pending
-                .lock()
-                .expect("mcp listener")
-                .pop_first();
-            if let Some(uri) = next {
+            if let Some(uri) = state.listener.take() {
                 state.told(&uri);
                 continue;
             }

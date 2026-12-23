@@ -29,7 +29,7 @@ use tower::ServiceExt;
 
 use crate::app;
 use crate::mcp_tests::{Client, Events, Modern};
-use crate::tests::{connect, next_json, patient};
+use crate::tests::{connect, next_json, patient, send as send_http};
 
 type Socket =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
@@ -557,6 +557,28 @@ async fn a_resource_that_is_watched_already_is_not_let_go_in_a_burst() {
     follow_events(&mut events, 0, COMMITS + 1).await;
 }
 
+/// The stream of a session.
+async fn listen(app: &axum::Router, client: &Client) -> axum::body::BodyDataStream {
+    let request = client.request("GET", "/mcp").body(Body::empty()).unwrap();
+    let stream = app.clone().oneshot(request).await.unwrap();
+    assert!(stream.status().is_success());
+    stream.into_body().into_data_stream()
+}
+
+/// Whether the next thing the stream tells is that `uri` changed, within a few seconds.
+async fn is_told(stream: &mut axum::body::BodyDataStream, uri: &str) -> bool {
+    let told = timeout(Duration::from_secs(3), async {
+        let mut seen = String::new();
+        while !seen.contains("notifications/resources/updated") {
+            seen.push_str(&String::from_utf8_lossy(
+                &stream.next().await.unwrap().unwrap(),
+            ));
+        }
+        seen
+    });
+    told.await.is_ok_and(|seen| seen.contains(uri))
+}
+
 /// A session watches a resource while a commit is on its way to storage, with no stream open.
 /// Nothing is run for it until one opens, and then the client is told of the commit.
 #[tokio::test(flavor = "multi_thread")]
@@ -581,16 +603,70 @@ async fn a_watch_that_was_overtaken_waits_for_a_stream() {
     store.release("p01");
     slow.await.unwrap();
 
-    let request = client.request("GET", "/mcp").body(Body::empty()).unwrap();
-    let stream = app.clone().oneshot(request).await.unwrap();
-    let mut stream = stream.into_body().into_data_stream();
-    let told = timeout(Duration::from_secs(5), async {
-        let mut seen = String::new();
-        while !seen.contains("notifications/resources/updated") {
-            seen.push_str(&String::from_utf8_lossy(
-                &stream.next().await.unwrap().unwrap(),
-            ));
-        }
-    });
-    told.await.expect("the client was not told");
+    let mut stream = listen(&app, &client).await;
+    assert!(is_told(&mut stream, ACTIVE).await);
+}
+
+/// A session that watches `uris`, with one patient there.
+async fn watching(
+    app: &axum::Router,
+    db: &Database,
+    catalog: &RwLock<Catalog>,
+    uris: &[&str],
+) -> Client {
+    admit(db, catalog, "p00");
+    let mut client = Client::new(app, None);
+    client.initialize("").await;
+    for uri in uris {
+        let watched = client
+            .call("resources/subscribe", json!({"uri": uri}))
+            .await;
+        assert!(watched.get("error").is_none(), "{watched}");
+    }
+    client
+}
+
+/// The stream closes while the watch is run for a change. The change is told on the next one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_is_told_though_the_stream_closed_while_the_watch_was_run() {
+    let (store, db, catalog) = primary();
+    let app = app(db.clone(), catalog.clone(), Arc::new(store.store.clone()));
+    let client = watching(&app, &db, &catalog, &[ACTIVE]).await;
+
+    // The first read of the run closes the stream.
+    let stream = Arc::new(Mutex::new(Some(listen(&app, &client).await)));
+    let closing = stream.clone();
+    let close = move |_| drop(closing.lock().unwrap().take());
+    assert!(store.overtake.set(Box::new(close)).is_ok());
+    OVERTAKING.set(true);
+    admit(&db, &catalog, "p01");
+    OVERTAKING.set(false);
+    store.quiet().await;
+    assert!(stream.lock().unwrap().is_none(), "the watch was not run");
+
+    let mut next = listen(&app, &client).await;
+    assert!(is_told(&mut next, ACTIVE).await);
+}
+
+/// The client goes without taking what waits, one of which is that a resource is gone and its
+/// watch over. It is told on the next stream, once, and not of what it no longer watches.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_that_waited_on_a_closed_stream_is_told_on_the_next() {
+    let (store, db, catalog) = primary();
+    let app = app(db.clone(), catalog.clone(), Arc::new(store.store.clone()));
+    let one = "fhir://Patient/p00";
+    let mut client = watching(&app, &db, &catalog, &[ACTIVE, one]).await;
+
+    let stream = listen(&app, &client).await;
+    let gone = send_http(&app, "DELETE", "/Patient/p00", None, None).await;
+    assert!(gone.status.is_success());
+    store.quiet().await;
+    drop(stream);
+    client
+        .call("resources/unsubscribe", json!({"uri": ACTIVE}))
+        .await;
+
+    let mut next = listen(&app, &client).await;
+    assert!(is_told(&mut next, one).await);
+    assert!(!is_told(&mut next, "").await, "told twice, or of more");
 }
