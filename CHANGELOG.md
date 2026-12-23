@@ -10,6 +10,8 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-23
+
 ### Added
 
 - **MCP protocol 2026-07-28.** `/mcp` answers a request that names `2026-07-28` in its
@@ -1479,7 +1481,8 @@ The first release. Everything below is new.
   Docker Compose cluster behind HAProxy, and an Inferno profile for SMART conformance runs.
 - `refhir --version`.
 
-[Unreleased]: https://github.com/hai-hq/refhir/compare/v0.1.2...HEAD
+[Unreleased]: https://github.com/hai-hq/refhir/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/hai-hq/refhir/compare/v0.1.2...v0.2.0
 [0.1.2]: https://github.com/hai-hq/refhir/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/hai-hq/refhir/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/hai-hq/refhir/compare/v0.0.15...v0.1.0

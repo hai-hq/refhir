@@ -10,7 +10,7 @@ AI client that supports MCP servers over HTTP.
 
    ```bash
    docker run --rm -p 127.0.0.1:8080:8080 -e REFHIR_ALLOW_UNAUTHENTICATED=1 \
-     ghcr.io/hai-hq/refhir:0.1.2 --memory --update-as-create
+     ghcr.io/hai-hq/refhir:0.2.0 --memory --update-as-create
    ```
 
    SMART is off and the port is open on your machine only. `--update-as-create` lets the sample
