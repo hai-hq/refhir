@@ -3,6 +3,7 @@
 /data/sets/
 /data/cache/
 /agents/node_modules/
+/agents/medagentbench/
 /infra/hosts.env
 /infra/*.pem
 /targets.json

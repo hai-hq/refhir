@@ -29,7 +29,7 @@ export class Claude implements Model {
       next: async (input: Input, signal: AbortSignal): Promise<Reply> => {
         messages.push({ role: 'user', content: content(input) });
         const stream = this.#client.messages.stream({
-          model: this.id, max_tokens: maxTokens, system, tools: definitions, messages,
+          model: this.id, max_tokens: maxTokens, system, messages, ...(definitions.length > 0 ? { tools: definitions } : {}),
           thinking: { type: 'adaptive' }, output_config: { effort: this.#effort }, cache_control: { type: 'ephemeral' },
           ...(this.#temperature === undefined ? {} : { temperature: this.#temperature }),
         }, { signal });

@@ -106,6 +106,9 @@ func build(runs []*run.Run, reasons []string) *report {
 	if agents := by["agents"]; len(agents) > 0 {
 		r.agents(agents)
 	}
+	if replay := by["replay"]; len(replay) > 0 {
+		r.replay(replay)
+	}
 	return r
 }
 

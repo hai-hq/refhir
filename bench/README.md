@@ -218,6 +218,58 @@ Shares have a 95% Wilson interval. A published result needs a real model, 10 run
 
 `transcripts/` in the run's folder holds one file for each run, with every input, reply, tool call and time. `node src/main.ts --replay <file>` plays one again on a fresh server, without a model.
 
+### MedAgentBench
+
+[MedAgentBench](https://arxiv.org/abs/2501.14654) has 300 clinical tasks on a FHIR server. `agents/src/medagent.ts` runs them on ReFHIR. The script downloads the task files at a fixed commit and checks them. They stay out of this repository. The patient data comes from the FHIR server that MedAgentBench publishes: start that server yourself and give its address.
+
+```bash
+refhir --sqlite medagentbench.sqlite --update-as-create
+cd agents
+node src/medagent.ts load --from http://localhost:9090/fhir
+node src/medagent.ts probe
+node src/medagent.ts run --model claude-opus-5-6
+```
+
+- `load` copies the data. The tasks name a patient by the record number, which is also the FHIR id, so ReFHIR needs `--update-as-create` to keep the ids.
+- `probe` uses no model. It sends each function with each of its parameters, and the requests that each of the 300 tasks calls for.
+- `run` gives the tasks to a model. The tasks and the functions are unchanged, and the text around them is ours. It sends the `POST` requests too, which MedAgentBench's own harness only checks for their form. So start a published run from a fresh copy of the loaded database. `answers.json` holds each answer and the whole conversation. The task files hold the right answer of `task1` only, and `right` says whether the model gave it.
+
+Each writes `refusals.md`: every request that ReFHIR refused, the reason, how often, and what allows it. `probe` finds two:
+
+| Request | Reason | What allows it |
+| --- | --- | --- |
+| `POST ServiceRequest`, in all 30 referral tasks | The function defines `note` as one object. In FHIR it is a list. | Nothing: the resource is not valid |
+| `GET Patient?legal-sex=` | FHIR R4 has no such parameter | A `SearchParameter` resource on the server that defines it. `Prefer: handling=lenient` does not cover unknown parameters. |
+
+To put the action tasks through the arms of Suite C, write perturbed versions of them, and run those:
+
+```bash
+node src/medagent.ts tasks --limit 10
+node src/main.ts --tasks-folder medagentbench/tasks --package-bundle refhir-packages.bundle
+```
+
+These are the magnesium and the potassium tasks (`task5` and `task9`) in which an order is due. The changes correct the laboratory result, so each has one right dose, which the grader works out from the database.
+
+### Many agents
+
+`replay` plays transcripts again for many agents at once. There is no model, so the server is what limits them.
+
+```bash
+go run ./replay --local --traces results/<run>/transcripts --agents 10,100,1000
+```
+
+Each agent gets a copy of the task's data, opens the live queries of its transcript, and makes the same MCP calls after the same pauses. The other actor makes its change at the same point. The agents start at random moments within `--warmup`. `--share 10` puts ten agents on the same records, so that they get in each other's way. `--speed` shortens the pauses.
+
+| Metric | Meaning |
+| --- | --- |
+| Latency | From the moment the agent was due to make a call, to its answer |
+| Refused as recorded | Stale writes that were refused in the recording and here |
+| Refused only here | Stale writes that the recording did not have. The agent reads again and tries again, at most 4 times. |
+| `409` | Writes for which the server gave up after its own retries |
+| Commit conflicts | Conflicts between transactions that the server met and retried by itself (`occ_conflicts` in `/healthz?verbose=1`) |
+
+ReFHIR refuses a stale write with an issue of the code `conflict`. Over MCP there is no HTTP status, so the replay tells the two kinds apart by the reason. Agents of the Subscription arm replay their calls, and not their Subscriptions.
+
 ## Results
 
 Each run makes a folder `results/<date>-<suite>-<commit>/`. The folder is not committed. `run.json` holds everything, so that a result can be read without a monitoring system. This is **schema version 1**:

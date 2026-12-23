@@ -230,6 +230,9 @@ func (r *Run) Check() []string {
 	if r.Suite == "agents" {
 		return r.checkAgents()
 	}
+	if models, ok := r.Settings["models"]; ok && strings.Contains(fmt.Sprint(models), "rules") {
+		add("the transcripts are not of a model")
+	}
 	if r.Local {
 		add("the run is local: the server, the database and the load generator shared a machine")
 	}

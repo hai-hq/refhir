@@ -95,13 +95,7 @@ export class Recorded implements Model {
       next: async (input: Input): Promise<Reply> => {
         const before = this.#steps[at - 1];
         for (const [i, answer] of (input.answers ?? []).entries()) {
-          const was = before?.answers[i]?.basis ?? [];
-          for (const [j, now] of answer.basis.entries()) {
-            const then = was[j];
-            if (!then) continue;
-            swap.set(then, now);
-            swap.set(id(then), id(now));
-          }
+          learn(swap, before?.answers[i]?.basis ?? [], answer.basis);
         }
         const step = this.#steps[at++];
         if (!step) return { text: '', calls: [], stop: 'done', usage: free, model: this.id };
@@ -117,7 +111,36 @@ interface Transcriptish {
   steps: { reply: Reply; answers: { basis: string[] }[] }[];
 }
 
-const id = (basis: string): string => basis.split('/')[1]?.split('@')[0] ?? basis;
+/**
+ * learn matches what the recorded answer held with what this one holds. A record whose id is known
+ * is matched by it. The others are matched in order among those of one type: the order of a result
+ * can depend on the ids, and those differ here. bench/replay does the same.
+ */
+export function learn(swap: Map<string, string>, recorded: string[], now: string[]): void {
+  const parts = (basis: string): { type: string; id: string } => {
+    const [type = '', id = ''] = basis.split('@')[0]!.split('/');
+    return { type, id };
+  };
+  const left = new Set(now);
+  const unknown: string[] = [];
+  for (const then of recorded) {
+    const { type, id } = parts(then);
+    const known = swap.get(id);
+    const here = known && now.find((each) => each.startsWith(`${type}/${known}@`));
+    if (!known) unknown.push(then);
+    if (!here) continue;
+    left.delete(here);
+    swap.set(then, here);
+  }
+  for (const then of unknown) {
+    const { type, id } = parts(then);
+    const here = [...left].find((each) => each.startsWith(`${type}/`));
+    if (!here) continue;
+    left.delete(here);
+    swap.set(then, here);
+    swap.set(id, parts(here).id);
+  }
+}
 
 /** versioned gives a resource that repeats its old meta.versionId the version it has here. */
 function versioned(input: Record<string, unknown>, swap: Map<string, string>): Record<string, unknown> {

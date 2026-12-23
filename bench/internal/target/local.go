@@ -43,7 +43,8 @@ var FeatureVariants = []Variant{
 
 // BaseConfig is the config file of every benchmark server, before a variant's lines. A remote server
 // gets the same text through --reset. The largest Synthea Bundle is past the default
-// request limit, and Suite B's hook receiver is on a private address.
+// request limit, and Suite B's hook receiver is on a private address. A write that names what it rests
+// on is checked in any case; bench/replay also plays agents that do not name it.
 const BaseConfig = `[server]
 max_request_bytes = 268435456
 
@@ -54,6 +55,7 @@ subscription_private_endpoints = true
 writes = true
 write_types = ["Appointment", "Communication", "Composition", "DocumentReference", "MedicationRequest", "Observation", "ServiceRequest", "Slot", "Task"]
 approval = false
+require_basis = false
 `
 
 type localServer struct {
