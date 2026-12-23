@@ -21,7 +21,8 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   16 ms. The results do not change. A date index now holds a span key for each resource whose
   dates are two or more days apart, such as a long `Period`. **Schema migration 4 (5 on Postgres, 8 in the shared tenant layout) makes the first
   start after an upgrade rebuild each date index.** The server runs these backfills as it starts,
-  before it answers requests. Back up the database first, as for any migration
+  before it answers requests. The migration is forward-only. After the upgrade, a 0.2.0 binary
+  refuses to start on the database. Back up the database first, as for any migration
   ([Schema migrations](docs/migrations.md)).
 - **A date search reads one day of the index past each end of its value, not two.** A stored time
   is at most 14 hours from the day that its text names, so one day holds every match.
