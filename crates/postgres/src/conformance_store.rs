@@ -21,10 +21,8 @@ const SHARED_PACKAGE_LOCK: i32 = 0x7265_6663;
 enum Shared {
     /// The tenant had the package already.
     Own,
-    /// There is no shared copy of it yet.
+    /// There is no shared copy of it made from the content asked for.
     Missing,
-    /// There is one, made from other content than the tenant asks for.
-    Different,
     /// The tenant has it now.
     Activated(InstallOutcome),
 }
@@ -466,18 +464,7 @@ impl PostgresPersistence {
                 Shared::Own if !fed => {
                     return self.install_package_in_pieces(name, version, fhir_version, feed);
                 }
-                // The shared copy is made from other content: the package is stored for the tenant
-                // alone. Every tenant that lands here stores and reads a full copy of its own, so
-                // it is said.
-                Shared::Different if !fed => {
-                    tracing::warn!(
-                        target: "refhir",
-                        "the shared copy of {name}@{version} was made from other content than \
-                         this tenant's package, so the package is stored for this tenant alone"
-                    );
-                    return self.install_package_in_pieces(name, version, fhir_version, feed);
-                }
-                Shared::Own | Shared::Different | Shared::Missing => {
+                Shared::Own | Shared::Missing => {
                     return Err(InstallError::Persist(PersistError::Definite(format!(
                         "the shared copy of {name}@{version} was not as expected right after it \
                          was built"
@@ -515,18 +502,14 @@ impl PostgresPersistence {
         let Some(shared) = tx
             .query_opt(
                 "SELECT id, digest, row_counts, fhir_version FROM packages \
-                 WHERE instance_id = 0 AND name = $1 AND version = $2",
-                &[&name, &version],
+                 WHERE instance_id = 0 AND name = $1 AND version = $2 AND digest = $3",
+                &[&name, &version, &content],
             )
             .map_err(definite)?
         else {
             return Ok(Shared::Missing);
         };
         let package_id: i64 = shared.get(0);
-        let digest: Option<String> = shared.get(1);
-        if digest.as_deref() != Some(content) {
-            return Ok(Shared::Different);
-        }
         let copy_version: String = shared.get(3);
         let fhir_version = fhir_version.unwrap_or(&copy_version);
         if let Some(row) = tx
@@ -628,13 +611,14 @@ impl PostgresPersistence {
         // (a very large one over a slow link may take minutes): the lock is tried, not waited
         // for, so no lock timeout can end the wait with an error, and it is said now and then.
         let spec = format!("{name}@{version}");
+        let lock = format!("{spec} {content}");
         let waiting = std::time::Instant::now();
         let mut said = std::time::Duration::ZERO;
         loop {
             let got: bool = tx
                 .query_one(
                     "SELECT pg_try_advisory_xact_lock($1, hashtext($2))",
-                    &[&SHARED_PACKAGE_LOCK, &spec],
+                    &[&SHARED_PACKAGE_LOCK, &lock],
                 )
                 .map_err(definite)?
                 .get(0);
@@ -654,8 +638,9 @@ impl PostgresPersistence {
         // Decided again under the lock: another process may have just built it.
         let built = tx
             .query_opt(
-                "SELECT 1 FROM packages WHERE instance_id = 0 AND name = $1 AND version = $2",
-                &[&name, &version],
+                "SELECT 1 FROM packages \
+                 WHERE instance_id = 0 AND name = $1 AND version = $2 AND digest = $3",
+                &[&name, &version, &content],
             )
             .map_err(definite)?;
         if built.is_some() {
@@ -1331,9 +1316,31 @@ impl ConformanceStore for PostgresPersistence {
             Ok(
                 match self.activate_shared(tenant, name, version, None, content)? {
                     Shared::Activated(outcome) => Some(outcome),
-                    Shared::Own | Shared::Missing | Shared::Different => None,
+                    Shared::Own | Shared::Missing => None,
                 },
             )
+        })
+    }
+
+    fn shared_package_digests(
+        &self,
+        name: &str,
+        version: &str,
+    ) -> Result<Vec<String>, PersistError> {
+        if !matches!(self.scope, Scope::Tenant(_)) {
+            return Ok(Vec::new());
+        }
+        crate::off_runtime(|| {
+            let mut guard = self.inner.lock()?;
+            let rows = guard
+                .client
+                .query(
+                    "SELECT digest FROM packages \
+                     WHERE instance_id = 0 AND name = $1 AND version = $2 AND digest IS NOT NULL",
+                    &[&name, &version],
+                )
+                .map_err(definite)?;
+            Ok(rows.iter().map(|row| row.get(0)).collect())
         })
     }
 
@@ -2429,7 +2436,10 @@ fn delete_superseded(
 /// removed, so the two cannot interleave: whichever comes second waits, and finds the other's
 /// outcome (a link to a package that was removed fails, and the tenant is given the package
 /// again from a copy built anew).
-fn drop_unlinked_shared(tx: &mut Transaction<'_>, candidates: &[i64]) -> Result<(), PersistError> {
+pub(crate) fn drop_unlinked_shared(
+    tx: &mut Transaction<'_>,
+    candidates: &[i64],
+) -> Result<(), PersistError> {
     if candidates.is_empty() {
         return Ok(());
     }

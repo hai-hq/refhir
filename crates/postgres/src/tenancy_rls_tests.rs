@@ -328,6 +328,12 @@ fn deleting_a_tenant_as_the_application_role_removes_its_rows_and_only_its_rows(
         auth::exercise(&store);
         install(&store, &demo("keep", "4.0.1"), "sha-keep").unwrap();
     }
+    install(
+        &open_restricted(&url, "a"),
+        &demo("mine", "4.0.1"),
+        "sha-mine",
+    )
+    .unwrap();
     let kept = crate::tenancy_tests::digests(&url, "b");
     let removed = delete_tenant(&app_url(&url), "a").unwrap();
     assert!(removed > 0, "nothing was removed");
@@ -339,11 +345,66 @@ fn deleting_a_tenant_as_the_application_role_removes_its_rows_and_only_its_rows(
         );
     }
     assert_eq!(crate::tenancy_tests::digests(&url, "b"), kept);
-    // The shared catalog the deleted tenant helped build is still there for the other.
-    assert!(
+    // The shared package the other tenant has is still there, and the one only it had is not.
+    let shared = |url: &str| {
+        let mut c = client(url);
+        let names: Vec<String> = c
+            .query(
+                "SELECT name FROM packages WHERE instance_id = 0 ORDER BY name",
+                &[],
+            )
+            .unwrap()
+            .iter()
+            .map(|row| row.get(0))
+            .collect();
+        let rows = count(
+            &mut c,
+            "SELECT (SELECT count(*) FROM structure_definitions WHERE instance_id = 0) \
+                  + (SELECT count(*) FROM terminology WHERE instance_id = 0)",
+        );
+        (names, rows)
+    };
+    let (names, rows) = shared(&url);
+    assert_eq!(names, ["keep"]);
+    assert!(rows > 0);
+    // The last tenant to have it takes it with it.
+    delete_tenant(&app_url(&url), "b").unwrap();
+    assert_eq!(shared(&url), (Vec::<String>::new(), 0));
+}
+
+#[test]
+fn a_tenant_reads_the_shared_rows_only_of_the_packages_it_has() {
+    let Some(admin) = test_url("row-level security of unlinked shared rows") else {
+        return;
+    };
+    let url = shared(&admin, "trlslink", &["a", "b"]);
+    install(&open_restricted(&url, "a"), &demo("ig", "4.0.1"), "sha-ig").unwrap();
+    open_restricted(&url, "b");
+    let tables = [
+        "SELECT count(*) FROM structure_definitions WHERE instance_id = 0",
+        "SELECT count(*) FROM terminology WHERE instance_id = 0",
+        "SELECT count(*) FROM base_search_parameters",
+        "SELECT count(*) FROM base_expansions",
+    ];
+    let mut a = app_client(&url, Some(tenant_id(&url, "a")));
+    let mut b = app_client(&url, Some(tenant_id(&url, "b")));
+    let mut catalog = app_client(&url, Some(0));
+    for sql in tables {
+        assert!(count(&mut a, sql) > 0, "{sql}");
+        assert!(count(&mut catalog, sql) > 0, "{sql}");
+        assert_eq!(count(&mut b, sql), 0, "{sql}");
+    }
+    // That there is a shared copy, and of what, is still for every tenant to find.
+    assert_eq!(
         count(
-            &mut client(&url),
-            "SELECT count(*) FROM structure_definitions WHERE instance_id = 0"
-        ) > 0
+            &mut b,
+            "SELECT count(*) FROM packages WHERE instance_id = 0"
+        ),
+        1
     );
+    // Once it has the package, it reads it.
+    install(&open_restricted(&url, "b"), &demo("ig", "4.0.1"), "sha-ig").unwrap();
+    for sql in tables {
+        assert!(count(&mut b, sql) > 0, "{sql}");
+    }
 }

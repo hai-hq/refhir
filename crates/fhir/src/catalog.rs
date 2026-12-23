@@ -254,7 +254,9 @@ pub fn shared_catalogs_compiled() -> u64 {
 /// The window that never ends: what [`std::time::Duration::MAX`] is once stored as whole seconds.
 const FOREVER: std::time::Duration = std::time::Duration::from_secs(u64::MAX);
 
-/// How many catalogs are kept at most: the one a tenant starts from and the one it ends with differ.
+/// How many catalogs that no tenant holds are kept at most: the one a tenant starts from and the
+/// one it has after its packages differ. One that a tenant holds costs nothing to keep, so it does
+/// not count.
 const RETAINED_CORES: usize = 2;
 
 /// The catalogs kept, and whether a thread is waiting to let them go.
@@ -265,15 +267,25 @@ struct Retained {
 }
 
 impl Retained {
-    /// Keep `core`, asked for at `now`, and what was asked for within `window` before it, at most
-    /// [`RETAINED_CORES`] in all: the ones asked for longest ago go first.
+    /// Keep `core`, asked for at `now`, and what was asked for within `window` before it. Of the
+    /// others that nothing else holds, at most [`RETAINED_CORES`] stay: the ones asked for longest
+    /// ago go first.
     fn admit(&mut self, core: &Arc<Core>, window: std::time::Duration, now: std::time::Instant) {
         self.cores
             .retain(|(at, held)| !Arc::ptr_eq(held, core) && now.duration_since(*at) < window);
         self.cores.push((now, core.clone()));
-        while self.cores.len() > RETAINED_CORES {
-            self.cores.remove(0);
-        }
+        let unheld = |(_, held): &(std::time::Instant, Arc<Core>)| Arc::strong_count(held) == 1;
+        let mut over = self
+            .cores
+            .iter()
+            .filter(|kept| unheld(kept))
+            .count()
+            .saturating_sub(RETAINED_CORES);
+        self.cores.retain(|kept| {
+            let drop = over > 0 && unheld(kept);
+            over -= usize::from(drop);
+            !drop
+        });
     }
 
     /// Let go of what was asked for `window` ago or longer.
@@ -1463,30 +1475,59 @@ mod tests {
     }
 
     #[test]
-    fn the_catalogs_kept_are_the_two_asked_for_last_and_only_within_the_window() {
+    fn the_catalogs_kept_are_the_two_no_tenant_holds_asked_for_last_and_only_within_the_window() {
         use std::time::{Duration, Instant};
         let window = Duration::from_secs(60);
         let t0 = Instant::now();
-        let (a, b, c) = (some_core(), some_core(), some_core());
         let mut kept = Retained::default();
-        kept.admit(&a, window, t0);
-        kept.admit(&b, window, t0 + Duration::from_secs(1));
-        // A third lets go of the one asked for longest ago, and the process holds it no more.
-        kept.admit(&c, window, t0 + Duration::from_secs(2));
-        assert_eq!(kept.cores.len(), RETAINED_CORES);
-        assert_eq!(Arc::strong_count(&a), 1);
-        assert_eq!(Arc::strong_count(&b), 2);
+        // A catalog that only the process keeps, asked for `at` seconds in.
+        let admit = |kept: &mut Retained, at: u64| {
+            let core = some_core();
+            kept.admit(&core, window, t0 + Duration::from_secs(at));
+            Arc::downgrade(&core)
+        };
+        let is = |held: &(Instant, Arc<Core>), core: &std::sync::Weak<Core>| {
+            std::ptr::eq(Arc::as_ptr(&held.1), core.as_ptr())
+        };
+        let (a, b, c) = (
+            admit(&mut kept, 0),
+            admit(&mut kept, 1),
+            admit(&mut kept, 2),
+        );
+        // The one just asked for is still held by whoever asked, so three are kept.
+        assert_eq!(kept.cores.len(), 3);
+        // The next lets go of the one asked for longest ago, and the process holds it no more.
+        let d = admit(&mut kept, 3);
+        assert!(a.upgrade().is_none());
+        assert_eq!(kept.cores.len(), 3);
         // Asking for one again makes it the newest, and keeps it once.
-        kept.admit(&b, window, t0 + Duration::from_secs(3));
-        assert_eq!(kept.cores.len(), RETAINED_CORES);
-        assert!(Arc::ptr_eq(&kept.cores[1].1, &b) && Arc::ptr_eq(&kept.cores[0].1, &c));
+        let again = b.upgrade().unwrap();
+        kept.admit(&again, window, t0 + Duration::from_secs(4));
+        drop(again);
+        assert_eq!(kept.cores.len(), 3);
+        assert!(is(&kept.cores[0], &c) && is(&kept.cores[1], &d) && is(&kept.cores[2], &b));
+        // One that a tenant holds takes no place, however many are asked for after it.
+        let held = some_core();
+        kept.admit(&held, window, t0 + Duration::from_secs(5));
+        let (_, last) = (admit(&mut kept, 6), admit(&mut kept, 7));
+        assert!(c.upgrade().is_none() && d.upgrade().is_none());
+        let unheld = |kept: &Retained| {
+            kept.cores
+                .iter()
+                .filter(|(_, core)| Arc::strong_count(core) == 1)
+                .count()
+        };
+        // The two kept, and the one asked for last, which nobody took.
+        assert_eq!(unheld(&kept), RETAINED_CORES + 1);
+        assert!(kept.cores.iter().any(|kept| is(kept, &last)));
+        assert!(kept.cores.iter().any(|(_, core)| Arc::ptr_eq(core, &held)));
         // What was asked for `window` ago is let go, what was asked for after it is not.
-        kept.expire(window, t0 + Duration::from_secs(62));
-        assert_eq!(kept.cores.len(), 1);
-        assert!(Arc::ptr_eq(&kept.cores[0].1, &b));
-        kept.expire(window, t0 + Duration::from_secs(63));
+        kept.expire(window, t0 + Duration::from_secs(64));
+        assert_eq!(kept.cores.len(), 3);
+        assert!(b.upgrade().is_none());
+        kept.expire(window, t0 + Duration::from_secs(70));
         assert!(kept.cores.is_empty());
-        assert_eq!(Arc::strong_count(&b), 1);
+        assert_eq!(Arc::strong_count(&held), 1);
     }
 
     #[test]

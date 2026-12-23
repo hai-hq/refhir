@@ -21,6 +21,7 @@ use crate::catalog::{CatalogClock, CatalogStamp};
 use crate::conform::tombstone_index;
 use crate::error::FhirError;
 use crate::extract;
+use crate::prepared::feed_package;
 use crate::run::MAX_OCC_FAILURES;
 
 const BATCH: usize = 16;
@@ -305,63 +306,76 @@ fn stage_package(
         }
         return Ok(None);
     }
+    // A store that keeps one copy of what its tenants have in common gives the package from it
+    // when another tenant installed the same files, and the package is not read.
+    let content = package_digest(path)?;
+    if let Some(pending) =
+        stage_given_package(store, db, catalog, (&name, &version), &content, publish_now)?
+    {
+        return Ok(pending);
+    }
     let started = std::time::Instant::now();
     let package = read_package(path)?;
-    stage_new_package(
+    let read = started.elapsed();
+    let head = PackageHead {
+        name: package.name.clone(),
+        version: package.version.clone(),
+        fhir_version: package.fhir_version.clone(),
+    };
+    // Taken by the feed, so that the rows are not kept alive under the catalog rebuild.
+    let mut package = Some(package);
+    stage_package_in_pieces(
         store,
         db,
         catalog,
-        package,
-        started.elapsed(),
-        "read",
+        &head,
+        Some(&content),
+        &mut |rows| match package.take() {
+            Some(package) => feed_package(&package, rows),
+            None => Ok(()),
+        },
+        Some(read),
         publish_now,
     )
 }
 
-/// Store a package that has been read, and (unless `publish_now` is false) publish it.
-/// `read_time` and `read_label` are only for the log line: it says where the time went, whether
-/// the package was read from a directory or from a prepared bundle.
-pub(crate) fn stage_new_package(
-    store: &dyn ConformanceStore,
-    db: &Database,
-    catalog: &RwLock<Catalog>,
-    package: NewPackage,
-    read_time: std::time::Duration,
-    read_label: &str,
-    publish_now: bool,
-) -> Result<Option<PendingBackfill>, FhirError> {
-    let started = std::time::Instant::now();
-    let name = package.name.clone();
-    let version = package.version.clone();
-    let outcome = store.install_package(&package).map_err(install_error)?;
-    let stored = started.elapsed();
-    let questionnaires = package
-        .terminology
+/// Names the content of the package at `path`: the [`content_identity`] of a digest of every file
+/// that [`read_package`] reads. Two directories with the same digest give the
+/// same rows, so a store that keeps one copy of what its tenants have in common may keep one for
+/// both.
+pub(crate) fn package_digest(path: &Path) -> Result<String, FhirError> {
+    use sha2::{Digest, Sha256};
+    let root = package_root(path)?;
+    let mut files = Vec::new();
+    for entry in fs::read_dir(&root).map_err(|err| FhirError::Invalid(err.to_string()))? {
+        let file = entry
+            .map_err(|err| FhirError::Invalid(err.to_string()))?
+            .path();
+        if file.extension().and_then(|ext| ext.to_str()) == Some("json") {
+            files.push(file);
+        }
+    }
+    files.sort();
+    let mut digest = Sha256::new();
+    digest.update(b"refhir package files\0");
+    for file in files {
+        let bytes = fs::read(&file)
+            .map_err(|err| FhirError::Invalid(format!("{}: {err}", file.display())))?;
+        let name = file
+            .file_name()
+            .map(|name| name.as_encoded_bytes())
+            .unwrap_or_default();
+        digest.update((name.len() as u64).to_le_bytes());
+        digest.update(name);
+        digest.update((bytes.len() as u64).to_le_bytes());
+        digest.update(&bytes);
+    }
+    let hex: String = digest
+        .finalize()
         .iter()
-        .filter(|row| row.resource_type == "Questionnaire")
-        .count();
-    let counts = (
-        package.structure_definitions.len(),
-        package.search_parameters.len(),
-        package.terminology.len() - questionnaires,
-        questionnaires,
-    );
-    // The catalog rebuild below reads everything back from the store. The package's own copy of
-    // it, which is as large as the package, is not needed any more, so it is not kept alive
-    // under the rebuild.
-    drop(package);
-    crate::memory::release_unused_memory();
-    finish_staging(
-        store,
-        db,
-        catalog,
-        (&name, &version),
-        counts,
-        &format!("{read_label} {read_time:.1?}, store {stored:.1?}"),
-        (started, stored),
-        outcome,
-        publish_now,
-    )
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    Ok(content_identity(&format!("files:{hex}")))
 }
 
 /// The name and version a package is stored under, and the release it is for.
@@ -409,14 +423,15 @@ impl PackageRows for Counting<'_> {
     }
 }
 
-/// [`stage_new_package`] for a package that is not held whole: `feed` hands its rows over a few
-/// at a time as the store asks for them, so storing the largest package takes the memory of a few
-/// rows and not of the package. The package is stored in one transaction, as it is when it is held
-/// whole, so it is there whole or not at all.
+/// Store a package and (unless `publish_now` is false) publish it: `feed` hands its rows over a
+/// few at a time as the store asks for them, so storing the largest package takes the memory of a
+/// few rows and not of the package. The package is stored in one transaction, so it is there whole
+/// or not at all. `read` is how long reading it took before, for the log line.
 ///
 /// With `content` (a digest of the package's source), a store that shares what its tenants have in
 /// common may give the package from the copy it holds, and then `feed` is not called at all:
 /// whoever feeds from a stream must pass over what `feed` would have read.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn stage_package_in_pieces(
     store: &dyn ConformanceStore,
     db: &Database,
@@ -424,6 +439,7 @@ pub(crate) fn stage_package_in_pieces(
     head: &PackageHead,
     content: Option<&str>,
     feed: &mut (dyn FnMut(&mut dyn PackageRows) -> Result<(), InstallError> + Send),
+    read: Option<std::time::Duration>,
     publish_now: bool,
 ) -> Result<Option<PendingBackfill>, FhirError> {
     let started = std::time::Instant::now();
@@ -469,7 +485,10 @@ pub(crate) fn stage_package_in_pieces(
         catalog,
         (&head.name, &head.version),
         counts,
-        &format!("read and store {stored:.1?}"),
+        &match read {
+            Some(read) => format!("read {read:.1?}, store {stored:.1?}"),
+            None => format!("read and store {stored:.1?}"),
+        },
         (started, stored),
         outcome,
         publish_now,
@@ -486,6 +505,7 @@ pub(crate) fn stage_given_package(
     catalog: &RwLock<Catalog>,
     (name, version): (&str, &str),
     content: &str,
+    publish_now: bool,
 ) -> Result<Option<Option<PendingBackfill>>, FhirError> {
     let started = std::time::Instant::now();
     let Some(outcome) = store
@@ -504,7 +524,7 @@ pub(crate) fn stage_given_package(
         &format!("linked {stored:.1?}"),
         (started, stored),
         outcome,
-        false,
+        publish_now,
     )
     .map(Some)
 }
@@ -1290,6 +1310,17 @@ struct ResourceKind {
     resource_type: Option<Value>,
 }
 
+/// The version of what [`read_package`] makes of a package's files. Bump it when the rows change:
+/// a shared copy is matched by [`content_identity`], so a copy an older release read is not reused.
+/// 1: 0.1.1 and before. 2: keeps Questionnaires.
+pub(crate) const ROWS: u32 = 2;
+
+/// What a store keeps one copy of a package by: the digest of its source, the prepared format, and
+/// [`ROWS`].
+pub(crate) fn content_identity(source: &str) -> String {
+    format!("{source}:{}:{ROWS}", crate::prepared::FORMAT)
+}
+
 pub(crate) fn read_package(path: &Path) -> Result<NewPackage, FhirError> {
     let root = package_root(path)?;
     let manifest = read_manifest(&root)?;
@@ -1754,5 +1785,125 @@ fn install_error(err: InstallError) -> FhirError {
             "search parameter {base}.{code} expression conflicts with an installed package"
         )),
         InstallError::Persist(err) => FhirError::Storage(err.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod rows_tests {
+    use std::path::Path;
+
+    use refhir_persistence::NewPackage;
+    use sha2::{Digest, Sha256};
+
+    use super::{read_package, ROWS};
+
+    /// The digest of what `read_package` makes of `fixtures/rows-format`, for each value of
+    /// [`ROWS`], oldest first. Add an entry for each bump, and keep the old ones.
+    const ROWS_DIGESTS: &[(u32, &str)] = &[(
+        2,
+        "5da61e5c88537e85b1ed8a76370738d21286f4f3c5828dd527afd8d8c0a64a2e",
+    )];
+
+    fn rows_digest(mut package: NewPackage) -> String {
+        package
+            .structure_definitions
+            .sort_by(|a, b| a.url.cmp(&b.url));
+        package
+            .search_parameters
+            .sort_by(|a, b| (&a.base, &a.code, &a.url).cmp(&(&b.base, &b.code, &b.url)));
+        package
+            .terminology
+            .sort_by(|a, b| (&a.resource_type, &a.url).cmp(&(&b.resource_type, &b.url)));
+        package.expansions.sort_by(|a, b| a.url.cmp(&b.url));
+        Sha256::digest(serde_json::to_vec(&package).unwrap())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
+
+    #[test]
+    fn a_change_to_read_package_needs_a_bump_of_rows() {
+        let fixture = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/rows-format"));
+        let package = read_package(fixture).unwrap();
+        assert!(
+            package
+                .terminology
+                .iter()
+                .any(|row| row.resource_type == "Questionnaire"),
+            "the fixture has a Questionnaire"
+        );
+        assert!(!package.expansions.is_empty());
+        let digest = rows_digest(package);
+        assert!(
+            ROWS_DIGESTS.windows(2).all(|pair| pair[0].0 < pair[1].0),
+            "each value of ROWS has one digest"
+        );
+        let next = ROWS + 1;
+        match ROWS_DIGESTS.iter().find(|(_, known)| *known == digest) {
+            Some((rows, _)) => assert_eq!(
+                *rows, ROWS,
+                "read_package makes the rows of ROWS = {rows} again: bump ROWS to {next} \
+                 and add ({next}, \"{digest}\") to ROWS_DIGESTS"
+            ),
+            None => panic!(
+                "read_package makes other rows: bump ROWS to {next} and add \
+                 ({next}, \"{digest}\") to ROWS_DIGESTS"
+            ),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::package_digest;
+
+    fn package(dir: &std::path::Path, files: &[(&str, &str)]) {
+        let _ = std::fs::remove_dir_all(dir);
+        std::fs::create_dir_all(dir).unwrap();
+        for (name, text) in files {
+            std::fs::write(dir.join(name), text).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_package_digest_names_the_files_that_are_read_and_nothing_else() {
+        let scratch =
+            std::env::temp_dir().join(format!("refhir-package-digest-{}", std::process::id()));
+        let manifest = r#"{"name":"example.terms","version":"1.0.0"}"#;
+        let files = [
+            ("package.json", manifest),
+            (
+                "CodeSystem-a.json",
+                r#"{"resourceType":"CodeSystem","url":"a"}"#,
+            ),
+            (
+                "ValueSet-b.json",
+                r#"{"resourceType":"ValueSet","url":"b"}"#,
+            ),
+        ];
+        let reversed: Vec<(&str, &str)> = files.iter().rev().copied().collect();
+        let digest_of = |name: &str, files: &[(&str, &str)]| {
+            let dir = scratch.join(name);
+            package(&dir, files);
+            package_digest(&dir).unwrap()
+        };
+        let first = digest_of("first", &files);
+        assert_eq!(digest_of("reversed", &reversed), first);
+        // The nested layout of a tarball holds the same files under `package/`.
+        let nested = scratch.join("nested");
+        package(&nested.join("package"), &files);
+        assert_eq!(package_digest(&nested).unwrap(), first);
+        // A file that is not read changes nothing; one byte of a file that is changes it.
+        let mut with_readme = files.to_vec();
+        with_readme.push(("README.md", "notes"));
+        assert_eq!(digest_of("readme", &with_readme), first);
+        let mut changed = files.to_vec();
+        changed[1].1 = r#"{"resourceType":"CodeSystem","url":"A"}"#;
+        assert_ne!(digest_of("changed", &changed), first);
+        // Content that moves from one file to another is other content.
+        let mut renamed = files.to_vec();
+        renamed[1].0 = "CodeSystem-c.json";
+        assert_ne!(digest_of("renamed", &renamed), first);
+        let _ = std::fs::remove_dir_all(scratch);
     }
 }

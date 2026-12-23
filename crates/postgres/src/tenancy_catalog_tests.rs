@@ -480,33 +480,37 @@ fn a_tenants_own_terminology_changes_only_its_own_expansions() {
 }
 
 #[test]
-fn a_package_made_from_other_content_is_stored_for_the_tenant_alone() {
+fn a_package_made_from_other_content_gets_a_shared_copy_of_its_own() {
     let Some(admin) = test_url("shared catalog digest") else {
         return;
     };
-    let url = shared(&admin, "tcatdigest", &["a", "b"]);
-    let (a, b) = (open(&url, "a"), open(&url, "b"));
+    let url = shared(&admin, "tcatdigest", &["a", "b", "c"]);
+    let (a, b, c) = (open(&url, "a"), open(&url, "b"), open(&url, "c"));
     let package = demo("shared", "4.0.1");
     let (shared_copy, _) = install(&a, &package, "sha-1").unwrap();
 
-    // The same name and version, other content: not given the shared copy, and not read as it.
+    // The same name and version, other content: a copy of its own, which is read once.
     let mut other = demo("shared", "4.0.1");
     other.structure_definitions[0].json =
         r#"{"resourceType":"StructureDefinition","changed":1}"#.into();
-    let (own, reads) = install(&b, &other, "sha-2").unwrap();
-    assert!(!own.shared, "other content was given the shared copy");
+    let (second, reads) = install(&b, &other, "sha-2").unwrap();
+    assert!(second.shared);
     assert_eq!(reads, 1);
-    assert_ne!(own.package_id, shared_copy.package_id);
+    assert_ne!(second.package_id, shared_copy.package_id);
+    let (third, reads) = install(&c, &other, "sha-2").unwrap();
+    assert_eq!((third.package_id, reads), (second.package_id, 0));
 
-    let b_rows = definitions(&b);
-    assert_eq!(b_rows.len(), 3);
-    assert!(b_rows.iter().any(|(_, _, json)| json.contains("changed")));
+    for tenant in [&b, &c] {
+        let rows = definitions(tenant);
+        assert_eq!(rows.len(), 3);
+        assert!(rows.iter().any(|(_, _, json)| json.contains("changed")));
+    }
     assert!(definitions(&a)
         .iter()
         .all(|(_, _, json)| !json.contains("changed")));
     assert_eq!(
         count(&url, "SELECT count(*) FROM packages WHERE instance_id = 0"),
-        1
+        2
     );
 }
 

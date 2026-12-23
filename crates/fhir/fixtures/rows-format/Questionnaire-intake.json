@@ -1,0 +1,1 @@
+{"resourceType": "Questionnaire", "id": "intake", "url": "http://example.org/Questionnaire/intake", "version": "1", "status": "active", "item": [{"linkId": "a", "type": "string"}]}

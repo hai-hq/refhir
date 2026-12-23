@@ -1049,6 +1049,9 @@ fn the_shared_layout_is_the_classic_one_plus_the_tenant_column() {
         "terminology_by_bare_url",
         "request_log_by_instance",
         "audit_log_by_instance",
+        // A tenant's own package is unique by name and version; a shared copy also by digest.
+        "packages_own_version",
+        "packages_shared_copy",
     ];
     for (name, columns) in &classic_indexes {
         if name.starts_with("schema_migrations") {

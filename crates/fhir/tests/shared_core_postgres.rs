@@ -146,7 +146,7 @@ fn tenants_with_the_same_definitions_hold_one_catalog_and_a_change_is_a_tenants_
     )
     .unwrap();
 
-    // Two tenants given the shared packages, and one that installed a package of its own.
+    // Two tenants given the release's packages, and one given another package.
     let a = tenant(&shared, "a");
     let b = tenant(&shared, "b");
     let c = tenant(&shared, "c");
@@ -163,8 +163,8 @@ fn tenants_with_the_same_definitions_hold_one_catalog_and_a_change_is_a_tenants_
         assert!(share_catalog(&t.store, &t.catalog).unwrap());
     }
     assert!(
-        !share_catalog(&c.store, &c.catalog).unwrap(),
-        "c has a package of its own"
+        share_catalog(&c.store, &c.catalog).unwrap(),
+        "a package from a directory is shared too"
     );
     assert_eq!(
         admin_query::<i64>(
@@ -187,11 +187,12 @@ fn tenants_with_the_same_definitions_hold_one_catalog_and_a_change_is_a_tenants_
         .unwrap()
         .shares_definitions_with(&c.catalog.read().unwrap()));
 
-    // The store says the same of both, and says nothing of the tenant with a package of its own.
+    // The store says the same of both, and another of the tenant with another package.
     let key_a = a.store.shared_catalog().unwrap().expect("a shares").key;
     let key_b = b.store.shared_catalog().unwrap().expect("b shares").key;
     assert_eq!(key_a, key_b);
-    assert!(c.store.shared_catalog().unwrap().is_none());
+    let key_c = c.store.shared_catalog().unwrap().expect("c shares").key;
+    assert_ne!(key_c, key_a);
 
     // The first catalog is compiled, and the second is the same one: it keeps next to nothing.
     // (What the installs left in place is let go first, so that nothing holds one yet.)
@@ -218,7 +219,7 @@ fn tenants_with_the_same_definitions_hold_one_catalog_and_a_change_is_a_tenants_
         second.peak >> 10,
         second.kept
     );
-    // A tenant with a package of its own has a catalog of its own, with the same types.
+    // A tenant with another package has another catalog, with the same types.
     let c_catalog = Catalog::open(&c.store).unwrap();
     assert!(!c_catalog.shares_definitions_with(&a_catalog));
     assert!(c_catalog.get("Patient").is_ok());

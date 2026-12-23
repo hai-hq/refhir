@@ -486,14 +486,39 @@ fn tenants_given_the_same_packages_share_one_catalog() {
         assert_eq!(created["served"]["status"], "ready", "{created}");
         host.wait_serving(name);
     }
-    // One with a package of its own holds a catalog of its own.
+    // Two given a package from a directory as well: it is stored once, the second tenant is given
+    // it without reading it, and they hold one catalog with each other.
     let own = types_package("own");
-    let mut body = create_body("own");
-    body["packages"] = json!([own.to_str().unwrap()]);
-    let (status, created) = host.admin("POST", "/admin/tenants", Some(body));
-    assert_eq!(status, 201, "{created}\n{}", host.log());
-    host.wait_serving("own");
-    for (name, shared) in [("a", true), ("b", true), ("own", false)] {
+    let compiled = |host: &Host| {
+        host.log()
+            .matches("compiled a catalog for tenants to share")
+            .count()
+    };
+    let mut compiles = Vec::new();
+    for name in ["own", "own-too"] {
+        let before = compiled(&host);
+        let mut body = create_body(name);
+        body["packages"] = json!([own.to_str().unwrap()]);
+        let (status, created) = host.admin("POST", "/admin/tenants", Some(body));
+        assert_eq!(status, 201, "{created}\n{}", host.log());
+        host.wait_serving(name);
+        compiles.push(compiled(&host) - before);
+    }
+    // The second compiles nothing: every catalog it passes through on its way was kept.
+    assert!(
+        compiles[0] > 0 && compiles[1] == 0,
+        "{compiles:?}\n{}",
+        host.log()
+    );
+    let log = host.log();
+    let own_installs = |how: &str| {
+        log.lines()
+            .filter(|line| line.contains("installed example.own@1.2.3") && line.contains(how))
+            .count()
+    };
+    assert_eq!(own_installs(", store "), 1, "{log}");
+    assert_eq!(own_installs("; linked "), 1, "{log}");
+    for (name, shared) in [("a", true), ("b", true), ("own", true), ("own-too", true)] {
         let (status, tenant) = host.admin("GET", &format!("/admin/tenants/{name}"), None);
         assert_eq!(status, 200, "{tenant}");
         assert_eq!(

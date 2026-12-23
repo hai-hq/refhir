@@ -67,6 +67,11 @@ pub(crate) static SHARED_MIGRATIONS: &[Migration] = &[
         name: "audit_append_only",
         sql: include_str!("../migrations-shared/0006_audit_append_only.sql"),
     },
+    Migration {
+        version: 7,
+        name: "shared_package_copies",
+        sql: include_str!("../migrations-shared/0007_shared_package_copies.sql"),
+    },
 ];
 
 const CREATE_TABLE: &str = "CREATE TABLE IF NOT EXISTS schema_migrations (
