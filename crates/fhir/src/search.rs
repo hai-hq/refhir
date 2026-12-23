@@ -366,7 +366,7 @@ pub(crate) fn search_counted(
     let mut controls = controls_from(&ran)?;
     controls.near = near;
     let chain_ids = chain_sets(tx, catalog, model, &clauses)?;
-    let scan = choose_index(model, &clauses);
+    let scan = choose_index(tx, model, &clauses, true)?;
     // Three costs used to grow with the number of matches, whatever `_count` asked for: reading and
     // decoding every document in the index range, checking the parameter against each one again,
     // and building and sorting the whole result before cutting it to the page. When the range
@@ -395,8 +395,16 @@ pub(crate) fn search_counted(
             has_sets(tx, catalog, model, &checks, &controls, &rows, true)?;
         checks.has_ids = &has_ids;
         checks.without_has = false;
-        let (page, total, mut work) =
-            page_by_checking(tx, catalog, model, rows, decoded, &checks, &controls)?;
+        let (page, total, mut work) = page_by_checking(
+            tx,
+            catalog,
+            model,
+            rows,
+            decoded,
+            &checks,
+            &controls,
+            &scan.order,
+        )?;
         work.probed = has_work.probed;
         work.searched = has_work.searched;
         work.decoded += has_work.decoded;
@@ -525,6 +533,8 @@ fn page_from_index(
 /// With `_sort` every match has to be seen, since any of them may sort first, but not kept: a
 /// match is given its sort key once, and only the `offset + count` that sort first are held (see
 /// `Ranked`), so a small page costs the same memory and sorting work however many resources match.
+/// Rows whose `order` is `ByKey` are not in the order of the matches either, and are ranked too.
+#[allow(clippy::too_many_arguments)]
 fn page_by_checking(
     tx: &mut Transaction,
     catalog: &Catalog,
@@ -533,13 +543,20 @@ fn page_by_checking(
     mut decoded: Option<Vec<Option<Value>>>,
     checks: &Checks<'_>,
     controls: &Controls,
+    order: &RowOrder,
 ) -> Result<Page, FhirError> {
     let mut work = Work {
         rows: rows.len(),
         ..Work::default()
     };
     let host = TxHost::new(tx, catalog);
-    let sorted = !controls.sort.is_empty();
+    // Whether each key sorts descending: one for each `_sort` term, or the one for the place a match
+    // has in the index that gives the order.
+    let descending: Vec<bool> = match order {
+        RowOrder::ByKey { .. } if controls.sort.is_empty() => vec![false],
+        _ => controls.sort.iter().map(|(_, desc)| *desc).collect(),
+    };
+    let sorted = !descending.is_empty();
     let limit = controls.count.unwrap_or(usize::MAX);
     let stop_at = if sorted || controls.needs_total() {
         usize::MAX
@@ -570,21 +587,30 @@ fn page_by_checking(
         }
         if sorted {
             if wanted > 0 {
-                work.keyed += controls.sort.len();
-                ranked.push(Ranked {
-                    keys: sort_keys(
+                work.keyed += descending.len();
+                let id = row.id.id_str().unwrap_or("").to_string();
+                let keys = match order {
+                    RowOrder::ByKey { param, intervals } if controls.sort.is_empty() => {
+                        vec![RowOrder::key_of(
+                            param, intervals, catalog, model, &json, &id, &host,
+                        )]
+                    }
+                    _ => sort_keys(
                         catalog,
                         model,
                         &json,
                         &controls.sort,
                         controls.near.as_ref(),
                     ),
-                    id: row.id.id_str().unwrap_or("").to_string(),
+                };
+                ranked.push(Ranked {
+                    keys,
+                    id,
                     json,
                     ts: row.ts,
                 });
                 work.retained = work.retained.max(ranked.len());
-                trim_ranked(&mut ranked, wanted, &controls.sort);
+                trim_ranked(&mut ranked, wanted, &descending);
             }
         } else if total >= controls.offset && kept.len() < limit {
             let id = row.id.id_str().unwrap_or("").to_string();
@@ -596,7 +622,7 @@ fn page_by_checking(
         }
     }
     if sorted {
-        ranked.sort_by(|left, right| left.compare(right, &controls.sort));
+        ranked.sort_by(|left, right| left.compare(right, &descending));
         let page = ranked
             .into_iter()
             .skip(controls.offset)
@@ -657,15 +683,28 @@ fn assemble(
     Ok(bundle)
 }
 
-/// The search as it was before the page was built lazily: every row decoded, every parameter
-/// checked, every match copied and sorted, then cut to the page. Kept so tests can check that the
-/// current search returns the same bundle and records the same reads.
+/// The search as it was before the page was built lazily and the index was chosen by what it holds:
+/// every row decoded, every parameter checked, every match copied and sorted, then cut to the page.
+/// Kept so tests can check that the current search returns the same bundle.
 #[cfg(test)]
 pub(crate) fn search_reference(
     tx: &mut Transaction,
     catalog: &Catalog,
     model: &ResourceModel,
     params: &BTreeMap<String, String>,
+) -> Result<Value, FhirError> {
+    search_reference_reading(tx, catalog, model, params, false)
+}
+
+/// `search_reference`, reading (with `measured`) the index the current search reads, so that a test
+/// can check that both record the same reads.
+#[cfg(test)]
+pub(crate) fn search_reference_reading(
+    tx: &mut Transaction,
+    catalog: &Catalog,
+    model: &ResourceModel,
+    params: &BTreeMap<String, String>,
+    measured: bool,
 ) -> Result<Value, FhirError> {
     catalog.deny_response_read(&model.name)?;
     if let Some(query) = params.get("_query") {
@@ -692,7 +731,7 @@ pub(crate) fn search_reference(
         &[],
         false,
     )?;
-    let scan = choose_index(model, &clauses);
+    let scan = choose_index(tx, model, &clauses, measured)?;
     let mut rows = Vec::new();
     for interval in &scan.intervals {
         rows.extend(tx.index_range(&scan.index, interval.clone())?);
@@ -720,6 +759,13 @@ pub(crate) fn search_reference(
             id,
             decorate(row.json, row.id.id_str().unwrap_or(""), row.ts),
         ));
+    }
+    match &scan.order {
+        RowOrder::AsRead => {}
+        RowOrder::ById => matched.sort_by(|left, right| left.0.cmp(&right.0)),
+        RowOrder::ByKey { param, intervals } => matched.sort_by_cached_key(|(id, resource)| {
+            RowOrder::key_of(param, intervals, catalog, model, resource, id, &host)
+        }),
     }
     sort_matches(
         catalog,
@@ -1410,6 +1456,54 @@ struct Scan {
     intervals: Vec<Interval>,
     /// The clause whose match every row of `intervals` already proves, if there is one.
     proven: Option<usize>,
+    /// The order the matches are returned in when the search names no `_sort`.
+    order: RowOrder,
+}
+
+/// The order of the matches of a search with no `_sort`: the order of the index that `first_choice`
+/// picks from the parameters alone. The index that is read may be another one, picked by how much
+/// each holds, which changes as resources are written. If the order followed it, a page could
+/// repeat or skip a match because a resource was written between two pages.
+enum RowOrder {
+    /// The rows are read in that order.
+    AsRead,
+    /// Every match has the same value in that index, whose keys then go by the id.
+    ById,
+    /// By the first key each match has in those ranges of the index of this parameter.
+    ByKey {
+        param: String,
+        intervals: Vec<Interval>,
+    },
+}
+
+impl RowOrder {
+    /// Where `resource` comes in a `ByKey` order.
+    fn key_of(
+        param: &str,
+        intervals: &[Interval],
+        catalog: &Catalog,
+        model: &ResourceModel,
+        resource: &Value,
+        id: &str,
+        host: &TxHost<'_>,
+    ) -> Vec<u8> {
+        model
+            .ready_param(param)
+            .into_iter()
+            .flat_map(|item| {
+                item.extractor.keys(
+                    resource,
+                    id,
+                    &model.search_index(param),
+                    catalog.path_model(),
+                    host,
+                )
+            })
+            .map(|(_, key)| key)
+            .filter(|key| intervals.iter().any(|interval| interval.contains(key)))
+            .min()
+            .unwrap_or_default()
+    }
 }
 
 impl Scan {
@@ -1449,12 +1543,15 @@ impl Scan {
         Ok((rows, more))
     }
 
-    /// The rows of the ranges, each with its document as JSON text, in key order and each
-    /// document once.
+    /// The rows of the ranges, each with its document as JSON text, each document once, in the order
+    /// matches are returned in, except when that is `ByKey`: working out those keys needs the
+    /// documents, so `page_by_checking` does it for the ones that match.
     fn text(&self, tx: &mut Transaction) -> Result<Vec<ScannedText>, FhirError> {
-        Ok(in_key_order(
-            tx.index_ranges_text(&self.index, &self.intervals)?,
-        ))
+        let mut rows = in_key_order(tx.index_ranges_text(&self.index, &self.intervals)?);
+        if matches!(self.order, RowOrder::ById) {
+            rows.sort_by(|left, right| left.id.id.cmp(&right.id.id));
+        }
+        Ok(rows)
     }
 }
 
@@ -1482,8 +1579,11 @@ fn probe_ranges(probe: Probe<'_>) -> Option<(u8, Vec<Interval>)> {
             ranges,
             narrow: true,
         } => (0, ranges),
-        Probe::Token(text) => (1, vec![token_interval(text)]),
-        Probe::Tokens(tokens) => (1, tokens.iter().map(|text| token_interval(text)).collect()),
+        Probe::Token(text) => (TOKEN_RANK, vec![token_interval(text)]),
+        Probe::Tokens(tokens) => (
+            TOKEN_RANK,
+            tokens.iter().map(|text| token_interval(text)).collect(),
+        ),
         Probe::Prefix(text) => (2, vec![string_interval(text)]),
         Probe::Dates(intervals) => (3, intervals),
         Probe::Range(interval) => (3, vec![interval]),
@@ -1495,31 +1595,80 @@ fn probe_ranges(probe: Probe<'_>) -> Option<(u8, Vec<Interval>)> {
     })
 }
 
+/// How narrow the range of a token is likely to be.
+const TOKEN_RANK: u8 = 1;
+
 /// Parameters whose values few resources share, which rank as narrow as a small circle (and win
 /// the tie, having fewer ranges to read).
 const SELECTIVE_TOKENS: &[&str] = &["identifier"];
 
-fn choose_index(model: &ResourceModel, clauses: &[Clause]) -> Scan {
-    for clause in clauses {
-        if let Clause::Id(ids) = clause {
-            return Scan {
-                index: model.by_id(),
-                intervals: ids
-                    .iter()
-                    .map(|id| Interval::point(exact_key(id)))
-                    .collect(),
-                proven: None,
-            };
+/// Index ranges that hold every match of a search, because one of its parameters needs them to.
+struct Candidate {
+    rank: u8,
+    name: String,
+    intervals: Vec<Interval>,
+    position: usize,
+    proven: bool,
+    /// The parameter whose index may be read in these ranges in place of the first choice's, because
+    /// it holds every match whenever that was stored (`Extractor::index_is_complete`). It is this
+    /// one, or for one that asks about the resource it refers to (`patient`) one that reads the same
+    /// element and does not (`subject`). `None` when there is neither: the index of the parameter is
+    /// then read only when it is the first choice.
+    complete: Option<String>,
+    /// The parameter is a reference, which fewer resources tend to share than a status or a flag.
+    reference: bool,
+    /// The ranges are one token, so the keys in them differ in the id only.
+    one_token: bool,
+}
+
+impl Candidate {
+    /// Read as the first choice: its own index, whose order is the order of the matches.
+    fn first(self, model: &ResourceModel) -> Scan {
+        Scan {
+            index: model.search_index(&self.name),
+            intervals: self.intervals,
+            proven: self.proven.then_some(self.position),
+            order: RowOrder::AsRead,
         }
     }
-    struct Candidate {
-        rank: u8,
-        name: String,
-        intervals: Vec<Interval>,
-        position: usize,
-        proven: bool,
+
+    /// Read in place of the first choice, for a candidate that has a `complete` index.
+    fn instead(self, model: &ResourceModel, order: RowOrder) -> Scan {
+        let own = self.reads_itself();
+        Scan {
+            index: model.search_index(self.complete.as_ref().unwrap_or(&self.name)),
+            intervals: self.intervals,
+            proven: (self.proven && own).then_some(self.position),
+            order,
+        }
     }
-    let mut chosen: Option<Candidate> = None;
+
+    /// Whether the index of the parameter itself holds every match.
+    fn reads_itself(&self) -> bool {
+        self.complete.as_ref() == Some(&self.name)
+    }
+
+    /// The order this index lists matches in, for a search that reads another.
+    fn order(&self) -> RowOrder {
+        if self.one_token {
+            RowOrder::ById
+        } else {
+            RowOrder::ByKey {
+                param: self.name.clone(),
+                intervals: self.intervals.clone(),
+            }
+        }
+    }
+
+    /// Which to read of two that hold as much, lower first.
+    fn preference(&self) -> (u8, bool, usize) {
+        (self.rank, !self.reference, self.intervals.len())
+    }
+}
+
+/// The candidates of the clauses, in the order of the clauses.
+fn candidates(model: &ResourceModel, clauses: &[Clause]) -> Vec<Candidate> {
+    let mut found = Vec::new();
     for (position, clause) in clauses.iter().enumerate() {
         let Clause::Param {
             name,
@@ -1543,56 +1692,191 @@ fn choose_index(model: &ResourceModel, clauses: &[Clause]) -> Scan {
         else {
             continue;
         };
-        let mut rank = ranges.iter().map(|(rank, _)| *rank).max().unwrap_or(0);
+        let widest = ranges.iter().map(|(rank, _)| *rank).max().unwrap_or(0);
         // What identifies a resource is narrower than a circle round a point, and a token that most
-        // resources share (a status) is not: the two are told apart by the parameter, as nothing
-        // else says how many resources hold a value.
-        if modifier.is_none() && SELECTIVE_TOKENS.contains(&name.as_str()) {
-            rank = 0;
-        }
+        // resources share (a status) is not: the two are told apart by the parameter.
+        let rank = if modifier.is_none() && SELECTIVE_TOKENS.contains(&name.as_str()) {
+            0
+        } else {
+            widest
+        };
         let intervals: Vec<Interval> = ranges
             .into_iter()
             .flat_map(|(_, intervals)| intervals)
             .collect();
-        // Ties go to the clause with fewer ranges to read.
-        let replace = chosen
-            .as_ref()
-            .map(|prev| (rank, intervals.len()) < (prev.rank, prev.intervals.len()))
-            .unwrap_or(true);
-        if replace {
+        found.push(Candidate {
+            rank,
+            name: name.clone(),
+            position,
             // A modifier changes what a match is, so only a plain parameter can be proven.
-            let proven = modifier.is_none()
+            proven: modifier.is_none()
                 && values
                     .iter()
-                    .all(|value| param.extractor.index_proves(value));
-            chosen = Some(Candidate {
-                rank,
-                name: name.clone(),
-                intervals,
-                position,
-                proven,
+                    .all(|value| param.extractor.index_proves(value)),
+            complete: complete_index(model, param, values),
+            reference: param.extractor.kind() == SearchKind::Reference,
+            one_token: widest == TOKEN_RANK && intervals.len() == 1,
+            intervals,
+        });
+    }
+    found
+}
+
+/// The parameter whose index holds every match of `param` with any of `values` (`Candidate::complete`).
+fn complete_index(
+    model: &ResourceModel,
+    param: &crate::catalog::SearchParam,
+    values: &[String],
+) -> Option<String> {
+    let complete = |item: &crate::catalog::SearchParam| {
+        values
+            .iter()
+            .all(|value| item.extractor.index_is_complete(&model.name, value))
+    };
+    if complete(param) {
+        return Some(param.name.clone());
+    }
+    model
+        .params
+        .iter()
+        .find(|item| {
+            item.status == refhir_persistence::ParamStatus::Ready
+                && item.extractor.reads_all_of(&param.extractor, &model.name)
+                && complete(item)
+        })
+        .map(|item| item.name.clone())
+}
+
+/// The candidate that the parameters alone say is narrowest: the one of the lowest rank, then with
+/// the fewest ranges, then the first. It gives the order of the matches (`RowOrder`), so it may not
+/// depend on what is stored.
+fn first_choice(candidates: &[Candidate]) -> Option<usize> {
+    (0..candidates.len()).min_by_key(|at| (candidates[*at].rank, candidates[*at].intervals.len()))
+}
+
+/// How many index rows of each candidate are counted at first. Most searches have a parameter that
+/// holds fewer, and then this is all the counting there is.
+const SIZE_LIMIT: usize = 64;
+
+/// How many times further each count goes when no candidate turned out to hold fewer.
+const SIZE_GROWTH: usize = 8;
+
+/// Most ranges a candidate may have to be compared, unless it is the first choice: counting each of
+/// dozens of ranges (a wide circle) would cost more than it could save.
+const MAX_RANGES_COMPARED: usize = 32;
+
+/// The candidate that holds the fewest index rows.
+///
+/// A parameter says little about how many resources hold its value: most patients are `active`, and
+/// a few have a given practitioner, though each is one token. Reading the wide one decodes every
+/// row of it, and records it as read, so that a live query runs again for every write to any of
+/// them. So the ranges are counted, a little further each time until one of them ends. That costs a
+/// small multiple of the index rows of the narrowest, however many the others hold.
+///
+/// Only ranges that hold every match are compared, so any of them gives the same matches, and the
+/// counts are not reads that a later write could make stale. A resource that joins or leaves the
+/// result is written with the key that puts it in the range that was read, whichever that is.
+fn narrowest(
+    tx: &Transaction,
+    model: &ResourceModel,
+    candidates: &[Candidate],
+    first: usize,
+) -> Result<usize, FhirError> {
+    // What names a resource, or a small circle, is as narrow as it gets. And a first choice whose
+    // index can miss a match is read as it always was: another index would find that match.
+    if candidates[first].rank == 0 || !candidates[first].reads_itself() {
+        return Ok(first);
+    }
+    let mut compared: Vec<usize> = (0..candidates.len())
+        .filter(|at| {
+            let candidate = &candidates[*at];
+            *at == first
+                || (candidate.complete.is_some()
+                    && candidate.intervals.len() <= MAX_RANGES_COMPARED)
+        })
+        .collect();
+    if compared.len() < 2 {
+        return Ok(first);
+    }
+    // `min_by_key` keeps the first of equals.
+    compared.sort_by_key(|at| candidates[*at].preference());
+    let ranges: Vec<(IndexId, Interval)> = compared
+        .iter()
+        .flat_map(|at| {
+            let candidate = &candidates[*at];
+            let name = match &candidate.complete {
+                Some(name) if *at != first => name,
+                _ => &candidate.name,
+            };
+            let index = model.search_index(name);
+            candidate
+                .intervals
+                .iter()
+                .map(move |interval| (index.clone(), interval.clone()))
+        })
+        .collect();
+    let mut limit = SIZE_LIMIT;
+    loop {
+        let sizes = tx.index_sizes(&ranges, limit)?;
+        let mut sizes = sizes.as_slice();
+        let ended = compared
+            .iter()
+            .filter_map(|at| {
+                let (own, rest) = sizes.split_at(candidates[*at].intervals.len());
+                sizes = rest;
+                own.iter()
+                    .all(|size| *size < limit)
+                    .then(|| (own.iter().sum::<usize>(), *at))
+            })
+            .min_by_key(|(size, _)| *size);
+        if let Some((_, at)) = ended {
+            return Ok(at);
+        }
+        limit = limit.saturating_mul(SIZE_GROWTH);
+    }
+}
+
+/// Where a search reads: the ids it names, else the narrowest of the ranges its parameters give, else
+/// the whole type. With `measured` off the parameters alone decide, as they once did for every
+/// search; the reference search in the tests uses that.
+fn choose_index(
+    tx: &Transaction,
+    model: &ResourceModel,
+    clauses: &[Clause],
+    measured: bool,
+) -> Result<Scan, FhirError> {
+    for clause in clauses {
+        if let Clause::Id(ids) = clause {
+            return Ok(Scan {
+                index: model.by_id(),
+                intervals: ids
+                    .iter()
+                    .map(|id| Interval::point(exact_key(id)))
+                    .collect(),
+                proven: None,
+                order: RowOrder::AsRead,
             });
         }
     }
-    if let Some(Candidate {
-        name,
-        intervals,
-        position,
-        proven,
-        ..
-    }) = chosen
-    {
-        return Scan {
-            index: model.search_index(&name),
-            intervals,
-            proven: proven.then_some(position),
-        };
+    let mut candidates = candidates(model, clauses);
+    let Some(first) = first_choice(&candidates) else {
+        return Ok(Scan {
+            index: model.by_id(),
+            intervals: vec![Interval::all()],
+            proven: None,
+            order: RowOrder::AsRead,
+        });
+    };
+    let read = if measured {
+        narrowest(tx, model, &candidates, first)?
+    } else {
+        first
+    };
+    if read == first {
+        return Ok(candidates.swap_remove(first).first(model));
     }
-    Scan {
-        index: model.by_id(),
-        intervals: vec![Interval::all()],
-        proven: None,
-    }
+    let order = candidates[first].order();
+    Ok(candidates.swap_remove(read).instead(model, order))
 }
 
 fn chain_sets(
@@ -2328,9 +2612,10 @@ fn sort_keys(
     resource: &Value,
     sort: &[(String, bool)],
     near: Option<&Near>,
-) -> Vec<String> {
+) -> Vec<Vec<u8>> {
+    // Text sorts as its bytes do.
     sort.iter()
-        .map(|(name, _)| sort_key(catalog, model, resource, name, near))
+        .map(|(name, _)| sort_key(catalog, model, resource, name, near).into_bytes())
         .collect()
 }
 
@@ -2338,16 +2623,16 @@ fn sort_keys(
 /// keys are worked out once: evaluating the parameter's FHIRPath expression is the expensive part,
 /// and a comparison sort that did it for every comparison did it about twenty times for each match.
 struct Ranked {
-    keys: Vec<String>,
+    keys: Vec<Vec<u8>>,
     id: String,
     json: Value,
     ts: Option<Timestamp>,
 }
 
 impl Ranked {
-    /// The order the `_sort` terms give, each ascending or descending, and the id for a tie.
-    fn compare(&self, other: &Self, sort: &[(String, bool)]) -> std::cmp::Ordering {
-        for ((_, desc), (left, right)) in sort.iter().zip(self.keys.iter().zip(&other.keys)) {
+    /// The order the keys give, each ascending or descending, and the id for a tie.
+    fn compare(&self, other: &Self, descending: &[bool]) -> std::cmp::Ordering {
+        for (desc, (left, right)) in descending.iter().zip(self.keys.iter().zip(&other.keys)) {
             let ordering = left.cmp(right);
             let ordering = if *desc { ordering.reverse() } else { ordering };
             if ordering != std::cmp::Ordering::Equal {
@@ -2361,13 +2646,13 @@ impl Ranked {
 /// Drop what cannot be on the page: all but the `wanted` that sort first, once twice that many are
 /// held. Pruning that late makes the work for a match a constant, since the part of `ranked` that
 /// is kept is found without sorting it, and every match that is dropped was beaten by `wanted`.
-fn trim_ranked(ranked: &mut Vec<Ranked>, wanted: usize, sort: &[(String, bool)]) {
+fn trim_ranked(ranked: &mut Vec<Ranked>, wanted: usize, descending: &[bool]) {
     // Not worth a pass for a page of a few: sorting a few dozen costs nothing.
     let limit = wanted.saturating_mul(2).max(64);
     if ranked.len() < limit || wanted >= ranked.len() {
         return;
     }
-    ranked.select_nth_unstable_by(wanted, |left, right| left.compare(right, sort));
+    ranked.select_nth_unstable_by(wanted, |left, right| left.compare(right, descending));
     ranked.truncate(wanted);
 }
 
@@ -3326,16 +3611,15 @@ mod tests {
             state ^= state << 17;
             state % bound
         };
-        let terms: [&[(String, bool)]; 3] = [
-            &[],
-            &[(String::new(), false)],
-            &[(String::new(), true), (String::new(), false)],
-        ];
+        let terms: [&[bool]; 3] = [&[], &[false], &[true, false]];
         for sort in terms {
             for (count, offset) in [(0usize, 0usize), (1, 0), (3, 0), (3, 40), (10, 5), (200, 0)] {
                 let wanted = count + offset;
                 let make = |n: usize, next: &mut dyn FnMut(u64) -> u64| Ranked {
-                    keys: sort.iter().map(|_| format!("k{}", next(7))).collect(),
+                    keys: sort
+                        .iter()
+                        .map(|_| format!("k{}", next(7)).into_bytes())
+                        .collect(),
                     id: format!("id{n:05}"),
                     json: json!({"n": n}),
                     ts: None,
@@ -3384,10 +3668,10 @@ mod tests {
     /// With no page size every match is kept, as the page is all of them.
     #[test]
     fn a_page_of_everything_trims_nothing() {
-        let sort = [(String::new(), false)];
+        let sort = [false];
         let mut held: Vec<Ranked> = (0..300)
             .map(|n| Ranked {
-                keys: vec![format!("k{}", n % 3)],
+                keys: vec![format!("k{}", n % 3).into_bytes()],
                 id: format!("id{n:03}"),
                 json: Value::Null,
                 ts: None,

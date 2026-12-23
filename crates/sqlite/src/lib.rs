@@ -349,6 +349,48 @@ impl PersistenceReader for SqlitePersistence {
         Ok(lists)
     }
 
+    /// A count over the primary key (index_id, key, ts), which holds every column it asks about, so
+    /// no table row is read and it stops at `limit`. Every version of a key counts.
+    fn index_sizes(
+        &self,
+        read_timestamp: Timestamp,
+        ranges: &[(IndexId, Interval)],
+        limit: usize,
+    ) -> Result<Vec<usize>, PersistError> {
+        if ranges.is_empty() {
+            return Ok(Vec::new());
+        }
+        let guard = self.read()?;
+        let ts = i64_ts(read_timestamp)?;
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        ranges
+            .iter()
+            .map(|(index_id, interval)| {
+                let index_bytes = index_id.as_bytes();
+                let mut args: Vec<&dyn rusqlite::ToSql> =
+                    vec![&index_bytes, &ts, &limit, &interval.start];
+                let upper = match &interval.end {
+                    Some(end) => {
+                        args.push(end);
+                        " AND key < ?5"
+                    }
+                    None => "",
+                };
+                let mut stmt = guard
+                    .connection
+                    .prepare_cached(&format!(
+                        "SELECT count(*) FROM (SELECT 1 FROM indexes \
+                         WHERE index_id = ?1 AND ts <= ?2 AND key >= ?4{upper} LIMIT ?3)"
+                    ))
+                    .map_err(definite)?;
+                let count: i64 = stmt
+                    .query_row(args.as_slice(), |row| row.get(0))
+                    .map_err(definite)?;
+                Ok(count as usize)
+            })
+            .collect()
+    }
+
     fn index_scan_ids(
         &self,
         index_id: &IndexId,
@@ -871,6 +913,7 @@ mod tests {
         let persistence = SqlitePersistence::open_in_memory().unwrap();
         conformance::exercise(&persistence);
         conformance::exercise_index_scan_ids(&persistence);
+        conformance::exercise_index_sizes(&persistence);
         conformance::exercise_index_scan_ranges(&persistence);
     }
 

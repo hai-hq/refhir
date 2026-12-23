@@ -149,6 +149,7 @@ pub(crate) fn rows_of(url: &str, tenant: &str, table: &str) -> i64 {
 pub(crate) fn suite(p: &PostgresPersistence) {
     conformance::exercise(p);
     conformance::exercise_index_scan_ids(p);
+    conformance::exercise_index_sizes(p);
     conformance::exercise_index_scan_ranges(p);
 }
 
@@ -902,6 +903,16 @@ fn the_hot_queries_read_an_index_range_not_the_table_with_many_tenants() {
             "index_scan_ids",
             crate::sql_index_scan_ids(scope, "", "ASC", " LIMIT 50"),
             plan_args("bytea, bigint, bytea", &format!("{index_id}, 100, '\\x'")),
+        ),
+        (
+            "index_sizes",
+            crate::sql_index_sizes(scope),
+            plan_args(
+                "bytea[], bytea[], bytea[], bigint, bigint",
+                &format!(
+                    "ARRAY[{index_id}::bytea], ARRAY['\\x'::bytea], ARRAY['\\xff'::bytea], 100, 64"
+                ),
+            ),
         ),
         (
             "load_index_writes",

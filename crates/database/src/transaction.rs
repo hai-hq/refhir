@@ -315,6 +315,28 @@ impl Transaction {
         self.reader.ranges_per_statement()
     }
 
+    /// How many index rows each of `ranges` holds in storage at this transaction's snapshot, counted
+    /// no further than `limit` (see `PersistenceReader::index_sizes`).
+    ///
+    /// It records no read, and leaves out what this transaction has staged, so what a caller returns
+    /// must not depend on it. It may only decide which of several reads that give the same result is
+    /// the cheapest: the read that is then made records itself.
+    pub fn index_sizes(
+        &self,
+        ranges: &[(IndexId, Interval)],
+        limit: usize,
+    ) -> Result<Vec<usize>, PersistError> {
+        let sizes = self.reader.index_sizes(self.begin_ts, ranges, limit)?;
+        if sizes.len() != ranges.len() {
+            return Err(PersistError::Definite(format!(
+                "a measure of {} index ranges came back with {} sizes",
+                ranges.len(),
+                sizes.len()
+            )));
+        }
+        Ok(sizes)
+    }
+
     /// `index_range_text` for each of `intervals`: the rows of each, in a list of its own, and every
     /// interval recorded as read. Storage is asked for all of them at once where it can be, which
     /// is what a search narrowed to dozens of ranges needs.

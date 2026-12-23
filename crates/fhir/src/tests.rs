@@ -79,6 +79,7 @@ mod bundle_if_match;
 mod bundle_reads;
 mod cached_rows;
 mod date_search;
+mod driving_index;
 
 fn patient(id: &str, active: bool, family: &str) -> Value {
     json!({
@@ -6395,7 +6396,9 @@ mod takeover {
 mod search_paging {
     use super::*;
     use crate::extract::compile_parameter;
-    use crate::search::{search_counted, search_reference, Handling, Work};
+    use crate::search::{
+        search_counted, search_reference, search_reference_reading, Handling, Work,
+    };
 
     const FAMILIES: [&str; 8] = [
         "Smith",
@@ -6504,6 +6507,15 @@ mod search_paging {
         let current = search_counted(&mut current_tx, &catalog, model, &params, Handling::Strict);
         let mut reference_tx = harness.db.begin();
         let reference = search_reference(&mut reference_tx, &catalog, model, &params);
+        // What it reads is held to the same search over the index the current one chose.
+        let mut reading_tx = harness.db.begin();
+        let reading =
+            search_reference_reading(&mut reading_tx, &catalog, model, &params, true).ok();
+        assert_eq!(
+            reading.as_ref(),
+            reference.as_ref().ok(),
+            "the index read changes the bundle for {type_name} {query:?}"
+        );
         match (current, reference) {
             (Ok((bundle, work)), Ok(expected)) => {
                 assert_eq!(
@@ -6512,7 +6524,7 @@ mod search_paging {
                 );
                 assert_eq!(
                     current_tx.read_set(),
-                    reference_tx.read_set(),
+                    reading_tx.read_set(),
                     "the reads differ for {type_name} {query:?}"
                 );
                 Some((bundle, work))

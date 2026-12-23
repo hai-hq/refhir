@@ -39,6 +39,14 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
 
 ### Fixed
 
+- **A search with several parameters reads the narrowest of them.** `Patient?active=true&general-practitioner=Practitioner/x`
+  read every active patient, and `Observation?code=...&patient=...` every Observation with that code,
+  because the parameter that came first chose the index. The server now counts a few index rows of
+  each parameter and reads the one that holds the least. A live query of such a search also ran again,
+  and pushed an unchanged result, for a write to any active patient. Now it runs again only for a
+  write to a resource that the narrowest parameter finds. The matches, their order, the pages, and
+  the total stay the same. A date, number, or quantity does not narrow a search that also has a
+  token, a reference, or a string.
 - **With SMART off, discovery names no authorization server.** `/.well-known/oauth-protected-resource`
   (also under `/mcp`), `/.well-known/oauth-authorization-server`, and
   `/.well-known/smart-configuration` answer `404`. Before, they answered `200` and named `/oauth/*`
