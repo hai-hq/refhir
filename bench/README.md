@@ -161,6 +161,7 @@ A live query can end with a transient error, and then the client asks again, as 
 An agent gets a clinical task and works through ReFHIR's MCP tools. While it works, another client changes the record. Then a grader reads the database and decides whether the agent did the right thing.
 
 ```bash
+(cd ../clients/ts && npm ci && npm run build)
 cd agents
 npm ci
 ant auth login   # or set ANTHROPIC_API_KEY, ant CLI: https://platform.claude.com/docs/en/cli-sdks-libraries/cli/quickstart
@@ -269,6 +270,17 @@ Each agent gets a copy of the task's data, opens the live queries of its transcr
 | Commit conflicts | Conflicts between transactions that the server met and retried by itself (`occ_conflicts` in `/healthz?verbose=1`) |
 
 ReFHIR refuses a stale write with an issue of the code `conflict`. Over MCP there is no HTTP status, so the replay tells the two kinds apart by the reason. Agents of the Subscription arm replay their calls, and not their Subscriptions.
+
+## Tests
+
+```bash
+go test ./...
+(cd agents && npm test)
+```
+
+With `REFHIR_BIN` set to the full path of a ReFHIR binary, both also run against a real server. One test plays scenario 1 of Suite B and fails if a live query shows a wrong view or misses a removal. CI runs them on every pull request.
+
+The manual job `bench-smoke` runs a small part of every suite from an empty checkout: in the Actions tab, choose CI, then *Run workflow*, and tick `bench`. It uses the scale XS.
 
 ## Results
 

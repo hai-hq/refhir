@@ -152,6 +152,9 @@ func (a *agent) rpc(ctx context.Context, method string, params any) (json.RawMes
 	if message.Error != nil {
 		return nil, 0, fmt.Errorf("%s: %s", method, message.Error.Message)
 	}
+	if message.Result == nil {
+		return nil, 0, fmt.Errorf("%s: %d: %.200s", method, res.StatusCode, text)
+	}
 	return message.Result, int64(len(text)), nil
 }
 

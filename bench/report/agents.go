@@ -65,7 +65,13 @@ func (r *report) agentRun(each *run.Run) {
 		by[arm] = append(by[arm], c)
 	}
 	slices.Sort(arms)
-	r.line("### %v, effort %v\n\nServer: %s, commit `%.7s`. Seed %v, at most %v steps a run. Temperature: %v.\n", each.Settings["model"], each.Settings["effort"], each.Server.Version, each.Server.Commit, each.Settings["seed"], each.Settings["step_limit"], each.Settings["temperature"])
+	setting := func(name string) any {
+		if value := each.Settings[name]; value != nil {
+			return value
+		}
+		return "none"
+	}
+	r.line("### %v, effort %v\n\nServer: %s, commit `%.7s`. Seed %v, at most %v steps a run. Temperature: %v.\n", setting("model"), setting("effort"), each.Server.Version, each.Server.Commit, setting("seed"), setting("step_limit"), setting("temperature"))
 	if broken > 0 {
 		r.line("%d runs ended with an error of the harness or of the model's API, and are left out.\n", broken)
 	}
