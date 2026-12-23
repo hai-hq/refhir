@@ -10,6 +10,8 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-23
+
 ### Fixed
 
 - **A date search with two bounds reads the days between them.** A search such as
@@ -1497,7 +1499,8 @@ The first release. Everything below is new.
   Docker Compose cluster behind HAProxy, and an Inferno profile for SMART conformance runs.
 - `refhir --version`.
 
-[Unreleased]: https://github.com/hai-hq/refhir/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/hai-hq/refhir/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/hai-hq/refhir/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/hai-hq/refhir/compare/v0.1.2...v0.2.0
 [0.1.2]: https://github.com/hai-hq/refhir/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/hai-hq/refhir/compare/v0.1.0...v0.1.1
