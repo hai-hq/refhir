@@ -1,0 +1,1 @@
+{"resourceType": "CompartmentDefinition", "url": "http://example.org/CompartmentDefinition/patient", "name": "Patient", "status": "active", "code": "Patient", "search": true, "resource": [{"code": "Observation", "param": ["subject"]}]}

@@ -117,6 +117,7 @@ pub fn install_builtin_terminology(
         &head,
         Some(&content),
         &mut |sink| sink.terminology(&rows),
+        None,
         false,
     )?;
     // The value sets that were waiting for what this carries are in other packages, and are

@@ -58,7 +58,7 @@ pub use deidentify::{
 pub use error::{outcome_code, FhirError};
 pub use memory::release_unused_memory;
 pub use npm::{
-    check_install, check_with, install_guard, install_package, install_with,
+    check_install, check_with, install_guard, install_package, install_packages, install_with,
     package_downloads_allowed, packages_installed, parse_package_spec, unexpandable_value_sets,
     NpmRegistry, PackageCheck, PackageFetcher, PackageSpec, DOWNLOAD_VARIABLE,
 };

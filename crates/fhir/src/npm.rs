@@ -18,8 +18,9 @@ use sha2::{Digest, Sha256};
 use crate::catalog::Catalog;
 use crate::error::FhirError;
 use crate::package::{
-    finish_install, newer_version, note_newer_installed, package_identity, package_root,
-    read_manifest, read_package, run_backfills, stage_package_deferred,
+    finish_install, newer_version, note_newer_installed, package_digest, package_identity,
+    package_root, read_manifest, read_package, run_backfills, stage_package_deferred,
+    PendingBackfill,
 };
 use crate::run::RunResult;
 use crate::s3::S3Source;
@@ -234,6 +235,13 @@ pub fn check_with(
         if held_exactly(&installed, &node.name, &node.version) {
             continue;
         }
+        // A copy that the tenants share was made from the same files, which were read whole then.
+        let shared = store
+            .shared_package_digests(&node.name, &node.version)
+            .map_err(FhirError::from)?;
+        if !shared.is_empty() && shared.contains(&package_digest(&node.staged.dir)?) {
+            continue;
+        }
         read_package(&node.staged.dir)
             .map_err(|err| FhirError::Invalid(format!("{}@{}: {err}", node.name, node.version)))?;
     }
@@ -411,23 +419,104 @@ fn install_tree(
     fetcher: &dyn PackageFetcher,
     cache: &Path,
 ) -> Result<(), FhirError> {
-    if let PackageSpec::Npm { name, version } = &spec {
-        if nothing_to_install(store, name, version)? {
-            return run_backfills(store, db, catalog);
+    let mut pending = Vec::new();
+    let staged = stage_tree(store, db, catalog, spec, fetcher, cache, &mut pending);
+    finish_trees(store, db, catalog, staged, &pending)
+}
+
+/// Install each of `specs` (a directory, a `.tgz`, or `name@version`) with what it depends on, as
+/// [`install_package`] does for one, and load the catalog again once for all of them. If one cannot
+/// be installed, the ones before it stay installed and the error comes back.
+pub fn install_packages(
+    store: &dyn ConformanceStore,
+    db: &Database,
+    catalog: &RwLock<Catalog>,
+    specs: &[String],
+) -> Result<(), FhirError> {
+    let registry = NpmRegistry::from_env()?;
+    let mut pending = Vec::new();
+    let mut stored = false;
+    let mut failed = None;
+    for spec in specs {
+        let one = parse_package_spec(spec)
+            .map_err(|err| (false, err))
+            .and_then(|parsed| {
+                stage_tree(
+                    store,
+                    db,
+                    catalog,
+                    parsed,
+                    &registry,
+                    &registry.cache_dir,
+                    &mut pending,
+                )
+            });
+        match one {
+            Ok(now) => stored |= now,
+            Err((now, err)) => {
+                stored |= now;
+                failed = Some(err);
+                break;
+            }
         }
     }
-    let root = materialize(&spec, fetcher, cache)?;
-    let (name, version) = package_identity(&root.dir)?;
-    if nothing_to_install(store, &name, &version)? {
-        return run_backfills(store, db, catalog);
+    let staged = match failed {
+        None => Ok(stored),
+        Some(err) => Err((stored, err)),
+    };
+    finish_trees(store, db, catalog, staged, &pending)
+}
+
+/// After [`stage_tree`]: publish what was stored and queue its backfills, or, when nothing was,
+/// run the backfills an earlier attempt may have left. `staged` says whether anything was stored,
+/// and with an error, whether anything was before it failed.
+fn finish_trees(
+    store: &dyn ConformanceStore,
+    db: &Database,
+    catalog: &RwLock<Catalog>,
+    staged: Result<bool, (bool, FhirError)>,
+    pending: &[PendingBackfill],
+) -> Result<(), FhirError> {
+    match staged {
+        Ok(false) => run_backfills(store, db, catalog),
+        Ok(true) => finish_install(store, db, catalog, pending, Ok(())),
+        Err((false, err)) => Err(err),
+        Err((true, err)) => finish_install(store, db, catalog, pending, Err(err)),
+    }
+}
+
+/// Store `spec` and what it depends on without loading the catalog again, adding the backfills
+/// they need to `pending`. Answers whether anything was stored; with an error, whether anything was
+/// before it failed.
+fn stage_tree(
+    store: &dyn ConformanceStore,
+    db: &Database,
+    catalog: &RwLock<Catalog>,
+    spec: PackageSpec,
+    fetcher: &dyn PackageFetcher,
+    cache: &Path,
+    pending: &mut Vec<PendingBackfill>,
+) -> Result<bool, (bool, FhirError)> {
+    let early = |err| (false, err);
+    if let PackageSpec::Npm { name, version } = &spec {
+        if nothing_to_install(store, name, version).map_err(early)? {
+            return Ok(false);
+        }
+    }
+    let root = materialize(&spec, fetcher, cache).map_err(early)?;
+    let (name, version) = package_identity(&root.dir).map_err(early)?;
+    if nothing_to_install(store, &name, &version).map_err(early)? {
+        return Ok(false);
     }
     let installed = store
         .load_packages()
-        .map_err(FhirError::from)?
+        .map_err(|err| early(FhirError::from(err)))?
         .into_iter()
         .map(|package| (package.name, package.version));
     let resolving = std::time::Instant::now();
-    let order = Resolver::new(installed, fetcher, cache).resolve(root, name, version)?;
+    let order = Resolver::new(installed, fetcher, cache)
+        .resolve(root, name, version)
+        .map_err(early)?;
     // Fetching and unpacking the tree is most of the time before the first package is stored.
     tracing::info!(
         target: ENGINE,
@@ -438,26 +527,20 @@ fn install_tree(
     // Store every package first and rebuild the catalog once at the end: the rebuild grows
     // with the catalog, so doing it after each package of a large tree costs minutes.
     let mut staged = false;
-    let mut pending = Vec::new();
-    let mut result = Ok(());
     for node in order {
-        if already_installed(store, &node.name, &node.version)? {
-            continue;
+        let held = already_installed(store, &node.name, &node.version);
+        match held {
+            Ok(true) => continue,
+            Ok(false) => {}
+            Err(err) => return Err((staged, err)),
         }
         staged = true;
         match stage_package_deferred(store, db, catalog, &node.staged.dir) {
             Ok(backfill) => pending.extend(backfill),
-            Err(err) => {
-                result = Err(err);
-                break;
-            }
+            Err(err) => return Err((staged, err)),
         }
     }
-    if !staged {
-        // Nothing new, but an earlier attempt may have left backfills behind.
-        return run_backfills(store, db, catalog);
-    }
-    finish_install(store, db, catalog, &pending, result)
+    Ok(staged)
 }
 
 /// A package that was downloaded (or read from the cache) during resolution.

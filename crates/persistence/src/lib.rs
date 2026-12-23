@@ -1354,6 +1354,18 @@ pub trait ConformanceStore: Send + Sync {
         Ok(None)
     }
 
+    /// The content digests of the copies of `name@version` this store keeps for all its tenants. A
+    /// package with one of them was read and stored whole once, so checking it again need not read
+    /// it. Empty, the default, for a store that keeps no such copies.
+    fn shared_package_digests(
+        &self,
+        name: &str,
+        version: &str,
+    ) -> Result<Vec<String>, PersistError> {
+        let _ = (name, version);
+        Ok(Vec::new())
+    }
+
     fn mark_base_ready(&self, package_id: i64, base: &str) -> Result<(), PersistError>;
 
     /// Marks the parameters snapshotted onto this backfill ready.
