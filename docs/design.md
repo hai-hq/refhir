@@ -176,8 +176,8 @@ tombstone row, and each search parameter value is a row in the index log. A read
 Work that should follow a commit but is not part of it runs after `publish_commit`: Subscription
 delivery, bulk export and remote terminology. Only `$export` is a durable job, a row in the `jobs`
 table that survives a restart (see [Operations](operations.md#export-jobs)). Subscription delivery
-is a loop in the primary process, and a notification that has failed waits in memory for its
-retries, so a restart drops it; what delivery learned about a Subscription (`status` and `error`)
+is a loop in the primary process, and a notification waits in memory to be sent or tried again, so
+a restart drops it; what delivery learned about a Subscription (`status` and `error`)
 is written to the Subscription, which is stored. See [Subscriptions](fhir-api.md#subscriptions).
 
 ## Client SDKs

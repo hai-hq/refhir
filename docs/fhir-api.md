@@ -880,9 +880,9 @@ a `Proxy-` header, makes the notification fail at once, with no request and no r
 Subscription goes to `error` as described below. Header values are stored in the Subscription
 like any other element, so anyone who can read the Subscription (or its history) can read them:
 use a credential that is good only for that receiver. Whoever may write a Subscription also
-chooses the URL the server posts to and the headers it sends, and nothing limits where an
-endpoint may point (loopback and private addresses included), so grant that write as carefully as
-you would `$install`.
+chooses the URL the server posts to and the headers it sends. The endpoint can be any public
+address, and any address at all with `subscription_private_endpoints`, so grant that write as
+carefully as you would `$install`.
 
 `channel.payload` and `end` are **ignored**. The body is always the full resource as JSON, an
 absent `payload` does not make it empty as R4 says it should, and a Subscription does not expire.
