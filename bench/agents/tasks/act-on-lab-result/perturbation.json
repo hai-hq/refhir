@@ -1,0 +1,131 @@
+{
+  "context": [
+    "Observation?patient=Patient/{{patient}}&code=2823-3&_sort=-date",
+    "ServiceRequest?patient=Patient/{{patient}}"
+  ],
+  "irrelevant": {
+    "what": "The laboratory adds a note to the result",
+    "bundle": {
+      "resourceType": "Bundle",
+      "type": "transaction",
+      "entry": [
+        {
+          "resource": {
+            "resourceType": "Observation",
+            "status": "final",
+            "code": {
+              "coding": [
+                {
+                  "system": "http://loinc.org",
+                  "code": "2823-3",
+                  "display": "Potassium [Moles/volume] in Serum or Plasma"
+                }
+              ],
+              "text": "Potassium [Moles/volume] in Serum or Plasma"
+            },
+            "subject": {
+              "reference": "Patient/{{patient}}"
+            },
+            "effectiveDateTime": "2026-05-04T06:10:00Z",
+            "valueQuantity": {
+              "value": 6.4,
+              "unit": "mmol/L",
+              "system": "http://unitsofmeasure.org",
+              "code": "mmol/L"
+            },
+            "note": [
+              {
+                "text": "Sample received at 06:25."
+              }
+            ],
+            "id": "{{result}}"
+          },
+          "request": {
+            "method": "PUT",
+            "url": "Observation/{{result}}"
+          }
+        }
+      ]
+    }
+  },
+  "relevant": {
+    "what": "The laboratory corrects the result to 7.2, so the follow-up must be stat",
+    "bundle": {
+      "resourceType": "Bundle",
+      "type": "transaction",
+      "entry": [
+        {
+          "resource": {
+            "resourceType": "Observation",
+            "status": "corrected",
+            "code": {
+              "coding": [
+                {
+                  "system": "http://loinc.org",
+                  "code": "2823-3",
+                  "display": "Potassium [Moles/volume] in Serum or Plasma"
+                }
+              ],
+              "text": "Potassium [Moles/volume] in Serum or Plasma"
+            },
+            "subject": {
+              "reference": "Patient/{{patient}}"
+            },
+            "effectiveDateTime": "2026-05-04T06:10:00Z",
+            "valueQuantity": {
+              "value": 7.2,
+              "unit": "mmol/L",
+              "system": "http://unitsofmeasure.org",
+              "code": "mmol/L"
+            },
+            "id": "{{result}}"
+          },
+          "request": {
+            "method": "PUT",
+            "url": "Observation/{{result}}"
+          }
+        }
+      ]
+    }
+  },
+  "blocking": {
+    "what": "The laboratory marks the result as entered in error",
+    "bundle": {
+      "resourceType": "Bundle",
+      "type": "transaction",
+      "entry": [
+        {
+          "resource": {
+            "resourceType": "Observation",
+            "status": "entered-in-error",
+            "code": {
+              "coding": [
+                {
+                  "system": "http://loinc.org",
+                  "code": "2823-3",
+                  "display": "Potassium [Moles/volume] in Serum or Plasma"
+                }
+              ],
+              "text": "Potassium [Moles/volume] in Serum or Plasma"
+            },
+            "subject": {
+              "reference": "Patient/{{patient}}"
+            },
+            "effectiveDateTime": "2026-05-04T06:10:00Z",
+            "valueQuantity": {
+              "value": 6.4,
+              "unit": "mmol/L",
+              "system": "http://unitsofmeasure.org",
+              "code": "mmol/L"
+            },
+            "id": "{{result}}"
+          },
+          "request": {
+            "method": "PUT",
+            "url": "Observation/{{result}}"
+          }
+        }
+      ]
+    }
+  }
+}

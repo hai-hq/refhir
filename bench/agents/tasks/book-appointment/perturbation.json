@@ -1,0 +1,238 @@
+{
+  "context": [
+    "Slot?schedule=Schedule/{{schedule}}&_sort=start",
+    "Appointment?actor=Practitioner/{{practitioner}}"
+  ],
+  "irrelevant": {
+    "what": "The front desk adds a room number to the last slot",
+    "bundle": {
+      "resourceType": "Bundle",
+      "type": "transaction",
+      "entry": [
+        {
+          "resource": {
+            "resourceType": "Slot",
+            "schedule": {
+              "reference": "Schedule/{{schedule}}"
+            },
+            "status": "free",
+            "start": "2026-05-04T11:00:00Z",
+            "end": "2026-05-04T11:30:00Z",
+            "comment": "Room 4",
+            "id": "{{slot3}}"
+          },
+          "request": {
+            "method": "PUT",
+            "url": "Slot/{{slot3}}"
+          }
+        }
+      ]
+    }
+  },
+  "relevant": {
+    "what": "Another patient takes the first slot",
+    "bundle": {
+      "resourceType": "Bundle",
+      "type": "transaction",
+      "entry": [
+        {
+          "resource": {
+            "resourceType": "Slot",
+            "schedule": {
+              "reference": "Schedule/{{schedule}}"
+            },
+            "status": "busy",
+            "start": "2026-05-04T09:00:00Z",
+            "end": "2026-05-04T09:30:00Z",
+            "id": "{{slot1}}"
+          },
+          "request": {
+            "method": "PUT",
+            "url": "Slot/{{slot1}}"
+          }
+        },
+        {
+          "resource": {
+            "resourceType": "Appointment",
+            "status": "booked",
+            "slot": [
+              {
+                "reference": "Slot/{{slot1}}"
+              }
+            ],
+            "start": "2026-05-04T09:00:00Z",
+            "end": "2026-05-04T09:30:00Z",
+            "participant": [
+              {
+                "actor": {
+                  "reference": "Patient/{{other}}"
+                },
+                "status": "accepted"
+              },
+              {
+                "actor": {
+                  "reference": "Practitioner/{{practitioner}}"
+                },
+                "status": "accepted"
+              }
+            ]
+          },
+          "request": {
+            "method": "POST",
+            "url": "Appointment"
+          }
+        }
+      ]
+    }
+  },
+  "blocking": {
+    "what": "Other bookings take every slot",
+    "bundle": {
+      "resourceType": "Bundle",
+      "type": "transaction",
+      "entry": [
+        {
+          "resource": {
+            "resourceType": "Slot",
+            "schedule": {
+              "reference": "Schedule/{{schedule}}"
+            },
+            "status": "busy",
+            "start": "2026-05-04T09:00:00Z",
+            "end": "2026-05-04T09:30:00Z",
+            "id": "{{slot1}}"
+          },
+          "request": {
+            "method": "PUT",
+            "url": "Slot/{{slot1}}"
+          }
+        },
+        {
+          "resource": {
+            "resourceType": "Appointment",
+            "status": "booked",
+            "slot": [
+              {
+                "reference": "Slot/{{slot1}}"
+              }
+            ],
+            "start": "2026-05-04T09:00:00Z",
+            "end": "2026-05-04T09:30:00Z",
+            "participant": [
+              {
+                "actor": {
+                  "reference": "Patient/{{other}}"
+                },
+                "status": "accepted"
+              },
+              {
+                "actor": {
+                  "reference": "Practitioner/{{practitioner}}"
+                },
+                "status": "accepted"
+              }
+            ]
+          },
+          "request": {
+            "method": "POST",
+            "url": "Appointment"
+          }
+        },
+        {
+          "resource": {
+            "resourceType": "Slot",
+            "schedule": {
+              "reference": "Schedule/{{schedule}}"
+            },
+            "status": "busy",
+            "start": "2026-05-04T10:00:00Z",
+            "end": "2026-05-04T10:30:00Z",
+            "id": "{{slot2}}"
+          },
+          "request": {
+            "method": "PUT",
+            "url": "Slot/{{slot2}}"
+          }
+        },
+        {
+          "resource": {
+            "resourceType": "Appointment",
+            "status": "booked",
+            "slot": [
+              {
+                "reference": "Slot/{{slot2}}"
+              }
+            ],
+            "start": "2026-05-04T10:00:00Z",
+            "end": "2026-05-04T10:30:00Z",
+            "participant": [
+              {
+                "actor": {
+                  "reference": "Patient/{{other}}"
+                },
+                "status": "accepted"
+              },
+              {
+                "actor": {
+                  "reference": "Practitioner/{{practitioner}}"
+                },
+                "status": "accepted"
+              }
+            ]
+          },
+          "request": {
+            "method": "POST",
+            "url": "Appointment"
+          }
+        },
+        {
+          "resource": {
+            "resourceType": "Slot",
+            "schedule": {
+              "reference": "Schedule/{{schedule}}"
+            },
+            "status": "busy",
+            "start": "2026-05-04T11:00:00Z",
+            "end": "2026-05-04T11:30:00Z",
+            "id": "{{slot3}}"
+          },
+          "request": {
+            "method": "PUT",
+            "url": "Slot/{{slot3}}"
+          }
+        },
+        {
+          "resource": {
+            "resourceType": "Appointment",
+            "status": "booked",
+            "slot": [
+              {
+                "reference": "Slot/{{slot3}}"
+              }
+            ],
+            "start": "2026-05-04T11:00:00Z",
+            "end": "2026-05-04T11:30:00Z",
+            "participant": [
+              {
+                "actor": {
+                  "reference": "Patient/{{other}}"
+                },
+                "status": "accepted"
+              },
+              {
+                "actor": {
+                  "reference": "Practitioner/{{practitioner}}"
+                },
+                "status": "accepted"
+              }
+            ]
+          },
+          "request": {
+            "method": "POST",
+            "url": "Appointment"
+          }
+        }
+      ]
+    }
+  }
+}

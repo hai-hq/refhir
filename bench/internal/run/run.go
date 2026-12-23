@@ -21,6 +21,9 @@ const SchemaVersion = 1
 // MinRepeats is how many times each cell runs before its result can be published.
 const MinRepeats = 5
 
+// MinAgentRuns is the same for a cell of Suite C.
+const MinAgentRuns = 10
+
 // Run is one run.json.
 type Run struct {
 	SchemaVersion int       `json:"schema_version"`
@@ -224,6 +227,9 @@ func Load(dir string) (*Run, error) {
 func (r *Run) Check() []string {
 	var out []string
 	add := func(format string, args ...any) { out = append(out, fmt.Sprintf(format, args...)) }
+	if r.Suite == "agents" {
+		return r.checkAgents()
+	}
 	if r.Local {
 		add("the run is local: the server, the database and the load generator shared a machine")
 	}
@@ -292,6 +298,39 @@ func (r *Run) Check() []string {
 	}
 	if len(r.Cells) == 0 {
 		add("the run has no cells")
+	}
+	return out
+}
+
+// checkAgents has the rules of Suite C. Its results come from what a model does, not from how fast a
+// machine is, so it has none about machines.
+func (r *Run) checkAgents() []string {
+	var out []string
+	if r.Harness.Dirty || r.Harness.Commit == "" {
+		out = append(out, "the harness had uncommitted changes, or its commit is unknown")
+	}
+	if r.Server.Commit == "" {
+		out = append(out, "the ReFHIR commit is unknown")
+	}
+	if p := r.Settings["provider"]; p == nil || p == "none" || p == "recorded" {
+		out = append(out, "the agent was not a model")
+	}
+	runs := map[string]int{}
+	for _, c := range r.Cells {
+		if c.Metrics["error"] != 1 {
+			runs[c.Name]++
+		} else {
+			runs[c.Name] += 0
+		}
+	}
+	few := 0
+	for _, n := range runs {
+		if n < MinAgentRuns {
+			few++
+		}
+	}
+	if few > 0 || len(runs) == 0 {
+		out = append(out, fmt.Sprintf("%d of %d cells have fewer than %d runs that ended without an error", few, len(runs), MinAgentRuns))
 	}
 	return out
 }

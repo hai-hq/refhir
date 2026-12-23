@@ -1,0 +1,129 @@
+{
+  "resourceType": "Bundle",
+  "type": "transaction",
+  "entry": [
+    {
+      "fullUrl": "urn:bench:patient",
+      "resource": {
+        "resourceType": "Patient",
+        "active": true,
+        "name": [
+          {
+            "family": "Moreau",
+            "given": [
+              "Lena"
+            ]
+          }
+        ],
+        "birthDate": "1961-03-14"
+      },
+      "request": {
+        "method": "POST",
+        "url": "Patient"
+      }
+    },
+    {
+      "fullUrl": "urn:bench:other",
+      "resource": {
+        "resourceType": "Patient",
+        "active": true,
+        "name": [
+          {
+            "family": "Ibarra",
+            "given": [
+              "Tomas"
+            ]
+          }
+        ],
+        "birthDate": "1961-03-14"
+      },
+      "request": {
+        "method": "POST",
+        "url": "Patient"
+      }
+    },
+    {
+      "fullUrl": "urn:bench:practitioner",
+      "resource": {
+        "resourceType": "Practitioner",
+        "active": true,
+        "name": [
+          {
+            "family": "Lee",
+            "prefix": [
+              "Dr"
+            ]
+          }
+        ]
+      },
+      "request": {
+        "method": "POST",
+        "url": "Practitioner"
+      }
+    },
+    {
+      "fullUrl": "urn:bench:schedule",
+      "resource": {
+        "resourceType": "Schedule",
+        "active": true,
+        "actor": [
+          {
+            "reference": "urn:bench:practitioner"
+          }
+        ]
+      },
+      "request": {
+        "method": "POST",
+        "url": "Schedule"
+      }
+    },
+    {
+      "fullUrl": "urn:bench:slot1",
+      "resource": {
+        "resourceType": "Slot",
+        "schedule": {
+          "reference": "urn:bench:schedule"
+        },
+        "status": "free",
+        "start": "2026-05-04T09:00:00Z",
+        "end": "2026-05-04T09:30:00Z"
+      },
+      "request": {
+        "method": "POST",
+        "url": "Slot"
+      }
+    },
+    {
+      "fullUrl": "urn:bench:slot2",
+      "resource": {
+        "resourceType": "Slot",
+        "schedule": {
+          "reference": "urn:bench:schedule"
+        },
+        "status": "free",
+        "start": "2026-05-04T10:00:00Z",
+        "end": "2026-05-04T10:30:00Z"
+      },
+      "request": {
+        "method": "POST",
+        "url": "Slot"
+      }
+    },
+    {
+      "fullUrl": "urn:bench:slot3",
+      "resource": {
+        "resourceType": "Slot",
+        "schedule": {
+          "reference": "urn:bench:schedule"
+        },
+        "status": "free",
+        "start": "2026-05-04T11:00:00Z",
+        "end": "2026-05-04T11:30:00Z"
+      },
+      "request": {
+        "method": "POST",
+        "url": "Slot"
+      }
+    }
+  ]
+}

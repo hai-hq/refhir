@@ -103,6 +103,9 @@ func build(runs []*run.Run, reasons []string) *report {
 	if sync := by["sync"]; len(sync) > 0 {
 		r.sync(sync)
 	}
+	if agents := by["agents"]; len(agents) > 0 {
+		r.agents(agents)
+	}
 	return r
 }
 

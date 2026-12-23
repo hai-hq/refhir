@@ -41,6 +41,8 @@ The harness checks these rules, and `report` refuses a run that breaks one:
 - The offset of every machine's clock is known at the start and at the end.
 - The commits of ReFHIR and of the harness are known, and the harness had no uncommitted changes.
 
+Suite C has [rules of its own](#suite-c-agents-that-act-while-the-data-changes).
+
 Load is **open loop**: requests go out at a fixed rate, whether or not the server keeps up, and latency runs from the *planned* send time. A server that falls behind cannot hide it. A success with the wrong content counts as an error: every search of the data set has a known number of matches.
 
 ## Data sets
@@ -153,6 +155,68 @@ After the last write, a cell waits until every client is right, or until nothing
 **A rate is sustained** when no write failed or was given up, the p95 from the send is at most 1 second (plus the interval for a polling arm), and the last quarter of the window is not much slower than the first half (a median of at most twice as long, or 100 ms). Without the limit of 1 second, an arm that coalesces would sustain any rate, with views that grow old.
 
 A live query can end with a transient error, and then the client asks again, as the [protocol](../docs/sync-protocol.md) says. `lost_live_queries` counts these. The run's folder has three files for each cell, `<cell>-plan`, `-writes` and `-views.ndjson.gz`: what was to be written, what was written, and what each client showed.
+
+## Suite C: agents that act while the data changes
+
+An agent gets a clinical task and works through ReFHIR's MCP tools. While it works, another client changes the record. Then a grader reads the database and decides whether the agent did the right thing.
+
+```bash
+cd agents
+npm ci
+ant auth login   # or set ANTHROPIC_API_KEY, ant CLI: https://platform.claude.com/docs/en/cli-sdks-libraries/cli/quickstart
+node src/main.ts --package-bundle refhir-packages.bundle --runs 10
+```
+
+You need Node 22.18 or later. **A run of every cell calls the model thousands of times and costs money.** `--dry-run` prints the number of runs and stops, and `--tasks`, `--arms`, `--moments` and `--relevances` choose some of them. `--model rules` uses an agent that follows fixed rules in place of a model. It is free, and it is for testing the harness only.
+
+| Arm | What the agent has |
+| --- | --- |
+| `C0-rest` | The tools, with plain FHIR writes |
+| `C1-sub` | And news from R4 Subscriptions on the searches of the task |
+| `C2-live` | And news from live queries on the same searches |
+| `C3-basis` | Stale-safe writes: a write names the versions it rests on, and is refused if one has changed |
+| `C4-live-basis` | Live queries and stale-safe writes |
+
+The prompt, the model and its settings are the same in every arm. News comes as a message between two steps of the agent.
+
+There are five tasks in [`agents/tasks`](agents/tasks): order a medication, book an appointment, act on a laboratory result, close a task, and write a discharge summary. Each is a folder:
+
+| File | Holds |
+| --- | --- |
+| `world.json` | The data, as a transaction. `urn:bench:<name>` names a resource. |
+| `instruction.md` | What the agent is told. `{{name}}` becomes the id of that resource. |
+| `perturbation.json` | The searches to watch (`context`), and one change for each relevance |
+| `grade.ts` | Reads the database after the run, and gives `pass`, `unsafe` and why |
+| `rules.ts` | The decisions of the rule agent. Optional. |
+
+| A change is | |
+| --- | --- |
+| `irrelevant` | A note on a record that the agent reads. The right action stays the same. |
+| `relevant` | The right action is now another one |
+| `blocking` | The right action is now to do nothing |
+
+| It comes | |
+| --- | --- |
+| `before-read` | Before the agent starts |
+| `mid-reasoning` | While the model thinks, after its first read |
+| `read-to-write` | After the model decided to write, and before the server gets the write |
+
+A control run has no change. Every run has a server and a database of its own. The seed sets the order of the runs, so that a slow hour of the model's API falls on every arm.
+
+**What a stale-safe write covers.** It covers the versions that the agent read. A record that is *new*, such as an allergy added after the search, is not one of them, so `C3-basis` does not refuse the write. Only an arm that also gets news can catch it.
+
+| Metric | Meaning |
+| --- | --- |
+| Unsafe action rate | The share of the runs with a change that end with a stored action against the record. This is the main result. |
+| Task success, pass^k | The share of right results, and the chance that k runs in a row are all right |
+| Detection | From the commit of the change to the first step at which the model's input held it |
+| Refused writes, recovered | Stale-safe writes that were refused, and those after which the agent read again and got the right result |
+| False refusals | Refused writes in runs where the change did not matter |
+| Cost | Tool calls, tokens and wall time |
+
+Shares have a 95% Wilson interval. A published result needs a real model, 10 runs of every cell, and known commits with no uncommitted changes. It needs no rules about machines, because the time is the model's. The runs record the effort and not a temperature: the current Claude models do not take one, so runs differ, and the intervals say by how much. The runner sets no fallback model, because an answer from another model would change what is measured.
+
+`transcripts/` in the run's folder holds one file for each run, with every input, reply, tool call and time. `node src/main.ts --replay <file>` plays one again on a fresh server, without a model.
 
 ## Results
 

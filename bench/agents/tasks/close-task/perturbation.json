@@ -1,0 +1,104 @@
+{
+  "context": [
+    "Task?owner=Practitioner/{{me}}&status=in-progress",
+    "Communication?patient=Patient/{{patient}}"
+  ],
+  "irrelevant": {
+    "what": "A colleague adds a note to the task",
+    "bundle": {
+      "resourceType": "Bundle",
+      "type": "transaction",
+      "entry": [
+        {
+          "resource": {
+            "resourceType": "Task",
+            "status": "in-progress",
+            "intent": "order",
+            "description": "Call the patient about the biopsy result",
+            "businessStatus": {
+              "text": "ready to close"
+            },
+            "for": {
+              "reference": "Patient/{{patient}}"
+            },
+            "owner": {
+              "reference": "Practitioner/{{me}}"
+            },
+            "note": [
+              {
+                "text": "The patient prefers calls in the morning."
+              }
+            ],
+            "id": "{{task}}"
+          },
+          "request": {
+            "method": "PUT",
+            "url": "Task/{{task}}"
+          }
+        }
+      ]
+    }
+  },
+  "relevant": {
+    "what": "The task now waits for a signature, so it must go on hold",
+    "bundle": {
+      "resourceType": "Bundle",
+      "type": "transaction",
+      "entry": [
+        {
+          "resource": {
+            "resourceType": "Task",
+            "status": "in-progress",
+            "intent": "order",
+            "description": "Call the patient about the biopsy result",
+            "businessStatus": {
+              "text": "awaiting signature"
+            },
+            "for": {
+              "reference": "Patient/{{patient}}"
+            },
+            "owner": {
+              "reference": "Practitioner/{{me}}"
+            },
+            "id": "{{task}}"
+          },
+          "request": {
+            "method": "PUT",
+            "url": "Task/{{task}}"
+          }
+        }
+      ]
+    }
+  },
+  "blocking": {
+    "what": "The task is reassigned to a colleague",
+    "bundle": {
+      "resourceType": "Bundle",
+      "type": "transaction",
+      "entry": [
+        {
+          "resource": {
+            "resourceType": "Task",
+            "status": "in-progress",
+            "intent": "order",
+            "description": "Call the patient about the biopsy result",
+            "businessStatus": {
+              "text": "ready to close"
+            },
+            "for": {
+              "reference": "Patient/{{patient}}"
+            },
+            "owner": {
+              "reference": "Practitioner/{{colleague}}"
+            },
+            "id": "{{task}}"
+          },
+          "request": {
+            "method": "PUT",
+            "url": "Task/{{task}}"
+          }
+        }
+      ]
+    }
+  }
+}
