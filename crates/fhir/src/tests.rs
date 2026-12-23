@@ -80,6 +80,7 @@ mod bundle_reads;
 mod cached_rows;
 mod date_search;
 mod driving_index;
+mod page_reads;
 
 fn patient(id: &str, active: bool, family: &str) -> Value {
     json!({
@@ -6958,8 +6959,8 @@ mod search_paging {
         assert_eq!(work.rows, 211, "the offset, the page and one more");
         assert_eq!(bundle["entry"].as_array().unwrap().len(), 10);
 
-        // A page that is most of the range is not read a document at a time: with no _count every
-        // match is on the page, and one joined scan beats 300 queries of one row.
+        // A page that is most of the range is not read by id: with no _count every match is on the
+        // page, and one joined scan beats looking up 300 documents.
         for query in [
             vec![("family", "Smith")],
             vec![("family", "Smith"), ("_count", "1000")],

@@ -53,6 +53,12 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   endpoints that answer `404`. An MCP client such as Codex then started a sign-in that failed. A
   tenant that trusts another authorization server still names it. See
   [Authorization](docs/mcp.md#authorization).
+- **A small page of a search reads its resources in one query on Postgres.** A search with one
+  parameter and a `_count` of 100 or less, such as
+  `Patient?general-practitioner=Practitioner/x&_count=100`, sent one query for each resource of the
+  page. On a local Postgres, a page of 40 now takes 3.6 ms instead of 15.6 ms, and the difference is
+  larger when the database is further away. SQLite is as fast as before. The matches, their order,
+  the pages, and the total stay the same.
 
 ## [0.1.2] - 2026-12-20
 

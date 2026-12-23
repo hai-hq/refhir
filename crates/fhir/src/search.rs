@@ -196,7 +196,7 @@ struct Within {
     limit: bool,
 }
 
-/// Most documents a page may have for the index-only path to read them one query each.
+/// Most documents a page may have for the index-only path to read them by id.
 const MAX_POINT_READS: usize = 100;
 
 impl Controls {
@@ -205,10 +205,10 @@ impl Controls {
         self.total != "none" || self.summary.as_deref() == Some("count")
     }
 
-    /// Whether the page is small enough to fetch document by document. The index-only path reads
-    /// each page document with a query of its own, which beats decoding a whole range when the
-    /// page is a few rows of it, and loses to one joined scan when the page is most of the range
-    /// (a request with no `_count` pages every match). A page with no documents is free.
+    /// Whether the page is small enough to fetch its documents by id. The index-only path lists
+    /// the range and then looks each document of the page up, which beats decoding a whole range
+    /// when the page is a few rows of it, and loses to one joined scan when the page is most of the
+    /// range (a request with no `_count` pages every match). A page with no documents is free.
     fn page_is_cheap_to_fetch(&self) -> bool {
         !self.needs_documents() || self.count.is_some_and(|count| count <= MAX_POINT_READS)
     }
@@ -279,7 +279,7 @@ pub(crate) struct Work {
     pub rows: usize,
     /// Documents decoded from JSON text.
     pub decoded: usize,
-    /// Documents read from storage one by one, for the page.
+    /// Documents read by id, for the page. They are read together, in one request to storage.
     pub fetched: usize,
     /// Rows the search parameters were evaluated against.
     pub checked: usize,
@@ -508,20 +508,25 @@ fn page_from_index(
     let end = offset
         .saturating_add(controls.count.unwrap_or(usize::MAX))
         .min(rows.len());
-    let documents = controls.needs_documents();
-    let mut page = Vec::with_capacity(end - start);
-    for row in &rows[start..end] {
-        let id = row.id.id_str().unwrap_or("").to_string();
-        // `_summary=count` shows no resource, so there is nothing to fetch.
-        let (json, ts) = if documents {
-            work.fetched += 1;
-            work.decoded += 1;
-            tx.entry_json(row)?
-        } else {
-            (Value::Null, None)
-        };
-        page.push((id.clone(), decorate(json, &id, ts)));
+    let rows = &rows[start..end];
+    // `_summary=count` shows no resource, so there is nothing to fetch and each is null.
+    let mut documents = if controls.needs_documents() {
+        work.fetched = rows.len();
+        work.decoded = rows.len();
+        tx.entries_json(rows)?
+    } else {
+        Vec::new()
     }
+    .into_iter();
+    let page = rows
+        .iter()
+        .map(|row| {
+            let id = row.id.id_str().unwrap_or("").to_string();
+            let (json, ts) = documents.next().unwrap_or((Value::Null, None));
+            let resource = decorate(json, &id, ts);
+            (id, resource)
+        })
+        .collect();
     Ok((page, total, work))
 }
 

@@ -1785,7 +1785,7 @@ mod tests {
         }
     }
 
-    /// A backend that answers a read of several ranges with a list too few.
+    /// A backend that answers a read of several ranges, or of several documents, with one too few.
     struct ShortRanges(Arc<dyn PersistenceReader>);
 
     impl PersistenceReader for ShortRanges {
@@ -1802,6 +1802,15 @@ mod tests {
             snapshot: Timestamp,
         ) -> Result<Option<DocumentLogEntry>, PersistError> {
             self.0.latest_document(id, snapshot)
+        }
+        fn latest_documents(
+            &self,
+            ids: &[DocumentId],
+            snapshot: Timestamp,
+        ) -> Result<Vec<Option<DocumentLogEntry>>, PersistError> {
+            let mut found = self.0.latest_documents(ids, snapshot)?;
+            found.pop();
+            Ok(found)
         }
         fn previous_revision(
             &self,
@@ -1883,5 +1892,92 @@ mod tests {
         );
         // No range asked, no list answered.
         assert!(tx.index_ranges_text(&index, &[]).unwrap().is_empty());
+    }
+
+    /// The documents of a page are what reading each alone gives, in the order of the rows, those
+    /// staged in this transaction from the transaction and the rest from storage, and the range is
+    /// still all that is recorded as read.
+    #[test]
+    fn the_documents_of_index_rows_read_together_are_what_each_alone_is() {
+        let db = memory_db();
+        let mut tx = db.begin();
+        for id in ["a", "b", "c", "d"] {
+            put_doc(&mut tx, id, "stored", None);
+        }
+        let seeded = db.commit(tx).unwrap();
+
+        let mut tx = db.begin();
+        put_doc(&mut tx, "b", "staged", Some(seeded));
+        put_doc(&mut tx, "e", "staged", None);
+        let rows = tx.index_range_entries(&by_id(), Interval::all()).unwrap();
+        let reads = format!("{:?}", tx.read_set());
+        let together = tx.entries_json(&rows).unwrap();
+        let alone: Vec<_> = rows.iter().map(|row| tx.entry_json(row).unwrap()).collect();
+        assert_eq!(together, alone);
+        let seen: Vec<_> = together
+            .iter()
+            .map(|(json, ts)| (json["id"].as_str().unwrap(), json["body"].as_str(), *ts))
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                ("a", Some("stored"), Some(seeded)),
+                ("b", Some("staged"), None),
+                ("c", Some("stored"), Some(seeded)),
+                ("d", Some("stored"), Some(seeded)),
+                ("e", Some("staged"), None),
+            ]
+        );
+        assert_eq!(format!("{:?}", tx.read_set()), reads, "it records no read");
+        assert!(tx.entries_json(&[]).unwrap().is_empty());
+    }
+
+    /// An index row says that its document is there. A page without it would be a wrong answer that
+    /// looks like a right one, so it is an error, whether the store has no such document, has it
+    /// deleted, or gives an answer too few.
+    #[test]
+    fn a_document_in_an_index_range_that_cannot_be_read_is_an_error() {
+        let persistence = SqlitePersistence::open_in_memory().unwrap();
+        let ts = Timestamp::from_u64(1).unwrap();
+        let id = |id: &str| DocumentId::new(tablet(), id.as_bytes());
+        let row = |name: &str| PersistenceIndexEntry {
+            ts,
+            index_id: by_id(),
+            key: exact_key(name),
+            value: Some(id(name)),
+        };
+        let document = |name: &str, value: Option<&str>| DocumentLogEntry {
+            ts,
+            id: id(name),
+            value: value.map(str::to_string),
+            prev_ts: None,
+        };
+        persistence
+            .write(
+                &[document("a", Some("{}")), document("deleted", None)],
+                &[row("a"), row("deleted"), row("gone")],
+                ConflictStrategy::Error,
+            )
+            .unwrap();
+        let mut tx = Transaction::new(ts, persistence.reader());
+        let rows = tx.index_range_entries(&by_id(), Interval::all()).unwrap();
+        assert_eq!(rows.len(), 3);
+        let named = |name: &str| {
+            let found = rows.iter().find(|row| row.id.id_str() == Some(name));
+            found.unwrap().clone()
+        };
+        assert_eq!(tx.entries_json(&[named("a")]).unwrap().len(), 1);
+        for name in ["deleted", "gone"] {
+            let err = tx.entries_json(&[named("a"), named(name)]);
+            let want = format!("document {name} is in an index range but cannot be read");
+            assert!(format!("{err:?}").contains(&want), "{err:?}");
+        }
+
+        let tx = Transaction::new(ts, Arc::new(ShortRanges(persistence.reader())));
+        let err = tx.entries_json(&[named("a")]).unwrap_err();
+        assert!(
+            format!("{err:?}").contains("1 documents came back with 0 answers"),
+            "{err:?}"
+        );
     }
 }

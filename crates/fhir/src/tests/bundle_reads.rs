@@ -22,10 +22,10 @@ use crate::run::run;
 
 /// SQLite, counting the calls made to it.
 #[derive(Clone)]
-struct Counting {
-    store: SqlitePersistence,
-    reads: Arc<AtomicUsize>,
-    writes: Arc<AtomicUsize>,
+pub(super) struct Counting {
+    pub(super) store: SqlitePersistence,
+    pub(super) reads: Arc<AtomicUsize>,
+    pub(super) writes: Arc<AtomicUsize>,
 }
 
 impl Counting {
