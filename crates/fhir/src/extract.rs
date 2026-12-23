@@ -997,9 +997,10 @@ fn probe_kind(kind: Option<SearchKind>, query: &str) -> Probe<'_> {
 const OPEN_START_KEY: &str = "0000-01-01";
 const OPEN_END_KEY: &str = "9999-12-31T23:59:59.999Z";
 
-/// How far a stored time can be from where its text puts it: a zone moves it by less than a day,
-/// and a time given to the hour is an hour wide. Two days is more than both.
-const DATE_SLACK_MS: i64 = 2 * 86_400_000;
+/// How far a stored time can be from the day its text names. A stored zone is at most 14 hours
+/// from UTC, and a stored time names its second (`primitive.rs` refuses any other on write). One
+/// day is more than both.
+const DATE_SLACK_MS: i64 = DAY_MS;
 
 /// The index ranges that hold every stored date a date query can match.
 ///
@@ -1073,7 +1074,7 @@ const SPAN_MARK: char = '~';
 
 /// A span of fewer days than this has no span key. No window is narrower (each end is widened by
 /// `DATE_SLACK_MS`), and a span outside a window at both ends reaches further than the window.
-const SPAN_MIN_DAYS: i64 = 4;
+const SPAN_MIN_DAYS: i64 = 2 * DATE_SLACK_MS / DAY_MS;
 
 /// How many span classes there are. Class `c` holds the spans of at most `4^c` days, and the last
 /// one holds every span from the year 0000 to the year 9999.
@@ -3089,7 +3090,7 @@ mod tests {
 
     /// Dates are indexed as the text they were written as, and text order is not time order. So
     /// what the index reads for a query must hold every stored date the query matches, however
-    /// either is written: to the year, to the millisecond, in any zone.
+    /// either is written: to the year, to the millisecond, in any zone a write accepts.
     #[test]
     fn a_date_query_reads_every_stored_date_it_matches() {
         let days = [
@@ -3102,15 +3103,16 @@ mod tests {
             "2026-12-31",
             "2027-01-01",
         ];
+        // What a write accepts: a time to the second at least, in a zone at most 14 hours from
+        // UTC. A time with no zone is what an early release stored, and is read as UTC.
         let clocks = [
             "",
             "T00:00:00",
             "T04:45:53.065",
+            "T10:00:00",
             "T23:59:59.999",
-            "T10",
-            "T10:30",
         ];
-        let zones = ["", "Z", "+14:00", "-12:00", "+23:59", "-23:59", "+05:30"];
+        let zones = ["", "Z", "+14:00", "-14:00", "-12:00", "+05:30"];
         let mut stored: Vec<String> = [
             "2025", "2026", "2027", "2025-12", "2026-09", "2026-10", "2026-11", "2027-01",
         ]
