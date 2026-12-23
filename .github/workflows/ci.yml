@@ -242,6 +242,13 @@ jobs:
       - name: Test installing packages into Postgres
         run: cargo test -p refhir-fhir --locked --test install_memory_postgres
 
+      # The answers, order and pages of a search, from the index and page reads that Postgres does in
+      # its own way.
+      - name: Test searches on Postgres
+        run: >-
+          cargo test -p refhir-fhir --locked --test date_search_postgres
+          --test driving_index_postgres --test page_reads_postgres
+
       # Two tenants on one database are given the packages the first installed, without storing
       # them again.
       - name: Test tenants sharing packages
