@@ -160,6 +160,8 @@ mod related_person_match_tests;
 #[cfg(test)]
 mod subscription_tests;
 #[cfg(test)]
+mod sync_burst_tests;
+#[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod trust_tests;

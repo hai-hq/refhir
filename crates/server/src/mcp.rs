@@ -34,7 +34,7 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use futures_util::StreamExt;
-use refhir_database::{Database, Invalidation, SubToken};
+use refhir_database::{Database, Invalidation};
 use refhir_fhir::{Catalog, ConformanceStore, FhirError, RunError, RunResult};
 use serde_json::{json, Map, Value};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
@@ -42,6 +42,7 @@ use tokio::sync::Notify;
 
 use crate::auth::SyncSession;
 use crate::http::{execute, AppState};
+use crate::sync::Standing;
 use crate::view::{RequestView, REQUEST_VIEW};
 
 mod modern;
@@ -129,6 +130,7 @@ struct Session {
     last_used: Mutex<Instant>,
     /// The stream a `GET` holds open, while it is.
     events: Mutex<Option<Arc<Listener>>>,
+    untold: Untold,
     watches: Mutex<HashMap<u64, Watch>>,
     next_query: AtomicU64,
     inv_tx: UnboundedSender<Invalidation>,
@@ -143,19 +145,23 @@ struct Watch {
     path: String,
     args: Value,
     key: String,
-    token: SubToken,
+    /// How the watcher learns that it has to be run again.
+    standing: Standing,
     basis: Vec<String>,
     /// Something it read changed while no stream was open to tell the client. It is run again,
     /// and the client told, when a stream opens.
     dirty: bool,
 }
 
-/// The open `GET /mcp` stream of a session. What it has to tell is a set of uris, not a queue:
+/// The uris that changed and that no stream has taken yet. It is a set, not a queue:
 /// `notifications/resources/updated` says only "read this again", so a uri that changes twice
-/// before the client takes it is told once, and what waits is never more than the watches.
-#[derive(Default)]
+/// before the client takes it is told once. It is the session's, so what a stream did not take
+/// before it closed is told on the next one.
+type Untold = Arc<Mutex<BTreeSet<String>>>;
+
+/// The open `GET /mcp` stream of a session.
 struct Listener {
-    pending: Mutex<BTreeSet<String>>,
+    untold: Untold,
     wake: Notify,
     gone: AtomicBool,
     /// The token that opened the session no longer holds.
@@ -163,6 +169,20 @@ struct Listener {
 }
 
 impl Listener {
+    fn new(session: &Session) -> Self {
+        Self {
+            untold: session.untold.clone(),
+            wake: Notify::new(),
+            gone: AtomicBool::new(false),
+            revoked: AtomicBool::new(false),
+        }
+    }
+
+    /// The next uri to tell the client of.
+    fn take(&self) -> Option<String> {
+        self.untold.lock().expect("mcp session").pop_first()
+    }
+
     fn end(&self) {
         self.gone.store(true, Ordering::SeqCst);
         self.wake.notify_one();
@@ -211,18 +231,47 @@ impl Session {
         events.clone()
     }
 
-    /// Tell the client `uri` changed. Returns false when no stream is open to tell it on.
-    fn notify(&self, uri: &str) -> bool {
-        let Some(listener) = self.listener() else {
-            return false;
-        };
-        listener
-            .pending
+    /// Tell the client `uri` changed: on the open stream, or on the next one when it is closed. It
+    /// is noted before the stream is looked for, so a stream that opens meanwhile finds it.
+    fn notify(&self, uri: &str) {
+        self.untold
             .lock()
-            .expect("mcp listener")
+            .expect("mcp session")
             .insert(uri.to_string());
-        listener.wake.notify_one();
-        true
+        if let Some(listener) = self.listener() {
+            listener.wake.notify_one();
+        }
+    }
+
+    /// Have the watcher look at a watch, though no commit is known to have changed it.
+    fn recheck(&self, id: u64) {
+        let _ = self.inv_tx.send(Invalidation {
+            query_id: id,
+            write_ts: refhir_types::Timestamp::ZERO,
+        });
+    }
+
+    /// When the first watch that a commit overtook is to be run again. One that is noted for when
+    /// a stream opens is not run before that.
+    fn due(&self) -> Option<tokio::time::Instant> {
+        let watches = self.watches.lock().expect("mcp session");
+        let waiting = watches.values().filter(|watch| !watch.dirty);
+        waiting.filter_map(|watch| watch.standing.due()).min()
+    }
+
+    /// The watches to run now: those of `told`, which a commit changed, and those that are due. A
+    /// watch that is behind is run when it is due, whatever is committed until then.
+    fn to_run(&self, told: HashSet<u64>) -> Vec<u64> {
+        let now = tokio::time::Instant::now();
+        let watches = self.watches.lock().expect("mcp session");
+        watches
+            .iter()
+            .filter(|(id, watch)| match watch.standing.due() {
+                Some(due) => !watch.dirty && due <= now,
+                None => told.contains(id),
+            })
+            .map(|(id, _)| *id)
+            .collect()
     }
 
     /// The session is over: its watches stop and its stream closes.
@@ -235,7 +284,7 @@ impl Session {
 
     fn end_watches(&self) {
         for (_, watch) in self.watches.lock().expect("mcp session").drain() {
-            self.db.unsubscribe(watch.token);
+            watch.standing.end(&self.db);
         }
     }
 }
@@ -354,7 +403,7 @@ pub(crate) async fn get(
         Err(response) => return response,
     };
     session.touch();
-    let listener = Arc::new(Listener::default());
+    let listener = Arc::new(Listener::new(&session));
     // The watches are held while the stream is put in place, so a change the watcher is marking
     // as unheard is either marked before the loop below or sees the new stream.
     let mut watches = session.watches.lock().expect("mcp session");
@@ -373,10 +422,7 @@ pub(crate) async fn get(
     for (id, watch) in watches.iter_mut() {
         if watch.dirty {
             watch.dirty = false;
-            let _ = session.inv_tx.send(Invalidation {
-                query_id: *id,
-                write_ts: refhir_types::Timestamp::ZERO,
-            });
+            session.recheck(*id);
         }
     }
     drop(watches);
@@ -386,7 +432,7 @@ pub(crate) async fn get(
             if state.0.gone.load(Ordering::SeqCst) {
                 return None;
             }
-            let next = state.0.pending.lock().expect("mcp listener").pop_first();
+            let next = state.0.take();
             if let Some(uri) = next {
                 let message = json!({
                     "jsonrpc": "2.0",
@@ -659,6 +705,7 @@ fn new_session(
         auth,
         last_used: Mutex::new(Instant::now()),
         events: Mutex::new(None),
+        untold: Untold::default(),
         watches: Mutex::new(HashMap::new()),
         next_query: AtomicU64::new(1),
         inv_tx,
@@ -833,9 +880,10 @@ async fn handle(
                 .collect();
             for id in ids {
                 if let Some(watch) = watches.remove(&id) {
-                    app.db.unsubscribe(watch.token);
+                    watch.standing.end(&app.db);
                 }
             }
+            session.untold.lock().expect("mcp session").remove(&uri);
             Ok(json!({}))
         }
         other => Err(RpcError::new(-32601, format!("unknown method {other}"))),
@@ -1593,33 +1641,34 @@ async fn subscribe(
     // next.
     let key = refhir_fhir::new_pseudonym_key();
     let query_id = session.next_query.fetch_add(1, Ordering::Relaxed);
-    for _ in 0..8 {
-        let result = run_prepared(app, &path, args.clone(), key.clone())
-            .await
-            .map_err(failed)?;
-        if result.wrote {
-            return Err(RpcError::invalid_params(format!("{uri} writes")));
-        }
-        if let Ok(token) =
-            app.db
-                .subscribe(result.reads, result.ts, query_id, session.inv_tx.clone())
-        {
-            session.watches.lock().expect("mcp session").insert(
-                query_id,
-                Watch {
-                    uri: uri.clone(),
-                    path: path.clone(),
-                    args: args.clone(),
-                    key: key.clone(),
-                    token,
-                    basis: refhir_fhir::basis_tokens(&result.value),
-                    dirty: false,
-                },
-            );
-            return Ok(json!({}));
-        }
+    let result = run_prepared(app, &path, args.clone(), key.clone())
+        .await
+        .map_err(failed)?;
+    if result.wrote {
+        return Err(RpcError::invalid_params(format!("{uri} writes")));
     }
-    Err(RpcError::new(-32603, format!("{uri} kept changing")))
+    let basis = refhir_fhir::basis_tokens(&result.value);
+    // Held until the watch is in place, so the watcher does not look for it before it is there when
+    // a commit changes it at once.
+    let mut watches = session.watches.lock().expect("mcp session");
+    let standing = Standing::first(&app.db, result.reads, result.ts, query_id, &session.inv_tx);
+    watches.insert(
+        query_id,
+        Watch {
+            uri,
+            path,
+            args,
+            key,
+            standing,
+            basis,
+            dirty: false,
+        },
+    );
+    // A commit overtook the run: the watcher is told of the watch, to run it again when it is due.
+    if standing.due().is_some() {
+        session.recheck(query_id);
+    }
+    Ok(json!({}))
 }
 
 /// The most resources one session may watch: the server's limit, or the tenant's live query
@@ -1648,20 +1697,34 @@ async fn watch_changes(
     stop: crate::http::Stop,
 ) {
     loop {
-        let first = tokio::select! {
+        let due = session.upgrade().and_then(|session| session.due());
+        let overtaken = async {
+            match due {
+                Some(at) => tokio::time::sleep_until(at).await,
+                None => std::future::pending().await,
+            }
+        };
+        let mut ids = HashSet::new();
+        tokio::select! {
             change = changes.recv() => match change {
-                Some(change) => change,
+                Some(change) => {
+                    ids.insert(change.query_id);
+                }
                 None => return,
             },
+            () = overtaken => {}
             _ = stop.stopped() => return,
         };
-        let mut ids = HashSet::from([first.query_id]);
         while let Ok(more) = changes.try_recv() {
             ids.insert(more.query_id);
         }
         let Some(session) = session.upgrade() else {
             return;
         };
+        let ids = session.to_run(ids);
+        if ids.is_empty() {
+            continue;
+        }
         if !session.auth.is_live().await {
             if let Some(listener) = session.listener() {
                 listener.revoked.store(true, Ordering::SeqCst);
@@ -1684,72 +1747,69 @@ async fn watch_changes(
                 watch.clone()
             };
             let changed = match rerun(&served, &session, id, &watch).await {
-                Some(basis) => {
+                Some((basis, standing)) => {
                     let mut watches = session.watches.lock().expect("mcp session");
-                    match watches.get_mut(&id) {
-                        Some(current) if current.basis != basis => {
-                            current.basis = basis;
-                            true
-                        }
-                        _ => false,
+                    let Some(current) = watches.get_mut(&id) else {
+                        // It was let go while it ran.
+                        standing.end(&served.db);
+                        continue;
+                    };
+                    current.standing = standing;
+                    let changed = current.standing.tells(current.basis != basis);
+                    if changed {
+                        current.basis = basis;
                     }
+                    changed
                 }
                 // It can no longer be answered (it was deleted, say): the client is told it
                 // changed, and finds out what happened when it reads it.
                 None => {
-                    if let Some(gone) = session.watches.lock().expect("mcp session").remove(&id) {
-                        served.db.unsubscribe(gone.token);
+                    let gone = session.watches.lock().expect("mcp session").remove(&id);
+                    if let Some(gone) = &gone {
+                        gone.standing.end(&served.db);
                     }
-                    true
+                    gone.is_some()
                 }
             };
-            if changed && !session.notify(&watch.uri) {
-                if let Some(current) = session.watches.lock().expect("mcp session").get_mut(&id) {
-                    current.dirty = true;
-                }
+            if changed {
+                session.notify(&watch.uri);
             }
         }
     }
 }
 
-/// Run a watched resource again and renew its subscription. The basis of what it answers now, or
-/// `None` when it cannot be answered.
-async fn rerun(served: &Served, session: &Session, id: u64, watch: &Watch) -> Option<Vec<String>> {
-    for _ in 0..8 {
-        let view = RequestView::with_key(None, watch.key.clone());
-        let result = REQUEST_VIEW
-            .scope(
-                view,
-                execute(
-                    &served.db,
-                    &served.catalog,
-                    &served.store,
-                    &watch.path,
-                    watch.args.clone(),
-                ),
-            )
-            .await
-            .ok()?;
-        let basis = refhir_fhir::basis_tokens(&result.value);
-        match served
-            .db
-            .refresh_subscription(watch.token, result.reads.clone(), result.ts)
-        {
-            Ok(()) => return Some(basis),
-            Err(refhir_database::SubscribeError::Stale) => continue,
-            Err(refhir_database::SubscribeError::Gone) => {
-                let token = served
-                    .db
-                    .subscribe(result.reads, result.ts, id, session.inv_tx.clone())
-                    .ok()?;
-                if let Some(current) = session.watches.lock().expect("mcp session").get_mut(&id) {
-                    current.token = token;
-                }
-                return Some(basis);
-            }
-        }
-    }
-    None
+/// Run a watched resource again and renew its subscription. The basis of what it answers now and
+/// how the next change is learnt of, or `None` when it cannot be answered.
+async fn rerun(
+    served: &Served,
+    session: &Session,
+    id: u64,
+    watch: &Watch,
+) -> Option<(Vec<String>, Standing)> {
+    let started = tokio::time::Instant::now();
+    let view = RequestView::with_key(None, watch.key.clone());
+    let result = REQUEST_VIEW
+        .scope(
+            view,
+            execute(
+                &served.db,
+                &served.catalog,
+                &served.store,
+                &watch.path,
+                watch.args.clone(),
+            ),
+        )
+        .await
+        .ok()?;
+    let standing = watch.standing.renew(
+        &served.db,
+        result.reads,
+        result.ts,
+        id,
+        &session.inv_tx,
+        started,
+    );
+    Some((refhir_fhir::basis_tokens(&result.value), standing))
 }
 
 #[cfg(test)]
