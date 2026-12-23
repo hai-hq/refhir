@@ -64,7 +64,7 @@ The data comes from [Synthea](https://github.com/synthetichealth/synthea) at a f
 - `refhir.sqlite` and `refhir.dump`: a prepared database for each backend, checked against the manifest. A `.packages` file beside each one names the FHIR packages it holds. A run has to use the same packages.
 - `load-<backend>.json`: how the load went, with every Bundle the server refused and why. ReFHIR refuses none.
 
-A patient is about 1,400 resources and 2 MB. Plan for the time a load takes: divide the number of resources by the ingest rate that Suite A reports. A large set needs hours or days. `--no-prepare` makes the data without the databases, and `--jobs` sets how many shards are generated at once. To pass options to the server that prepares the databases, put them after `--`, such as `-- --package-bundle refhir-packages.bundle`.
+A patient is about 1,400 resources and 2 MB. Plan for the time a load takes: divide the number of resources by the ingest rate that Suite A reports. A large set needs hours or days. `--no-prepare` makes the data without the databases, and `--jobs` sets how many shards are generated at once. `--settings` prints the settings of a build and builds nothing. To pass options to the server that prepares the databases, put them after `--`, such as `-- --package-bundle refhir-packages.bundle`.
 
 ## Set up the machines
 
@@ -85,6 +85,93 @@ The default is 8 vCPU and 32 GB with a local NVMe disk for the server and for Po
 ```bash
 bench/infra/aws.sh down        # removes every machine that `up` made
 ```
+
+To build the data set on the load machine and keep it after `aws.sh down`, use the [research bucket](#keep-the-data-sets-in-s3).
+
+## Keep the data sets in S3
+
+A data set at scale S is about 30 GB with both databases. The research bucket keeps the data sets and the results for all research work, so a new set of machines does not build them again.
+
+### Create the bucket
+
+Do this one time for each AWS account:
+
+```bash
+bench/infra/bucket.sh create
+```
+
+The command makes these resources:
+
+- The bucket `haihq-research-<account-id>` in `us-east-1`. It is private, and S3 encrypts it with its own keys (SSE-S3). Versioning is off. A lifecycle rule removes the parts of a stopped upload after 7 days. To use another name, set `BUCKET`.
+- The IAM role and instance profile `refhir-bench-research`. They can read and write the `bench/` prefix of the bucket, and nothing else. They cannot delete.
+
+You can run the command again. It changes only what is missing or different. `aws.sh up` gives the instance profile to each machine and writes `BENCH_BUCKET` to `hosts.env`. `aws.sh down` does not remove the bucket, the role, or the instance profile.
+
+To see the AWS commands without running them, put `DRY_RUN=1` before `bucket.sh`, `aws.sh`, or `setup.sh`.
+
+### Build the data set on the load machine
+
+```bash
+bench/infra/aws.sh up
+bench/infra/setup.sh --refhir ./refhir --refhir-commit abc1234 \
+    --packages refhir-packages.bundle --build-dataset S --backend postgres
+```
+
+With `--build-dataset` in place of `--dataset`, `setup.sh` does these steps:
+
+1. On the load machine, it installs Java 17 and Docker. The machine runs the `data` program that `setup.sh` builds, so it does not need Go.
+2. It gets the Synthea output from the bucket. If the bucket does not have it, the load machine runs `build.sh S --no-prepare --jobs <cores>` and uploads the output.
+3. It gets the prepared databases for this ReFHIR version and this packages bundle from the bucket. If the bucket does not have them, the load machine prepares them and uploads them.
+4. The server gets `refhir.sqlite` from the bucket, and the database machine gets `refhir.dump`. The load machine does not copy them, so it needs no SSH access to the other machines for this step.
+
+If the connection stops, run `setup.sh` again. It uses each part that is already in the bucket or on the machine. The load machine has a 200 GB disk for the build. `LOAD_DISK` sets another size.
+
+### Keys
+
+| Key | Holds | A new key comes with |
+| --- | --- | --- |
+| `bench/datasets/synthea/<scale>/<synthea-version>-seed-<seed>/` | The Synthea output, `settings.json`, and `manifest.json` | Another Synthea version or seed in `data/build.sh` |
+| `bench/datasets/prepared/<scale>/<refhir-version>/<packages-sha256>/` | `refhir.sqlite`, `refhir.dump`, their `.packages` files, the `load-*.json` files, and `manifest.sha256` | Another ReFHIR release or another packages bundle |
+| `bench/results/<run-folder>/` | One results folder | Each run |
+
+- A key is complete when it holds `SHA256SUMS`. An upload writes that file last, so a stopped upload is not used.
+- Each download is checked against `SHA256SUMS`. A file that does not match stops the setup.
+- The setup compares the `settings.json` of the Synthea key with the output of `build.sh <scale> --settings`. If the date or the zone is different, the setup stops.
+- `manifest.sha256` is the SHA-256 of the `manifest.json` that the databases were prepared from. If it does not match the Synthea key, the setup stops.
+- `<refhir-version>` comes from `refhir --version`. A build between two releases reports the last release, so use a release build. A release that adds a migration, such as 0.2.1, gets a new key, and the load machine prepares the databases again.
+- `<packages-sha256>` is the SHA-256 of the packages bundle. It is the same value as the `.packages` files.
+
+To remove a key, use your own AWS sign-in, because the machines cannot delete. Check the key before you remove it: versioning is off, so you cannot get it back.
+
+```bash
+aws s3 rm --recursive s3://haihq-research-<account-id>/bench/datasets/prepared/S/0.2.1/<packages-sha256>/
+```
+
+### Upload the results
+
+`setup.sh` prints this command with the run commands. On the load machine, after a run:
+
+```bash
+./s3.sh results results/<folder>
+```
+
+To get a results folder on your own machine:
+
+```bash
+aws s3 sync s3://haihq-research-<account-id>/bench/results/<folder>/ bench/results/<folder>/
+```
+
+### Cost
+
+These are the `us-east-1` prices at the time of writing. Check the [S3 prices](https://aws.amazon.com/s3/pricing/) before you plan a budget.
+
+| Item | Price | Scale S |
+| --- | --- | --- |
+| S3 Standard storage | $0.023 for each GB each month | About $0.70 each month for 30 GB. Each new prepared key adds the size of its two databases. |
+| Transfer between S3 and EC2 in one region | Free | Free |
+| Requests | $0.005 for each 1,000 uploads, $0.0004 for each 1,000 downloads | Less than $0.05 for each data set |
+| Transfer from S3 to the internet | $0.09 for each GB | Results only. They are small. |
+| The 200 GB disk of the load machine | $0.08 for each GB each month (gp3) | About $0.02 each hour, while the machine exists |
 
 ## Suite A: a standard FHIR workload
 
