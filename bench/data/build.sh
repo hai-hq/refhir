@@ -4,6 +4,7 @@
 #   bench/data/build.sh S                 1,000 patients
 #   bench/data/build.sh M --jobs 16       100,000 patients
 #   bench/data/build.sh XS --no-prepare   10 patients, for development
+#   bench/data/build.sh S --settings      prints the settings.json of a build, and builds nothing
 #
 # The same script gives the same data on every machine: Synthea's version and checksum, the seeds,
 # the dates and the time zone are all fixed. The population is made in shards, each with a seed of
@@ -11,7 +12,8 @@
 # --jobs changes how many run at once, and not the data.
 #
 # Needs Java 17 or later and Go. Preparing the databases also needs the ReFHIR release binary
-# (`cargo build --release -p refhir`), and Docker for Postgres.
+# (`cargo build --release -p refhir`), and Docker for Postgres. BENCH_SET_DIR replaces the output
+# folder, and BENCH_DATA_TOOL names a built `data` program to use in place of `go run ./data`.
 set -euo pipefail
 
 SYNTHEA_VERSION=4.0.0
@@ -28,9 +30,16 @@ case "$scale" in
   S) shards=4 each=250 ;;
   M) shards=100 each=1000 ;;
   L) shards=1000 each=1000 ;;
-  *) sed -n '2,8p' "$0" | cut -c3- >&2; exit 2 ;;
+  *) sed -n '2,9p' "$0" | cut -c3- >&2; exit 2 ;;
 esac
 shift
+settings() {
+  cat <<JSON
+{"scale": "$scale", "synthea": "$SYNTHEA_VERSION", "jar_sha256": "$SYNTHEA_SHA256", "seed": $SEED,
+ "shards": $shards, "patients_asked": $((shards * each)), "reference_date": "$REFERENCE_DATE",
+ "location": "$LOCATION"}
+JSON
+}
 jobs=4 prepare=1 backends=sqlite,postgres
 extra=()
 while [ $# -gt 0 ]; do
@@ -38,12 +47,15 @@ while [ $# -gt 0 ]; do
     --jobs) jobs=$2; shift 2 ;;
     --no-prepare) prepare=0; shift ;;
     --backends) backends=$2; shift 2 ;;
+    --settings) settings; exit 0 ;;
     --) shift; extra=("$@"); break ;;
     *) echo "build.sh: no option $1" >&2; exit 2 ;;
   esac
 done
 
-out="$here/sets/$scale"
+out=${BENCH_SET_DIR:-$here/sets/$scale}
+tool=(go run ./data)
+[ -z "${BENCH_DATA_TOOL:-}" ] || tool=("$BENCH_DATA_TOOL")
 if [ -e "$out/manifest.json" ]; then
   echo "$out is already built. Remove it to build it again." >&2
   exit 1
@@ -83,13 +95,9 @@ mkdir -p "$out"
 echo "making $((shards * each)) patients in $shards shards, $jobs at once"
 seq 0 $((shards - 1)) | xargs -P "$jobs" -I{} bash -c 'set -euo pipefail; shard {}'
 
-cat > "$out/settings.json" <<JSON
-{"scale": "$scale", "synthea": "$SYNTHEA_VERSION", "jar_sha256": "$SYNTHEA_SHA256", "seed": $SEED,
- "shards": $shards, "patients_asked": $((shards * each)), "reference_date": "$REFERENCE_DATE",
- "location": "$LOCATION"}
-JSON
+settings > "$out/settings.json"
 cd "$here/.."
-go run ./data manifest --dir "$out"
+"${tool[@]}" manifest --dir "$out"
 if [ "$prepare" = 1 ]; then
-  go run ./data prepare --dir "$out" --backends "$backends" ${extra[@]+"${extra[@]}"}
+  "${tool[@]}" prepare --dir "$out" --backends "$backends" ${extra[@]+"${extra[@]}"}
 fi

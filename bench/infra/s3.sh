@@ -1,0 +1,154 @@
+#!/usr/bin/env bash
+# Moves data sets and results between a benchmark machine and the research bucket (bucket.sh).
+# setup.sh copies it to the machines. It reads BENCH_BUCKET from machine.env.
+#
+#   s3.sh dataset S                   load machine, as root: gets or builds the data set
+#   s3.sh fetch KEY refhir.sqlite     server or database machine: one prepared database
+#   s3.sh results results/<folder>    copies a results folder to the bucket
+#
+# Each download is checked against the SHA256SUMS of its key. A key without SHA256SUMS is not
+# complete, so the upload writes that file last. DRY_RUN=1 prints the commands only.
+set -euo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+dir=${BENCH_DIR:-$here}
+# shellcheck source-path=SCRIPTDIR source=lib.sh
+. "$here/lib.sh"
+# shellcheck source=/dev/null
+[ ! -e "$dir/machine.env" ] || . "$dir/machine.env"
+: "${BENCH_BUCKET:?no research bucket: run bench/infra/bucket.sh create, then aws.sh up}"
+export AWS_DEFAULT_REGION=${AWS_DEFAULT_REGION:-${BENCH_REGION:-us-east-1}} AWS_PAGER=""
+s3=s3://$BENCH_BUCKET
+build=$dir/build.sh
+[ -e "$build" ] || build=$here/../data/build.sh
+# The files of a prepared key. The Synthea key holds every other file of the data set.
+prepared_files=(refhir.sqlite refhir.sqlite.packages refhir.dump refhir.dump.packages load-sqlite.json load-postgres.json manifest.sha256)
+
+die() { echo "s3.sh: $*" >&2; exit 1; }
+
+need_aws() {
+  command -v aws > /dev/null && return
+  run snap install aws-cli --classic > /dev/null
+  export PATH=$PATH:/snap/bin
+}
+
+complete() { # key
+  local found=None
+  [ "${DRY_RUN_FOUND:-0}" = 1 ] && found=$1/SHA256SUMS
+  [ "$(run_out "$found" aws s3api list-objects-v2 --bucket "$BENCH_BUCKET" --prefix "$1/SHA256SUMS" \
+    --max-items 1 --query 'Contents[0].Key' --output text)" = "$1/SHA256SUMS" ]
+}
+
+sums() { # folder, file to write, names to leave out...
+  local folder=$1 out=$2 leave=()
+  shift 2
+  for name in "$out" "$out.part" "$@"; do leave+=(! -name "$name"); done
+  if [ "$DRY_RUN" = 1 ]; then shown sha256sum "<every file of $folder>" ">" "$folder/$out"; return; fi
+  (cd "$folder" && find . -type f "${leave[@]}" -printf '%P\0' | sort -z | xargs -0 sha256sum) > "$folder/$out.part"
+  mv "$folder/$out.part" "$folder/$out"
+}
+
+check() { # folder, sums file, names to leave out...
+  local folder=$1 file=$2 skip='' name
+  shift 2
+  for name in "$@"; do skip+="${skip:+|}${name//./\\.}"; done
+  if [ "$DRY_RUN" = 1 ]; then shown sha256sum --check --quiet --strict "$folder/$file"; return; fi
+  (cd "$folder" && grep -Ev "^[0-9a-f]{64}  ($skip)\$" "$file" | sha256sum --check --quiet --strict) ||
+    die "$folder does not match $file"
+}
+
+dataset() {
+  local scale=$1 set=$dir/dataset settings synthea version packages manifest prepared name leave=()
+  run apt-get install -y -q openjdk-17-jre-headless docker.io jq > /dev/null
+  run systemctl enable --now docker
+  need_aws
+  run mkdir -p "$set"
+  settings=$("$build" "$scale" --settings)
+  synthea=bench/datasets/synthea/$scale/$(jq -r '.synthea + "-seed-" + (.seed | tostring)' <<< "$settings")
+  if complete "$synthea"; then
+    echo "Synthea data from $s3/$synthea"
+    run aws s3 sync "$s3/$synthea/" "$set/" --only-show-errors
+    check "$set" SHA256SUMS
+  else
+    if [ ! -e "$set/manifest.json" ]; then
+      run env BENCH_SET_DIR="$set" BENCH_DATA_TOOL="$dir/data" "$build" "$scale" --no-prepare --jobs "$(nproc)"
+    fi
+    sums "$set" SHA256SUMS prepared.sha256 "${prepared_files[@]}"
+    for name in prepared.sha256 "${prepared_files[@]}"; do leave+=(--exclude "$name"); done
+    run aws s3 sync "$set/" "$s3/$synthea/" --only-show-errors --exclude SHA256SUMS "${leave[@]}"
+    run aws s3 cp "$set/SHA256SUMS" "$s3/$synthea/SHA256SUMS" --only-show-errors
+    echo "Synthea data in $s3/$synthea"
+  fi
+  if [ "$DRY_RUN" != 1 ] && [ "$(jq -S . "$set/settings.json")" != "$(jq -S . <<< "$settings")" ]; then
+    die "$s3/$synthea was made with other settings than $build"
+  fi
+
+  version=$(run_out 'refhir 0.2.1' "$dir/refhir" --version | awk '{print $NF}')
+  [[ $version =~ ^[0-9A-Za-z.+-]+$ ]] || die "no version from $dir/refhir --version"
+  packages=$(run_out '<packages-sha256>' sha256sum "$dir/refhir-packages.bundle" | cut -d' ' -f1)
+  manifest=$(run_out '<manifest-sha256>' sha256sum "$set/manifest.json" | cut -d' ' -f1)
+  prepared=bench/datasets/prepared/$scale/$version/$packages
+  if complete "$prepared"; then
+    echo "prepared databases from $s3/$prepared"
+    # The server and the database machine take the databases from the bucket themselves.
+    run aws s3 sync "$s3/$prepared/" "$set/" --only-show-errors --exclude SHA256SUMS --exclude refhir.sqlite --exclude refhir.dump
+    run aws s3 cp "$s3/$prepared/SHA256SUMS" "$set/prepared.sha256" --only-show-errors
+    check "$set" prepared.sha256 refhir.sqlite refhir.dump
+    [ "$DRY_RUN" = 1 ] || [ "$(cat "$set/manifest.sha256")" = "$manifest" ] ||
+      die "$s3/$prepared was prepared from another manifest.json: remove that key to prepare it again"
+  else
+    run rm -f "${prepared_files[@]/#/$set/}"
+    run "$dir/data" prepare --dir "$set" --backends sqlite,postgres --refhir-bin "$dir/refhir" --package-bundle "$dir/refhir-packages.bundle"
+    if [ "$DRY_RUN" = 1 ]; then
+      shown sha256sum "${prepared_files[@]}" ">" "$set/prepared.sha256"
+    else
+      echo "$manifest" > "$set/manifest.sha256"
+      (cd "$set" && sha256sum "${prepared_files[@]}") > "$set/prepared.sha256"
+    fi
+    for name in "${prepared_files[@]}"; do
+      run aws s3 cp "$set/$name" "$s3/$prepared/$name" --only-show-errors
+    done
+    run aws s3 cp "$set/prepared.sha256" "$s3/$prepared/SHA256SUMS" --only-show-errors
+    run rm -f "$set/refhir.sqlite" "$set/refhir.dump"
+    echo "prepared databases in $s3/$prepared"
+  fi
+  [ -z "${SUDO_USER:-}" ] || run chown -R "$SUDO_USER:" "$set"
+  [ "$DRY_RUN" = 1 ] || echo "$prepared" > "$dir/prepared.key"
+}
+
+fetch() {
+  local key=$1 file=$2
+  case "$file" in refhir.sqlite | refhir.dump) ;; *) die "fetch refhir.sqlite or refhir.dump" ;; esac
+  need_aws
+  run aws s3 cp "$s3/$key/SHA256SUMS" "$dir/prepared.sha256" --only-show-errors
+  run aws s3 cp "$s3/$key/$file.packages" "$dir/$file.packages" --only-show-errors
+  if [ "$DRY_RUN" = 1 ]; then
+    run aws s3 cp "$s3/$key/$file" "$dir/$file" --only-show-errors
+    shown sha256sum --check --strict "<the lines of $file and $file.packages>"
+    return
+  fi
+  (cd "$dir" && grep -E "^[0-9a-f]{64}  ${file//./\\.}(\\.packages)?\$" prepared.sha256) > "$dir/$file.sha256"
+  [ "$(wc -l < "$dir/$file.sha256")" = 2 ] || die "$s3/$key/SHA256SUMS does not list $file and $file.packages"
+  # A copy from an earlier setup is kept when it is the same.
+  if ! (cd "$dir" && sha256sum --check --quiet --strict "$file.sha256" > /dev/null 2>&1); then
+    aws s3 cp "$s3/$key/$file" "$dir/$file" --only-show-errors
+    (cd "$dir" && sha256sum --check --quiet --strict "$file.sha256") || die "$file does not match $s3/$key/SHA256SUMS"
+  fi
+  echo "$file from $s3/$key"
+}
+
+results() {
+  local folder=${1%/} name
+  [ -d "$folder" ] || [ "$DRY_RUN" = 1 ] || die "no folder $folder"
+  name=$(basename "$folder")
+  need_aws
+  run aws s3 sync "$folder/" "$s3/bench/results/$name/" --only-show-errors
+  echo "$folder is in $s3/bench/results/$name/"
+}
+
+case "${1:-}" in
+  dataset) [ $# = 2 ] || die "dataset SCALE"; dataset "$2" ;;
+  fetch) [ $# = 3 ] || die "fetch KEY FILE"; fetch "$2" "$3" ;;
+  results) [ $# = 2 ] || die "results FOLDER"; results "$2" ;;
+  *) sed -n '2,10p' "$0" | cut -c3- >&2; exit 2 ;;
+esac
