@@ -108,6 +108,52 @@ Two workloads have no arrival rate. `ingest` sends the next Bundle on a connecti
 
 **Why the load generator is written in Go and not in k6.** k6 also has open-loop executors. But a check of every response in a k6 script runs in its JavaScript engine, which costs the load machine more than the request does. Suite B needs a Go client anyway, since it holds tens of thousands of `/sync` sockets through `clients/go`. One load generator means one definition of planned time, one histogram and one result format for all suites.
 
+## Suite B: how fresh and how correct a view is
+
+```bash
+go run ./sync --local --package-bundle refhir-packages.bundle --scenarios 1
+go run ./sync --targets targets.json --scenarios 2,3 --arms live,sub-ws,poll-1s
+```
+
+Every arm watches the same query:
+
+| Arm | The client |
+| --- | --- |
+| `live` | Holds one live query on `/sync`, through `clients/go`. |
+| `sub-ws`, `sub-hook` | Have an R4 Subscription (websocket or rest-hook), and search again on each notification and on each reconnect |
+| `sub-naive` | Has a Subscription with a payload, and puts each payload into its list without a search. It shows why the others search again. |
+| `poll-1s`, `poll-5s`, `poll-30s` | Search at that interval, from a random moment |
+
+| Scenario | What it does |
+| --- | --- |
+| 1 | Correctness of a worklist: the four changes of the live-query tutorial, and then a random stream |
+| 2 | 10 to 1,000 clients on up to 100 worklists, at 1 to 1,000 commits/s |
+| 3 | 1 to 50,000 clients on one query |
+| 4 | 1,000 to 100,000 different queries, with writes that touch 0 to 100% of them |
+| 5 | Results of 10, 100 and 900 entries. A page holds at most 1,000. |
+| 6 | 100 commits in 100 ms |
+| 7 | Every connection cut every 5 seconds |
+| 8.2, 8.3, 8.4 | Scenarios 2, 3 and 4 with the clients on two Postgres replicas |
+| 9 | 10 to 1,000 new live queries each second |
+| 10 | 100 clients on one resource that is written again and again |
+| 11 | The highest rate that each arm sustains |
+
+`--clients`, `--rates`, `--queries`, `--sizes`, `--touched` and `--churn-rates` replace the values of a scenario. Above about 30,000 clients, give the load machine more addresses and name them with `--local-addrs`.
+
+**How a view is judged.** One process sends every write and holds every client, so they share a clock. It logs each write (send, answer, commit) and each view a client showed. After the cell, an oracle applies the writes in commit order and works out the true result of each query after each commit.
+
+- **Freshness** is the time from a commit to the first view that is right at that commit or a later one. The commit itself happens somewhere between the send and the answer. So the time from the *answer* is a lower bound, and the time from the *send* is an upper bound. The report gives both.
+- **Stale** is the share of the time in which the view was not the true result.
+- **Wrong views** are the result of no commit: the client showed a list that was never true. A view that is only late is not wrong.
+- **Missed removals** are entries that left the result, and that the client still showed at the end of the cell.
+- **Unseen** changes are those that a client had still not caught up with at the end.
+
+After the last write, a cell waits until every client is right, or until nothing has moved for a while (at most a minute). A client that is only slow then counts as slow and not as wrong.
+
+**A rate is sustained** when no write failed or was given up, the p95 from the send is at most 1 second (plus the interval for a polling arm), and the last quarter of the window is not much slower than the first half (a median of at most twice as long, or 100 ms). Without the limit of 1 second, an arm that coalesces would sustain any rate, with views that grow old.
+
+A live query can end with a transient error, and then the client asks again, as the [protocol](../docs/sync-protocol.md) says. `lost_live_queries` counts these. The run's folder has three files for each cell, `<cell>-plan`, `-writes` and `-views.ndjson.gz`: what was to be written, what was written, and what each client showed.
+
 ## Results
 
 Each run makes a folder `results/<date>-<suite>-<commit>/`. The folder is not committed. `run.json` holds everything, so that a result can be read without a monitoring system. This is **schema version 1**:

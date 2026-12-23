@@ -173,7 +173,7 @@ func (l Line) SVG() string {
 		c.text(x.at(v), height-bottom+18, "middle", quiet, 11, Number(v))
 	}
 	c.text((left+width-right)/2, height-12, "middle", quiet, 12, l.XLabel)
-	c.text(16, top-6, "start", quiet, 12, l.YLabel)
+	c.text(16, top-14, "start", quiet, 12, l.YLabel)
 	if l.Limit != nil {
 		at := y.at(l.Limit.Y)
 		c.add(`<path d="M%.1f %.1fH%.1f" stroke="%s" stroke-width="1.5" stroke-dasharray="6 4"/>`, left, at, width-right, quiet)

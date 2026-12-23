@@ -100,6 +100,9 @@ func build(runs []*run.Run, reasons []string) *report {
 	if rest := by["rest"]; len(rest) > 0 {
 		r.rest(rest)
 	}
+	if sync := by["sync"]; len(sync) > 0 {
+		r.sync(sync)
+	}
 	return r
 }
 
