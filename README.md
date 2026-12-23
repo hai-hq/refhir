@@ -19,6 +19,8 @@ of rebuilding polling, caching and invalidation themselves.
 It is also an ordinary FHIR server. Existing clients use standard REST, search and transactions,
 and [SMART on FHIR](docs/smart.md) for authorization.
 
+For AI agents, ReFHIR serves MCP at `/mcp`. Read the [MCP guide](docs/mcp.md) to connect a client.
+
 ```http
 GET /Observation?patient=Patient/123&status=final        <- a snapshot, as with any FHIR server
 ws://host/sync   subscribe: Observation?patient=Patient/123&status=final
