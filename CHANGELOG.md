@@ -39,6 +39,11 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
 
 ### Fixed
 
+- **A burst of commits no longer ends a live query.** When commits kept landing on what a live query
+  reads, the server gave up after 8 runs and sent `QueryFailed` with the code `transient` and the text
+  `query stayed stale`. Now the query stays open, and the client gets the result after the last
+  commit. The same applies to a query that is added during a burst, and to replicas. See
+  [Bursts of writes](docs/sync-protocol.md#bursts-of-writes).
 - **With SMART off, discovery names no authorization server.** `/.well-known/oauth-protected-resource`
   (also under `/mcp`), `/.well-known/oauth-authorization-server`, and
   `/.well-known/smart-configuration` answer `404`. Before, they answered `200` and named `/oauth/*`

@@ -108,7 +108,7 @@ Rules:
 - `queryId` is scoped to the connection and has no meaning to the server beyond matching. The server does not deduplicate identical queries: two `Add` items with the same `udfPath` and `args` and different ids are two live queries.
 - An `Add` with a `queryId` that is already live replaces it. The old query is dropped only once the new one has been accepted by the limits, so a refused replacement leaves the old query running. If the replacement is accepted but then fails scope checks or execution, the old query is already gone.
 - A failed `Add` registers nothing.
-- The server runs the `Add` operation immediately, and its result is the first `QueryUpdated`. If a write lands while it takes its snapshot, it retries up to 8 times.
+- The server runs the `Add` operation once, immediately, and its result is the first `QueryUpdated`. The result is the state after some commit, no older than the last one when the server took the `Add`. If a write lands while the query runs, the result does not hold it, and a pushed `QueryUpdated` follows (see [Bursts of writes](#bursts-of-writes)).
 
 ### Mutation
 
@@ -323,6 +323,17 @@ A commit timestamp is a logical counter that rises with each commit, starting at
 - On one socket, the server writes the `MutationResponse` for a write before it writes the `Transition` that the write caused, because it finishes one incoming message before it looks at invalidations. Across two sockets nothing orders the two messages.
 - The server re-runs each query in a push separately, so it does not promise that all items in one `Transition` were computed at the same snapshot. If a commit lands in between, it triggers another push.
 
+### Bursts of writes
+
+A commit can land on what a live query reads while the server is running that query. The run is then the true result after an earlier commit, but no longer the newest one. The server runs the query again after a short wait, and waits longer each time this happens again: 5 ms at first, and 100 ms at most. The writes do not wait for it.
+
+- **The client always gets the result after the last commit,** normally within about 100 ms of it plus the time the query takes. A burst of writes does not end a live query.
+- **A burst is folded into few results.** While commits keep overtaking the query, the server holds a result back for up to 250 ms to send a newer one in its place. After that it sends the result it has, so a query on data that never stops changing gets a new result a few times each second.
+- **Every result is the state after one commit,** and never older than the result before it. A result that is held back is skipped, so a client does not see the result after each commit.
+- The connection answers other messages, and other live queries are run, in the meantime.
+
+A server up to version 0.1.2 gave up after 8 runs instead, and ended the query with `QueryFailed`, code `transient` and the text `query stayed stale`.
+
 ### Transactions
 
 `Bundle/transaction` runs as one database transaction. It commits at one timestamp or, if any entry fails, not at all, and the error comes back as a failed `MutationResponse`. Live queries are told about the commit once, with all the keys it wrote, and each affected query is re-run once afterwards. A subscriber therefore sees all of a transaction's effects on a query result, or none of them. The transaction shows up as one `QueryUpdated` per affected query, normally in one `Transition`. The resources it wrote all carry the same `meta.versionId`, equal to the response's `ts`.
@@ -344,7 +355,7 @@ When the server ends a connection itself, as after a `FatalError`, it does not s
 
 `OperationOutcome` issue codes the server produces for mutations: `forbidden` (scope), `throttled`, `transient` (a replica that cannot reach the primary), `not-found`, `deleted`, `conflict`, `invalid`, `not-supported`, `exception`, or the issues of a validation outcome. Scope refusals are plain text in `diagnostics`, such as `scope does not allow Patient/create`.
 
-`QueryFailed.error` strings written by the server itself include `{path} writes and cannot be subscribed`, `{path} signs a new card each time it runs and cannot be subscribed: send it as a Mutation`, `scope does not allow {path}`, `invalid value "{value}" for search parameter {name} on {type}: {what was expected}` (a search value that cannot be read as its type, such as a date that is not one: a live query is never lenient, so it fails now rather than staying empty, and `Prefer: handling=lenient` has no say in it), `token is limited to a different patient`, `too many live queries: a connection may hold {cap}`, `query stayed stale` (the server gave up after 8 attempts to take a consistent snapshot), and the rate and quota messages in the next section.
+`QueryFailed.error` strings written by the server itself include `{path} writes and cannot be subscribed`, `{path} signs a new card each time it runs and cannot be subscribed: send it as a Mutation`, `scope does not allow {path}`, `invalid value "{value}" for search parameter {name} on {type}: {what was expected}` (a search value that cannot be read as its type, such as a date that is not one: a live query is never lenient, so it fails now rather than staying empty, and `Prefer: handling=lenient` has no say in it), `token is limited to a different patient`, `too many live queries: a connection may hold {cap}`, and the rate and quota messages in the next section.
 
 ### Query failure codes
 
@@ -359,7 +370,7 @@ When the server ends a connection itself, as after a `FatalError`, it does not s
 | `too-costly` | A cap refused it: `max_live_queries`, or an operation the server will not run because the answer would be too large to be complete (`Patient/$match` over more candidates than it compares) |
 | `invalid` | The operation or its arguments cannot be run as a live query: a write name or a Bundle, a search value that cannot be read, a missing argument |
 | `not-supported` | The operation is read-only but is never run as a live query: `Patient/$health-cards-issue`, which signs a new card each time it runs. Send it as a `Mutation` |
-| `transient` | The server could not answer now (`query stayed stale`, or a replica with no primary) and may later |
+| `transient` | The server could not answer now and may later: add the query again. A burst of writes is no longer a cause (see [Bursts of writes](#bursts-of-writes)) |
 | `exception` | The server failed |
 
 A server may send a code not in this table, and an older server sends none; a client treats a code it does not know, or none, as a failure it can only report. The shipped clients give it as the `Code` of a `*QueryError` (Go, from `Watch.Next`) and the `code` of a `QueryError` (TypeScript, from `watch.next()`).
