@@ -150,6 +150,7 @@ pub(crate) fn suite(p: &PostgresPersistence) {
     conformance::exercise(p);
     conformance::exercise_index_scan_ids(p);
     conformance::exercise_index_scan_ranges(p);
+    conformance::exercise_older_snapshots(p);
 }
 
 /// Makes `tenant` a poison tenant: from now on, every row any other tenant inserts into any

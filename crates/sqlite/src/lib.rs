@@ -872,6 +872,7 @@ mod tests {
         conformance::exercise(&persistence);
         conformance::exercise_index_scan_ids(&persistence);
         conformance::exercise_index_scan_ranges(&persistence);
+        conformance::exercise_older_snapshots(&persistence);
     }
 
     fn temp_db(tag: &str) -> PathBuf {

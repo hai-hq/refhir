@@ -474,6 +474,16 @@ impl Database {
         Transaction::new(snapshot_ts, self.reader.clone())
     }
 
+    /// A transaction for reading the database as the commit at `ts` left it: what someone who gets
+    /// to a commit late needs, to see what it saw. A `ts` that has not been published is read as the
+    /// newest that has.
+    ///
+    /// Do not write in it. A commit is checked for conflicts as from any other snapshot, but only
+    /// against what was written since this process opened the database.
+    pub fn begin_at(&self, ts: Timestamp) -> Transaction {
+        Transaction::new(ts.min(self.latest_ts()), self.reader.clone())
+    }
+
     pub fn commit(&self, tx: Transaction) -> Result<Timestamp, CommitError> {
         self.commit_with(tx, |_json, _ts| {})
     }
@@ -894,6 +904,58 @@ mod tests {
             prev_ts: prev,
         })
         .unwrap();
+    }
+
+    #[test]
+    fn a_transaction_at_an_older_commit_reads_what_it_left_and_still_conflicts() {
+        let db = memory_db();
+        let mut commits = vec![db.latest_ts()];
+        let mut write = |id: &str, body: Option<&str>, prev: Option<Timestamp>| {
+            let mut tx = db.begin();
+            match (body, prev) {
+                (Some(body), prev) => put_doc(&mut tx, id, body, prev),
+                (None, prev) => tx
+                    .stage_delete(Delete {
+                        tablet: tablet(),
+                        id: id.into(),
+                        old_keys: vec![(by_id(), exact_key(id))],
+                        prev_ts: prev.unwrap(),
+                    })
+                    .unwrap(),
+            }
+            let ts = db.commit(tx).unwrap();
+            commits.push(ts);
+            ts
+        };
+        let a1 = write("a", Some("a1"), None);
+        let b2 = write("b", Some("b2"), None);
+        let a3 = write("a", Some("a3"), Some(a1));
+        write("b", None, Some(b2));
+        write("a", Some("a5"), Some(a3));
+        let expected: [&[&str]; 6] = [&[], &["a1"], &["a1", "b2"], &["a3", "b2"], &["a3"], &["a5"]];
+        for (ts, expected) in commits.iter().zip(expected) {
+            let mut tx = db.begin_at(*ts);
+            assert_eq!(tx.begin_timestamp(), *ts);
+            let rows = tx.index_range(&by_id(), Interval::all()).unwrap();
+            let bodies: Vec<_> = rows.iter().map(|row| row.json["body"].clone()).collect();
+            assert_eq!(bodies, expected, "the index at {ts:?}");
+            let read: Vec<_> = ["a", "b"]
+                .iter()
+                .filter_map(|id| tx.get(&tablet(), id, &by_id()).unwrap())
+                .map(|stored| stored.json["body"].clone())
+                .collect();
+            assert_eq!(read, expected, "by id at {ts:?}");
+        }
+
+        // One that has not been published is read as the newest that has.
+        let ahead = Timestamp::from_u64(db.latest_ts().as_u64() + 5).unwrap();
+        assert_eq!(db.begin_at(ahead).begin_timestamp(), db.latest_ts());
+
+        // It is held to the conflict check like any other: `a` has changed since.
+        let mut late = db.begin_at(a3);
+        assert!(late.get(&tablet(), "a", &by_id()).unwrap().is_some());
+        put_doc(&mut late, "c", "from an old read", None);
+        assert!(db.commit(late).unwrap_err().is_occ());
     }
 
     /// Reading several ranges of an index at once gives each range what reading it alone does,

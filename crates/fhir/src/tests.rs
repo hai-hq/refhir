@@ -78,6 +78,7 @@ mod basis;
 mod bundle_if_match;
 mod bundle_reads;
 mod cached_rows;
+mod criteria;
 mod date_search;
 
 fn patient(id: &str, active: bool, family: &str) -> Value {

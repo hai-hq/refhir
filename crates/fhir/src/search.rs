@@ -15,6 +15,9 @@ use crate::ops::decorate;
 use crate::resolve::TxHost;
 use crate::spatial::Near;
 
+mod criteria;
+pub use criteria::Criteria;
+
 /// The extension FHIR defines for the distance between a place found by `near` and the point
 /// searched from. It goes on the entry's `search`.
 const LOCATION_DISTANCE: &str = "http://hl7.org/fhir/StructureDefinition/location-distance";
