@@ -76,7 +76,7 @@ bench/infra/setup.sh --refhir ./refhir --refhir-commit abc1234 \
     --packages refhir-packages.bundle --dataset bench/data/sets/S --backend postgres
 ```
 
-`refhir` is a Linux build, and `refhir package-bundle --out refhir-packages.bundle` makes the packages file. A release image holds both. Before a published run, write the hourly price of each machine to `infra/hosts.env`, for the cost column. For replicas, use `REPLICAS=2` with `aws.sh up` and `--backend postgres-replicas`.
+`refhir` is a Linux build, and `refhir package-bundle --out refhir-packages.bundle` makes the packages file. A release image holds both. Before a published run, write the hourly price of each machine to `infra/hosts.env`, for the cost column. For replicas, use `REPLICAS=2` with `aws.sh up` and `--backend postgres-replicas`. For a SQLite run, `DATABASE=0` with `aws.sh up` makes no database machine.
 
 The default is 8 vCPU and 32 GB with a local NVMe disk for the server and for Postgres 17, and 16 vCPU for the load machine. [`infra/postgres.conf`](infra/postgres.conf) holds the Postgres settings. On another provider, write `hosts.env` yourself: `aws.sh` shows its lines.
 
