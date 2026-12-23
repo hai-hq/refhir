@@ -22,10 +22,10 @@ use crate::run::run;
 
 /// SQLite, counting the calls made to it.
 #[derive(Clone)]
-struct Counting {
-    store: SqlitePersistence,
-    reads: Arc<AtomicUsize>,
-    writes: Arc<AtomicUsize>,
+pub(super) struct Counting {
+    pub(super) store: SqlitePersistence,
+    pub(super) reads: Arc<AtomicUsize>,
+    pub(super) writes: Arc<AtomicUsize>,
 }
 
 impl Counting {
@@ -162,7 +162,7 @@ impl Persistence for Counting {
 }
 
 /// A Patient, and `n` Observations of it, all by PUT under ids that are not in use.
-fn bundle(tag: &str, n: usize) -> Value {
+pub(super) fn bundle(tag: &str, n: usize) -> Value {
     let patient = format!("{tag}-patient");
     let mut entries = vec![json!({
         "request": {"method": "PUT", "url": format!("Patient/{patient}")},

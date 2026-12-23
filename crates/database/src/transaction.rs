@@ -33,7 +33,7 @@ pub struct Scanned {
 /// A row of an index range whose document has not been decoded yet. `P` is what the row carries
 /// instead: the document's JSON text (`ScannedText`), or, for a range read without the documents,
 /// `Some` JSON text for a document this transaction staged itself and `None` for one that is still
-/// in storage (`ScannedEntry`, whose `ts` is `None`: `entry_json` returns the revision's own).
+/// in storage (`ScannedEntry`, whose `ts` is `None`: `entries_json` returns the revision's own).
 #[derive(Clone, Debug)]
 pub struct ScannedRow<P> {
     pub key: Vec<u8>,
@@ -254,15 +254,7 @@ impl Transaction {
             .iter()
             .map(|(tablet, id)| DocumentId::new(tablet.clone(), id.as_bytes()))
             .collect();
-        let found = self.reader.latest_documents(&documents, self.begin_ts)?;
-        // A list too short would leave ids looking absent that are not.
-        if found.len() != wanted.len() {
-            return Err(PersistError::Definite(format!(
-                "a read of {} documents came back with {} answers",
-                wanted.len(),
-                found.len()
-            )));
-        }
+        let found = self.latest_documents(&documents)?;
         self.known.extend(wanted.into_iter().zip(found));
         Ok(())
     }
@@ -315,6 +307,28 @@ impl Transaction {
         self.reader.ranges_per_statement()
     }
 
+    /// How many index rows each of `ranges` holds in storage at this transaction's snapshot, counted
+    /// no further than `limit` (see `PersistenceReader::index_sizes`).
+    ///
+    /// It records no read, and leaves out what this transaction has staged, so what a caller returns
+    /// must not depend on it. It may only decide which of several reads that give the same result is
+    /// the cheapest: the read that is then made records itself.
+    pub fn index_sizes(
+        &self,
+        ranges: &[(IndexId, Interval)],
+        limit: usize,
+    ) -> Result<Vec<usize>, PersistError> {
+        let sizes = self.reader.index_sizes(self.begin_ts, ranges, limit)?;
+        if sizes.len() != ranges.len() {
+            return Err(PersistError::Definite(format!(
+                "a measure of {} index ranges came back with {} sizes",
+                ranges.len(),
+                sizes.len()
+            )));
+        }
+        Ok(sizes)
+    }
+
     /// `index_range_text` for each of `intervals`: the rows of each, in a list of its own, and every
     /// interval recorded as read. Storage is asked for all of them at once where it can be, which
     /// is what a search narrowed to dozens of ranges needs.
@@ -358,7 +372,7 @@ impl Transaction {
     }
 
     /// The same rows, in the same order and recording the same read, without reading any document
-    /// from storage. `entry_json` reads the ones a caller turns out to need.
+    /// from storage. `entries_json` reads the ones a caller turns out to need.
     pub fn index_range_entries(
         &mut self,
         index: &IndexId,
@@ -421,28 +435,49 @@ impl Transaction {
         }
     }
 
-    /// The document of a row from `index_range_entries`, and the timestamp of the revision read
-    /// (`None` for one this transaction staged). A staged document is its staged JSON; any other is
-    /// read from the snapshot as `get` reads it. This records no read of its own: the range the
-    /// row came from is already in the read set.
-    pub fn entry_json(
+    /// The document of each of `rows`, which `index_range_entries` or `index_range_first` gave, in
+    /// the same order, and the timestamp of the revision read (`None` for one this transaction
+    /// staged). A staged document is its staged JSON; the others are read from the snapshot, all in
+    /// one request to storage. This records no read of its own: the range the rows came from is
+    /// already in the read set. A row whose document cannot be read is an error.
+    pub fn entries_json(
         &self,
-        row: &ScannedEntry,
-    ) -> Result<(Value, Option<Timestamp>), PersistError> {
-        if let Some(text) = &row.payload {
-            return Ok((parse_json(text)?, None));
+        rows: &[ScannedEntry],
+    ) -> Result<Vec<(Value, Option<Timestamp>)>, PersistError> {
+        let wanted: Vec<DocumentId> = rows
+            .iter()
+            .filter(|row| row.payload.is_none())
+            .map(|row| row.id.clone())
+            .collect();
+        let mut found = if wanted.is_empty() {
+            Vec::new()
+        } else {
+            self.latest_documents(&wanted)?
         }
-        let entry = self
-            .reader
-            .latest_document(&row.id, self.begin_ts)?
-            .and_then(|entry| entry.value.map(|text| (entry.ts, text)))
-            .ok_or_else(|| {
-                PersistError::Definite(format!(
-                    "document {} is in an index range but cannot be read at its snapshot",
-                    row.id.id_str().unwrap_or("?")
-                ))
-            })?;
-        Ok((parse_json(&entry.1)?, Some(entry.0)))
+        .into_iter();
+        rows.iter()
+            .map(|row| match &row.payload {
+                Some(text) => Ok((parse_json(text)?, None)),
+                None => stored_json(row, found.next().flatten()),
+            })
+            .collect()
+    }
+
+    /// The document of each of `ids` at this transaction's snapshot, in one request to storage. A
+    /// list too short would leave ids looking absent that are not, so it is refused.
+    fn latest_documents(
+        &self,
+        ids: &[DocumentId],
+    ) -> Result<Vec<Option<DocumentLogEntry>>, PersistError> {
+        let found = self.reader.latest_documents(ids, self.begin_ts)?;
+        if found.len() != ids.len() {
+            return Err(PersistError::Definite(format!(
+                "a read of {} documents came back with {} answers",
+                ids.len(),
+                found.len()
+            )));
+        }
+        Ok(found)
     }
 
     /// Rows of `index` inside `interval`: those from storage (minus the documents this
@@ -725,6 +760,23 @@ fn diff_keys(write: &BufferedWrite) -> (Vec<IndexDraft>, Vec<(IndexId, Vec<u8>)>
 
 fn parse_json(text: &str) -> Result<Value, PersistError> {
     serde_json::from_str(text).map_err(|err| PersistError::Definite(format!("json: {err}")))
+}
+
+/// The document `found` for a row of an index range, and the timestamp of its revision. The range
+/// says that it is there, so one that is not is an error, not a row to leave out.
+fn stored_json(
+    row: &ScannedEntry,
+    found: Option<DocumentLogEntry>,
+) -> Result<(Value, Option<Timestamp>), PersistError> {
+    let (ts, text) = found
+        .and_then(|entry| entry.value.map(|text| (entry.ts, text)))
+        .ok_or_else(|| {
+            PersistError::Definite(format!(
+                "document {} is in an index range but cannot be read at its snapshot",
+                row.id.id_str().unwrap_or("?")
+            ))
+        })?;
+    Ok((parse_json(&text)?, Some(ts)))
 }
 
 fn revision_from_entry(entry: DocumentLogEntry) -> Result<Revision, PersistError> {

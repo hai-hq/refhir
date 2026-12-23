@@ -1,0 +1,108 @@
+{
+  "resourceType": "Bundle",
+  "type": "transaction",
+  "entry": [
+    {
+      "fullUrl": "urn:bench:patient",
+      "resource": {
+        "resourceType": "Patient",
+        "active": true,
+        "name": [
+          {
+            "family": "Nyberg",
+            "given": [
+              "Elsa"
+            ]
+          }
+        ],
+        "birthDate": "1961-03-14"
+      },
+      "request": {
+        "method": "POST",
+        "url": "Patient"
+      }
+    },
+    {
+      "fullUrl": "urn:bench:me",
+      "resource": {
+        "resourceType": "Practitioner",
+        "active": true,
+        "name": [
+          {
+            "family": "Castillo",
+            "prefix": [
+              "Dr"
+            ]
+          }
+        ]
+      },
+      "request": {
+        "method": "POST",
+        "url": "Practitioner"
+      }
+    },
+    {
+      "fullUrl": "urn:bench:colleague",
+      "resource": {
+        "resourceType": "Practitioner",
+        "active": true,
+        "name": [
+          {
+            "family": "Rahman",
+            "prefix": [
+              "Dr"
+            ]
+          }
+        ]
+      },
+      "request": {
+        "method": "POST",
+        "url": "Practitioner"
+      }
+    },
+    {
+      "fullUrl": "urn:bench:task",
+      "resource": {
+        "resourceType": "Task",
+        "status": "in-progress",
+        "intent": "order",
+        "description": "Call the patient about the biopsy result",
+        "businessStatus": {
+          "text": "ready to close"
+        },
+        "for": {
+          "reference": "urn:bench:patient"
+        },
+        "owner": {
+          "reference": "urn:bench:me"
+        }
+      },
+      "request": {
+        "method": "POST",
+        "url": "Task"
+      }
+    },
+    {
+      "fullUrl": "urn:bench:call",
+      "resource": {
+        "resourceType": "Communication",
+        "status": "completed",
+        "subject": {
+          "reference": "urn:bench:patient"
+        },
+        "sender": {
+          "reference": "urn:bench:me"
+        },
+        "payload": [
+          {
+            "contentString": "Called the patient and explained the biopsy result."
+          }
+        ]
+      },
+      "request": {
+        "method": "POST",
+        "url": "Communication"
+      }
+    }
+  ]
+}

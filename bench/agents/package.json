@@ -1,0 +1,22 @@
+{
+  "name": "refhir-bench-agents",
+  "private": true,
+  "type": "module",
+  "description": "Suite C of the ReFHIR benchmark: agents that act while the data changes",
+  "engines": { "node": ">=22.18" },
+  "scripts": {
+    "start": "node src/main.ts",
+    "check": "tsc --noEmit",
+    "test": "node --test test/*.test.ts"
+  },
+  "dependencies": {
+    "@anthropic-ai/sdk": "1.25.0",
+    "@haihq/refhir": "file:../../clients/ts",
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/ws": "^8.5.0",
+    "typescript": "^5.9.0"
+  }
+}

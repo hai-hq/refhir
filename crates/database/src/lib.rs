@@ -474,6 +474,16 @@ impl Database {
         Transaction::new(snapshot_ts, self.reader.clone())
     }
 
+    /// A transaction for reading the database as the commit at `ts` left it: what someone who gets
+    /// to a commit late needs, to see what it saw. A `ts` that has not been published is read as the
+    /// newest that has.
+    ///
+    /// Do not write in it. A commit is checked for conflicts as from any other snapshot, but only
+    /// against what was written since this process opened the database.
+    pub fn begin_at(&self, ts: Timestamp) -> Transaction {
+        Transaction::new(ts.min(self.latest_ts()), self.reader.clone())
+    }
+
     pub fn commit(&self, tx: Transaction) -> Result<Timestamp, CommitError> {
         self.commit_with(tx, |_json, _ts| {})
     }
@@ -894,6 +904,58 @@ mod tests {
             prev_ts: prev,
         })
         .unwrap();
+    }
+
+    #[test]
+    fn a_transaction_at_an_older_commit_reads_what_it_left_and_still_conflicts() {
+        let db = memory_db();
+        let mut commits = vec![db.latest_ts()];
+        let mut write = |id: &str, body: Option<&str>, prev: Option<Timestamp>| {
+            let mut tx = db.begin();
+            match (body, prev) {
+                (Some(body), prev) => put_doc(&mut tx, id, body, prev),
+                (None, prev) => tx
+                    .stage_delete(Delete {
+                        tablet: tablet(),
+                        id: id.into(),
+                        old_keys: vec![(by_id(), exact_key(id))],
+                        prev_ts: prev.unwrap(),
+                    })
+                    .unwrap(),
+            }
+            let ts = db.commit(tx).unwrap();
+            commits.push(ts);
+            ts
+        };
+        let a1 = write("a", Some("a1"), None);
+        let b2 = write("b", Some("b2"), None);
+        let a3 = write("a", Some("a3"), Some(a1));
+        write("b", None, Some(b2));
+        write("a", Some("a5"), Some(a3));
+        let expected: [&[&str]; 6] = [&[], &["a1"], &["a1", "b2"], &["a3", "b2"], &["a3"], &["a5"]];
+        for (ts, expected) in commits.iter().zip(expected) {
+            let mut tx = db.begin_at(*ts);
+            assert_eq!(tx.begin_timestamp(), *ts);
+            let rows = tx.index_range(&by_id(), Interval::all()).unwrap();
+            let bodies: Vec<_> = rows.iter().map(|row| row.json["body"].clone()).collect();
+            assert_eq!(bodies, expected, "the index at {ts:?}");
+            let read: Vec<_> = ["a", "b"]
+                .iter()
+                .filter_map(|id| tx.get(&tablet(), id, &by_id()).unwrap())
+                .map(|stored| stored.json["body"].clone())
+                .collect();
+            assert_eq!(read, expected, "by id at {ts:?}");
+        }
+
+        // One that has not been published is read as the newest that has.
+        let ahead = Timestamp::from_u64(db.latest_ts().as_u64() + 5).unwrap();
+        assert_eq!(db.begin_at(ahead).begin_timestamp(), db.latest_ts());
+
+        // It is held to the conflict check like any other: `a` has changed since.
+        let mut late = db.begin_at(a3);
+        assert!(late.get(&tablet(), "a", &by_id()).unwrap().is_some());
+        put_doc(&mut late, "c", "from an old read", None);
+        assert!(db.commit(late).unwrap_err().is_occ());
     }
 
     /// Reading several ranges of an index at once gives each range what reading it alone does,
@@ -1785,7 +1847,7 @@ mod tests {
         }
     }
 
-    /// A backend that answers a read of several ranges with a list too few.
+    /// A backend that answers a read of several ranges, or of several documents, with one too few.
     struct ShortRanges(Arc<dyn PersistenceReader>);
 
     impl PersistenceReader for ShortRanges {
@@ -1802,6 +1864,15 @@ mod tests {
             snapshot: Timestamp,
         ) -> Result<Option<DocumentLogEntry>, PersistError> {
             self.0.latest_document(id, snapshot)
+        }
+        fn latest_documents(
+            &self,
+            ids: &[DocumentId],
+            snapshot: Timestamp,
+        ) -> Result<Vec<Option<DocumentLogEntry>>, PersistError> {
+            let mut found = self.0.latest_documents(ids, snapshot)?;
+            found.pop();
+            Ok(found)
         }
         fn previous_revision(
             &self,
@@ -1883,5 +1954,90 @@ mod tests {
         );
         // No range asked, no list answered.
         assert!(tx.index_ranges_text(&index, &[]).unwrap().is_empty());
+    }
+
+    /// The documents of a page come in the order of the rows, those staged in this transaction from
+    /// the transaction and the rest from storage, and the range is still all that is recorded as
+    /// read.
+    #[test]
+    fn the_documents_of_index_rows_are_the_staged_and_the_stored_in_row_order() {
+        let db = memory_db();
+        let mut tx = db.begin();
+        for id in ["a", "b", "c", "d"] {
+            put_doc(&mut tx, id, "stored", None);
+        }
+        let seeded = db.commit(tx).unwrap();
+
+        let mut tx = db.begin();
+        put_doc(&mut tx, "b", "staged", Some(seeded));
+        put_doc(&mut tx, "e", "staged", None);
+        let rows = tx.index_range_entries(&by_id(), Interval::all()).unwrap();
+        let reads = format!("{:?}", tx.read_set());
+        let together = tx.entries_json(&rows).unwrap();
+        let seen: Vec<_> = together
+            .iter()
+            .map(|(json, ts)| (json["id"].as_str().unwrap(), json["body"].as_str(), *ts))
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                ("a", Some("stored"), Some(seeded)),
+                ("b", Some("staged"), None),
+                ("c", Some("stored"), Some(seeded)),
+                ("d", Some("stored"), Some(seeded)),
+                ("e", Some("staged"), None),
+            ]
+        );
+        assert_eq!(format!("{:?}", tx.read_set()), reads, "it records no read");
+        assert!(tx.entries_json(&[]).unwrap().is_empty());
+    }
+
+    /// An index row says that its document is there. A page without it would be a wrong answer that
+    /// looks like a right one, so it is an error, whether the store has no such document, has it
+    /// deleted, or gives an answer too few.
+    #[test]
+    fn a_document_in_an_index_range_that_cannot_be_read_is_an_error() {
+        let persistence = SqlitePersistence::open_in_memory().unwrap();
+        let ts = Timestamp::from_u64(1).unwrap();
+        let id = |id: &str| DocumentId::new(tablet(), id.as_bytes());
+        let row = |name: &str| PersistenceIndexEntry {
+            ts,
+            index_id: by_id(),
+            key: exact_key(name),
+            value: Some(id(name)),
+        };
+        let document = |name: &str, value: Option<&str>| DocumentLogEntry {
+            ts,
+            id: id(name),
+            value: value.map(str::to_string),
+            prev_ts: None,
+        };
+        persistence
+            .write(
+                &[document("a", Some("{}")), document("deleted", None)],
+                &[row("a"), row("deleted"), row("gone")],
+                ConflictStrategy::Error,
+            )
+            .unwrap();
+        let mut tx = Transaction::new(ts, persistence.reader());
+        let rows = tx.index_range_entries(&by_id(), Interval::all()).unwrap();
+        assert_eq!(rows.len(), 3);
+        let named = |name: &str| {
+            let found = rows.iter().find(|row| row.id.id_str() == Some(name));
+            found.unwrap().clone()
+        };
+        assert_eq!(tx.entries_json(&[named("a")]).unwrap().len(), 1);
+        for name in ["deleted", "gone"] {
+            let err = tx.entries_json(&[named("a"), named(name)]);
+            let want = format!("document {name} is in an index range but cannot be read");
+            assert!(format!("{err:?}").contains(&want), "{err:?}");
+        }
+
+        let tx = Transaction::new(ts, Arc::new(ShortRanges(persistence.reader())));
+        let err = tx.entries_json(&[named("a")]).unwrap_err();
+        assert!(
+            format!("{err:?}").contains("1 documents came back with 0 answers"),
+            "{err:?}"
+        );
     }
 }

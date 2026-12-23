@@ -382,6 +382,30 @@ pub trait PersistenceReader: Send + Sync {
         RANGES_PER_STATEMENT
     }
 
+    /// How many index rows each of `ranges` holds at `read_timestamp`, counting no further than
+    /// `limit` in any of them. A search uses it to read the narrowest of the ranges that hold its
+    /// matches, so it has to cost much less than reading them, and at most `limit` rows each.
+    ///
+    /// This is a measure, not a number of matches. A backend may count every version of a key and
+    /// its tombstones, which is what reading the range has to pass over (and follows how often the
+    /// range is written). A range that holds nothing counts as 0.
+    ///
+    /// The default lists the live rows, and stops at `limit` of those.
+    fn index_sizes(
+        &self,
+        read_timestamp: Timestamp,
+        ranges: &[(IndexId, Interval)],
+        limit: usize,
+    ) -> Result<Vec<usize>, PersistError> {
+        ranges
+            .iter()
+            .map(|(index_id, interval)| {
+                self.index_scan_ids(index_id, read_timestamp, interval, Order::Asc, Some(limit))
+                    .map(|rows| rows.len())
+            })
+            .collect()
+    }
+
     /// The live rows of an index range as keys and document ids, in key order (`order`), at most
     /// `limit` of them: for each key the latest row at `read_timestamp`, unless that row is a
     /// tombstone. These are the rows `index_scan` returns, without the document each one is joined
@@ -4338,6 +4362,180 @@ pub mod conformance {
             4 + 1 + 40,
             "a, b, c, e plus the hot key plus forty"
         );
+    }
+
+    /// `index_sizes` answers for each range in the order asked, never past the limit, at least the
+    /// live rows of the range when the limit allows, 0 for a range that holds nothing, and at a
+    /// read timestamp counts nothing written later. Run after `exercise_index_scan_ids`, on the same
+    /// database, whose rows have been rewritten, moved and deleted.
+    pub fn exercise_index_sizes(p: &dyn Persistence) {
+        let index = IndexId::new("scan_ids/by_name");
+        let absent = IndexId::new("scan_ids/not_there");
+        let at = |n: u64| Timestamp::from_u64(n).unwrap();
+        let ranges = [
+            (index.clone(), Interval::prefix(b"k".to_vec())),
+            (absent.clone(), Interval::all()),
+            (index.clone(), Interval::prefix(b"a".to_vec())),
+            (index.clone(), Interval::all()),
+            (index.clone(), Interval::prefix(b"nothing".to_vec())),
+            (index.clone(), Interval::prefix(b"h".to_vec())),
+            (
+                index.clone(),
+                Interval {
+                    start: b"k|40".to_vec(),
+                    end: None,
+                },
+            ),
+        ];
+        assert!(p.index_sizes(at(60), &[], 10).unwrap().is_empty());
+        for read_at in [9, 10, 12, 14, 30, 44, 45, 60] {
+            for limit in [0usize, 1, 7, 40, 1000, usize::MAX] {
+                let sizes = p.index_sizes(at(read_at), &ranges, limit).unwrap();
+                assert_eq!(sizes.len(), ranges.len());
+                for ((index, interval), size) in ranges.iter().zip(&sizes) {
+                    let live = p
+                        .index_scan_ids(index, at(read_at), interval, Order::Asc, None)
+                        .unwrap()
+                        .len();
+                    assert!(
+                        *size >= live.min(limit) && *size <= limit,
+                        "at {read_at}, {interval:?}, limit {limit}: {size} for {live} live rows"
+                    );
+                }
+                assert_eq!((sizes[1], sizes[4]), (0, 0), "nothing is there");
+            }
+        }
+        let sizes = p.index_sizes(at(60), &ranges, 1000).unwrap();
+        assert_eq!((sizes[0], sizes[6]), (40, 10), "each written once");
+        // Nothing is counted before it is written.
+        let before = p.index_sizes(at(44), &ranges, 1000).unwrap();
+        assert_eq!((before[0], before[6]), (0, 0));
+    }
+
+    /// Every read at an older timestamp gives what was there then, whatever has happened since:
+    /// documents that were changed, moved in an index, deleted and made again. Someone who looks at
+    /// a commit late (Subscription delivery) relies on it, and on nothing removing old versions.
+    pub fn exercise_older_snapshots(p: &dyn Persistence) {
+        let tablet = TabletId::new("older");
+        let index = IndexId::new("older/by_name");
+        let at = |n: u64| Timestamp::from_u64(10_000 + n).unwrap();
+        let id = |name: &str| DocumentId::new(tablet.clone(), name.as_bytes());
+        // What each commit writes: a document with its text, or `None` for a delete, the key it
+        // gains and the key it loses.
+        type Write = (
+            &'static str,
+            Option<&'static str>,
+            Option<&'static str>,
+            Option<&'static str>,
+        );
+        let commits: [&[Write]; 5] = [
+            &[
+                ("a", Some("a1"), Some("ann|a"), None),
+                ("b", Some("b1"), Some("bea|b"), None),
+            ],
+            &[("a", Some("a2"), Some("zed|a"), Some("ann|a"))],
+            &[("b", None, None, Some("bea|b"))],
+            &[
+                ("a", None, None, Some("zed|a")),
+                ("c", Some("c4"), Some("ann|c"), None),
+            ],
+            &[("a", Some("a5"), Some("ann|a"), None)],
+        ];
+        for (n, commit) in commits.iter().enumerate() {
+            let ts = at(n as u64 + 1);
+            let documents: Vec<_> = commit
+                .iter()
+                .map(|(name, text, _, _)| DocumentLogEntry {
+                    ts,
+                    id: id(name),
+                    value: text.map(|text| format!("{{\"text\":\"{text}\"}}")),
+                    prev_ts: None,
+                })
+                .collect();
+            let mut indexes = Vec::new();
+            for (name, _, gained, lost) in *commit {
+                for (key, value) in [(gained, Some(id(name))), (lost, None)] {
+                    if let Some(key) = key {
+                        indexes.push(PersistenceIndexEntry {
+                            ts,
+                            index_id: index.clone(),
+                            key: key.as_bytes().to_vec(),
+                            value,
+                        });
+                    }
+                }
+            }
+            p.write(&documents, &indexes, ConflictStrategy::Error)
+                .unwrap();
+        }
+        // The rows of the index in key order, and the commit each document is from.
+        let expected: [&[(&str, &str, u64)]; 6] = [
+            &[],
+            &[("ann|a", "a", 1), ("bea|b", "b", 1)],
+            &[("bea|b", "b", 1), ("zed|a", "a", 2)],
+            &[("zed|a", "a", 2)],
+            &[("ann|c", "c", 4)],
+            &[("ann|a", "a", 5), ("ann|c", "c", 4)],
+        ];
+        for (n, expected) in expected.iter().enumerate() {
+            let snapshot = at(n as u64);
+            let wanted: Vec<(Vec<u8>, DocumentId, Timestamp, String)> = expected
+                .iter()
+                .map(|(key, name, from)| {
+                    let text = format!("{{\"text\":\"{name}{from}\"}}");
+                    (key.as_bytes().to_vec(), id(name), at(*from), text)
+                })
+                .collect();
+            let rows = |rows: Vec<IndexScanRow>| -> Vec<_> {
+                rows.into_iter()
+                    .map(|row| {
+                        (
+                            row.key,
+                            row.document.id,
+                            row.document.ts,
+                            row.document.value,
+                        )
+                    })
+                    .collect()
+            };
+            let all = Interval::all();
+            let scanned = p.index_scan(&index, snapshot, &all, Order::Asc).unwrap();
+            assert_eq!(rows(scanned), wanted, "a scan at {n}");
+            let ann = Interval::prefix(b"ann".to_vec());
+            let mut lists = p
+                .index_scan_ranges(&index, snapshot, &[all.clone(), ann])
+                .unwrap();
+            let only_ann = wanted.iter().filter(|row| row.0.starts_with(b"ann"));
+            assert_eq!(
+                rows(lists.pop().unwrap()),
+                only_ann.cloned().collect::<Vec<_>>(),
+                "a range at {n}"
+            );
+            assert_eq!(rows(lists.pop().unwrap()), wanted, "all ranges at {n}");
+            let ids: Vec<_> = p
+                .index_scan_ids(&index, snapshot, &all, Order::Asc, None)
+                .unwrap()
+                .into_iter()
+                .map(|row| (row.key, row.id))
+                .collect();
+            let wanted_ids = wanted.iter().map(|row| (row.0.clone(), row.1.clone()));
+            assert_eq!(ids, wanted_ids.collect::<Vec<_>>(), "ids at {n}");
+
+            let names = ["a", "b", "c"].map(id);
+            let together = p.latest_documents(&names, snapshot).unwrap();
+            for (name, together) in names.iter().zip(together) {
+                let live = |entry: Option<DocumentLogEntry>| {
+                    entry.and_then(|entry| entry.value.map(|text| (entry.ts, text)))
+                };
+                let wanted = wanted
+                    .iter()
+                    .find(|row| row.1 == *name)
+                    .map(|row| (row.2, row.3.clone()));
+                let alone = p.latest_document(name, snapshot).unwrap();
+                assert_eq!(live(alone), wanted, "{name:?} at {n}");
+                assert_eq!(live(together), wanted, "{name:?} with others at {n}");
+            }
+        }
     }
 
     /// `index_scan_ranges` lists, for each interval, exactly the rows `index_scan` does for it, at

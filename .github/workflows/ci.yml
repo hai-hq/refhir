@@ -14,6 +14,10 @@ on:
         description: "Also run the performance check (about 45 minutes)"
         type: boolean
         default: false
+      bench:
+        description: "Also check that the benchmark harness runs (about 30 minutes)"
+        type: boolean
+        default: false
 
 # Workflows get a read-only token unless a job asks for more.
 permissions:
@@ -84,6 +88,30 @@ jobs:
         run: |
           npm ci
           npm run build
+          npm test
+
+      # The benchmark harness, with small data and the debug build: that it is right, not how fast
+      # ReFHIR is. One of its tests holds a worklist open while it changes, and fails if a live
+      # query ever shows a wrong view or keeps a removed record.
+      - name: Check the benchmark harness
+        working-directory: bench
+        run: |
+          test -z "$(gofmt -l .)" || { gofmt -l .; echo "gofmt: the files above need formatting"; exit 1; }
+          go vet ./...
+
+      - name: Test the benchmark harness
+        working-directory: bench
+        env:
+          REFHIR_BIN: ${{ github.workspace }}/target/debug/refhir
+        run: go test -p 1 ./...
+
+      - name: Test the benchmark's agent runner
+        working-directory: bench/agents
+        env:
+          REFHIR_BIN: ${{ github.workspace }}/target/debug/refhir
+        run: |
+          npm ci
+          npm run check
           npm test
 
   # The link host: a TypeScript server that keeps its links in Postgres or SQLite. Its tests run on the
@@ -214,10 +242,19 @@ jobs:
       - name: Test installing packages into Postgres
         run: cargo test -p refhir-fhir --locked --test install_memory_postgres
 
+      # The answers, order and pages of a search, from the index and page reads that Postgres does in
+      # its own way.
+      - name: Test searches on Postgres
+        run: >-
+          cargo test -p refhir-fhir --locked --test date_search_postgres
+          --test driving_index_postgres --test page_reads_postgres
+
       # Two tenants on one database are given the packages the first installed, without storing
       # them again.
       - name: Test tenants sharing packages
-        run: cargo test -p refhir-fhir --locked --test shared_catalog
+        run: >-
+          cargo test -p refhir-fhir --locked --test shared_catalog
+          --test shared_core_postgres --test shared_install_postgres
 
       # The service above does not speak TLS, so this starts a TLS-only Postgres of its own
       # (certificates, client-certificate role and all) and runs the TLS tests against it.
@@ -437,3 +474,78 @@ jobs:
         with:
           name: perf-results
           path: ${{ runner.temp }}/perf/*.json
+
+  # Runs a small part of each benchmark suite (bench/README.md) from an empty checkout: the data set,
+  # the three suites, and the report. It checks that the harness runs. The numbers of a shared runner
+  # mean nothing, and the report marks them as a draft. Tick "bench" in the Actions tab.
+  bench-smoke:
+    name: Benchmark harness (manual)
+    if: github.event_name == 'workflow_dispatch' && inputs.bench
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        working-directory: bench
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@1.89.0
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: bench/go.mod
+
+      - name: Install Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+
+      - name: Install Java
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Build refhir (release)
+        run: cargo build --release --locked -p refhir
+
+      - name: Download the FHIR packages
+        run: ../target/release/refhir package-bundle --out refhir-packages.bundle
+
+      # Scale S is 1.4 million resources, which take longer to load than this job may run.
+      - name: Build the smallest data set
+        run: data/build.sh XS --backends sqlite -- --package-bundle "$PWD/refhir-packages.bundle"
+
+      - name: Suite A for 30 seconds
+        run: >-
+          go run ./rest --local --package-bundle refhir-packages.bundle --dataset data/sets/XS
+          --workloads mixed --rate 20 --warmup 5s --window 30s --repeats 1
+
+      - name: Suite B, scenario 1 in every arm
+        run: go run ./sync --local --scenarios 1 --window 20s --repeats 1
+
+      - name: Suite C, one task from a recorded transcript
+        run: |
+          (cd ../clients/ts && npm ci && npm run build)
+          (cd agents && npm ci && node src/main.ts --replay ../replay/testdata/close-task.C4-live-basis.read-to-write.blocking.1.json.gz)
+
+      - name: Suite C, 100 replayed agents
+        run: go run ./replay --local --traces replay/testdata --agents 100 --warmup 10s --repeats 1
+
+      - name: Report
+        run: go run ./report --draft --out report-out results/*/
+
+      - name: Upload the results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: bench-smoke
+          path: |
+            bench/results
+            bench/report-out

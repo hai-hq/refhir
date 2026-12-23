@@ -147,6 +147,12 @@ refhir.Dial(ctx, baseURL, refhir.WithReadYourWrites(false)) // default: on
 
 `WithReadYourWrites` controls [read-your-writes](#read-your-writes) for REST calls.
 
+```go
+refhir.Dial(ctx, baseURL, refhir.WithHTTPClient(httpClient))
+```
+
+`WithHTTPClient` sets the HTTP client for the WebSocket upgrade and for REST calls, for a proxy, your own TLS settings, or connections that you count.
+
 Always call `Close` when finished. It tears down watches and the background session loop.
 
 ## Watches
@@ -189,6 +195,7 @@ watch, err := client.Watch(ctx, "Slot/search", map[string]any{
 value := watch.Latest()           // last committed JSON (search Bundle or single resource)
 next, err := watch.Next(ctx)      // wait for a newer committed result
 err := watch.Close()              // send Remove on the socket
+n := watch.Updates()              // how many results the server has sent
 ```
 
 `Next` only returns values you have not already consumed via a prior `Watch` / `Next`. After `Close`, `Next` returns an error.

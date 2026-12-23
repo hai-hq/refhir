@@ -384,6 +384,67 @@ impl Extractor {
         }
     }
 
+    /// Whether the index range that `probe(query)` selects holds every resource of type `base` that
+    /// matches, whenever it was stored. A search may then read that range in place of another
+    /// parameter's and find the same matches.
+    ///
+    /// It is a weaker claim than `index_proves`, which also says that the range holds nothing else,
+    /// and it is about one type: `AllergyIntolerance.patient | Observation.subject.where(resolve()
+    /// is Patient)` asks about a referenced resource for an Observation only. What it asks can have
+    /// another answer now than when the key was, or was not, saved: an Observation stored before
+    /// its patient has no key as a `patient`, and matches once the patient is there.
+    ///
+    /// A date is left out too. A period with no end that was stored by a release before `keys` gave
+    /// it `OPEN_END_KEY` has only the key of its start until it is written again.
+    pub fn index_is_complete(&self, base: &str, query: &str) -> bool {
+        let kept = match self.kind {
+            SearchKind::Token | SearchKind::Reference | SearchKind::Uri => true,
+            SearchKind::String => !query.contains('\0'),
+            _ => false,
+        };
+        kept && self.operands_for(base).is_some_and(|operands| {
+            !operands.is_empty() && operands.iter().all(|operand| !operand.depends_on_host())
+        })
+    }
+
+    /// Whether every reference that `other` reads from a resource of type `base` is one that this
+    /// parameter reads too, whatever `other` asks about it: `Observation.subject` reads all that
+    /// `Observation.subject.where(resolve() is Patient)` can. The index of this parameter then holds
+    /// every match of `other` under the same token.
+    pub fn reads_all_of(&self, other: &Extractor, base: &str) -> bool {
+        if self.kind != SearchKind::Reference || other.kind != SearchKind::Reference {
+            return false;
+        }
+        let (Some(own), Some(theirs)) = (self.operands_for(base), other.operands_for(base)) else {
+            return false;
+        };
+        let own: Vec<_> = own.iter().filter_map(|expr| expr.member_path()).collect();
+        !theirs.is_empty()
+            && theirs.iter().all(|operand| {
+                let element = operand
+                    .resolve_filter()
+                    .map_or(*operand, |(focus, _)| focus);
+                element
+                    .member_path()
+                    .is_some_and(|path| own.contains(&path))
+            })
+    }
+
+    /// The operands of the expression's `|` that can read something from a resource of type `base`:
+    /// those that start from it, and those that name no type to start from. `None` for a parameter
+    /// that is not read from a path.
+    fn operands_for(&self, base: &str) -> Option<Vec<&Expr>> {
+        let Source::Path(expr) = &self.source else {
+            return None;
+        };
+        Some(
+            expr.union_operands()
+                .into_iter()
+                .filter(|operand| operand.root_name().is_none_or(|root| root == base))
+                .collect(),
+        )
+    }
+
     pub fn keys(
         &self,
         resource: &Value,
@@ -3191,6 +3252,52 @@ mod tests {
             reference_parameter("reference", json!(sixteen)).reference_id("1"),
             ReferenceId::Typed(types) if types.len() == 16
         ));
+    }
+
+    #[test]
+    fn an_index_is_complete_unless_its_keys_can_miss_a_match() {
+        let parameter = |kind: &str, expression: &str| {
+            compile_parameter(
+                &json!({"code": "p", "type": kind, "expression": expression, "target": ["Patient"]}),
+                &BTreeMap::new(),
+            )
+            .unwrap()
+        };
+        let patient = parameter(
+            "reference",
+            "AllergyIntolerance.patient | Observation.subject.where(resolve() is Patient)",
+        );
+        // It asks about the patient for an Observation only.
+        assert!(patient.index_is_complete("AllergyIntolerance", "Patient/1"));
+        assert!(!patient.index_is_complete("Observation", "Patient/1"));
+        assert!(
+            !patient.index_is_complete("Basic", "Patient/1"),
+            "reads nothing"
+        );
+        assert!(parameter("token", "Patient.active").index_is_complete("Patient", "true"));
+        let family = parameter("string", "Patient.name.family");
+        assert!(family.index_is_complete("Patient", "smith"));
+        assert!(!family.index_is_complete("Patient", "a\0b"));
+        assert!(!parameter("date", "Encounter.period").index_is_complete("Encounter", "2026"));
+
+        let subject = parameter("reference", "Observation.subject");
+        assert!(subject.reads_all_of(&patient, "Observation"));
+        assert!(!subject.reads_all_of(&patient, "AllergyIntolerance"));
+        assert!(
+            !parameter("reference", "Observation.performer").reads_all_of(&patient, "Observation")
+        );
+        // Every element it reads has to be covered.
+        let either = parameter(
+            "reference",
+            "Observation.subject.where(resolve() is Patient) | Observation.performer",
+        );
+        assert!(!subject.reads_all_of(&either, "Observation"));
+        // A step that is not a plain path is not known to be the same element.
+        let first = parameter(
+            "reference",
+            "Observation.subject.first().where(resolve() is Patient)",
+        );
+        assert!(!subject.reads_all_of(&first, "Observation"));
     }
 
     #[test]

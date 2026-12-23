@@ -1,5 +1,9 @@
 # Performance runs
 
+This page is for comparing two builds of ReFHIR while you work on it. For results to publish, use the
+[benchmark harness](../../bench/README.md): it loads a standard data set, sends requests at a fixed
+rate, and checks every answer.
+
 `clients/go/cmd/loadgen` drives a mixed REST FHIR workload (stdlib Go only) and
 reports per-operation throughput and latency, plus the server's
 `/healthz?verbose=1` counters before and after the run.

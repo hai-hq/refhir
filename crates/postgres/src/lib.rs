@@ -738,6 +738,53 @@ impl PersistenceReader for PostgresPersistence {
         })
     }
 
+    /// One statement, and one text, for any number of ranges, so it is one round trip and prepared
+    /// once for each connection. Every version of a key counts.
+    fn index_sizes(
+        &self,
+        read_timestamp: Timestamp,
+        ranges: &[(IndexId, Interval)],
+        limit: usize,
+    ) -> Result<Vec<usize>, PersistError> {
+        if ranges.is_empty() {
+            return Ok(Vec::new());
+        }
+        crate::off_runtime(|| {
+            let ts = i64_ts(read_timestamp)?;
+            let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+            // Every bound is a value, not a condition that may be absent, so that the index is read
+            // from one to the other. No key starts with this many of the highest byte.
+            let past_all = [0xffu8; 16];
+            let ids: Vec<&[u8]> = ranges.iter().map(|(index, _)| index.as_bytes()).collect();
+            let starts: Vec<&[u8]> = ranges
+                .iter()
+                .map(|(_, interval)| interval.start.as_slice())
+                .collect();
+            let ends: Vec<&[u8]> = ranges
+                .iter()
+                .map(|(_, interval)| interval.end.as_deref().unwrap_or(&past_all))
+                .collect();
+            let mut guard = self.inner.lock()?;
+            let statement = guard.prepared(&sql_index_sizes(self.scope))?;
+            let rows = guard
+                .client
+                .query(&statement, &[&ids, &starts, &ends, &ts, &limit])
+                .map_err(definite)?;
+            drop(guard);
+            if rows.len() != ranges.len() {
+                return Err(PersistError::Definite(format!(
+                    "the sizes of {} index ranges came back as {} rows",
+                    ranges.len(),
+                    rows.len()
+                )));
+            }
+            Ok(rows
+                .iter()
+                .map(|row| row.get::<_, i64>(0) as usize)
+                .collect())
+        })
+    }
+
     fn index_scan_ids(
         &self,
         index_id: &IndexId,
@@ -1478,6 +1525,20 @@ fn sql_index_scan_ids(scope: Scope, upper: &str, ord: &str, cap: &str) -> String
     )
 }
 
+/// For each index `$1[i]`, how many of its rows from key `$2[i]` up to but not including `$3[i]` are at
+/// or before timestamp `$4`, counting no further than `$5`, in the order of the arrays.
+fn sql_index_sizes(scope: Scope) -> String {
+    let scoped = scope.and();
+    format!(
+        "SELECT (SELECT count(*) FROM (SELECT 1 FROM indexes \
+             WHERE {scoped}index_id = r.index_id AND ts <= $4 \
+             AND key >= r.first AND key < r.past LIMIT $5) AS held) \
+         FROM UNNEST($1::bytea[], $2::bytea[], $3::bytea[]) \
+             WITH ORDINALITY AS r(index_id, first, past, place) \
+         ORDER BY r.place"
+    )
+}
+
 /// What the commits from timestamp `$1` up to but not including `$2` wrote to the indexes: what
 /// a reader in another process turns into write-log entries.
 fn sql_load_index_writes(scope: Scope) -> String {
@@ -1791,7 +1852,9 @@ mod tests {
         }
         conformance::exercise(&persistence);
         conformance::exercise_index_scan_ids(&persistence);
+        conformance::exercise_index_sizes(&persistence);
         conformance::exercise_index_scan_ranges(&persistence);
+        conformance::exercise_older_snapshots(&persistence);
     }
 
     #[test]

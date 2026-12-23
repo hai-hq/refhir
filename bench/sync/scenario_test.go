@@ -1,0 +1,82 @@
+package main
+
+import (
+	"context"
+	"flag"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/hai-hq/refhir/bench/internal/run"
+	"github.com/hai-hq/refhir/bench/internal/target"
+)
+
+// Scenario 1 on a real server. A live query must never show a result that was not true at some
+// commit, and must never keep a record that left. A client that trusts Subscriptions alone must
+// keep some: if it does not, the harness has stopped seeing what it is there to see.
+//
+// Set REFHIR_BIN to the server's binary. Without it the test is skipped.
+func TestScenario1(t *testing.T) {
+	bin := os.Getenv("REFHIR_BIN")
+	if bin == "" {
+		t.Skip("set REFHIR_BIN to run this test")
+	}
+	bin, err := filepath.Abs(bin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
+	t.Cleanup(cancel)
+	flags := flag.NewFlagSet("sync", flag.ContinueOnError)
+	o := &options{Options: target.Flags(flags)}
+	if err := flags.Parse([]string{"--local", "--refhir-bin", bin, "--window", "8s", "--repeats", "1"}); err != nil {
+		t.Fatal(err)
+	}
+	o.grid = grid{arms: []string{"live", "sub-ws", "sub-naive", "poll-1s"}, streamRate: 10}
+	server, err := target.Open(ctx, o.Options, target.Variant{Empty: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(server.Close)
+	hooks, err := newHookServer("127.0.0.1:0", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { hooks.server.Close() })
+	specs, err := o.grid.specs("1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range specs {
+		t.Run(s.arm, func(t *testing.T) {
+			// Each arm has its own resources, so they can share the server.
+			t.Parallel()
+			b := &bench{options: o, t: server, r: &run.Run{}, dir: t.TempDir(), hooks: hooks, repeat: 1}
+			// A checkpoint at which the oracle and the server disagree is an error here.
+			c, err := b.cell(ctx, s)
+			if err != nil {
+				t.Fatal(err)
+			}
+			m := c.Metrics
+			if m["changes"] == 0 || m["refused_writes"] != 0 || m["abandoned_writes"] != 0 {
+				t.Fatalf("%v changes, %v refused writes, %v abandoned", m["changes"], m["refused_writes"], m["abandoned_writes"])
+			}
+			if s.arm == "sub-naive" {
+				if m["missed_removals"] == 0 || m["converged"] != 0 {
+					t.Error("a client that applies notifications to a copy missed no removal")
+				}
+				return
+			}
+			if m["wrong_views"] != 0 {
+				t.Errorf("%v wrong views: %v", m["wrong_views"], c.Notes)
+			}
+			if s.arm == "sub-ws" {
+				return // no notification says that a record left, so it may still show the last one
+			}
+			if m["missed_removals"] != 0 || m["converged"] != 1 || m["unseen_changes"] != 0 {
+				t.Errorf("%v missed removals and %v unseen changes: %v", m["missed_removals"], m["unseen_changes"], c.Notes)
+			}
+		})
+	}
+}

@@ -129,6 +129,7 @@ type Option func(*dialOptions)
 type dialOptions struct {
 	tokens         TokenSource
 	readYourWrites bool
+	http           *http.Client
 }
 
 // TokenSource gives the bearer token for the next /sync upgrade or REST call. The client asks it
@@ -170,6 +171,18 @@ func WithTokenSource(source TokenSource) Option {
 func WithReadYourWrites(enabled bool) Option {
 	return func(o *dialOptions) {
 		o.readYourWrites = enabled
+	}
+}
+
+// WithHTTPClient sets the HTTP client that the session dials /sync with, on the first dial and on
+// every redial, and that Do and Metadata use. Use it to choose the network address to dial from, a
+// proxy, or the trusted certificates. A Timeout on the client limits the /sync upgrade too, but not
+// the open socket. The default is an http.Client with no settings.
+func WithHTTPClient(client *http.Client) Option {
+	return func(o *dialOptions) {
+		if client != nil {
+			o.http = client
+		}
 	}
 }
 
@@ -265,7 +278,7 @@ type sessionEvent struct {
 
 // Dial connects to a ReFHIR server. baseURL is the HTTP origin, such as http://127.0.0.1:8080.
 func Dial(ctx context.Context, baseURL string, opts ...Option) (*Client, error) {
-	options := dialOptions{readYourWrites: true}
+	options := dialOptions{readYourWrites: true, http: &http.Client{}}
 	for _, opt := range opts {
 		opt(&options)
 	}
@@ -277,7 +290,7 @@ func Dial(ctx context.Context, baseURL string, opts ...Option) (*Client, error) 
 		httpBase:  httpBase,
 		wsURL:     wsURL,
 		tokens:    options.tokens,
-		http:      &http.Client{},
+		http:      options.http,
 		cmds:      make(chan command, 64),
 		events:    make(chan sessionEvent, 64),
 		stopped:   make(chan struct{}),
@@ -768,7 +781,7 @@ func (c *Client) dialSocket(ctx context.Context) (*websocket.Conn, error) {
 	if err != nil {
 		return nil, &tokenError{err}
 	}
-	conn, err := dialSocket(ctx, c.wsURL, token)
+	conn, err := dialSocket(ctx, c.http, c.wsURL, token)
 	var refused *UpgradeError
 	if err == nil || !errors.As(err, &refused) || refused.Status != http.StatusUnauthorized {
 		return conn, err
@@ -780,7 +793,7 @@ func (c *Client) dialSocket(ctx context.Context) (*websocket.Conn, error) {
 	if fresh == token {
 		return nil, err
 	}
-	return dialSocket(ctx, c.wsURL, fresh)
+	return dialSocket(ctx, c.http, c.wsURL, fresh)
 }
 
 func (c *Client) dialUntilCancelled() (*websocket.Conn, error) {
@@ -868,12 +881,12 @@ func (c *Client) sendEvent(ev sessionEvent) bool {
 	}
 }
 
-func dialSocket(ctx context.Context, wsURL, token string) (*websocket.Conn, error) {
+func dialSocket(ctx context.Context, client *http.Client, wsURL, token string) (*websocket.Conn, error) {
 	header := make(http.Header)
 	if token != "" {
 		header.Set("Authorization", "Bearer "+token)
 	}
-	conn, resp, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{HTTPHeader: header})
+	conn, resp, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{HTTPClient: client, HTTPHeader: header})
 	if err != nil {
 		if resp != nil {
 			return nil, &UpgradeError{

@@ -23,6 +23,14 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   the event on an `events/stream` stream or with `events/poll`, and gives it to the agent. Event
   streams and listen streams have the scopes, audit, and limits of a session. See
   [Events](docs/mcp.md#events).
+- **Conditional references in a transaction.** A reference in a transaction Bundle can be a search,
+  such as `Practitioner?identifier=http://hl7.org/fhir/sid/us-npi|9999984591`. The server stores
+  the reference to the one resource that the search finds, and answers `412` when it finds none or
+  more than one. Synthea writes its transaction Bundles this way. Before, the server refused them
+  with "must be a relative reference". See [Resource ids](docs/fhir-api.md#resource-ids).
+- **Go client: `WithHTTPClient` and `Watch.Updates`.** `WithHTTPClient` sets the HTTP client that
+  dials `/sync` and makes REST calls. `Updates` gives the number of results that the server has
+  sent for a live query.
 
 ### Changed
 
@@ -53,12 +61,52 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
 
 ### Fixed
 
+- **A search with several parameters reads the narrowest of them.** `Patient?active=true&general-practitioner=Practitioner/x`
+  read every active patient, and `Observation?code=...&patient=...` every Observation with that code,
+  because the parameter that came first chose the index. The server now counts a few index rows of
+  each parameter and reads the one that holds the least. A live query of such a search also ran again,
+  and pushed an unchanged result, for a write to any active patient. Now it runs again only for a
+  write to a resource that the narrowest parameter finds. The matches, their order, the pages, and
+  the total stay the same. A date, number, or quantity does not narrow a search that also has a
+  token, a reference, or a string.
+- **A burst of commits no longer ends a live query.** When commits kept landing on what a live query
+  reads, the server gave up after 8 runs and sent `QueryFailed` with the code `transient` and the text
+  `query stayed stale`. Now the query stays open, and the client gets the result after the last
+  commit. The same applies to a query that is added during a burst, and to replicas. See
+  [Bursts of writes](docs/sync-protocol.md#bursts-of-writes).
+- **A burst of commits no longer ends an MCP watch.** While commits kept landing on what a watched
+  URI reads, `resources/subscribe`, `subscriptions/listen` and `events/stream` could answer
+  "kept changing", and a URI that was already watched was let go: an event stream ended with "can no
+  longer be read", and a session got one last notification. Now the watch stays, and the client is
+  told of the last commit.
+- **An MCP session tells of a change though its stream closed.** When the `GET /mcp` stream closed
+  before it took a notification, the notification was lost. It is now sent on the session's next
+  stream.
 - **With SMART off, discovery names no authorization server.** `/.well-known/oauth-protected-resource`
   (also under `/mcp`), `/.well-known/oauth-authorization-server`, and
   `/.well-known/smart-configuration` answer `404`. Before, they answered `200` and named `/oauth/*`
   endpoints that answer `404`. An MCP client such as Codex then started a sign-in that failed. A
   tenant that trusts another authorization server still names it. See
   [Authorization](docs/mcp.md#authorization).
+- **A small page of a search reads its resources in one query on Postgres.** A search with one
+  parameter and a `_count` of 100 or less, such as
+  `Patient?general-practitioner=Practitioner/x&_count=100`, sent one query for each resource of the
+  page. On a local Postgres, a page of 40 now takes 3.6 ms instead of 15.6 ms, and the difference is
+  larger when the database is further away. The resources that a `_revinclude:iterate` rule finds
+  for one resource are also read in one query. SQLite is as fast as before. The matches, their
+  order, the pages, and the total stay the same.
+- **Subscriptions keep up with writes, and a late notification is not lost.** Each write is judged
+  as of its own commit, chained parameters and `_has` included. Before, it was judged on the
+  database at the time of delivery, so a resource that had changed again by then sent nothing.
+  Delivery matches only what a commit wrote, once for all Subscriptions with the same criteria, and
+  takes several commits at a time when it is behind. Before, it ran the whole search for each
+  Subscription and each resource. A database error during delivery is tried again and no longer
+  drops the commit. `_count` and `_summary` in the criteria no longer limit what is notified. See
+  [Subscriptions](docs/fhir-api.md#subscriptions).
+- **A Subscription endpoint that hangs no longer delays the others.** Each Subscription's `rest-hook`
+  notifications and retries are sent apart from the rest, and endpoints that are failing use at most
+  half of the senders. Before, an endpoint that did not answer held up the next notifications of
+  every Subscription, by five seconds for each attempt.
 - **A new tenant gets a package's Questionnaires on a shared database that was upgraded from
   0.1.1.** In the shared Postgres layout, 0.1.2 gave a new tenant the copy of a package that 0.1.1
   stored, which has no Questionnaires. Now a new tenant gets a second shared copy of the package,

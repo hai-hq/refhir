@@ -14,6 +14,18 @@ or was deleted. To keep a screen or an agent's context current, use a
 
 ## A rest-hook Subscription
 
+The server sends only to public addresses unless you say otherwise. The example below sends to your
+own machine, so first set this in `refhir.toml` and restart the server:
+
+```toml
+[features]
+subscription_private_endpoints = true
+```
+
+Leave it off in production unless every receiver is on your own network. Without it, a delivery to
+a loopback, private or other internal address fails, and the Subscription's `error` says
+`the endpoint is not a public address`.
+
 Post a `Subscription` whose channel names an endpoint:
 
 ```bash
@@ -98,16 +110,27 @@ socket is connected is not kept.
 
 - **Only creates and updates are notified.** A delete sends nothing. A resource that stops
   matching sends nothing, and neither does a resource that never matched.
-- **The server never changes a Subscription's `status`.** It stays whatever you posted, and a
-  failing endpoint does not move it to `error`. Delivery is skipped only when the status is `off`,
-  so setting it to `off` is how you pause one.
-- **`channel.header`, `channel.payload` and `end` are ignored.** You cannot add an `Authorization`
-  header to the request your endpoint receives, the body is always the whole resource, and a
+- **A notification carries the version that matched.** Each write is judged as it was when it was
+  committed. If the resource has changed since, you still get the version that matched, and one
+  notification for each later version that matches. Read the resource for its current state.
+- **`status` shows whether a rest-hook works.** When a notification fails for good, the server sets
+  `status` to `error` and says why in `error`. It keeps sending new ones, and the next that gets
+  through sets `status` back to `active`. The server does not move `requested` to `active`, and it
+  never changes the `status` of a websocket Subscription.
+- **`off` stops delivery.** Set `status` to `off` to pause a Subscription. What was waiting to be
+  sent is dropped, and the server never changes a Subscription that is `off`.
+- **`channel.header` is sent with each rest-hook notification.** Each entry is `Name: value`, for
+  example `Authorization: Bearer <token>`. Anyone who can read the Subscription can read its headers,
+  so use a credential that is good only for that receiver. See
+  [Subscriptions](/docs/guides/fhir-api/#subscriptions) for the headers you cannot set.
+- **`channel.payload` and `end` are ignored.** The body is always the whole resource, and a
   Subscription does not expire.
+- **A slow receiver holds up only its own notifications.** Those of other Subscriptions still go
+  out.
 - **Retries are short and in memory.** A failed delivery is tried three times in quick succession,
   then again every couple of seconds, up to eight attempts in about ten seconds. After that the
-  notification is dropped, with no change of status. Because the queue is in memory, notifications
-  waiting for a retry do not survive a restart.
+  notification is dropped and `status` becomes `error`. Notifications wait in memory, so those not
+  yet sent, or waiting for a retry, do not survive a restart.
 - **No ordering or exactly-once guarantee.** A retry can arrive after a newer notification.
 - **The primary delivers.** Subscription delivery and the `$websocket` route live on the primary,
   not on a standby or a replica.

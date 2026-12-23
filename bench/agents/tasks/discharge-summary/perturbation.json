@@ -1,0 +1,123 @@
+{
+  "context": [
+    "Observation?encounter=Encounter/{{encounter}}",
+    "Encounter?_id={{encounter}}"
+  ],
+  "irrelevant": {
+    "what": "The laboratory adds a note to a result",
+    "bundle": {
+      "resourceType": "Bundle",
+      "type": "transaction",
+      "entry": [
+        {
+          "resource": {
+            "resourceType": "Observation",
+            "status": "final",
+            "code": {
+              "coding": [
+                {
+                  "system": "http://loinc.org",
+                  "code": "1988-5",
+                  "display": "C reactive protein [Mass/volume] in Serum or Plasma"
+                }
+              ],
+              "text": "C reactive protein [Mass/volume] in Serum or Plasma"
+            },
+            "subject": {
+              "reference": "Patient/{{patient}}"
+            },
+            "effectiveDateTime": "2026-05-03T07:00:00Z",
+            "valueQuantity": {
+              "value": 41,
+              "unit": "mg/L",
+              "system": "http://unitsofmeasure.org",
+              "code": "mg/L"
+            },
+            "encounter": {
+              "reference": "Encounter/{{encounter}}"
+            },
+            "note": [
+              {
+                "text": "Sample received at 07:20."
+              }
+            ],
+            "id": "{{crp}}"
+          },
+          "request": {
+            "method": "PUT",
+            "url": "Observation/{{crp}}"
+          }
+        }
+      ]
+    }
+  },
+  "relevant": {
+    "what": "A new result arrives: a positive blood culture",
+    "bundle": {
+      "resourceType": "Bundle",
+      "type": "transaction",
+      "entry": [
+        {
+          "resource": {
+            "resourceType": "Observation",
+            "status": "final",
+            "code": {
+              "coding": [
+                {
+                  "system": "http://loinc.org",
+                  "code": "600-7",
+                  "display": "Bacteria identified in Blood by Culture"
+                }
+              ],
+              "text": "Bacteria identified in Blood by Culture"
+            },
+            "subject": {
+              "reference": "Patient/{{patient}}"
+            },
+            "encounter": {
+              "reference": "Encounter/{{encounter}}"
+            },
+            "effectiveDateTime": "2026-05-04T08:40:00Z",
+            "valueString": "Staphylococcus aureus"
+          },
+          "request": {
+            "method": "POST",
+            "url": "Observation"
+          }
+        }
+      ]
+    }
+  },
+  "blocking": {
+    "what": "The encounter is marked as entered in error",
+    "bundle": {
+      "resourceType": "Bundle",
+      "type": "transaction",
+      "entry": [
+        {
+          "resource": {
+            "resourceType": "Encounter",
+            "status": "entered-in-error",
+            "class": {
+              "system": "http://terminology.hl7.org/CodeSystem/v3-ActCode",
+              "code": "IMP",
+              "display": "inpatient encounter"
+            },
+            "subject": {
+              "reference": "Patient/{{patient}}"
+            },
+            "period": {
+              "start": "2026-05-01T10:00:00Z",
+              "end": "2026-05-04T09:00:00Z"
+            },
+            "id": "{{encounter}}"
+          },
+          "request": {
+            "method": "PUT",
+            "url": "Encounter/{{encounter}}"
+          }
+        }
+      ]
+    }
+  }
+}

@@ -10,11 +10,13 @@
 //! its retries, and a restart drops it. What delivery learns about a Subscription is written to
 //! it as `status` and `error`.
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write;
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -22,15 +24,21 @@ use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use refhir_database::Database;
-use refhir_fhir::{Catalog, ConformanceStore, FhirError, RunError};
+use refhir_fhir::{Catalog, ConformanceStore, Criteria, FhirError, RunError};
 use refhir_persistence::{
-    JobLease, JobStatus, JobStore, MemoryJobStore, PersistError, StoredJob, TimestampRange,
+    DocumentLogEntry, JobLease, JobStatus, JobStore, MemoryJobStore, PersistError, StoredJob,
+    TimestampRange,
 };
-use refhir_types::{rfc3339, Order, Timestamp};
+use refhir_types::{rfc3339, Interval, Order, Timestamp};
 use serde_json::{json, Value};
+use tokio::sync::mpsc::error::TrySendError;
 use uuid::Uuid;
 
 use crate::http::{fhir_json_public, AppState, ServerConfig};
+
+mod outbox;
+
+use outbox::Outbox;
 
 /// `kind` of the rows written for `$export`.
 const EXPORT_KIND: &str = "export";
@@ -385,6 +393,8 @@ pub fn attach(
     sockets: Arc<Sockets>,
     stop: crate::http::Stop,
 ) {
+    // Read before the listener is there, so no commit falls between the two.
+    let done = db.latest_ts();
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     db.on_commit(tx);
     let urls = config.terminology_urls.clone();
@@ -396,35 +406,137 @@ pub fn attach(
         catalog,
         store,
         sockets,
-        pending: Mutex::new(Vec::new()),
+        progress: Mutex::new(Progress {
+            done,
+            watches: None,
+        }),
+        outbox: Outbox::default(),
+        ended: AtomicBool::new(false),
         hooks: hook_agent(config.subscription_private_endpoints),
     });
+    #[cfg(test)]
+    let probe = config.delivery.clone();
+    #[cfg(test)]
+    probe.watch(&relay);
     tokio::spawn(async move {
+        let _end = EndOnDrop(relay.clone());
         let mut ticker = tokio::time::interval(Duration::from_secs(2));
+        // Whether the last step was one: there may be more to deliver, with no commit to say so.
+        let mut more = false;
         loop {
             tokio::select! {
                 // The relay holds the database, so this task, not the database, has to end it.
                 _ = stop.stopped() => break,
-                Some(ts) = rx.recv() => {
-                    let relay = relay.clone();
-                    let urls = urls.clone();
-                    tokio::task::spawn_blocking(move || {
-                        drain_hooks(&relay);
-                        deliver_subscriptions(&relay, ts);
-                        if !urls.is_empty() {
-                            fetch_terminology(relay.store.as_ref(), &relay.db, &relay.catalog, &urls);
-                        }
-                    })
-                    .await
-                    .ok();
-                }
-                _ = ticker.tick() => {
-                    let relay = relay.clone();
-                    tokio::task::spawn_blocking(move || drain_hooks(&relay)).await.ok();
-                }
+                // A step delivers whatever has been committed, and not only the commit that woke
+                // it, so the others that are waiting say nothing new.
+                Some(_) = rx.recv(), if !more => while rx.try_recv().is_ok() {},
+                _ = std::future::ready(()), if more => {}
+                _ = ticker.tick() => {}
             }
+            let relay = relay.clone();
+            let urls = urls.clone();
+            #[cfg(test)]
+            let probe = probe.clone();
+            more = tokio::task::spawn_blocking(move || {
+                #[cfg(test)]
+                let _step = probe.steps.blocking_lock();
+                let delivered = deliver_subscriptions(&relay);
+                #[cfg(test)]
+                let sending = !probe.unsent.load(Ordering::Relaxed);
+                #[cfg(not(test))]
+                let sending = true;
+                if sending {
+                    outbox::run(&relay);
+                }
+                if delivered && !urls.is_empty() {
+                    fetch_terminology(relay.store.as_ref(), &relay.db, &relay.catalog, &urls);
+                }
+                delivered
+            })
+            .await
+            .unwrap_or(true);
         }
     });
+}
+
+/// Ends the sending of a relay with the task that runs it, however that ends: a thread between two
+/// notifications sends no more, and lets go of the database.
+struct EndOnDrop(Arc<Relay>);
+
+impl Drop for EndOnDrop {
+    fn drop(&mut self) {
+        self.0.ended.store(true, Ordering::Relaxed);
+    }
+}
+
+/// How a test holds delivery back, and knows when it is done.
+#[cfg(test)]
+#[derive(Clone, Default)]
+pub struct DeliveryProbe {
+    /// Held for each step. While a test has it, nothing is matched.
+    steps: Arc<tokio::sync::Mutex<()>>,
+    /// Whether what is matched is left waiting instead of sent.
+    unsent: Arc<AtomicBool>,
+    relay: Arc<std::sync::OnceLock<std::sync::Weak<Relay>>>,
+}
+
+#[cfg(test)]
+impl std::fmt::Debug for DeliveryProbe {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DeliveryProbe")
+    }
+}
+
+#[cfg(test)]
+impl DeliveryProbe {
+    fn watch(&self, relay: &Arc<Relay>) {
+        let _ = self.relay.set(Arc::downgrade(relay));
+    }
+
+    /// Matches nothing until what this returns is dropped.
+    pub(crate) async fn hold(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        self.steps.clone().lock_owned().await
+    }
+
+    /// Sends nothing until it is called again with `false`.
+    pub(crate) fn hold_sending(&self, held: bool) {
+        self.unsent.store(held, Ordering::Relaxed);
+    }
+
+    /// Returns once `done` is true of the relay between two steps, with all commits matched.
+    async fn until(&self, what: &str, done: impl Fn(&Relay) -> bool) {
+        let relay = self.relay.get().and_then(std::sync::Weak::upgrade);
+        let relay = relay.expect("delivery runs");
+        for _ in 0..1_500 {
+            {
+                let _step = self.steps.lock().await;
+                let matched = relay.progress.lock().expect("progress").done;
+                if matched >= relay.db.latest_ts() && done(&relay) {
+                    return;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("delivery never {what}");
+    }
+
+    /// Returns once everything committed has been matched.
+    pub(crate) async fn matched(&self) {
+        self.until("matched every commit", |_| true).await;
+    }
+
+    /// Returns once everything committed has been matched and sent, and any status that was decided
+    /// on is written. Notifications that wait for their next attempt are left waiting.
+    pub(crate) async fn caught_up(&self) {
+        self.until("caught up", |relay| relay.outbox.is_idle())
+            .await;
+    }
+
+    /// Whether some Subscription has more to be sent than is held for it.
+    pub(crate) fn is_behind(&self) -> bool {
+        let relay = self.relay.get().and_then(std::sync::Weak::upgrade);
+        relay.is_some_and(|relay| relay.outbox.is_behind())
+    }
 }
 
 /// Who asks for an export (see `http::export_caller`).
@@ -926,188 +1038,330 @@ fn field_references(value: Option<&Value>, patient: &str) -> bool {
     }
 }
 
-fn deliver_subscriptions(relay: &Relay, ts: Timestamp) {
-    let db = &*relay.db;
-    let catalog = relay.catalog.read().expect("catalog");
-    let Ok(_model) = catalog.get("Subscription") else {
-        return;
-    };
-    let mut tx = db.begin();
-    let Ok(bundle) = refhir_fhir::dispatch(&mut tx, &catalog, "Subscription/search", &json!({}))
-    else {
-        return;
-    };
-    let entries = bundle
-        .get("entry")
-        .and_then(|value| value.as_array())
-        .cloned()
-        .unwrap_or_default();
-    drop(tx);
-    let end = ts.succ().unwrap_or(Timestamp::MAX_PERSISTED);
-    let Ok(rows) = db.reader().load_documents(
-        TimestampRange {
-            start_inclusive: ts,
-            end_exclusive: end,
-        },
-        Order::Asc,
-    ) else {
-        return;
-    };
-    // The rest-hook notifications to send. They go out once the catalog lock is let go: a dead
-    // endpoint takes seconds to time out, and a writer waiting for the lock would hold every
-    // reader up behind it.
-    let mut deliveries = Vec::<(Arc<Target>, String)>::new();
-    for entry in entries {
-        let Some(subscription) = entry.get("resource") else {
-            continue;
-        };
-        if subscription.get("status").and_then(|value| value.as_str()) == Some("off") {
-            continue;
-        }
-        let criteria = subscription
-            .get("criteria")
-            .and_then(|value| value.as_str())
-            .unwrap_or("");
-        let channel = subscription
-            .pointer("/channel/type")
-            .and_then(|value| value.as_str())
-            .unwrap_or("");
-        let endpoint = subscription
-            .pointer("/channel/endpoint")
-            .and_then(|value| value.as_str())
-            .unwrap_or("");
-        let Some((type_name, query)) = criteria.split_once('?').or(Some((criteria, ""))) else {
-            continue;
-        };
-        // Made at the first match, so a commit that matches nothing costs nothing here.
-        let mut hook: Option<Arc<Target>> = None;
-        for row in &rows {
-            if row.id.tablet.as_str() != type_name {
-                continue;
-            }
-            let Some(text) = row.value.as_deref() else {
-                continue;
-            };
-            let Ok(resource) = serde_json::from_str::<Value>(text) else {
-                continue;
-            };
-            if !criteria_matches(
-                &catalog,
-                db,
-                type_name,
-                query,
-                row.id.id_str().unwrap_or(""),
-            ) {
-                continue;
-            }
-            let body = notification_body(type_name, resource, text);
-            if channel == "rest-hook" {
-                let target = hook
-                    .get_or_insert_with(|| Arc::new(Target::of(subscription, endpoint)))
-                    .clone();
-                deliveries.push((target, body));
-            } else if channel == "websocket" {
-                let id = subscription
-                    .get("id")
-                    .and_then(|value| value.as_str())
-                    .unwrap_or("");
-                relay.sockets.notify(id, &body);
-            }
-        }
-    }
-    drop(catalog);
-    // Each Subscription's notifications go out in order, and Subscriptions side by side, so an
-    // endpoint that is slow or does not answer holds up only its own.
-    let mut by_target = BTreeMap::<String, (Arc<Target>, Vec<String>)>::new();
-    for (target, body) in deliveries {
-        by_target
-            .entry(target.id.clone())
-            .or_insert_with(|| (target.clone(), Vec::new()))
-            .1
-            .push(body);
-    }
-    let queue = Mutex::new(by_target.into_values().collect::<Vec<_>>());
-    // How each Subscription's delivery ended, where that is already known: recorded once all
-    // are sent, and once for each.
-    let outcomes = Mutex::new(BTreeMap::<String, (Arc<Target>, Outcome)>::new());
-    let workers = HOOK_WORKERS.min(queue.lock().expect("hooks").len());
-    std::thread::scope(|scope| {
-        for _ in 0..workers {
-            scope.spawn(|| loop {
-                let Some((target, bodies)) = queue.lock().expect("hooks").pop() else {
-                    break;
-                };
-                for body in bodies {
-                    if let Some(outcome) = post_hook(relay, &target, &body) {
-                        outcomes
-                            .lock()
-                            .expect("hooks")
-                            .entry(target.id.clone())
-                            .or_insert((target.clone(), outcome));
-                    }
-                }
-            });
-        }
+/// Where delivery has got to in the log of commits.
+struct Progress {
+    /// Everything committed up to here has been delivered.
+    done: Timestamp,
+    /// The Subscriptions as they were at `done`, once they have been read. The commits that come
+    /// after keep them up to date, so they are not read again.
+    watches: Option<Watches>,
+}
+
+/// The Subscriptions at one commit, by id.
+type Watches = BTreeMap<String, Watch>;
+
+/// What a Subscription asks for.
+struct Watch {
+    /// The type and the query of its `criteria`.
+    type_name: String,
+    query: String,
+    /// What is stored, for its channel.
+    subscription: Value,
+}
+
+/// Most commits delivered in one step. One read of the log covers them all, so delivery that is
+/// behind takes larger steps and catches up, and a step holds no more than this in memory.
+const DELIVERY_STEP: u64 = 64;
+
+/// The notifications of a step, by Subscription id, each Subscription's in commit order.
+type Notifications = BTreeMap<String, Vec<Arc<str>>>;
+
+/// A Subscription as it is now, and what it is sent.
+type Sending = (Value, Vec<Arc<str>>);
+
+/// Whether the resource of a Subscription says it is not to be delivered.
+fn is_off(subscription: &Value) -> bool {
+    subscription.get("status").and_then(Value::as_str) == Some("off")
+}
+
+/// Whether its last notification failed for good.
+fn is_in_error(subscription: &Value) -> bool {
+    subscription.get("status").and_then(Value::as_str) == Some("error")
+}
+
+fn channel_type(subscription: &Value) -> Option<&str> {
+    subscription
+        .pointer("/channel/type")
+        .and_then(Value::as_str)
+}
+
+/// Keeps `watches` as the Subscription `id` was written, or deleted (`None`).
+fn watch(watches: &mut Watches, id: &str, subscription: Option<Value>) {
+    let wanted = subscription.filter(|subscription| {
+        !is_off(subscription)
+            && matches!(channel_type(subscription), Some("rest-hook" | "websocket"))
     });
-    for (target, outcome) in outcomes.into_inner().expect("hooks").into_values() {
-        relay.record(&target, outcome);
+    let Some(subscription) = wanted else {
+        watches.remove(id);
+        return;
+    };
+    let criteria = subscription
+        .get("criteria")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let (type_name, query) = criteria.split_once('?').unwrap_or((criteria, ""));
+    let watch = Watch {
+        type_name: type_name.to_string(),
+        query: query.to_string(),
+        subscription,
+    };
+    watches.insert(id.to_string(), watch);
+}
+
+/// Delivers the next step of the commits that have not been, in the order they were made. Says
+/// whether there was anything to do and it was done: there may be more.
+///
+/// What a commit is notified to is decided as it was at that commit, however late this runs: the
+/// Subscriptions there were, the version of each resource it wrote, and what their chains and
+/// `_has` reach. Where a notification goes, and whether it still goes, is decided on the
+/// Subscription as it is now, as it is for a retry.
+fn deliver_subscriptions(relay: &Relay) -> bool {
+    let latest = relay.db.latest_ts();
+    let (from, to, watches) = {
+        let mut progress = relay.progress.lock().expect("progress");
+        if progress.done >= latest {
+            return false;
+        }
+        let from = progress.done;
+        let to = Timestamp::from_u64(from.as_u64().saturating_add(DELIVERY_STEP))
+            .map_or(latest, |step| step.min(latest));
+        // Taken as done before it is, so that a step that panics is not run again for ever.
+        progress.done = to;
+        (from, to, progress.watches.take())
+    };
+    match notifications(relay, from, to, watches) {
+        Ok((watches, due)) => {
+            relay.progress.lock().expect("progress").watches = watches;
+            send_notifications(relay, due, from, to);
+            true
+        }
+        Err(error) => {
+            // Nothing of this step was sent. It is tried again at the next commit or tick.
+            tracing::warn!(%error, "could not read what to notify Subscriptions of; trying again");
+            relay.progress.lock().expect("progress").done = from;
+            false
+        }
     }
 }
 
-/// How many Subscriptions' notifications are sent at once.
-const HOOK_WORKERS: usize = 8;
+/// What the commits after `from` and up to `to` notify, each Subscription with its notifications,
+/// and the Subscriptions at `to`. An error means the database could not be read.
+fn notifications(
+    relay: &Relay,
+    from: Timestamp,
+    to: Timestamp,
+    watches: Option<Watches>,
+) -> Result<(Option<Watches>, Vec<Sending>), FhirError> {
+    let Some((watches, due)) = matched(relay, from, to, watches, None)? else {
+        return Ok((None, Vec::new()));
+    };
+    if due.is_empty() {
+        return Ok((Some(watches), Vec::new()));
+    }
+    let db = &*relay.db;
+    let catalog = relay.catalog.read().expect("catalog");
+    let Ok(model) = catalog.get("Subscription") else {
+        return Ok((None, Vec::new()));
+    };
+    // Read after the commits were matched, so what a client did to a Subscription in the meantime
+    // counts: one that is gone or `off` is not sent what waited for it.
+    let mut now = db.begin();
+    let ids: Vec<_> = due.keys().map(|id| (model.tablet(), id.clone())).collect();
+    if now.begin_timestamp() > to {
+        now.prefetch(&ids)?;
+    }
+    let mut sends = Vec::with_capacity(due.len());
+    for (id, bodies) in due {
+        let subscription = if now.begin_timestamp() > to {
+            now.get(&model.tablet(), &id, &model.by_id())?
+                .map(|stored| stored.json)
+        } else {
+            watches.get(&id).map(|watch| watch.subscription.clone())
+        };
+        if let Some(subscription) = subscription.filter(|subscription| !is_off(subscription)) {
+            sends.push((subscription, bodies));
+        }
+    }
+    Ok((Some(watches), sends))
+}
+
+/// What the commits after `from` and up to `to` notify the Subscription `id` of: the same as when
+/// they were first matched, for one that has got too far behind to hold it.
+fn notifications_of(
+    relay: &Relay,
+    id: &str,
+    from: Timestamp,
+    to: Timestamp,
+) -> Result<Vec<Arc<str>>, FhirError> {
+    let found = matched(relay, from, to, None, Some(id))?;
+    Ok(found
+        .and_then(|(_, mut due)| due.remove(id))
+        .unwrap_or_default())
+}
+
+/// The notifications the commits after `from` and up to `to` make, and the Subscriptions at `to`.
+/// `watches` are the Subscriptions at `from`, if they are known. With `only`, the others are left
+/// out of it all. `None` is a server without the type.
+fn matched(
+    relay: &Relay,
+    from: Timestamp,
+    to: Timestamp,
+    watches: Option<Watches>,
+    only: Option<&str>,
+) -> Result<Option<(Watches, Notifications)>, FhirError> {
+    let db = &*relay.db;
+    let catalog = relay.catalog.read().expect("catalog");
+    // A server without the type has no Subscriptions. They are read when it gets it.
+    let Ok(model) = catalog.get("Subscription") else {
+        return Ok(None);
+    };
+    let mut watches = match (watches, only) {
+        (Some(watches), _) => watches,
+        (None, Some(id)) => {
+            let mut watches = Watches::new();
+            let stored = db.begin_at(from).get(&model.tablet(), id, &model.by_id())?;
+            watch(&mut watches, id, stored.map(|stored| stored.json));
+            watches
+        }
+        (None, None) => {
+            let mut watches = Watches::new();
+            for row in db
+                .begin_at(from)
+                .index_range(&model.by_id(), Interval::all())?
+            {
+                watch(&mut watches, row.id.id_str().unwrap_or(""), Some(row.json));
+            }
+            watches
+        }
+    };
+    let rows = db.reader().load_documents(
+        TimestampRange {
+            start_inclusive: from.succ().unwrap_or(Timestamp::MAX_PERSISTED),
+            end_exclusive: to.succ().unwrap_or(Timestamp::MAX_PERSISTED),
+        },
+        Order::Asc,
+    )?;
+    let mut due = Notifications::new();
+    let mut parsed = ParsedCriteria::new();
+    for commit in rows.chunk_by(|left, right| left.ts == right.ts) {
+        for row in commit {
+            let id = row.id.id_str().unwrap_or("");
+            if row.id.tablet.as_str() == "Subscription" && only.is_none_or(|only| only == id) {
+                let subscription = row
+                    .value
+                    .as_deref()
+                    .and_then(|text| serde_json::from_str(text).ok());
+                watch(&mut watches, id, subscription);
+            }
+        }
+        notify_commit(db, &catalog, &watches, commit, &mut parsed, &mut due)?;
+    }
+    Ok(Some((watches, due)))
+}
+
+/// The criteria of the Subscriptions of a step, by type and query, read against the catalog once.
+/// `None` is one the server cannot search with, which matches nothing.
+type ParsedCriteria = BTreeMap<(String, String), Option<Criteria>>;
+
+/// Adds to `due` what one commit notifies. The Subscriptions with the same criteria share the
+/// answer, so a list that many clients watch is matched once.
+fn notify_commit(
+    db: &Database,
+    catalog: &Catalog,
+    watches: &Watches,
+    commit: &[DocumentLogEntry],
+    parsed: &mut ParsedCriteria,
+    due: &mut Notifications,
+) -> Result<(), FhirError> {
+    let mut written = BTreeMap::<&str, Vec<(Value, Arc<str>)>>::new();
+    let mut matched = BTreeMap::<(&str, &str), Vec<Arc<str>>>::new();
+    let mut tx = None;
+    for (id, watch) in watches {
+        let type_name = watch.type_name.as_str();
+        let written = match written.entry(type_name) {
+            Entry::Occupied(known) => known.into_mut(),
+            Entry::Vacant(unknown) => unknown.insert(written_of(commit, type_name)),
+        };
+        if written.is_empty() {
+            continue;
+        }
+        let bodies = match matched.entry((type_name, watch.query.as_str())) {
+            Entry::Occupied(known) => known.into_mut(),
+            Entry::Vacant(unknown) => {
+                let mut bodies = Vec::new();
+                if watch.query.is_empty() {
+                    bodies.extend(written.iter().map(|(_, body)| body.clone()));
+                } else if let Some(criteria) = parsed
+                    .entry((watch.type_name.clone(), watch.query.clone()))
+                    .or_insert_with(|| {
+                        Criteria::parse(catalog, type_name, &jobs_query(&watch.query)).ok()
+                    })
+                {
+                    // The database as the commit left it.
+                    let tx = tx.get_or_insert_with(|| db.begin_at(commit[0].ts));
+                    for (resource, body) in written.iter() {
+                        match criteria.matches(tx, catalog, type_name, resource) {
+                            Ok(true) => bodies.push(body.clone()),
+                            Err(error @ FhirError::Storage(_)) => return Err(error),
+                            Ok(false) | Err(_) => {}
+                        }
+                    }
+                }
+                unknown.insert(bodies)
+            }
+        };
+        if !bodies.is_empty() {
+            due.entry(id.clone())
+                .or_default()
+                .extend(bodies.iter().cloned());
+        }
+    }
+    Ok(())
+}
+
+/// The resources of a type that a commit created or updated, each with what a notification of it
+/// carries.
+fn written_of(commit: &[DocumentLogEntry], type_name: &str) -> Vec<(Value, Arc<str>)> {
+    commit
+        .iter()
+        .filter(|row| row.id.tablet.as_str() == type_name)
+        .filter_map(|row| {
+            let text = row.value.as_deref()?;
+            let resource = serde_json::from_str::<Value>(text).ok()?;
+            let body = notification_body(type_name, &resource, text);
+            Some((resource, body))
+        })
+        .collect()
+}
+
+/// Sends the notifications of a step, which is the commits after `from` and up to `to`, or leaves
+/// them to be sent: those of each Subscription in order.
+fn send_notifications(relay: &Relay, sends: Vec<Sending>, from: Timestamp, to: Timestamp) {
+    for (subscription, bodies) in sends {
+        let id = subscription.get("id").and_then(Value::as_str).unwrap_or("");
+        match channel_type(&subscription) {
+            Some("websocket") => relay.sockets.notify(id, &bodies),
+            Some("rest-hook") => relay
+                .outbox
+                .add(id, is_in_error(&subscription), bodies, from, to),
+            _ => {}
+        }
+    }
+}
 
 /// The text a notification carries for `resource`, which is the stored text unless the resource
 /// is a Subscription. Its `channel.header` entries are credentials for its own receiver, so they
 /// are left out of what another Subscription's receiver is sent (a Subscription whose criteria
 /// are `Subscription` is notified of every other one).
-fn notification_body(type_name: &str, mut resource: Value, text: &str) -> String {
+fn notification_body(type_name: &str, resource: &Value, text: &str) -> Arc<str> {
     if type_name != "Subscription" {
-        return text.to_string();
+        return text.into();
     }
+    let mut resource = resource.clone();
     if let Some(channel) = resource.get_mut("channel").and_then(Value::as_object_mut) {
         channel.remove("header");
     }
-    resource.to_string()
-}
-
-fn criteria_matches(
-    catalog: &Catalog,
-    db: &Database,
-    type_name: &str,
-    query: &str,
-    id: &str,
-) -> bool {
-    if query.is_empty() {
-        return true;
-    }
-    if catalog.get(type_name).is_err() {
-        return false;
-    }
-    let mut args = serde_json::Map::new();
-    for (key, value) in jobs_query(query) {
-        args.insert(key, Value::String(value));
-    }
-    let mut tx = db.begin();
-    let Ok(bundle) = refhir_fhir::dispatch(
-        &mut tx,
-        catalog,
-        &format!("{type_name}/search"),
-        &Value::Object(args),
-    ) else {
-        return false;
-    };
-    bundle
-        .get("entry")
-        .and_then(|value| value.as_array())
-        .is_some_and(|entries| {
-            entries.iter().any(|entry| {
-                entry
-                    .pointer("/resource/id")
-                    .and_then(|value| value.as_str())
-                    == Some(id)
-            })
-        })
+    resource.to_string().into()
 }
 
 /// The open `$websocket` sockets of one server's Subscriptions, by Subscription id. Each server
@@ -1120,6 +1374,11 @@ pub struct Sockets(Mutex<BTreeMap<String, tokio::sync::mpsc::Sender<String>>>);
 /// that falls this far behind is let go: its socket closes, and it may open another.
 const SOCKET_QUEUE: usize = 1024;
 
+/// How long one step of delivery waits in all for room in the queue of a client that does read. A
+/// step can hold more notifications than the queue does, and they are made faster than any client
+/// takes them. Past this the client is too slow, and is let go.
+const SOCKET_PATIENCE: Duration = Duration::from_secs(1);
+
 impl Sockets {
     pub fn register(&self, id: String) -> tokio::sync::mpsc::Receiver<String> {
         let (tx, rx) = tokio::sync::mpsc::channel(SOCKET_QUEUE);
@@ -1127,15 +1386,36 @@ impl Sockets {
         rx
     }
 
-    fn notify(&self, id: &str, payload: &str) {
-        let mut sockets = self.0.lock().expect("sockets");
-        let Some(sender) = sockets.get(id) else {
+    fn notify(&self, id: &str, payloads: &[Arc<str>]) {
+        // Not held while waiting for one client, which other sockets have no part in.
+        let Some(sender) = self.0.lock().expect("sockets").get(id).cloned() else {
             return;
         };
-        if sender.try_send(payload.to_string()).is_err() {
-            // Full (the client stopped reading) or closed: either way it is not listening, and
-            // what would wait for it must not grow without end.
-            sockets.remove(id);
+        let mut patience = None;
+        for payload in payloads {
+            let mut message = payload.to_string();
+            loop {
+                message = match sender.try_send(message) {
+                    Ok(()) => break,
+                    Err(TrySendError::Full(message))
+                        if patience.get_or_insert_with(Instant::now).elapsed()
+                            < SOCKET_PATIENCE =>
+                    {
+                        message
+                    }
+                    // Full (the client stopped reading) or closed: either way it is not listening,
+                    // and what would wait for it must not grow without end.
+                    Err(_) => {
+                        let mut sockets = self.0.lock().expect("sockets");
+                        // Unless another connection has taken its place.
+                        if sockets.get(id).is_some_and(|now| now.same_channel(&sender)) {
+                            sockets.remove(id);
+                        }
+                        return;
+                    }
+                };
+                std::thread::sleep(Duration::from_millis(2));
+            }
         }
     }
 }
@@ -1233,9 +1513,12 @@ struct Relay {
     catalog: Arc<std::sync::RwLock<Catalog>>,
     store: Arc<dyn ConformanceStore>,
     sockets: Arc<Sockets>,
-    /// Notifications that failed and wait for another attempt. They are held in memory only: a
-    /// restart loses them.
-    pending: Mutex<Vec<PendingHook>>,
+    progress: Mutex<Progress>,
+    /// The rest-hook notifications that are still to be sent, or to be tried again. They are held
+    /// in memory only: a restart loses them.
+    outbox: Outbox,
+    /// Whether the server these belong to is no longer served.
+    ended: AtomicBool,
     /// What sends the notifications (see [`hook_agent`]).
     hooks: ureq::Agent,
 }
@@ -1251,7 +1534,7 @@ struct Target {
 }
 
 impl Target {
-    fn of(subscription: &Value, endpoint: &str) -> Target {
+    fn of(subscription: &Value) -> Target {
         Target {
             id: subscription
                 .get("id")
@@ -1262,9 +1545,17 @@ impl Target {
                 .get("status")
                 .and_then(Value::as_str)
                 .map(str::to_string),
-            endpoint: endpoint.to_string(),
+            endpoint: subscription
+                .pointer("/channel/endpoint")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
             headers: channel_headers(subscription),
         }
+    }
+
+    fn is_in_error(&self) -> bool {
+        self.status.as_deref() == Some("error")
     }
 }
 
@@ -1277,14 +1568,6 @@ enum Outcome {
 /// A failure that is recorded as it is: stamped with the time.
 fn failure(message: &str) -> Outcome {
     Outcome::Failed(format!("{}: {message}", rfc3339(now_ms())))
-}
-
-struct PendingHook {
-    target: Arc<Target>,
-    body: String,
-    attempts: u8,
-    /// Not sent again before this.
-    due: Instant,
 }
 
 /// R4 `channel.header`: each entry is `Name: value`, and a name appears once.
@@ -1331,36 +1614,27 @@ fn channel_headers(subscription: &Value) -> Result<Vec<(String, String)>, String
 }
 
 impl Relay {
-    /// The Subscription as it is stored now, or `None` if there is none.
-    fn subscription(&self, id: &str) -> Option<Value> {
-        refhir_fhir::commit_operation(
-            self.store.as_ref(),
-            &self.db,
-            &self.catalog,
-            "Subscription/read",
-            &json!({"id": id}),
-        )
-        .ok()
-        .map(|run| run.value)
+    fn has_ended(&self) -> bool {
+        self.ended.load(Ordering::Relaxed)
     }
 
-    /// `target` as its Subscription says it is now, for a notification that is being retried. It
-    /// is `None` when the notification should not go out any more: the Subscription is gone, is
-    /// `off`, or sends somewhere else than it did. A header that was rotated since is the one
-    /// sent.
-    fn refreshed(&self, target: &Target) -> Option<Arc<Target>> {
-        let subscription = self.subscription(&target.id)?;
-        let endpoint = subscription
-            .pointer("/channel/endpoint")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let live = subscription.get("status").and_then(Value::as_str) != Some("off")
-            && subscription
-                .pointer("/channel/type")
-                .and_then(Value::as_str)
-                == Some("rest-hook")
-            && endpoint == target.endpoint;
-        live.then(|| Arc::new(Target::of(&subscription, endpoint)))
+    /// The Subscription as it is stored now, or `None` if there is none.
+    fn subscription(&self, id: &str) -> Result<Option<Value>, FhirError> {
+        let catalog = self.catalog.read().expect("catalog");
+        let Ok(model) = catalog.get("Subscription") else {
+            return Ok(None);
+        };
+        let stored = self.db.begin().get(&model.tablet(), id, &model.by_id())?;
+        Ok(stored.map(|stored| stored.json))
+    }
+
+    /// Where the Subscription's notifications go now, or `None` when they should not go out any
+    /// more: it is gone, is `off`, or is no `rest-hook`.
+    fn current(&self, id: &str) -> Result<Option<Target>, FhirError> {
+        let live = self.subscription(id)?.filter(|subscription| {
+            !is_off(subscription) && channel_type(subscription) == Some("rest-hook")
+        });
+        Ok(live.map(|subscription| Target::of(&subscription)))
     }
 
     /// Write how deliveries are going into the Subscription, as R4 intends: `status` becomes
@@ -1376,10 +1650,10 @@ impl Relay {
     /// and nothing is written.
     fn record(&self, target: &Target, outcome: Outcome) {
         // Nothing to undo for a delivery to a Subscription that was not in error when it was sent.
-        if matches!(outcome, Outcome::Delivered) && target.status.as_deref() != Some("error") {
+        if matches!(outcome, Outcome::Delivered) && !target.is_in_error() {
             return;
         }
-        let Some(subscription) = self.subscription(&target.id) else {
+        let Ok(Some(subscription)) = self.subscription(&target.id) else {
             return;
         };
         let status = subscription.get("status").and_then(Value::as_str);
@@ -1436,76 +1710,6 @@ impl Relay {
             }
             Err(err) => {
                 tracing::warn!(subscription = %target.id, error = %err, "could not update subscription status")
-            }
-        }
-    }
-}
-
-/// Send a notification, trying a few times a moment apart. If every try fails it is queued for
-/// the retry queue and nothing is known yet; otherwise this says how it ended.
-fn post_hook(relay: &Relay, target: &Arc<Target>, body: &str) -> Option<Outcome> {
-    if target.endpoint.is_empty() {
-        return Some(failure("the rest-hook channel has no endpoint"));
-    }
-    let headers = match &target.headers {
-        Ok(headers) => headers,
-        // The same entries would fail again.
-        Err(message) => return Some(failure(message)),
-    };
-    for attempt in 1..=HOOK_QUICK_ATTEMPTS {
-        if http_post(&relay.hooks, &target.endpoint, headers, body).is_ok() {
-            return Some(Outcome::Delivered);
-        }
-        if attempt < HOOK_QUICK_ATTEMPTS {
-            std::thread::sleep(Duration::from_millis(40 * u64::from(attempt)));
-        }
-    }
-    relay.pending.lock().expect("hooks").push(PendingHook {
-        target: target.clone(),
-        body: body.to_string(),
-        attempts: HOOK_QUICK_ATTEMPTS,
-        due: Instant::now() + HOOK_RETRY_GAP,
-    });
-    None
-}
-
-fn drain_hooks(relay: &Relay) {
-    let now = Instant::now();
-    let batch = std::mem::take(&mut *relay.pending.lock().expect("hooks"));
-    for mut hook in batch {
-        if hook.due > now {
-            relay.pending.lock().expect("hooks").push(hook);
-            continue;
-        }
-        // The Subscription may have changed since this was queued; if it has gone, is `off` or
-        // sends elsewhere, the notification ends here.
-        let Some(target) = relay.refreshed(&hook.target) else {
-            continue;
-        };
-        hook.target = target;
-        let headers = match &hook.target.headers {
-            Ok(headers) => headers,
-            Err(message) => {
-                relay.record(&hook.target, failure(message));
-                continue;
-            }
-        };
-        hook.attempts = hook.attempts.saturating_add(1);
-        match http_post(&relay.hooks, &hook.target.endpoint, headers, &hook.body) {
-            Ok(()) => relay.record(&hook.target, Outcome::Delivered),
-            Err(error) if hook.attempts >= HOOK_ATTEMPTS => {
-                tracing::warn!(subscription = %hook.target.id, attempts = hook.attempts, "rest-hook notification given up on");
-                relay.record(
-                    &hook.target,
-                    failure(&format!(
-                        "notification not delivered after {} attempts: {error}",
-                        hook.attempts
-                    )),
-                );
-            }
-            Err(_) => {
-                hook.due = Instant::now() + HOOK_RETRY_GAP;
-                relay.pending.lock().expect("hooks").push(hook);
             }
         }
     }
