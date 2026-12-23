@@ -4327,7 +4327,7 @@ async fn rest_hook_retries_after_a_failure() {
 
 /// An app whose `Subscription` has the elements a delivery reads (`criteria`, the channel and its
 /// headers) and the ones the server writes back (`status` and `error`), as R4's does.
-fn subscription_app() -> axum::Router {
+pub(crate) fn subscription_app() -> axum::Router {
     let (db, catalog, store) = subscription_parts();
     // Its receivers listen on this machine.
     crate::app_with(
@@ -4431,9 +4431,10 @@ async fn subscription_versions(app: &axum::Router, id: &str) -> usize {
     history.body["entry"].as_array().map_or(0, Vec::len)
 }
 
-/// Delivery is one loop that takes commits in order. A Subscription on every patient, answered
-/// at once, therefore says when it has got through everything committed before the patient the
-/// notification is for: including any status it decided to write about another Subscription.
+/// Delivery is one loop that takes commits in order, a step of one or more at a time. A
+/// Subscription on every patient, answered at once, therefore says when it has got through every
+/// step before the one with the patient the notification is for: including any status it decided to
+/// write about another Subscription.
 /// Waiting on it is how a test shows that something did *not* happen, with no fixed sleep.
 struct Barrier {
     app: axum::Router,
@@ -4463,9 +4464,16 @@ impl Barrier {
         }
     }
 
-    /// Return once delivery has got through everything committed so far. The patient is not
-    /// active, so no Subscription on `Patient?active=true` is woken by it.
+    /// Return once delivery has got through everything committed so far. What was committed just
+    /// before the first patient can be in the same step as it, still being sent when it is told
+    /// of; the second is written after that, so it is in a later step.
     async fn caught_up(&mut self) {
+        self.next_step().await;
+        self.next_step().await;
+    }
+
+    /// The patient is not active, so no Subscription on `Patient?active=true` is woken by it.
+    async fn next_step(&mut self) {
         self.reached += 1;
         let id = format!("barrier-{}", self.reached);
         let written = put(
@@ -4859,7 +4867,7 @@ async fn a_notification_of_a_subscription_leaves_out_its_header_credentials() {
     );
 }
 
-fn read_http_request(stream: &mut std::net::TcpStream) -> String {
+pub(crate) fn read_http_request(stream: &mut std::net::TcpStream) -> String {
     let mut buffer = Vec::new();
     let mut chunk = [0_u8; 2048];
     let start = std::time::Instant::now();

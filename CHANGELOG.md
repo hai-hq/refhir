@@ -45,6 +45,14 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   endpoints that answer `404`. An MCP client such as Codex then started a sign-in that failed. A
   tenant that trusts another authorization server still names it. See
   [Authorization](docs/mcp.md#authorization).
+- **Subscriptions keep up with writes, and a late notification is not lost.** Each write is judged
+  as of its own commit, chained parameters and `_has` included. Before, it was judged on the
+  database at the time of delivery, so a resource that had changed again by then sent nothing.
+  Delivery matches only what a commit wrote, once for all Subscriptions with the same criteria, and
+  takes several commits at a time when it is behind. Before, it ran the whole search for each
+  Subscription and each resource. A database error during delivery is tried again and no longer
+  drops the commit. `_count` and `_summary` in the criteria no longer limit what is notified. See
+  [Subscriptions](docs/fhir-api.md#subscriptions).
 
 ## [0.1.2] - 2026-12-20
 

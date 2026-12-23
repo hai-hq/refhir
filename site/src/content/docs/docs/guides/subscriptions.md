@@ -98,6 +98,9 @@ socket is connected is not kept.
 
 - **Only creates and updates are notified.** A delete sends nothing. A resource that stops
   matching sends nothing, and neither does a resource that never matched.
+- **A notification carries the version that matched.** Each write is judged as it was when it was
+  committed. If the resource has changed since, you still get the version that matched, and one
+  notification for each later version that matches. Read the resource for its current state.
 - **The server never changes a Subscription's `status`.** It stays whatever you posted, and a
   failing endpoint does not move it to `error`. Delivery is skipped only when the status is `off`,
   so setting it to `off` is how you pause one.

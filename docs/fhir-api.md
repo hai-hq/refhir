@@ -823,7 +823,11 @@ primary delivers, so a replica neither sends notifications nor serves `$websocke
 ([clustering](clustering.md)).
 
 **What is notified.** A *create or update* of a resource of the criteria's type that matches its
-query. The query is run against the new version, so, as R4 defines it:
+query. The query is judged as of the commit that wrote the resource: on the version it wrote, and
+for a chained parameter or `_has`, on the other resources as they were then. The notification
+carries that version. So a delivery that runs late still tells of every version that matched, in
+the order they were written, and never sends a version that did not match. `meta.versionId` says
+which version it is; read the resource for its current state. As R4 defines it:
 
 - A **delete** sends nothing.
 - A resource that **stops matching** (`Patient?active=true` after `active` becomes `false`) sends
@@ -833,6 +837,11 @@ query. The query is run against the new version, so, as R4 defines it:
 - A Subscription whose `status` is `off` is skipped. Any other status delivers, `requested` and
   `error` included. The server does not move `requested` to `active` when it accepts one.
 - A transaction Bundle notifies once for each matching resource it wrote.
+- `_sort`, `_count`, `_include` and the other parameters that shape a result do not change what is
+  notified.
+- A change to the Subscription's `criteria` applies to what is written after it. A notification that
+  has not gone out yet goes to the channel as it is now, and does not go out if the Subscription has
+  been deleted or set to `off`.
 
 **Who may write one.** A Subscription is sent everything its criteria match, so with SMART the
 token that writes one, or opens its `$websocket`, must be allowed to search all of that without a
@@ -909,7 +918,8 @@ resource as a raw JSON text frame. There is no handshake (R4's `bind` and `bound
 implemented) and frames from the client are ignored. The route does not check that `{id}` names a
 Subscription or that `{type}` is right, and keeps one socket per id: a second connection for the
 same id replaces the first, which is closed. A notification made while no socket is connected is
-lost. `status` never changes for this channel, since there is no delivery to fail.
+lost, and a client that falls more than 1024 notifications behind and does not catch up is
+disconnected. `status` never changes for this channel, since there is no delivery to fail.
 
 R5 topic-based Subscriptions (`SubscriptionTopic`) are not supported.
 
