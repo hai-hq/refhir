@@ -252,7 +252,9 @@ jobs:
       # Two tenants on one database are given the packages the first installed, without storing
       # them again.
       - name: Test tenants sharing packages
-        run: cargo test -p refhir-fhir --locked --test shared_catalog
+        run: >-
+          cargo test -p refhir-fhir --locked --test shared_catalog
+          --test shared_core_postgres --test shared_install_postgres
 
       # The service above does not speak TLS, so this starts a TLS-only Postgres of its own
       # (certificates, client-certificate role and all) and runs the TLS tests against it.
