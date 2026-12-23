@@ -334,6 +334,8 @@ stop when the session ends.
 
 - A session has one stream; opening another closes the first.
 - A URI that changes several times before the client takes its notification is announced once.
+- A burst of writes does not end a watch. It is folded into few notifications, and the client is
+  always told after the last write. See [Bursts of writes](sync-protocol.md#bursts-of-writes).
 - While no stream is open, nothing is run for a watch: a write is only noted. When a stream opens,
   each noted watch is run again and announced if its answer changed.
 - A session may watch `max_watches` resources (100), or fewer where the server holds `/sync`

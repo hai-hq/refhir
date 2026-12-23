@@ -1,4 +1,4 @@
-//! A live query and a burst of commits that it reads.
+//! A live query, or a resource watched over MCP, and a burst of commits that it reads.
 //!
 //! A commit can overtake a run of a live query in two ways. It can be published while the query
 //! runs, or it can still be on its way to storage when the run ends: its timestamp is taken, and
@@ -11,7 +11,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
-use futures_util::SinkExt;
+use axum::body::Body;
+use futures_util::{SinkExt, StreamExt};
 use refhir_database::Database;
 use refhir_fhir::{import_resource, install_package_dir, minir4_dir, Catalog};
 use refhir_persistence::{
@@ -24,8 +25,10 @@ use serde_json::{json, Value};
 use tokio::net::TcpListener;
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::Message;
+use tower::ServiceExt;
 
 use crate::app;
+use crate::mcp_tests::{Client, Events, Modern};
 use crate::tests::{connect, next_json, patient};
 
 type Socket =
@@ -477,4 +480,117 @@ async fn a_live_query_survives_a_commit_that_is_slow_to_reach_storage() {
             .is_err(),
         "a result came though nothing changed"
     );
+}
+
+/// The patients that are active, as a resource to watch over MCP.
+const ACTIVE: &str = "fhir://Patient?active=true&_count=100";
+
+/// An event stream on [`ACTIVE`]. A refusal is a failure.
+async fn events(client: &mut Modern) -> Events {
+    let watch = json!({"name": "fhir.resource.changed", "arguments": {"uri": ACTIVE}});
+    let mut events = client.open("events/stream", watch).await.1.unwrap();
+    let active = events.next_told().await;
+    assert_eq!(active["method"], "notifications/events/active", "{active}");
+    events
+}
+
+/// Reads events until the one that names every patient, and gives how many came. Each has to name
+/// the patients there were after some commit, and the end of the subscription is a failure.
+async fn follow_events(events: &mut Events, mut seen: usize, all: usize) -> usize {
+    let mut told = 0;
+    while seen < all {
+        let event = events.next_told().await;
+        assert_eq!(event["method"], "notifications/events/event", "{event}");
+        let basis: BTreeSet<String> = event["params"]["data"]["basis"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|token| token.as_str().unwrap())
+            .map(|token| token["Patient/".len()..token.find('@').unwrap()].to_string())
+            .collect();
+        told += 1;
+        assert_eq!(basis, after(basis.len()), "a result that no commit had");
+        assert!(basis.len() > seen, "{} after {seen}", basis.len());
+        seen = basis.len();
+    }
+    told
+}
+
+/// A resource is watched over MCP, and stays watched, while a commit overtakes every run of it.
+/// The client is told of the last one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_watched_resource_survives_commits_that_overtake_every_run_of_it() {
+    let (store, db, catalog) = primary();
+    let app = app(db.clone(), catalog.clone(), Arc::new(store.store.clone()));
+    let mut client = Modern::new(&app, None);
+    let (left, made) = overtake_every_run(&store, &db, &db, &catalog);
+
+    left.store(COMMITS, Ordering::SeqCst);
+    let mut events = events(&mut client).await;
+    let told = follow_events(&mut events, 0, COMMITS).await;
+    assert!(told < COMMITS, "{told} events for {COMMITS} commits");
+    store.quiet().await;
+
+    let n = made.fetch_add(1, Ordering::SeqCst);
+    left.store(COMMITS, Ordering::SeqCst);
+    OVERTAKING.set(true);
+    admit(&db, &catalog, &format!("p{n:02}"));
+    OVERTAKING.set(false);
+    let told = follow_events(&mut events, COMMITS, 2 * COMMITS + 1).await;
+    assert!(told < COMMITS, "{told} events for {COMMITS} commits");
+    store.quiet().await;
+}
+
+/// The same for a watch that was made before the commits came.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resource_that_is_watched_already_is_not_let_go_in_a_burst() {
+    let (store, db, catalog) = primary();
+    let app = app(db.clone(), catalog.clone(), Arc::new(store.store.clone()));
+    let mut client = Modern::new(&app, None);
+    let mut events = events(&mut client).await;
+    let (left, made) = overtake_every_run(&store, &db, &db, &catalog);
+    let n = made.fetch_add(1, Ordering::SeqCst);
+    left.store(COMMITS, Ordering::SeqCst);
+    OVERTAKING.set(true);
+    admit(&db, &catalog, &format!("p{n:02}"));
+    OVERTAKING.set(false);
+    follow_events(&mut events, 0, COMMITS + 1).await;
+}
+
+/// A session watches a resource while a commit is on its way to storage, with no stream open.
+/// Nothing is run for it until one opens, and then the client is told of the commit.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_watch_that_was_overtaken_waits_for_a_stream() {
+    let (store, db, catalog) = primary();
+    let app = app(db.clone(), catalog.clone(), Arc::new(store.store.clone()));
+    admit(&db, &catalog, "p00");
+    let mut client = Client::new(&app, None);
+    client.initialize("").await;
+
+    store.hold("p01");
+    let slow = {
+        let (db, catalog) = (db.clone(), catalog.clone());
+        tokio::task::spawn_blocking(move || admit(&db, &catalog, "p01"))
+    };
+    store.reached("p01").await;
+    let watched = client
+        .call("resources/subscribe", json!({"uri": ACTIVE}))
+        .await;
+    assert!(watched.get("error").is_none(), "{watched}");
+    store.quiet().await;
+    store.release("p01");
+    slow.await.unwrap();
+
+    let request = client.request("GET", "/mcp").body(Body::empty()).unwrap();
+    let stream = app.clone().oneshot(request).await.unwrap();
+    let mut stream = stream.into_body().into_data_stream();
+    let told = timeout(Duration::from_secs(5), async {
+        let mut seen = String::new();
+        while !seen.contains("notifications/resources/updated") {
+            seen.push_str(&String::from_utf8_lossy(
+                &stream.next().await.unwrap().unwrap(),
+            ));
+        }
+    });
+    told.await.expect("the client was not told");
 }

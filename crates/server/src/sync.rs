@@ -8,11 +8,12 @@ use std::sync::{Arc, RwLock};
 
 use axum::extract::ws::{Message, WebSocket};
 use futures_util::{SinkExt, StreamExt};
-use refhir_database::{CommitError, Database, SubToken, SubscribeError};
+use refhir_database::{CommitError, Database, Invalidation, ReadSet, SubToken, SubscribeError};
 use refhir_fhir::{Catalog, ConformanceStore, RunError, RunResult};
 use refhir_types::Timestamp;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use tokio::sync::mpsc::UnboundedSender;
 use tokio::time::{Duration, Instant};
 
 use crate::auth::SyncSession;
@@ -183,10 +184,10 @@ struct LiveQuery {
     key: String,
 }
 
-/// How the server learns that a live query has to be run again. Every live query has one or the
-/// other, so the last change to what it reads always reaches the client.
+/// How the server learns that a live query, or a resource watched over MCP, has to be run again.
+/// Each has one or the other, so the last change to what it reads always reaches the client.
 #[derive(Clone, Copy)]
-enum Standing {
+pub(crate) enum Standing {
     /// The last run is the newest result, and the database tells of a commit that changes it.
     Current(SubToken),
     /// A commit overtook the last run, so there is nothing to subscribe to yet. The query is run
@@ -200,7 +201,7 @@ enum Standing {
 /// snapshot and loses to the same commit. So the query is run again a little later, and later
 /// each time, which also folds a burst into few results. Writers never wait for any of this.
 #[derive(Clone, Copy)]
-struct Behind {
+pub(crate) struct Behind {
     /// Since when the client may have been without the newest result.
     since: Instant,
     /// How long the last wait was.
@@ -217,6 +218,80 @@ const LONGEST_CATCH_UP: Duration = Duration::from_millis(100);
 /// How long a client waits for the newest result before it is sent one that was overtaken.
 /// Within it, a burst is one result.
 const HOLD_BACK: Duration = Duration::from_millis(250);
+
+impl Standing {
+    /// After the first run of a query, which read `reads` at `ts`.
+    pub(crate) fn first(
+        db: &Database,
+        reads: ReadSet,
+        ts: Timestamp,
+        query_id: u64,
+        tx: &UnboundedSender<Invalidation>,
+    ) -> Self {
+        match db.subscribe(reads, ts, query_id, tx.clone()) {
+            Ok(token) => Self::Current(token),
+            Err(_) => Self::Behind(Behind::new(Instant::now())),
+        }
+    }
+
+    /// After one more run, which began at `started` and read `reads` at `ts`. A run that a commit
+    /// overtook leaves no subscription: the query is run again whatever is committed.
+    pub(crate) fn renew(
+        self,
+        db: &Database,
+        reads: ReadSet,
+        ts: Timestamp,
+        query_id: u64,
+        tx: &UnboundedSender<Invalidation>,
+        started: Instant,
+    ) -> Self {
+        let subscribe = |reads| db.subscribe(reads, ts, query_id, tx.clone());
+        let subscribed = match self {
+            Self::Current(token) => match db.refresh_subscription(token, reads.clone(), ts) {
+                Ok(()) => Ok(token),
+                Err(SubscribeError::Gone) => subscribe(reads),
+                Err(SubscribeError::Stale) => {
+                    db.unsubscribe(token);
+                    Err(SubscribeError::Stale)
+                }
+            },
+            Self::Behind(_) => subscribe(reads),
+        };
+        match (subscribed, self) {
+            (Ok(token), _) => Self::Current(token),
+            (Err(_), Self::Current(_)) => Self::Behind(Behind::new(started)),
+            (Err(_), Self::Behind(behind)) => Self::Behind(behind.again()),
+        }
+    }
+
+    /// Whether to tell the client of the last run now. `news` says whether it differs from what
+    /// the client was told last. While commits keep coming, the client is not left with an old
+    /// result for longer than `HOLD_BACK`, and is not told of every run either.
+    pub(crate) fn tells(&mut self, news: bool) -> bool {
+        if let Self::Behind(behind) = self {
+            if news && behind.since.elapsed() < HOLD_BACK {
+                return false;
+            }
+            behind.since = Instant::now();
+        }
+        news
+    }
+
+    /// When the query is to be run again whatever is committed. A query that is current is not.
+    pub(crate) fn due(self) -> Option<Instant> {
+        match self {
+            Self::Current(_) => None,
+            Self::Behind(behind) => Some(behind.due),
+        }
+    }
+
+    /// The query is over.
+    pub(crate) fn end(self, db: &Database) {
+        if let Self::Current(token) = self {
+            db.unsubscribe(token);
+        }
+    }
+}
 
 impl Behind {
     /// Overtaken for the first time since the query was current.
@@ -293,7 +368,7 @@ struct Engine {
     store: Arc<dyn ConformanceStore>,
     cards: Cards,
     max_assumptions: usize,
-    inv_tx: tokio::sync::mpsc::UnboundedSender<refhir_database::Invalidation>,
+    inv_tx: UnboundedSender<Invalidation>,
 }
 
 /// One socket's live queries, and the version it is at.
@@ -312,14 +387,11 @@ impl Live {
     /// Resolves when a query that was overtaken is due to be run again, and never while there is
     /// none.
     async fn due(&self) {
-        let first = self
+        let due = self
             .queries
             .values()
-            .filter_map(|query| match query.standing {
-                Standing::Behind(behind) => Some(behind.due),
-                Standing::Current(_) => None,
-            });
-        match first.min() {
+            .filter_map(|query| query.standing.due());
+        match due.min() {
             Some(at) => tokio::time::sleep_until(at).await,
             None => std::future::pending().await,
         }
@@ -330,7 +402,7 @@ impl Live {
         let now = Instant::now();
         self.queries
             .iter()
-            .filter(|(_, query)| matches!(query.standing, Standing::Behind(behind) if behind.due <= now))
+            .filter(|(_, query)| query.standing.due().is_some_and(|due| due <= now))
             .map(|(id, _)| *id)
             .collect()
     }
@@ -340,17 +412,13 @@ impl Live {
     fn follows(&self, id: u64) -> bool {
         self.queries
             .get(&id)
-            .is_some_and(|query| matches!(query.standing, Standing::Current(_)))
+            .is_some_and(|query| query.standing.due().is_none())
     }
 
     /// Let a query go.
     fn drop_query(&mut self, db: &Database, id: u64) {
-        if let Some(LiveQuery {
-            standing: Standing::Current(token),
-            ..
-        }) = self.queries.remove(&id)
-        {
-            db.unsubscribe(token);
+        if let Some(query) = self.queries.remove(&id) {
+            query.standing.end(db);
         }
     }
 }
@@ -549,9 +617,7 @@ pub async fn handle_socket(
     }
 
     for query in live.queries.values() {
-        if let Standing::Current(token) = query.standing {
-            engine.db.unsubscribe(token);
-        }
+        query.standing.end(&engine.db);
     }
 }
 
@@ -984,13 +1050,13 @@ async fn add_query(
             format!("{path} writes and cannot be subscribed"),
         ));
     }
-    let subscribed = engine
-        .db
-        .subscribe(result.reads, result.ts, query_id, engine.inv_tx.clone());
-    let standing = match subscribed {
-        Ok(token) => Standing::Current(token),
-        Err(_) => Standing::Behind(Behind::new(Instant::now())),
-    };
+    let standing = Standing::first(
+        &engine.db,
+        result.reads,
+        result.ts,
+        query_id,
+        &engine.inv_tx,
+    );
     tracing::debug!(
         target: ENGINE,
         query_id,
@@ -1025,22 +1091,9 @@ async fn push_updates(
                     continue;
                 };
                 query.standing = standing;
-                // The commit that overtook the last run is not in a snapshot yet, or failed: this
-                // is the result the client has, and there is no newer one.
-                let news = ts != query.shown;
-                if let Standing::Behind(behind) = &mut query.standing {
-                    if !news {
-                        behind.since = Instant::now();
-                        continue;
-                    }
-                    // While commits keep coming, the client is not left with an old result for
-                    // longer than this, and is not sent one for every run either.
-                    if behind.since.elapsed() < HOLD_BACK {
-                        continue;
-                    }
-                    behind.since = Instant::now();
-                }
-                if !news {
+                // At the same snapshot it is the result the client has: the commit that overtook
+                // the last run is not in a snapshot yet, or failed.
+                if !query.standing.tells(ts != query.shown) {
                     continue;
                 }
                 query.shown = ts;
@@ -1100,8 +1153,7 @@ async fn push_updates(
     send_transition(sink, start, end, transition).await
 }
 
-/// Run a live query once more. A run that a commit overtook leaves the query behind, with no
-/// subscription: it is run again whatever is committed.
+/// Run a live query once more.
 async fn rerun(
     engine: &Engine,
     query_id: u64,
@@ -1114,23 +1166,9 @@ async fn rerun(
     } = execute_keyed(engine, &query.path, query.args.clone(), &query.key)
         .await
         .map_err(|err| QueryError::from_run(&err))?;
-    let subscribe = |reads| db.subscribe(reads, ts, query_id, inv_tx.clone());
-    let subscribed = match query.standing {
-        Standing::Current(token) => match db.refresh_subscription(token, reads.clone(), ts) {
-            Ok(()) => Ok(token),
-            Err(SubscribeError::Gone) => subscribe(reads),
-            Err(SubscribeError::Stale) => {
-                db.unsubscribe(token);
-                Err(SubscribeError::Stale)
-            }
-        },
-        Standing::Behind(_) => subscribe(reads),
-    };
-    let standing = match (subscribed, query.standing) {
-        (Ok(token), _) => Standing::Current(token),
-        (Err(_), Standing::Current(_)) => Standing::Behind(Behind::new(started)),
-        (Err(_), Standing::Behind(behind)) => Standing::Behind(behind.again()),
-    };
+    let standing = query
+        .standing
+        .renew(db, reads, ts, query_id, inv_tx, started);
     tracing::debug!(
         target: ENGINE,
         query_id,

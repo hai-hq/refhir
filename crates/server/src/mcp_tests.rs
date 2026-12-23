@@ -16,21 +16,21 @@ use crate::deidentify_tests::{assert_nothing_identifying, seeded};
 use crate::tests::send;
 
 /// A connection to `/mcp`, as a client holds it.
-struct Client {
+pub(crate) struct Client {
     app: axum::Router,
     token: Option<String>,
     session: Option<String>,
     next_id: u64,
 }
 
-struct Answer {
+pub(crate) struct Answer {
     status: StatusCode,
     headers: axum::http::HeaderMap,
     body: Value,
 }
 
 impl Client {
-    fn new(app: &axum::Router, token: Option<&str>) -> Client {
+    pub(crate) fn new(app: &axum::Router, token: Option<&str>) -> Client {
         Client {
             app: app.clone(),
             token: token.map(str::to_string),
@@ -39,7 +39,7 @@ impl Client {
         }
     }
 
-    fn request(&self, method: &str, uri: &str) -> axum::http::request::Builder {
+    pub(crate) fn request(&self, method: &str, uri: &str) -> axum::http::request::Builder {
         let mut builder = Request::builder()
             .method(method)
             .uri(uri)
@@ -76,7 +76,7 @@ impl Client {
     }
 
     /// Open a session; `query` is what follows `/mcp` (`?_deidentify=true`).
-    async fn initialize(&mut self, query: &str) -> Answer {
+    pub(crate) async fn initialize(&mut self, query: &str) -> Answer {
         let answer = self
             .post(
                 &format!("/mcp{query}"),
@@ -94,7 +94,7 @@ impl Client {
         answer
     }
 
-    async fn call(&mut self, method: &str, params: Value) -> Value {
+    pub(crate) async fn call(&mut self, method: &str, params: Value) -> Value {
         let answer = self.post("/mcp", method, params).await;
         assert_eq!(answer.status, StatusCode::OK, "{}", answer.body);
         answer.body
@@ -809,14 +809,14 @@ async fn a_change_while_no_stream_is_open_is_told_when_one_opens() {
 }
 
 /// A 2026-07-28 client: no session, its version and capabilities on every request.
-struct Modern {
+pub(crate) struct Modern {
     app: axum::Router,
     token: Option<String>,
     next_id: u64,
 }
 
 impl Modern {
-    fn new(app: &axum::Router, token: Option<&str>) -> Modern {
+    pub(crate) fn new(app: &axum::Router, token: Option<&str>) -> Modern {
         Modern {
             app: app.clone(),
             token: token.map(str::to_string),
@@ -897,7 +897,11 @@ impl Modern {
     }
 
     /// A long-lived request: its id, and its event stream (or the JSON error it was refused with).
-    async fn open(&mut self, method: &str, params: Value) -> (u64, Result<Events, Value>) {
+    pub(crate) async fn open(
+        &mut self,
+        method: &str,
+        params: Value,
+    ) -> (u64, Result<Events, Value>) {
         let (id, message) = self.message(method, params);
         let request = self
             .request(&message)
@@ -924,7 +928,7 @@ impl Modern {
 }
 
 /// The messages of an SSE stream, one at a time.
-struct Events {
+pub(crate) struct Events {
     stream: std::pin::Pin<
         Box<dyn futures_util::Stream<Item = Result<axum::body::Bytes, axum::Error>> + Send>,
     >,
@@ -932,7 +936,7 @@ struct Events {
 }
 
 impl Events {
-    async fn next(&mut self) -> Value {
+    pub(crate) async fn next(&mut self) -> Value {
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 if let Some(end) = self.buffer.find("\n\n") {
@@ -956,7 +960,7 @@ impl Events {
     }
 
     /// The next message that is not a heartbeat.
-    async fn next_told(&mut self) -> Value {
+    pub(crate) async fn next_told(&mut self) -> Value {
         loop {
             let message = self.next().await;
             if message["method"] != "notifications/events/heartbeat" {
