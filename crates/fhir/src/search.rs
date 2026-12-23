@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 
 use crate::catalog::{Catalog, ReferencePolicy, ResourceModel};
 use crate::error::FhirError;
-use crate::extract::{date_sort_key, Probe, ReferenceId, SearchKind, Sorting};
+use crate::extract::{date_sort_key, Bound, Probe, ReferenceId, SearchKind, Sorting};
 use crate::ops::decorate;
 use crate::resolve::TxHost;
 use crate::spatial::Near;
@@ -1593,7 +1593,7 @@ fn probe_ranges(probe: Probe<'_>) -> Option<(u8, Vec<Interval>)> {
             tokens.iter().map(|text| token_interval(text)).collect(),
         ),
         Probe::Prefix(text) => (2, vec![string_interval(text)]),
-        Probe::Dates(intervals) => (3, intervals),
+        Probe::Dates(intervals) => (DATE_RANK, intervals),
         Probe::Range(interval) => (3, vec![interval]),
         Probe::Cells {
             ranges,
@@ -1605,6 +1605,9 @@ fn probe_ranges(probe: Probe<'_>) -> Option<(u8, Vec<Interval>)> {
 
 /// How narrow the range of a token is likely to be.
 const TOKEN_RANK: u8 = 1;
+
+/// How narrow the ranges of a date are likely to be.
+const DATE_RANK: u8 = 3;
 
 /// Parameters whose values few resources share, which rank as narrow as a small circle (and win
 /// the tie, having fewer ranges to read).
@@ -1674,10 +1677,30 @@ impl Candidate {
     }
 }
 
-/// The candidates of the clauses, in the order of the clauses.
+/// The candidates of the clauses, in the order of the clauses. The lower and upper bounds of one
+/// date parameter are one candidate, the window between them (`date_windows`).
 fn candidates(model: &ResourceModel, clauses: &[Clause]) -> Vec<Candidate> {
+    let windows = date_windows(model, clauses);
     let mut found = Vec::new();
     for (position, clause) in clauses.iter().enumerate() {
+        if let Some(window) = windows
+            .iter()
+            .find(|window| window.positions.contains(&position))
+        {
+            if window.positions[0] == position {
+                found.push(Candidate {
+                    rank: DATE_RANK,
+                    name: window.name.clone(),
+                    intervals: window.intervals.clone(),
+                    position,
+                    proven: false,
+                    complete: None,
+                    reference: false,
+                    one_token: false,
+                });
+            }
+            continue;
+        }
         let Clause::Param {
             name,
             modifier,
@@ -1728,6 +1751,64 @@ fn candidates(model: &ResourceModel, clauses: &[Clause]) -> Vec<Candidate> {
         });
     }
     found
+}
+
+/// The clauses at `positions` bound one date parameter from below and above, and `intervals` hold
+/// every resource that matches all of them.
+struct DateWindow {
+    name: String,
+    positions: Vec<usize>,
+    intervals: Vec<Interval>,
+}
+
+/// The windows of the date parameters that a search bounds at both ends, as
+/// `date=ge2026-01-01&date=lt2026-02-01` does. Read alone, each bound is a range open at one end,
+/// and the whole type on that side of it.
+fn date_windows(model: &ResourceModel, clauses: &[Clause]) -> Vec<DateWindow> {
+    let mut bounds: BTreeMap<&str, Vec<(usize, Bound, &str)>> = BTreeMap::new();
+    for (position, clause) in clauses.iter().enumerate() {
+        let Clause::Param {
+            name,
+            modifier: None,
+            values,
+        } = clause
+        else {
+            continue;
+        };
+        let [value] = values.as_slice() else {
+            continue;
+        };
+        let Some(param) = model.ready_param(name) else {
+            continue;
+        };
+        if let Some(bound) = param.extractor.date_bound(value) {
+            bounds
+                .entry(name.as_str())
+                .or_default()
+                .push((position, bound, value.as_str()));
+        }
+    }
+    bounds
+        .into_iter()
+        .filter_map(|(name, found)| {
+            let side = |wanted: Bound| -> Vec<&str> {
+                found
+                    .iter()
+                    .filter(|(_, bound, _)| *bound == wanted)
+                    .map(|(_, _, value)| *value)
+                    .collect()
+            };
+            let intervals = model
+                .ready_param(name)?
+                .extractor
+                .window(&side(Bound::Lower), &side(Bound::Upper))?;
+            Some(DateWindow {
+                name: name.to_string(),
+                positions: found.iter().map(|(position, _, _)| *position).collect(),
+                intervals,
+            })
+        })
+        .collect()
 }
 
 /// The parameter whose index holds every match of `param` with any of `values` (`Candidate::complete`).

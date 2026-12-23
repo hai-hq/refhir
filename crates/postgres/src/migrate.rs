@@ -32,6 +32,11 @@ pub(crate) static MIGRATIONS: &[Migration] = &[
         name: "audit_append_only",
         sql: include_str!("../migrations/0004_audit_append_only.sql"),
     },
+    Migration {
+        version: 5,
+        name: "date_spans",
+        sql: include_str!("../migrations/0005_date_spans.sql"),
+    },
 ];
 
 /// The same steps for a database in the shared tenant layout. A database has one stream or the
@@ -71,6 +76,11 @@ pub(crate) static SHARED_MIGRATIONS: &[Migration] = &[
         version: 7,
         name: "shared_package_copies",
         sql: include_str!("../migrations-shared/0007_shared_package_copies.sql"),
+    },
+    Migration {
+        version: 8,
+        name: "date_spans",
+        sql: include_str!("../migrations-shared/0008_date_spans.sql"),
     },
 ];
 
@@ -402,7 +412,7 @@ mod tests {
         assert!(!exists(&mut client, "audit_log"));
 
         PostgresPersistence::connect(&url).unwrap();
-        assert_eq!(versions(&mut client), [1, 2, 3, 4]);
+        assert_eq!(versions(&mut client), [1, 2, 3, 4, 5]);
         for table in [
             "usage_daily",
             "request_log",
@@ -430,7 +440,7 @@ mod tests {
         PostgresPersistence::connect(&url).unwrap();
         let mut client = connect(&url);
         let applied = read_applied(&mut client).unwrap();
-        assert_eq!(applied.len(), 4);
+        assert_eq!(applied.len(), 5);
         assert_eq!(applied[0].version, 1);
         assert_eq!(applied[0].checksum, MIGRATIONS[0].checksum());
         assert!(
@@ -444,7 +454,7 @@ mod tests {
         assert!(index_is_valid(&mut client));
         // Connecting again changes nothing.
         PostgresPersistence::connect(&url).unwrap();
-        assert_eq!(versions(&mut client), [1, 2, 3, 4]);
+        assert_eq!(versions(&mut client), [1, 2, 3, 4, 5]);
     }
 
     #[test]
@@ -488,7 +498,7 @@ mod tests {
             .unwrap();
         client.batch_execute("COMMIT").unwrap();
 
-        assert_eq!(versions(&mut client), [1, 2, 3, 4]);
+        assert_eq!(versions(&mut client), [1, 2, 3, 4, 5]);
         assert_eq!(
             read_applied(&mut client).unwrap()[0].checksum,
             MIGRATIONS[0].checksum()
@@ -527,7 +537,7 @@ mod tests {
             .unwrap();
         assert_eq!(migration_report(&url).unwrap().existing, Existing::Partial);
         PostgresPersistence::connect(&url).unwrap();
-        assert_eq!(versions(&mut client), [1, 2, 3, 4]);
+        assert_eq!(versions(&mut client), [1, 2, 3, 4, 5]);
         assert_eq!(existing(&mut client).unwrap(), Existing::Complete);
         let cursor: String = client
             .query_one("SELECT cursor_id FROM index_backfills", &[])
@@ -560,7 +570,7 @@ mod tests {
         assert_eq!(existing(&mut client).unwrap(), Existing::Partial);
         PostgresPersistence::connect(&url).unwrap();
         assert!(index_is_valid(&mut client));
-        assert_eq!(versions(&mut client), [1, 2, 3, 4]);
+        assert_eq!(versions(&mut client), [1, 2, 3, 4, 5]);
     }
 
     #[test]
@@ -573,7 +583,7 @@ mod tests {
         let mut client = connect(&url);
         client
             .execute(
-                "INSERT INTO schema_migrations (version, checksum) VALUES (5, 'from-the-future')",
+                "INSERT INTO schema_migrations (version, checksum) VALUES (6, 'from-the-future')",
                 &[],
             )
             .unwrap();
@@ -582,7 +592,7 @@ mod tests {
             Ok(_) => panic!("a database from a newer version was opened"),
             Err(err) => err.to_string(),
         };
-        assert!(err.contains("schema version 5"), "{err}");
+        assert!(err.contains("schema version 6"), "{err}");
         assert!(err.contains("newer ReFHIR"), "{err}");
 
         // A replica refuses at once too, instead of waiting for a primary that cannot help.
@@ -598,7 +608,7 @@ mod tests {
         assert!(!migration_report(&url).unwrap().can_start());
         assert_eq!(
             versions(&mut client),
-            [1, 2, 3, 4, 5],
+            [1, 2, 3, 4, 5, 6],
             "nothing was written"
         );
     }
@@ -620,7 +630,7 @@ mod tests {
         assert!(err.contains("checksum"), "{err}");
     }
 
-    static FAILING: [Migration; 5] = [
+    static FAILING: [Migration; 6] = [
         Migration {
             version: 1,
             name: "baseline",
@@ -643,6 +653,11 @@ mod tests {
         },
         Migration {
             version: 5,
+            name: "date_spans",
+            sql: include_str!("../migrations/0005_date_spans.sql"),
+        },
+        Migration {
+            version: 6,
             name: "half_done",
             // The table is created, then the second statement fails.
             sql: "CREATE TABLE half_done (x INTEGER); INSERT INTO no_such_table VALUES (1);",
@@ -659,7 +674,7 @@ mod tests {
         let url = fresh_database(&admin, "mfail");
         let mut client = connect(&url);
         let err = run(&mut client, &FAILING).unwrap_err().to_string();
-        assert!(err.contains("migration 5 (half_done) failed"), "{err}");
+        assert!(err.contains("migration 6 (half_done) failed"), "{err}");
         assert!(err.contains("no_such_table"), "{err}");
         assert!(!exists(&mut client, "half_done"));
         assert!(!exists(&mut client, "documents"));
@@ -668,14 +683,14 @@ mod tests {
         // On a database already at version 1 the earlier work is kept and the failed one is not.
         run(&mut client, MIGRATIONS).unwrap();
         assert!(run(&mut client, &FAILING).is_err());
-        assert_eq!(versions(&mut client), [1, 2, 3, 4]);
+        assert_eq!(versions(&mut client), [1, 2, 3, 4, 5]);
         assert!(!exists(&mut client, "half_done"));
         assert!(exists(&mut client, "documents"));
         // And the connection is usable afterwards: the failed transaction did not wedge it.
-        assert_eq!(versions(&mut client), [1, 2, 3, 4]);
+        assert_eq!(versions(&mut client), [1, 2, 3, 4, 5]);
     }
 
-    static WITH_SECOND: [Migration; 5] = [
+    static WITH_SECOND: [Migration; 6] = [
         Migration {
             version: 1,
             name: "baseline",
@@ -698,6 +713,11 @@ mod tests {
         },
         Migration {
             version: 5,
+            name: "date_spans",
+            sql: include_str!("../migrations/0005_date_spans.sql"),
+        },
+        Migration {
+            version: 6,
             name: "probe",
             // Not idempotent: a second run is an error.
             sql: "CREATE TABLE probe (n INTEGER); INSERT INTO probe VALUES (1);",
@@ -731,7 +751,7 @@ mod tests {
             result.expect("every process gets through");
         }
         let mut client = connect(&url);
-        assert_eq!(versions(&mut client), [1, 2, 3, 4, 5]);
+        assert_eq!(versions(&mut client), [1, 2, 3, 4, 5, 6]);
         let rows: i64 = client
             .query_one("SELECT COUNT(*) FROM probe", &[])
             .unwrap()
@@ -751,7 +771,7 @@ mod tests {
         for result in run_together(&url, 8) {
             result.expect("every process gets through");
         }
-        assert_eq!(versions(&mut client), [1, 2, 3, 4, 5]);
+        assert_eq!(versions(&mut client), [1, 2, 3, 4, 5, 6]);
         let rows: i64 = client
             .query_one("SELECT COUNT(*) FROM probe", &[])
             .unwrap()
@@ -785,7 +805,7 @@ mod tests {
         );
         holder.batch_execute("COMMIT").unwrap();
         waiter.join().unwrap().unwrap();
-        assert_eq!(versions(&mut holder), [1, 2, 3, 4]);
+        assert_eq!(versions(&mut holder), [1, 2, 3, 4, 5]);
     }
 
     #[test]
@@ -960,7 +980,7 @@ mod tests {
                 "job 3 package 2 Location watermark 12 cursor - done 0 epoch - urls u/near",
             ]
         );
-        assert_eq!(versions(&mut client), [1, 2, 3, 4]);
+        assert_eq!(versions(&mut client), [1, 2, 3, 4, 5]);
     }
 
     #[test]
@@ -983,6 +1003,113 @@ mod tests {
             near_dump(&mut client, false),
             (vec!["1 u/name ready".to_string()], Vec::new())
         );
+    }
+
+    /// The date-span tests' rows: a `date` that is ready for two types, one that is pending, a
+    /// parameter of another type, and a document. For the instance `tenant` when there is one.
+    fn date_fixtures(tenant: Option<i32>) -> String {
+        let (column, value) = match tenant {
+            Some(id) => ("instance_id, ".to_string(), format!("{id}, ")),
+            None => (String::new(), String::new()),
+        };
+        format!(
+            "INSERT INTO search_parameters ({column}package_id, url, base, code, param_type, \
+                 expression, status, json) VALUES \
+                 ({value}1, 'u/date', 'Observation', 'date', 'date', NULL, 'ready', '{{}}'), \
+                 ({value}1, 'u/date', 'Encounter', 'date', 'date', NULL, 'ready', '{{}}'), \
+                 ({value}1, 'u/code', 'Observation', 'code', 'token', NULL, 'ready', '{{}}'), \
+                 ({value}2, 'u/birth', 'Patient', 'birthdate', 'date', NULL, 'pending', '{{}}'); \
+             INSERT INTO documents ({column}id, ts, table_id, json_value, deleted, prev_ts) VALUES \
+                 ({value}'\\x6f31', 9, '\\x4f', '{{}}', 0, NULL);"
+        )
+    }
+
+    const DATE_PARAMETERS: [&str; 4] = [
+        "1 u/code ready",
+        "1 u/date pending",
+        "1 u/date pending",
+        "2 u/birth pending",
+    ];
+
+    const DATE_JOBS: [&str; 2] = [
+        "package 1 Encounter watermark 9 cursor - done 0 epoch - urls u/date",
+        "package 1 Observation watermark 9 cursor - done 0 epoch - urls u/date",
+    ];
+
+    #[test]
+    fn a_ready_date_parameter_goes_back_to_pending_with_a_backfill_for_its_type() {
+        let Some(admin) = test_url("postgres migrations: date spans") else {
+            return;
+        };
+        let url = fresh_database(&admin, "mdatespans");
+        let mut client = connect(&url);
+        run(&mut client, &MIGRATIONS[..4]).unwrap();
+        client.batch_execute(&date_fixtures(None)).unwrap();
+        run(&mut client, MIGRATIONS).unwrap();
+        let (parameters, jobs) = near_dump(&mut client, false);
+        assert_eq!(parameters, DATE_PARAMETERS);
+        let wanted: Vec<String> = DATE_JOBS
+            .iter()
+            .enumerate()
+            .map(|(at, line)| format!("job {} {line}", at + 1))
+            .collect();
+        assert_eq!(jobs, wanted);
+    }
+
+    #[test]
+    fn the_date_span_migration_works_on_each_tenant_under_row_security() {
+        let Some(admin) = test_url("postgres migrations: date spans per tenant") else {
+            return;
+        };
+        crate::test_support::ensure_ordinary_role(&admin);
+        let url = fresh_database(&admin, "mdatespansshared");
+        let mut operator = connect(&url);
+        operator
+            .batch_execute(&format!(
+                "ALTER DATABASE {} OWNER TO {}",
+                crate::test_support::database_name(&url),
+                crate::test_support::ORDINARY_ROLE
+            ))
+            .unwrap();
+        let mut app = connect(&crate::test_support::as_ordinary_role(&url));
+        run(&mut app, &SHARED_MIGRATIONS[..7]).unwrap();
+        operator
+            .batch_execute("INSERT INTO refhir_tenants (name) VALUES ('a'), ('b')")
+            .unwrap();
+        for tenant in [1, 2] {
+            operator
+                .batch_execute(&date_fixtures(Some(tenant)))
+                .unwrap();
+        }
+
+        run(&mut app, SHARED_MIGRATIONS).unwrap();
+
+        let (parameters, jobs) = near_dump(&mut operator, true);
+        let mut wanted: Vec<String> = [1, 2]
+            .iter()
+            .flat_map(|tenant| {
+                DATE_PARAMETERS
+                    .iter()
+                    .map(move |line| format!("{tenant} {line}"))
+            })
+            .collect();
+        wanted.sort();
+        assert_eq!(parameters, wanted);
+        let wanted: Vec<String> = [1, 2]
+            .iter()
+            .flat_map(|tenant| DATE_JOBS.iter().map(move |line| (*tenant, *line)))
+            .enumerate()
+            .map(|(at, (tenant, line))| format!("{tenant} job {} {line}", at + 1))
+            .collect();
+        assert_eq!(jobs, wanted);
+        let left: String = app
+            .query_one(
+                "SELECT COALESCE(current_setting('refhir.tenant', true), '')",
+                &[],
+            )
+            .unwrap()
+            .get(0);
+        assert_eq!(left, "");
     }
 
     /// The four of the shared layout, then a migration that records which tenant the connection

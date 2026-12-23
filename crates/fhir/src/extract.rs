@@ -9,8 +9,8 @@ use std::collections::BTreeMap;
 
 use refhir_fhirpath::{days_in_month, Expr, Host, Model};
 use refhir_types::{
-    number_key, number_range, quantity_key, quantity_range, string_at_least, string_at_most,
-    string_exact, string_key, string_span, token_key, valid_id, IndexId, Interval,
+    number_key, number_range, quantity_key, quantity_range, string_at_most, string_exact,
+    string_key, string_span, token_key, valid_id, IndexId, Interval,
 };
 use serde_json::Value;
 
@@ -484,8 +484,67 @@ impl Extractor {
             Probe::Prefix(_) | Probe::Dates(_) => string_rows(index, id, &values),
             Probe::Range(_) | Probe::Cells { .. } | Probe::Scan => Vec::new(),
         };
-        rows.extend(self.open_period_rows(resource, id, index, path_model, host));
+        let open = self.open_period_texts(resource, path_model, host);
+        if self.indexes_spans() {
+            let texts = values
+                .iter()
+                .map(String::as_str)
+                .chain(open.iter().copied());
+            if let Some(span) = span_text(texts) {
+                rows.push((index.clone(), string_key(&span, id)));
+            }
+        }
+        rows.extend(
+            open.iter()
+                .map(|text| (index.clone(), string_key(text, id))),
+        );
         rows
+    }
+
+    /// Whether `keys` gives a resource a span key (`span_text`), which `window` reads.
+    fn indexes_spans(&self) -> bool {
+        self.kind == SearchKind::Date && matches!(self.source, Source::Path(_))
+    }
+
+    /// Which end of a window `query` bounds, when this parameter can read a window (`window`).
+    pub fn date_bound(&self, query: &str) -> Option<Bound> {
+        if !self.indexes_spans() {
+            return None;
+        }
+        let (op, rest) = split_prefix(query);
+        let bound = match op {
+            "gt" | "ge" | "sa" => Bound::Lower,
+            "lt" | "le" | "eb" => Bound::Upper,
+            _ => return None,
+        };
+        probe_days(rest).map(|_| bound)
+    }
+
+    /// The index ranges that hold every resource that matches each of `lower` and each of `upper`,
+    /// which `date_bound` sorts. `None` when either list is empty, or the window is too narrow to
+    /// leave a span outside it at both ends (`SPAN_MIN_DAYS`): the probe of each value is read then.
+    ///
+    /// A match has a key in what the probe of the lower bound reads, and one in what the probe of
+    /// the upper bound reads. Either one of them lies between the two (or is a year or a month the
+    /// lower probe reads by its own key), or the resource has keys below the window and above it.
+    /// Its span key then names the first day it reaches, in the class of how far it reaches, and
+    /// each class is read from as far back as a span of that class can start and still reach past
+    /// the window.
+    pub fn window(&self, lower: &[&str], upper: &[&str]) -> Option<Vec<Interval>> {
+        if !self.indexes_spans() {
+            return None;
+        }
+        let first = lower
+            .iter()
+            .filter_map(|query| probe_days(split_prefix(query).1))
+            .map(|(first, _)| first)
+            .max()?;
+        let last = upper
+            .iter()
+            .filter_map(|query| probe_days(split_prefix(query).1))
+            .map(|(_, last)| last)
+            .min()?;
+        date_window(&first, &last)
     }
 
     /// The keys that let a search find a period that has no end, or no start. A date is indexed by
@@ -493,14 +552,12 @@ impl Extractor {
     /// that never ends reaches above every value, and its own start may be far below them, so it
     /// is also indexed as `OPEN_END_KEY`, which no value is above, and one with no start as
     /// `OPEN_START_KEY`, which none is below.
-    fn open_period_rows(
+    fn open_period_texts(
         &self,
         resource: &Value,
-        id: &str,
-        index: &IndexId,
         path_model: &Model,
         host: &dyn Host,
-    ) -> Vec<(IndexId, Vec<u8>)> {
+    ) -> Vec<&'static str> {
         let ranges: Vec<Range> = match &self.source {
             Source::Path(expr) if self.kind == SearchKind::Date => {
                 date_ranges(expr, resource, path_model, host)
@@ -518,14 +575,14 @@ impl Extractor {
             }
             _ => return Vec::new(),
         };
-        let mut rows = Vec::new();
+        let mut texts = Vec::new();
         if ranges.iter().any(|range| range.0 == NO_START) {
-            rows.push((index.clone(), string_key(OPEN_START_KEY, id)));
+            texts.push(OPEN_START_KEY);
         }
         if ranges.iter().any(|range| range.1 == NO_END) {
-            rows.push((index.clone(), string_key(OPEN_END_KEY, id)));
+            texts.push(OPEN_END_KEY);
         }
-        rows
+        texts
     }
 
     pub fn indexed(&self, resource: &Value, path_model: &Model, host: &dyn Host) -> Vec<String> {
@@ -962,18 +1019,17 @@ fn date_probe(query: &str) -> Probe<'_> {
         return Probe::Scan;
     }
     // A value that is not a date matches nothing, and nothing begins with it.
-    let Some((from, to)) = date_period(rest) else {
+    if date_period(rest).is_none() {
         return Probe::Prefix(rest);
-    };
-    let (Some(first), Some(last)) = (day_text(from - DATE_SLACK_MS), day_text(to + DATE_SLACK_MS))
-    else {
+    }
+    let Some((first, last)) = probe_days(rest) else {
         return Probe::Scan;
     };
     let coarser = [string_exact(&first[..4]), string_exact(&first[..7])];
     Probe::Dates(match op {
         "gt" | "ge" | "sa" => {
             let [year, month] = coarser;
-            vec![year, month, string_at_least(&first)]
+            vec![year, month, dates_from(&first)]
         }
         "lt" | "le" | "eb" => vec![string_at_most(&last)],
         _ => {
@@ -981,6 +1037,145 @@ fn date_probe(query: &str) -> Probe<'_> {
             vec![year, month, string_span(&first, &last)]
         }
     })
+}
+
+/// The first and last day that the index ranges of the date value `rest` reach: its own period
+/// widened by `DATE_SLACK_MS` at each end. `None` when it is not a date, or reaches out of the
+/// years 0000 to 9999.
+fn probe_days(rest: &str) -> Option<(String, String)> {
+    let (from, to) = date_period(rest)?;
+    Some((
+        day_text(from - DATE_SLACK_MS)?,
+        day_text(to + DATE_SLACK_MS)?,
+    ))
+}
+
+/// The date keys from the day `first` on. It ends before the span keys, which sort after every
+/// date.
+fn dates_from(first: &str) -> Interval {
+    Interval {
+        start: first.to_lowercase().into_bytes(),
+        end: Some(SPAN_MARK.to_string().into_bytes()),
+    }
+}
+
+/// Which end of a window a date value bounds (`Extractor::date_bound`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Bound {
+    /// `gt`, `ge` and `sa`.
+    Lower,
+    /// `lt`, `le` and `eb`.
+    Upper,
+}
+
+/// What a span key begins with. It sorts after every digit, so after every date key.
+const SPAN_MARK: char = '~';
+
+/// A span of fewer days than this has no span key. No window is narrower (each end is widened by
+/// `DATE_SLACK_MS`), and a span outside a window at both ends reaches further than the window.
+const SPAN_MIN_DAYS: i64 = 4;
+
+/// How many span classes there are. Class `c` holds the spans of at most `4^c` days, and the last
+/// one holds every span from the year 0000 to the year 9999.
+const SPAN_CLASSES: u32 = 12;
+
+const DAY_MS: i64 = 86_400_000;
+
+/// The days from the first to the last that the text of a stored date names by its own digits,
+/// not by its zone: `2026` is 2026-01-01 to 2026-12-31. Text that is not a date is every day.
+fn key_days(text: &str) -> (i64, i64) {
+    let every = (
+        refhir_fhirpath::days_from_civil(0, 1, 1),
+        refhir_fhirpath::days_from_civil(9999, 12, 31),
+    );
+    let date = text.split(['T', 't']).next().unwrap_or("");
+    let mut parts = date.split('-');
+    let number = |part: &str, digits: usize| {
+        (part.len() == digits && part.bytes().all(|byte| byte.is_ascii_digit()))
+            .then(|| part.parse::<i32>().ok())
+            .flatten()
+    };
+    let Some(year) = parts.next().and_then(|part| number(part, 4)) else {
+        return every;
+    };
+    let month = match parts.next() {
+        None => None,
+        Some(part) => match number(part, 2) {
+            Some(month @ 1..=12) => Some(month as u8),
+            _ => return every,
+        },
+    };
+    let day = match parts.next() {
+        None => None,
+        Some(part) => match (month, number(part, 2)) {
+            (Some(month), Some(day)) if day >= 1 && day <= days_in_month(year, month) as i32 => {
+                Some(day as u8)
+            }
+            _ => return every,
+        },
+    };
+    if parts.next().is_some() {
+        return every;
+    }
+    let civil = refhir_fhirpath::days_from_civil;
+    match (month, day) {
+        (None, _) => (civil(year, 1, 1), civil(year, 12, 31)),
+        (Some(month), None) => (
+            civil(year, month, 1),
+            civil(year, month, days_in_month(year, month)),
+        ),
+        (Some(month), Some(day)) => (civil(year, month, day), civil(year, month, day)),
+    }
+}
+
+/// The span key text of a resource whose date keys are `texts`: `~`, the class of the days from
+/// the first to the last, and the first day. `None` for a single key, or a span shorter than
+/// `SPAN_MIN_DAYS`, which no window can lie inside.
+fn span_text<'a>(texts: impl IntoIterator<Item = &'a str>) -> Option<String> {
+    let mut distinct = std::collections::BTreeSet::new();
+    let mut reach: Option<(i64, i64)> = None;
+    for text in texts {
+        distinct.insert(text);
+        let (low, high) = key_days(text);
+        reach = Some(match reach {
+            None => (low, high),
+            Some((first, last)) => (first.min(low), last.max(high)),
+        });
+    }
+    let (low, high) = reach?;
+    if distinct.len() < 2 || high - low < SPAN_MIN_DAYS {
+        return None;
+    }
+    let class = (0..SPAN_CLASSES).find(|class| 4_i64.pow(*class) >= high - low)?;
+    Some(format!("{SPAN_MARK}{class:02}{}", day_text(low * DAY_MS)?))
+}
+
+/// The index ranges of a window from the day `first` to the day `last` (`Extractor::window`).
+fn date_window(first: &str, last: &str) -> Option<Vec<Interval>> {
+    let (low, _) = key_days(first);
+    let (high, _) = key_days(last);
+    let width = high - low;
+    if width < SPAN_MIN_DAYS {
+        return None;
+    }
+    let mut ranges = vec![
+        string_exact(&first[..4]),
+        string_exact(&first[..7]),
+        string_span(first, last),
+    ];
+    let earliest = refhir_fhirpath::days_from_civil(0, 1, 1);
+    for class in 0..SPAN_CLASSES {
+        let reach = 4_i64.pow(class);
+        if reach < width {
+            continue;
+        }
+        let from = day_text((high - reach).max(earliest) * DAY_MS)?;
+        ranges.push(string_span(
+            &format!("{SPAN_MARK}{class:02}{from}"),
+            &format!("{SPAN_MARK}{class:02}{first}"),
+        ));
+    }
+    Some(ranges)
 }
 
 /// The day of a time as `2026-10-18`, or `None` when the year is not four digits.
@@ -3052,6 +3247,174 @@ mod tests {
             matched > 5_000,
             "{matched}: the check has to have something to check"
         );
+    }
+
+    /// A window, a lower and an upper bound on one parameter, reads the days between them and the
+    /// span keys. It must still hold a key of every resource that matches both bounds: a period
+    /// that begins before the window and ends after it, one with an open end, and a resource whose
+    /// dates lie on both sides of the window and none in it. The keys are the ones the extractor
+    /// writes, and the match is its own.
+    #[test]
+    fn a_window_reads_every_resource_that_matches_both_of_its_bounds() {
+        let host = EmptyHost;
+        let model = Model::new();
+        let date = parameter(
+            "date",
+            "date",
+            "Encounter.period | Encounter.statusHistory.period",
+        );
+        let index = IndexId::new("Encounter/date");
+        let stored = [
+            "1950",
+            "2019-06",
+            "2026-10-20",
+            "2026-10-30T23:30:00-05:00",
+            "2026-11-01T00:30:00+14:00",
+            "2026-11-15",
+            "2027-03-01T08:00:00Z",
+            "2090-01-01",
+        ];
+        let mut resources: Vec<Value> = Vec::new();
+        let ends = std::iter::once(None).chain(stored.iter().copied().map(Some));
+        for start in ends.clone() {
+            for end in ends.clone() {
+                if start.is_none() && end.is_none() {
+                    continue;
+                }
+                let mut period = serde_json::Map::new();
+                for (name, bound) in [("start", start), ("end", end)] {
+                    if let Some(text) = bound {
+                        period.insert(name.to_string(), json!(text));
+                    }
+                }
+                resources.push(json!({"resourceType": "Encounter", "period": period}));
+            }
+        }
+        // Two dates each, as points, and a point beside a period that has no end.
+        for (at, first) in stored.iter().enumerate() {
+            for second in &stored[at + 1..] {
+                resources.push(json!({
+                    "resourceType": "Encounter",
+                    "period": {"start": first, "end": first},
+                    "statusHistory": [{"period": {"start": second, "end": second}}]
+                }));
+                resources.push(json!({
+                    "resourceType": "Encounter",
+                    "period": {"start": first, "end": first},
+                    "statusHistory": [{"period": {"start": second}}]
+                }));
+            }
+        }
+        let mut asked: Vec<String> = ["2026", "2026-10", "2026-11"]
+            .iter()
+            .map(|text| text.to_string())
+            .collect();
+        for day in ["2026-10-29", "2026-10-31", "2026-11-01", "2026-11-10"] {
+            asked.push(day.to_string());
+            for moment in ["T00:00:00+14:00", "T23:59:59.999-12:00"] {
+                asked.push(format!("{day}{moment}"));
+            }
+        }
+        let side = |prefixes: [&str; 3]| -> Vec<String> {
+            prefixes
+                .iter()
+                .flat_map(|prefix| asked.iter().map(move |value| format!("{prefix}{value}")))
+                .collect()
+        };
+        let lower = side(["gt", "ge", "sa"]);
+        let upper = side(["lt", "le", "eb"]);
+        let mut windows = Vec::new();
+        for low in &lower {
+            for high in &upper {
+                if let Some(ranges) = date.window(&[low.as_str()], &[high.as_str()]) {
+                    windows.push((low.as_str(), high.as_str(), ranges));
+                }
+            }
+        }
+        assert!(windows.len() > 300, "{}", windows.len());
+        let mut matched = 0;
+        for resource in &resources {
+            let keys = date.keys(resource, "id", &index, &model, &host);
+            let above: BTreeMap<&str, bool> = lower
+                .iter()
+                .map(|query| (query.as_str(), date.matches(resource, query, &model, &host)))
+                .collect();
+            let below: BTreeMap<&str, bool> = upper
+                .iter()
+                .map(|query| (query.as_str(), date.matches(resource, query, &model, &host)))
+                .collect();
+            for (low, high, ranges) in &windows {
+                if !(above[low] && below[high]) {
+                    continue;
+                }
+                matched += 1;
+                assert!(
+                    ranges
+                        .iter()
+                        .any(|range| keys.iter().any(|(_, key)| range.contains(key))),
+                    "{low}&{high} matches {resource}, and the window holds none of its keys {keys:?}"
+                );
+            }
+        }
+        assert!(
+            matched > 20_000,
+            "{matched}: the check has to have something to check"
+        );
+    }
+
+    /// A window reads a few days of dates, not every date on one side of it, and the spans that
+    /// can reach across it. The lower bound alone reads no span key.
+    #[test]
+    fn a_window_reads_the_days_between_its_bounds() {
+        let host = EmptyHost;
+        let model = Model::new();
+        let date = parameter("date", "date", "Encounter.period");
+        let index = IndexId::new("Encounter/date");
+        let ranges = date
+            .window(&["ge2019-10-03T00:00:00Z"], &["lt2019-10-04T00:00:00Z"])
+            .unwrap();
+        let read = |resource: Value| {
+            let keys = date.keys(&resource, "id", &index, &model, &host);
+            ranges
+                .iter()
+                .any(|range| keys.iter().any(|(_, key)| range.contains(key)))
+        };
+        let point = |text: &str| json!({"resourceType": "Encounter", "period": {"start": text, "end": text}});
+        let period = |start: &str, end: &str| json!({"resourceType": "Encounter", "period": {"start": start, "end": end}});
+        assert!(read(point("2019-10-03T10:00:00Z")));
+        assert!(read(point("2019-10-05T10:00:00Z")), "within the slack");
+        assert!(!read(point("2019-10-10T10:00:00Z")));
+        assert!(!read(point("2019-09-20T10:00:00Z")));
+        assert!(!read(point("2025-01-01")));
+        assert!(read(period("2019-09-01", "2019-11-01")), "a span across it");
+        assert!(
+            !read(period("2018-01-01", "2018-06-01")),
+            "a span that ends long before it"
+        );
+        assert!(
+            !read(period("2019-10-10T08:00:00Z", "2019-10-10T09:00:00Z")),
+            "a short period after it"
+        );
+        // A window narrower than any span key is read as its bounds are.
+        assert!(date.window(&["ge2019-10-05"], &["lt2019-10-03"]).is_none());
+        assert!(date.window(&["ge2019-10-03"], &[]).is_none());
+        // `ge` stops below the span keys, which sort after every date.
+        let Probe::Dates(ge) = date.probe("ge2019-10-03") else {
+            panic!("ge reads dates");
+        };
+        let span = date
+            .keys(
+                &period("2019-09-01", "2019-11-01"),
+                "id",
+                &index,
+                &model,
+                &host,
+            )
+            .into_iter()
+            .map(|(_, key)| key)
+            .find(|key| key.starts_with(b"~"))
+            .expect("a period of two months has a span key");
+        assert!(!ge.iter().any(|range| range.contains(&span)));
     }
 
     #[test]
