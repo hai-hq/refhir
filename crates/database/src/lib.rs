@@ -1894,11 +1894,11 @@ mod tests {
         assert!(tx.index_ranges_text(&index, &[]).unwrap().is_empty());
     }
 
-    /// The documents of a page are what reading each alone gives, in the order of the rows, those
-    /// staged in this transaction from the transaction and the rest from storage, and the range is
-    /// still all that is recorded as read.
+    /// The documents of a page come in the order of the rows, those staged in this transaction from
+    /// the transaction and the rest from storage, and the range is still all that is recorded as
+    /// read.
     #[test]
-    fn the_documents_of_index_rows_read_together_are_what_each_alone_is() {
+    fn the_documents_of_index_rows_are_the_staged_and_the_stored_in_row_order() {
         let db = memory_db();
         let mut tx = db.begin();
         for id in ["a", "b", "c", "d"] {
@@ -1912,8 +1912,6 @@ mod tests {
         let rows = tx.index_range_entries(&by_id(), Interval::all()).unwrap();
         let reads = format!("{:?}", tx.read_set());
         let together = tx.entries_json(&rows).unwrap();
-        let alone: Vec<_> = rows.iter().map(|row| tx.entry_json(row).unwrap()).collect();
-        assert_eq!(together, alone);
         let seen: Vec<_> = together
             .iter()
             .map(|(json, ts)| (json["id"].as_str().unwrap(), json["body"].as_str(), *ts))

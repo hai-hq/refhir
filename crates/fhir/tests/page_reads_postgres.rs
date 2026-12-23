@@ -113,6 +113,12 @@ fn a_page_on_postgres_is_the_page_on_sqlite() {
                 &json!({"id": changed["id"], "resource": changed}),
             );
             server.run("Patient/delete", &json!({"id": patient(6, 2)["id"]}));
+            // What an `:iterate` rule adds is read by id too.
+            let result = server.run(
+                "Practitioner/search",
+                &json!({"_id": "g0", "_revinclude:iterate": "Patient:general-practitioner"}),
+            );
+            assert_eq!(result.value["entry"].as_array().unwrap().len(), 30);
         }
         for controls in [
             json!({"_count": "100"}),

@@ -57,8 +57,9 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   parameter and a `_count` of 100 or less, such as
   `Patient?general-practitioner=Practitioner/x&_count=100`, sent one query for each resource of the
   page. On a local Postgres, a page of 40 now takes 3.6 ms instead of 15.6 ms, and the difference is
-  larger when the database is further away. SQLite is as fast as before. The matches, their order,
-  the pages, and the total stay the same.
+  larger when the database is further away. The resources that a `_revinclude:iterate` rule finds
+  for one resource are also read in one query. SQLite is as fast as before. The matches, their
+  order, the pages, and the total stay the same.
 
 ## [0.1.2] - 2026-12-20
 

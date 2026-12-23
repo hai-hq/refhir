@@ -3198,12 +3198,12 @@ fn referencing(
     if rows.len() > room {
         return Err(too_many_iterated());
     }
-    let mut documents = Vec::with_capacity(rows.len());
-    for row in &rows {
-        let (json, ts) = tx.entry_json(row)?;
-        documents.push((row.id.id_str().unwrap_or("").to_string(), json, ts));
-    }
-    Ok(documents)
+    let documents = tx.entries_json(&rows)?;
+    Ok(rows
+        .iter()
+        .zip(documents)
+        .map(|(row, (json, ts))| (row.id.id_str().unwrap_or("").to_string(), json, ts))
+        .collect())
 }
 
 /// Finds what points at `resource` through the reference parameter of `spec` (`_revinclude`), and

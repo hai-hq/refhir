@@ -162,7 +162,7 @@ impl Persistence for Counting {
 }
 
 /// A Patient, and `n` Observations of it, all by PUT under ids that are not in use.
-fn bundle(tag: &str, n: usize) -> Value {
+pub(super) fn bundle(tag: &str, n: usize) -> Value {
     let patient = format!("{tag}-patient");
     let mut entries = vec![json!({
         "request": {"method": "PUT", "url": format!("Patient/{patient}")},

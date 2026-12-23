@@ -33,7 +33,7 @@ pub struct Scanned {
 /// A row of an index range whose document has not been decoded yet. `P` is what the row carries
 /// instead: the document's JSON text (`ScannedText`), or, for a range read without the documents,
 /// `Some` JSON text for a document this transaction staged itself and `None` for one that is still
-/// in storage (`ScannedEntry`, whose `ts` is `None`: `entry_json` returns the revision's own).
+/// in storage (`ScannedEntry`, whose `ts` is `None`: `entries_json` returns the revision's own).
 #[derive(Clone, Debug)]
 pub struct ScannedRow<P> {
     pub key: Vec<u8>,
@@ -435,23 +435,11 @@ impl Transaction {
         }
     }
 
-    /// The document of a row from `index_range_entries`, and the timestamp of the revision read
-    /// (`None` for one this transaction staged). A staged document is its staged JSON; any other is
-    /// read from the snapshot as `get` reads it. This records no read of its own: the range the
-    /// row came from is already in the read set.
-    pub fn entry_json(
-        &self,
-        row: &ScannedEntry,
-    ) -> Result<(Value, Option<Timestamp>), PersistError> {
-        if let Some(text) = &row.payload {
-            return Ok((parse_json(text)?, None));
-        }
-        stored_json(row, self.reader.latest_document(&row.id, self.begin_ts)?)
-    }
-
-    /// `entry_json` for each of `rows`, in the same order, with one request to storage for all of
-    /// those that are not staged. It records no read either, and a row whose document cannot be
-    /// read is an error here too.
+    /// The document of each of `rows`, which `index_range_entries` or `index_range_first` gave, in
+    /// the same order, and the timestamp of the revision read (`None` for one this transaction
+    /// staged). A staged document is its staged JSON; the others are read from the snapshot, all in
+    /// one request to storage. This records no read of its own: the range the rows came from is
+    /// already in the read set. A row whose document cannot be read is an error.
     pub fn entries_json(
         &self,
         rows: &[ScannedEntry],
