@@ -218,6 +218,23 @@ fn a_date_search_compares_moments_on_postgres() {
         periods(&["ge2026-10-30T00:00:00Z", "lt2026-10-31T00:00:00Z"]),
         ["ep-closed", "ep-open-end", "ep-open-start"]
     );
+    // A period that starts years before the window and ends years after it is found by its span key.
+    import_resource(
+        &db,
+        &catalog,
+        &json!({"resourceType": "EpisodeOfCare", "id": "ep-years", "status": "active",
+            "patient": {"reference": "Patient/p1"},
+            "period": {"start": "2020-01-01", "end": "2032-12-31"}}),
+    )
+    .expect("ep-years");
+    assert_eq!(
+        periods(&["ge2026-10-30T00:00:00Z", "lt2026-10-31T00:00:00Z"]),
+        ["ep-closed", "ep-open-end", "ep-open-start", "ep-years"]
+    );
+    assert_eq!(
+        periods(&["ge2033-01-02T00:00:00Z", "lt2033-01-03T00:00:00Z"]),
+        ["ep-open-end"]
+    );
 
     // Newest first, by the moment and not by the clock in the text.
     let newest_first = search(json!({"_sort": "-date", "_count": "50"}));
