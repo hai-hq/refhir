@@ -77,7 +77,7 @@ pub use run::{
 };
 pub use scopes::scope_allows;
 pub use search::{
-    add_param, join_repeated, resource_in_compartment, AND, DEFAULT_COUNT, HANDLING,
+    add_param, join_repeated, resource_in_compartment, Criteria, AND, DEFAULT_COUNT, HANDLING,
     PATIENT_COMPARTMENT,
 };
 pub use submit::submission_writes;

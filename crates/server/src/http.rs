@@ -109,6 +109,9 @@ pub struct ServerConfig {
     /// carries a token is checked against it even where `auth` is off. A tenant's can be changed
     /// while it is served ([`TenantApp::set_smart_trust`]).
     pub smart_trust: Option<crate::auth::SmartTrust>,
+    /// How a test holds Subscription delivery back, and knows when it is done.
+    #[cfg(test)]
+    pub(crate) delivery: crate::jobs::DeliveryProbe,
 }
 
 /// What [`ServerConfig::max_assumptions`] is unless it is set.
@@ -175,6 +178,8 @@ impl Default for ServerConfig {
             deidentify: None,
             mcp: crate::mcp::McpConfig::default(),
             smart_trust: None,
+            #[cfg(test)]
+            delivery: Default::default(),
         }
     }
 }

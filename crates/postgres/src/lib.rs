@@ -1854,6 +1854,7 @@ mod tests {
         conformance::exercise_index_scan_ids(&persistence);
         conformance::exercise_index_sizes(&persistence);
         conformance::exercise_index_scan_ranges(&persistence);
+        conformance::exercise_older_snapshots(&persistence);
     }
 
     #[test]

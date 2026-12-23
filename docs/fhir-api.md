@@ -823,7 +823,11 @@ primary delivers, so a replica neither sends notifications nor serves `$websocke
 ([clustering](clustering.md)).
 
 **What is notified.** A *create or update* of a resource of the criteria's type that matches its
-query. The query is run against the new version, so, as R4 defines it:
+query. The query is judged as of the commit that wrote the resource: on the version it wrote, and
+for a chained parameter or `_has`, on the other resources as they were then. The notification
+carries that version. So a delivery that runs late still tells of every version that matched, in
+the order they were written, and never sends a version that did not match. `meta.versionId` says
+which version it is; read the resource for its current state. As R4 defines it:
 
 - A **delete** sends nothing.
 - A resource that **stops matching** (`Patient?active=true` after `active` becomes `false`) sends
@@ -833,6 +837,11 @@ query. The query is run against the new version, so, as R4 defines it:
 - A Subscription whose `status` is `off` is skipped. Any other status delivers, `requested` and
   `error` included. The server does not move `requested` to `active` when it accepts one.
 - A transaction Bundle notifies once for each matching resource it wrote.
+- `_sort`, `_count`, `_include` and the other parameters that shape a result do not change what is
+  notified.
+- A change to the Subscription's `criteria` applies to what is written after it. A notification that
+  has not gone out yet goes to the channel as it is now, and does not go out if the Subscription has
+  been deleted or set to `off`.
 
 **Who may write one.** A Subscription is sent everything its criteria match, so with SMART the
 token that writes one, or opens its `$websocket`, must be allowed to search all of that without a
@@ -850,8 +859,14 @@ service, an admin port, the database) fails the delivery with `the endpoint is n
 address`, so whoever may write a Subscription cannot make the server call what only it can reach.
 Set `[features] subscription_private_endpoints = true` where every receiver is on your own
 network. A failed delivery records only `the endpoint could not be reached`, that, or the HTTP
-status, never what the connection said. Notifications for different Subscriptions go out side by
-side, so a receiver that does not answer holds up only its own.
+status, never what the connection said.
+
+Notifications for different Subscriptions go out side by side, so a receiver that is slow or does
+not answer holds up only its own. A tenant's server sends to at most 16 Subscriptions at once, and
+at most 8 of those are ones whose last notification failed, so endpoints that are down do not keep
+the others waiting. A receiver that is behind loses nothing for it: the server holds about 1,024
+notifications for each Subscription in memory, and past that it matches the rest again from its log
+when it gets to them. Only a restart drops what waits.
 
 When the resource is itself a Subscription (a Subscription whose `criteria` are `Subscription` is
 told about every one that is written), its `channel.header` entries are left out of the body: they
@@ -865,9 +880,9 @@ a `Proxy-` header, makes the notification fail at once, with no request and no r
 Subscription goes to `error` as described below. Header values are stored in the Subscription
 like any other element, so anyone who can read the Subscription (or its history) can read them:
 use a credential that is good only for that receiver. Whoever may write a Subscription also
-chooses the URL the server posts to and the headers it sends, and nothing limits where an
-endpoint may point (loopback and private addresses included), so grant that write as carefully as
-you would `$install`.
+chooses the URL the server posts to and the headers it sends. The endpoint can be any public
+address, and any address at all with `subscription_private_endpoints`, so grant that write as
+carefully as you would `$install`.
 
 `channel.payload` and `end` are **ignored**. The body is always the full resource as JSON, an
 absent `payload` does not make it empty as R4 says it should, and a Subscription does not expire.
@@ -899,9 +914,9 @@ the notification is dropped, and the Subscription is updated as R4 describes:
   change. That cannot start a chain, because a write follows only a delivery result that
   disagrees with the stored `status`.
 
-Pending retries are held **in memory** on the primary, so a restart drops them. The stored
-`status` and `error` are in the database and survive it. (Only [`$export`](operations.md#export-jobs)
-jobs are durable.)
+Notifications that wait to be sent, or to be tried again, are held **in memory** on the primary, so
+a restart drops them. The stored `status` and `error` are in the database and survive it. (Only
+[`$export`](operations.md#export-jobs) jobs are durable.)
 
 **`websocket`.** `GET /{type}/{id}/$websocket` upgrades to a WebSocket, where `{id}` is the id of
 a Subscription with a `websocket` channel. For each matching create or update the server sends the
@@ -909,7 +924,8 @@ resource as a raw JSON text frame. There is no handshake (R4's `bind` and `bound
 implemented) and frames from the client are ignored. The route does not check that `{id}` names a
 Subscription or that `{type}` is right, and keeps one socket per id: a second connection for the
 same id replaces the first, which is closed. A notification made while no socket is connected is
-lost. `status` never changes for this channel, since there is no delivery to fail.
+lost, and a client that falls more than 1024 notifications behind and does not catch up is
+disconnected. `status` never changes for this channel, since there is no delivery to fail.
 
 R5 topic-based Subscriptions (`SubscriptionTopic`) are not supported.
 

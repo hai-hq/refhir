@@ -60,6 +60,18 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   larger when the database is further away. The resources that a `_revinclude:iterate` rule finds
   for one resource are also read in one query. SQLite is as fast as before. The matches, their
   order, the pages, and the total stay the same.
+- **Subscriptions keep up with writes, and a late notification is not lost.** Each write is judged
+  as of its own commit, chained parameters and `_has` included. Before, it was judged on the
+  database at the time of delivery, so a resource that had changed again by then sent nothing.
+  Delivery matches only what a commit wrote, once for all Subscriptions with the same criteria, and
+  takes several commits at a time when it is behind. Before, it ran the whole search for each
+  Subscription and each resource. A database error during delivery is tried again and no longer
+  drops the commit. `_count` and `_summary` in the criteria no longer limit what is notified. See
+  [Subscriptions](docs/fhir-api.md#subscriptions).
+- **A Subscription endpoint that hangs no longer delays the others.** Each Subscription's `rest-hook`
+  notifications and retries are sent apart from the rest, and endpoints that are failing use at most
+  half of the senders. Before, an endpoint that did not answer held up the next notifications of
+  every Subscription, by five seconds for each attempt.
 
 ## [0.1.2] - 2026-12-20
 
