@@ -10,6 +10,27 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
 
 ## [Unreleased]
 
+### Fixed
+
+- **A compartment search reads the resources of its compartment.** `GET /Patient/{id}/Condition`
+  read every Condition and kept those of the patient. Now it reads the Conditions that the index of
+  each compartment parameter lists for the patient. A search by a token that is limited to one
+  patient is read in the same way. On 1,000 patients it took COMPARTMENT_BEFORE, and now it takes
+  COMPARTMENT_AFTER. A live query of the compartment now runs again for a write to that patient's
+  resources only.
+- **`_has` searches the other type first when that type holds less.**
+  `Patient?_has:Condition:patient:code=…|C00.0` asked each Patient which Conditions refer to it.
+  Now it finds the one Condition with that code, and then reads its Patient. On 1,000 patients it
+  took HAS_BEFORE, and now it takes HAS_AFTER.
+- **A chain reads the resources that refer to what it found.**
+  `Observation?subject:Patient.family=…&code=…` decoded every Observation with the code. Now it
+  reads the Observations of the patients that the chain finds, or only the rows that are in both.
+  It took CHAIN_BEFORE, and now it takes CHAIN_AFTER.
+- **A chain compares the type of a reference, not only its id.** A chain that found `Patient/1` also
+  matched a reference to `Group/1`. Now it matches `Patient/1` only.
+
+The results of these searches do not change otherwise. No schema migration is needed.
+
 ## [0.2.1] - 2026-12-23
 
 ### Fixed
