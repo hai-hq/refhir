@@ -218,13 +218,25 @@ func charts(queries int, share, rate float64) func(warmup, window time.Duration)
 
 const burstSize = 100
 
-// bursts is scenario 6: every five seconds, 100 patients join one worklist within 100 ms.
+// bursts is scenario 6: every five seconds, 100 commits within 100 ms on one worklist. The bursts
+// take turns: 100 patients join, and the next burst makes the same 100 leave. So the list stays far
+// below one page however long the window is.
 func bursts(_, window time.Duration) *Plan {
 	b := newBuilder(seed)
 	b.worklists(1, 10)
+	var joined []int
 	for from := time.Second; from < max(window, 2*time.Second); from += 5 * time.Second {
+		leaving := joined
+		joined = nil
 		for i := range burstSize {
-			b.step(from+time.Duration(i)*time.Millisecond, "create", b.patient(0))
+			at := from + time.Duration(i)*time.Millisecond
+			if leaving != nil {
+				b.step(at, "deactivate", b.with(leaving[i], func(f *Fields) { f.Active = false }))
+				continue
+			}
+			p := b.patient(0)
+			joined = append(joined, p.R)
+			b.step(at, "create", p)
 		}
 	}
 	return &b.plan

@@ -5,6 +5,7 @@ import (
 	"flag"
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
 	"time"
 
@@ -78,5 +79,34 @@ func TestScenario1(t *testing.T) {
 				t.Errorf("%v missed removals and %v unseen changes: %v", m["missed_removals"], m["unseen_changes"], c.Notes)
 			}
 		})
+	}
+}
+
+// Every result has to fit on one page, or a client and a checkpoint see only a part of it.
+func TestBurstsStayOnOnePage(t *testing.T) {
+	plan := bursts(0, 10*time.Minute)
+	limit, _ := strconv.Atoi(pageSize)
+	active := map[int]bool{}
+	for _, it := range plan.Setup {
+		active[it.R] = it.Set != nil && it.Set.Active
+	}
+	most := 0
+	for _, step := range plan.Steps {
+		for _, it := range step.Items {
+			active[it.R] = it.Set != nil && it.Set.Active
+		}
+		n := 0
+		for _, on := range active {
+			if on {
+				n++
+			}
+		}
+		most = max(most, n)
+	}
+	if most > limit {
+		t.Fatalf("the worklist reaches %d patients, more than one page of %d", most, limit)
+	}
+	if most < burstSize {
+		t.Fatalf("the worklist never holds a whole burst: at most %d patients", most)
 	}
 }

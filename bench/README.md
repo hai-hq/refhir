@@ -220,7 +220,7 @@ Every arm watches the same query:
 | 3 | 1 to 50,000 clients on one query |
 | 4 | 1,000 to 100,000 different queries, with writes that touch 0 to 100% of them |
 | 5 | Results of 10, 100 and 900 entries. A page holds at most 1,000. |
-| 6 | 100 commits in 100 ms |
+| 6 | 100 commits in 100 ms, every 5 seconds: 100 patients join, and the next burst makes them leave |
 | 7 | Every connection cut every 5 seconds |
 | 8.2, 8.3, 8.4 | Scenarios 2, 3 and 4 with the clients on two Postgres replicas |
 | 9 | 10 to 1,000 new live queries each second |
