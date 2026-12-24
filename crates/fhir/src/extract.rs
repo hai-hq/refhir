@@ -403,6 +403,9 @@ impl Extractor {
     ///
     /// A date is left out too. A period with no end that was stored by a release before `keys` gave
     /// it `OPEN_END_KEY` has only the key of its start until it is written again.
+    ///
+    /// A composite is complete for a query that its pair keys narrow (`pair_probe`). Schema
+    /// migration 5 (6 on Postgres) rebuilt each composite index when pair keys were added.
     pub fn index_is_complete(&self, base: &str, query: &str) -> bool {
         if let Source::Composite { focus, parts } = &self.source {
             return pair_probe(parts, query).is_some()
