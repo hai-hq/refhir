@@ -170,6 +170,22 @@ func stream(lists, size int, rate float64) func(warmup, window time.Duration) *P
 	}
 }
 
+// renames is the stream of scenario 11: every write renames a patient on a worklist. Each one
+// changes a watched result, and every arm can see it, so the rate that an arm sustains is not
+// lowered by removals that it misses. Scenarios 1 and 6 measure those.
+func renames(lists, size int, rate float64) func(warmup, window time.Duration) *Plan {
+	return func(warmup, window time.Duration) *Plan {
+		b := newBuilder(seed)
+		b.worklists(lists, size)
+		for i := range int(rate * (warmup + window).Seconds()) {
+			members := b.lists[b.plan.Worklists[b.rng.IntN(len(b.plan.Worklists))]]
+			r := members[b.rng.IntN(len(members))]
+			b.step(time.Duration(float64(i)/rate*float64(time.Second)), "rename", b.with(r, func(f *Fields) { f.Sort = b.family() }))
+		}
+		return &b.plan
+	}
+}
+
 // charts is scenario 4: each query is about its own patient, and the writes go to a share of them.
 // With a share of 0 they go to patients that nobody watches.
 func charts(queries int, share, rate float64) func(warmup, window time.Duration) *Plan {

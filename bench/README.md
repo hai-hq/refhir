@@ -225,7 +225,7 @@ Every arm watches the same query:
 | 8.2, 8.3, 8.4 | Scenarios 2, 3 and 4 with the clients on two Postgres replicas |
 | 9 | 10 to 1,000 new live queries each second |
 | 10 | 100 clients on one resource that is written again and again |
-| 11 | The highest rate that each arm sustains |
+| 11 | The highest rate that each arm sustains, with writes that only rename patients on worklists |
 
 `--clients`, `--rates`, `--queries`, `--sizes`, `--touched` and `--churn-rates` replace the values of a scenario. Above about 30,000 clients, give the load machine more addresses and name them with `--local-addrs`.
 
@@ -239,7 +239,7 @@ Every arm watches the same query:
 
 After the last write, a cell waits until every client is right, or until nothing has moved for a while (at most a minute). A client that is only slow then counts as slow and not as wrong.
 
-**A rate is sustained** when no write failed or was given up, the p95 from the send is at most 1 second (plus the interval for a polling arm), and the last quarter of the window is not much slower than the first half (a median of at most twice as long, or 100 ms). Without the limit of 1 second, an arm that coalesces would sustain any rate, with views that grow old.
+**A rate is sustained** when no write failed or was given up, the p95 from the send is at most 1 second (plus the interval for a polling arm), and the last quarter of the window is not much slower than the first half (a median of at most twice as long, or 100 ms). Without the limit of 1 second, an arm that coalesces would sustain any rate, with views that grow old. The writes rename patients and never move one on or off a worklist. A missed removal makes a view old until a later write heals it, so with removals a Subscription arm would sustain no rate at all. Scenarios 1 and 6 measure removals.
 
 A live query can end with a transient error, and then the client asks again, as the [protocol](../docs/sync-protocol.md) says. `lost_live_queries` counts these. The run's folder has three files for each cell, `<cell>-plan`, `-writes` and `-views.ndjson.gz`: what was to be written, what was written, and what each client showed.
 

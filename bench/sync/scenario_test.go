@@ -5,6 +5,7 @@ import (
 	"flag"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"testing"
 	"time"
@@ -108,5 +109,30 @@ func TestBurstsStayOnOnePage(t *testing.T) {
 	}
 	if most < burstSize {
 		t.Fatalf("the worklist never holds a whole burst: at most %d patients", most)
+	}
+}
+
+// Scenario 11 measures speed, so each write must change a watched result in a way that every arm
+// can see: no patient joins or leaves a worklist.
+func TestRenamesKeepEveryList(t *testing.T) {
+	plan := renames(20, 10, 50)(10*time.Second, time.Minute)
+	gp := map[int][]int{}
+	for _, it := range plan.Setup {
+		if it.Set != nil {
+			gp[it.R] = it.Set.GP
+		}
+	}
+	if len(plan.Steps) != 50*70 {
+		t.Fatalf("%d writes, want %d", len(plan.Steps), 50*70)
+	}
+	for _, step := range plan.Steps {
+		if step.Op != "rename" || len(step.Items) != 1 {
+			t.Fatalf("step %d is %s with %d items", step.N, step.Op, len(step.Items))
+		}
+		it := step.Items[0]
+		was, ok := gp[it.R]
+		if !ok || it.Set == nil || !it.Set.Active || !slices.Equal(it.Set.GP, was) {
+			t.Fatalf("step %d moves patient %d on or off a worklist", step.N, it.R)
+		}
 	}
 }
