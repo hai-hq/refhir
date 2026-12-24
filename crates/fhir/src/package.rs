@@ -1153,6 +1153,8 @@ fn same_keys(left: &[(IndexId, Vec<u8>)], right: &[(IndexId, Vec<u8>)]) -> bool 
 /// The index keys of each document of one type, by document id.
 type KeysByDocument = HashMap<String, Vec<(IndexId, Vec<u8>)>>;
 
+/// The stored keys of the pending parameters of `type_name`, read without the documents: a type
+/// of hundreds of thousands of resources has millions of rows here.
 fn index_keys_for_pending(
     db: &Database,
     catalog: &RwLock<Catalog>,
@@ -1165,11 +1167,15 @@ fn index_keys_for_pending(
     let mut map: HashMap<String, Vec<(IndexId, Vec<u8>)>> = HashMap::new();
     for param in model.pending_params() {
         let index = model.search_index(&param.name);
-        let rows = db
-            .reader()
-            .index_scan(&index, db.latest_ts(), &Interval::all(), Order::Asc)?;
+        let rows = db.reader().index_scan_ids(
+            &index,
+            db.latest_ts(),
+            &Interval::all(),
+            Order::Asc,
+            None,
+        )?;
         for row in rows {
-            let Some(id) = row.document.id.id_str() else {
+            let Some(id) = row.id.id_str() else {
                 continue;
             };
             map.entry(id.to_string())
