@@ -165,7 +165,7 @@ fn postgres_reads_the_resources_a_search_names_and_answers_as_sqlite_does() {
             let args = json!({"id": resource["id"], "resource": resource});
             server.run("Condition/update", &args);
         };
-        write(condition("p008-d", "p008", COMMON));
+        server.import(&condition("p008-d", "p008", COMMON));
         assert!(woken.try_recv().is_err(), "a Condition of another patient");
         write(condition("p008-a", "p007", COMMON));
         assert!(
