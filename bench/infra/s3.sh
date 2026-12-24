@@ -105,8 +105,22 @@ dataset() {
     [ "$DRY_RUN" = 1 ] || [ "$(cat "$set/manifest.sha256")" = "$manifest" ] ||
       die "$s3/$prepared was prepared from another manifest.json: remove that key to prepare it again"
   else
-    run rm -f "${prepared_files[@]/#/$set/}"
-    run "$dir/data" prepare --dir "$set" --backends sqlite,postgres --refhir-bin "$dir/refhir" --package-bundle "$dir/refhir-packages.bundle"
+    # A database that an earlier prepare finished is kept: its .packages file is written last.
+    local backend file todo=()
+    for backend in sqlite postgres; do
+      file=refhir.sqlite
+      [ "$backend" = sqlite ] || file=refhir.dump
+      if [ "$DRY_RUN" != 1 ] && [ "$set/$file.packages" -nt "$set/manifest.json" ] && [ "$(cat "$set/$file.packages")" = "$packages" ]; then
+        echo "$file from an earlier prepare"
+      else
+        run rm -f "$set/$file" "$set/$file.packages" "$set/load-$backend.json"
+        todo+=("$backend")
+      fi
+    done
+    run rm -f "$set/manifest.sha256" "$set/prepared.sha256"
+    if [ ${#todo[@]} -gt 0 ]; then
+      run "$dir/data" prepare --dir "$set" --backends "$(IFS=,; echo "${todo[*]}")" --refhir-bin "$dir/refhir" --package-bundle "$dir/refhir-packages.bundle"
+    fi
     if [ "$DRY_RUN" = 1 ]; then
       shown sha256sum "${prepared_files[@]}" ">" "$set/prepared.sha256"
     else

@@ -94,7 +94,7 @@ for role in "${roles[@]}"; do
     echo "BENCH_BUCKET=${BENCH_BUCKET:-}"
     echo "AWS_DEFAULT_REGION=$BENCH_REGION"
   } > "$work/machine.env"
-  files=("$work/machine.env" "$work/hostd" "$here/setup-host.sh" "$here/server.sh" "$here/postgres.sh" "$here/postgres.conf" "$here/lib.sh" "$here/s3.sh")
+  files=("$work/machine.env" "$work/hostd" "$here/setup-host.sh" "$here/server.sh" "$here/postgres.sh" "$here/postgres.conf" "$here/lib.sh" "$here/s3.sh" "$here/detach.sh")
   case "$role" in
     server | replica*) files+=("$work/refhir" "$work/refhir-packages.bundle") ;;
     load)
@@ -113,7 +113,7 @@ for role in "${roles[@]}"; do
   fi
   ssh_to "$host" "sudo BENCH_DB_PASSWORD='${BENCH_DB_PASSWORD}' $remote/setup-host.sh ${role%[0-9]}"
   if [ "$role" = load ] && [ -n "$scale" ]; then
-    ssh_to "$host" "sudo $remote/s3.sh dataset $scale"
+    ssh_to "$host" "sudo $remote/detach.sh dataset $remote/s3.sh dataset $scale"
     prepared=$(ssh_to "$host" cat "$remote/prepared.key")
     [ "$DRY_RUN" != 1 ] || prepared=bench/datasets/prepared/$scale/'<version>/<packages-sha256>'
     case "$prepared" in bench/datasets/prepared/*) ;; *) echo "setup.sh: the load machine has no prepared key" >&2; exit 1 ;; esac
@@ -139,6 +139,11 @@ Ready. On the load machine (ssh -i $BENCH_SSH_KEY $BENCH_SSH_USER@$load):
 
   cd $remote && set -a && . ./hosts.env && set +a
   ./rest --targets targets.json --reset ./reset.sh --dataset dataset
+
+A run that takes hours keeps going after the ssh connection stops when it runs as a unit:
+
+  systemd-run --user --unit=suite-a --working-directory=$remote \\
+    bash -c 'set -a && . ./hosts.env && set +a && exec ./rest --targets targets.json --reset ./reset.sh --dataset dataset > suite-a.log 2>&1'
 TEXT
 if [ -n "${BENCH_BUCKET:-}" ]; then
   echo "  ./s3.sh results results/<folder>    # to s3://$BENCH_BUCKET/bench/results/<folder>/"
