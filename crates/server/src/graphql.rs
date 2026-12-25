@@ -12,6 +12,7 @@ use crate::http::{execute, fhir_json_public, AppState};
 enum GqlErr {
     Bad(String),
     Forbidden(String),
+    Overloaded,
 }
 
 impl From<String> for GqlErr {
@@ -21,10 +22,10 @@ impl From<String> for GqlErr {
 }
 
 fn from_run(err: RunError) -> GqlErr {
-    if let RunError::Fhir(FhirError::Forbidden(message)) = err {
-        GqlErr::Forbidden(message)
-    } else {
-        GqlErr::Bad(err.to_string())
+    match err {
+        RunError::Fhir(FhirError::Forbidden(message)) => GqlErr::Forbidden(message),
+        RunError::Commit(refhir_database::CommitError::Occ(_)) => GqlErr::Overloaded,
+        other => GqlErr::Bad(other.to_string()),
     }
 }
 
@@ -43,6 +44,17 @@ pub async fn handle(app: &AppState, headers: &HeaderMap, body: &[u8]) -> Respons
             StatusCode::FORBIDDEN,
             json!({"errors": [{"message": message}]}),
         ),
+        Err(GqlErr::Overloaded) => {
+            let mut response = fhir_json_public(
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({"errors": [{"message": crate::http::OCC_EXHAUSTED}]}),
+            );
+            response.headers_mut().insert(
+                axum::http::header::RETRY_AFTER,
+                axum::http::HeaderValue::from(crate::http::OCC_RETRY_AFTER_SECS),
+            );
+            response
+        }
         Err(GqlErr::Bad(message)) => fhir_json_public(
             StatusCode::BAD_REQUEST,
             json!({"errors": [{"message": message}]}),

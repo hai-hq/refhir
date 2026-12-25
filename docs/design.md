@@ -158,7 +158,7 @@ a crate never depends on one above it.
    the write log: any commit published since `begin_ts`, and any commit validated but not yet
    published, that wrote a key inside a read interval is a conflict. A conflict is retried by
    re-running the handler, which is safe because handlers only touch the `Transaction`. When the
-   retries run out the client gets a `409`.
+   retries run out, the client gets a `503` with `Retry-After` and the issue code `transient`.
 3. A commit with no conflict is written to storage as documents and index rows in **one SQL
    transaction**. Read-only transactions skip this step. If the process cannot tell whether the
    write reached disk it exits rather than carry on with an unknown state.

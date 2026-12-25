@@ -3337,11 +3337,15 @@ pub(crate) fn error_response(err: RunError) -> Response {
     }
     let (status, code, diagnostics) = match &err {
         RunError::Fhir(fhir) => (fhir_status(fhir), outcome_code(fhir), fhir.to_string()),
-        RunError::Commit(CommitError::Occ(_)) => (
-            StatusCode::CONFLICT,
-            "conflict",
-            "OCC retries exhausted".into(),
-        ),
+        RunError::Commit(CommitError::Occ(_)) => {
+            tracing::warn!(
+                status = 503,
+                code = "transient",
+                diagnostics = OCC_EXHAUSTED,
+                "fhir operation failed"
+            );
+            return overloaded_response(OCC_EXHAUSTED);
+        }
         RunError::Commit(CommitError::ReadOnly) => {
             return crate::cluster::read_only_response(crate::cluster::READ_ONLY_MESSAGE)
         }
@@ -3364,10 +3368,28 @@ pub(crate) fn error_response(err: RunError) -> Response {
 pub(crate) fn run_error_status(err: &RunError) -> StatusCode {
     match err {
         RunError::Fhir(fhir) => fhir_status(fhir),
-        RunError::Commit(CommitError::Occ(_)) => StatusCode::CONFLICT,
-        RunError::Commit(CommitError::ReadOnly) => StatusCode::SERVICE_UNAVAILABLE,
+        RunError::Commit(CommitError::Occ(_) | CommitError::ReadOnly) => {
+            StatusCode::SERVICE_UNAVAILABLE
+        }
         RunError::Commit(_) => StatusCode::INTERNAL_SERVER_ERROR,
     }
+}
+
+/// Diagnostics for a write that lost every OCC retry to other writes.
+pub(crate) const OCC_EXHAUSTED: &str =
+    "OCC retries exhausted under write contention. Retry the request.";
+
+/// Seconds a client waits before it retries a write shed for contention.
+pub(crate) const OCC_RETRY_AFTER_SECS: u64 = 1;
+
+/// A 503 `transient` with `Retry-After`: the server shed the request and a retry can succeed.
+pub(crate) fn overloaded_response(diagnostics: &str) -> Response {
+    let mut response = outcome(StatusCode::SERVICE_UNAVAILABLE, "transient", diagnostics);
+    response.headers_mut().insert(
+        header::RETRY_AFTER,
+        axum::http::HeaderValue::from(OCC_RETRY_AFTER_SECS),
+    );
+    response
 }
 
 fn other_read_only() -> String {
@@ -3380,7 +3402,7 @@ pub(crate) fn outcome_value(err: &RunError) -> Value {
     }
     let (code, diagnostics) = match err {
         RunError::Fhir(fhir) => (outcome_code(fhir), fhir.to_string()),
-        RunError::Commit(CommitError::Occ(_)) => ("conflict", "OCC retries exhausted".into()),
+        RunError::Commit(CommitError::Occ(_)) => ("transient", OCC_EXHAUSTED.into()),
         RunError::Commit(CommitError::ReadOnly) => ("transient", other_read_only()),
         RunError::Commit(other) => ("exception", other.to_string()),
     };
