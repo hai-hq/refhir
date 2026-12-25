@@ -57,6 +57,12 @@ hmac = "0.12"
 toml = "1"
 unicode-normalization = "0.1"
 
+# Full debug info made each test binary over 100 MB. Line tables keep file and line numbers in backtraces.
+[profile.dev]
+debug = "line-tables-only"
+[profile.dev.package."*"]
+debug = false
+
 # Key derivation and RSA are unusably slow unoptimised; the SMART key tests depend on them.
 [profile.dev.package.scrypt]
 opt-level = 3
