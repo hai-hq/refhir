@@ -40,6 +40,7 @@ The harness checks these rules, and `report` refuses a run that breaks one:
 - Each cell ran at least 5 times.
 - The offset of every machine's clock is known at the start and at the end.
 - The commits of ReFHIR and of the harness are known, and the harness had no uncommitted changes.
+- In Suite A, the hourly price of each machine other than the load machine is known.
 
 Suite C has [rules of its own](#suite-c-agents-that-act-while-the-data-changes).
 
@@ -76,7 +77,9 @@ bench/infra/setup.sh --refhir ./refhir --refhir-commit abc1234 \
     --packages refhir-packages.bundle --dataset bench/data/sets/S --backend postgres
 ```
 
-`refhir` is a Linux build, and `refhir package-bundle --out refhir-packages.bundle` makes the packages file. A release image holds both. Before a published run, write the hourly price of each machine to `infra/hosts.env`, for the cost column. For replicas, use `REPLICAS=2` with `aws.sh up` and `--backend postgres-replicas`.
+`refhir` is a Linux build, and `refhir package-bundle --out refhir-packages.bundle` makes the packages file. A release image holds both. For replicas, use `REPLICAS=2` with `aws.sh up` and `--backend postgres-replicas`.
+
+`aws.sh up` writes the on-demand Linux price of each machine to `infra/hosts.env`, for the cost column. It asks the AWS Price List API first. The API needs `jq` and the permission `pricing:GetProducts` in `us-east-1`. If the API gives no price, `aws.sh` uses [`infra/prices.tsv`](infra/prices.tsv). If neither has a price for an instance type, `aws.sh up` stops before it makes a machine. To add a type, add a row to `prices.tsv` from the [on-demand prices](https://aws.amazon.com/ec2/pricing/on-demand/), with the date that you checked it.
 
 The default is 8 vCPU and 32 GB with a local NVMe disk for the server and for Postgres 17, and 16 vCPU for the load machine. [`infra/postgres.conf`](infra/postgres.conf) holds the Postgres settings. On another provider, write `hosts.env` yourself: `aws.sh` shows its lines.
 
@@ -382,7 +385,7 @@ Each run makes a folder `results/<date>-<suite>-<commit>/`. The folder is not co
 | `server` | The version, commit, backend, variant, flags and config file of ReFHIR, with secrets removed |
 | `database` | Every Postgres setting, or SQLite's `journal_mode` and `synchronous`, and the size before and after |
 | `dataset` | The scale, seed and checksum of the manifest, and the number of resources of each type |
-| `machines` | For each role: type, cores, memory, disk, kernel, region, zone, price, and `clock_offset_start_s` and `clock_offset_end_s` |
+| `machines` | For each role: type, cores, memory, disk, kernel, region, zone, `price_per_hour`, and `clock_offset_start_s` and `clock_offset_end_s`. `price_source` is `api` (the AWS Price List API) or `table` (`infra/prices.tsv`), and `price_date` is the day of the lookup or the day the row was checked. |
 | `settings` | The options of the suite |
 | `cells` | The measurements. A cell that ran five times is five items with one `name` and a different `repeat`. |
 
@@ -400,3 +403,13 @@ In a cell:
 | `metrics` | Single numbers, each with its unit in its name |
 | `samples` | The monitors, every 5 seconds: `/healthz?verbose=1` of each server, the CPU and memory of each process, the node exporter, and `pg_stat_database` with the totals of `pg_stat_statements` |
 | `notes` | Anything a reader should know |
+
+### Add prices to a finished run
+
+To add prices to a run that has none, give the price table to the report:
+
+```bash
+go run ./report --prices infra/prices.tsv --out report-out results/<folder>
+```
+
+The report fills only the prices that the run does not have. It does not change `run.json` or a measured number. Under the cost table, the report marks each added price as added after the run.
