@@ -132,11 +132,51 @@ pub fn import_resource(
         .unwrap_or("");
     let path = format!("{type_name}/import");
     run_in_transaction(db, &path, |tx| {
-        let model = catalog.get(type_name)?;
-        let value = ops::create_with(tx, catalog, model, resource.clone(), ops::IdPolicy::Keep)?;
+        let value = import_into(tx, catalog, resource)?;
         set_status(201);
         Ok(value)
     })
+}
+
+fn import_into(
+    tx: &mut refhir_database::Transaction,
+    catalog: &Catalog,
+    resource: &Value,
+) -> Result<Value, FhirError> {
+    let type_name = resource
+        .get("resourceType")
+        .and_then(|value| value.as_str())
+        .unwrap_or("");
+    let model = catalog.get(type_name)?;
+    ops::create_with(tx, catalog, model, resource.clone(), ops::IdPolicy::Keep)
+}
+
+/// Stages a transaction Bundle in `tx` as `Bundle/transaction` does, without committing it. A
+/// bulk load stages many in one transaction and commits them with `stamp_stored_json`. Each
+/// Bundle sees what the Bundles staged before it wrote, as if they had been committed in turn.
+pub fn stage_transaction(
+    tx: &mut refhir_database::Transaction,
+    catalog: &Catalog,
+    bundle: &Value,
+) -> Result<(), FhirError> {
+    watched(|| bundle::transaction(tx, catalog, bundle, &json!({}))).map(|_| ())
+}
+
+/// Stages `import_resource` in `tx`, without committing it.
+pub fn stage_import(
+    tx: &mut refhir_database::Transaction,
+    catalog: &Catalog,
+    resource: &Value,
+) -> Result<(), FhirError> {
+    watched(|| import_into(tx, catalog, resource)).map(|_| ())
+}
+
+/// A failure to read a definition or a code system fails the write, as in `run_in_transaction`.
+fn watched(body: impl FnOnce() -> Result<Value, FhirError>) -> Result<Value, FhirError> {
+    match refhir_validate::watching_reads(body) {
+        Ok(result) => result,
+        Err(failure) => Err(FhirError::Storage(failure)),
+    }
 }
 
 fn run_in_transaction(

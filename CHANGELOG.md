@@ -12,6 +12,12 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
 
 ### Added
 
+- **Bulk import.** `refhir import` loads transaction Bundles, single resources, and NDJSON files
+  into an empty database. It validates, assigns ids, and indexes each resource with the code of the
+  FHIR API, and writes many Bundles in one commit: `COPY` on Postgres, and large transactions on
+  SQLite. Readers and replicas see the data when the import ends. A server does not start on a
+  database with an unfinished import, and the same command run again loads it from the start. The
+  benchmark harness uses it for scale M and above. See [Bulk import](docs/import.md).
 - **What a tenant takes on disk.** `GET /admin/tenants/{name}` answers `served.disk_bytes`, the disk
   the tenant's records take: every version of every resource (deleted ones included), attachments,
   search rows, and the tenant's share of the Postgres indexes on them. `served.audit_bytes` is the

@@ -41,6 +41,43 @@ pub fn commit_operation(
         let guard = catalog.read().expect("catalog");
         run::run(db, &guard, path, args)?
     };
+    project(store, db, catalog, result)
+}
+
+/// Whether a write of `type_name` changes the conformance tables, so that a bulk load commits it
+/// by itself with `commit_operation` or `import_operation`.
+pub fn is_conformance_type(type_name: &str) -> bool {
+    CONFORMANCE.contains(&type_name)
+}
+
+/// `import_resource` checked and projected into the conformance tables as `commit_operation`
+/// does a create: what a bulk load does with a resource that keeps its id.
+pub fn import_operation(
+    store: &dyn ConformanceStore,
+    db: &Database,
+    catalog: &std::sync::RwLock<crate::catalog::Catalog>,
+    resource: &Value,
+) -> Result<RunResult, RunError> {
+    let type_name = resource
+        .get("resourceType")
+        .and_then(|value| value.as_str())
+        .unwrap_or("");
+    let args = serde_json::json!({ "resource": resource });
+    preflight(store, catalog, &format!("{type_name}/create"), &args).map_err(RunError::Fhir)?;
+    let result = {
+        let guard = catalog.read().expect("catalog");
+        run::import_resource(db, &guard, resource)?
+    };
+    project(store, db, catalog, result)
+}
+
+/// Projects a committed write into the conformance tables.
+fn project(
+    store: &dyn ConformanceStore,
+    db: &Database,
+    catalog: &std::sync::RwLock<crate::catalog::Catalog>,
+    result: RunResult,
+) -> Result<RunResult, RunError> {
     match project_writes(store, db, catalog, result.ts, &result.writes) {
         Ok(()) => Ok(result),
         // The document is committed. A failure of the store itself is repaired from the stored

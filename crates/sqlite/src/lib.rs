@@ -60,6 +60,8 @@ pub struct SqlitePersistence {
     readers: Option<Arc<Pool<Inner>>>,
     lease: Arc<lease::LeaseState>,
     path: Option<Arc<PathBuf>>,
+    /// The writer's `synchronous` and `cache_size` before a bulk load changed them.
+    bulk: Arc<std::sync::Mutex<Option<(i64, i64)>>>,
 }
 
 impl SqlitePersistence {
@@ -110,6 +112,7 @@ impl SqlitePersistence {
             readers: None,
             lease: Arc::new(lease::LeaseState::default()),
             path: None,
+            bulk: Arc::new(std::sync::Mutex::new(None)),
         })
     }
 
@@ -616,6 +619,83 @@ impl Persistence for SqlitePersistence {
             let _ = tx.rollback();
             return Err(err);
         }
+        tx.commit().map_err(uncertain)
+    }
+
+    fn has_documents(&self) -> Result<bool, PersistError> {
+        let guard = self.read()?;
+        guard
+            .connection
+            .query_row("SELECT EXISTS (SELECT 1 FROM documents)", [], |row| {
+                row.get(0)
+            })
+            .map_err(definite)
+    }
+
+    /// A crash during the load may lose its last commits, or on a power loss damage the file:
+    /// the import is started again on a new file in that case.
+    fn begin_bulk_load(&self) -> Result<(), PersistError> {
+        let guard = self.inner.lock()?;
+        let pragma = |name: &str| -> Result<i64, PersistError> {
+            guard
+                .connection
+                .query_row(&format!("PRAGMA {name}"), [], |row| row.get(0))
+                .map_err(definite)
+        };
+        let saved = (pragma("synchronous")?, pragma("cache_size")?);
+        guard
+            .connection
+            .execute_batch(
+                "PRAGMA synchronous = OFF; PRAGMA cache_size = -262144; \
+                 PRAGMA temp_store = MEMORY;",
+            )
+            .map_err(definite)?;
+        let mut bulk = self.bulk.lock().expect("bulk");
+        bulk.get_or_insert(saved);
+        Ok(())
+    }
+
+    fn write_bulk(
+        &self,
+        documents: &[DocumentLogEntry],
+        indexes: &[PersistenceIndexEntry],
+    ) -> Result<(), PersistError> {
+        // In primary-key order, so each insert lands next to the one before it.
+        let mut documents = documents.to_vec();
+        documents.sort_by(|left, right| {
+            (left.ts, &left.id.tablet, &left.id.id).cmp(&(right.ts, &right.id.tablet, &right.id.id))
+        });
+        let mut indexes = indexes.to_vec();
+        indexes.sort_by(|left, right| {
+            (&left.index_id, &left.key, left.ts).cmp(&(&right.index_id, &right.key, right.ts))
+        });
+        self.write(&documents, &indexes, ConflictStrategy::Error)
+    }
+
+    fn end_bulk_load(&self) -> Result<(), PersistError> {
+        let Some((synchronous, cache_size)) = self.bulk.lock().expect("bulk").take() else {
+            return Ok(());
+        };
+        let guard = self.inner.lock()?;
+        // `FULL` syncs the log on this checkpoint, and with it every commit of the load.
+        guard
+            .connection
+            .execute_batch(&format!(
+                "PRAGMA synchronous = FULL; PRAGMA wal_checkpoint(TRUNCATE); \
+                 PRAGMA synchronous = {synchronous}; PRAGMA cache_size = {cache_size}; \
+                 PRAGMA temp_store = DEFAULT;"
+            ))
+            .map_err(definite)
+    }
+
+    fn discard_after(&self, ts: Timestamp) -> Result<(), PersistError> {
+        let mut guard = self.inner.lock()?;
+        let tx = guard.connection.transaction().map_err(definite)?;
+        let after = i64_ts(ts)?;
+        tx.execute("DELETE FROM documents WHERE ts > ?1", params![after])
+            .map_err(definite)?;
+        tx.execute("DELETE FROM indexes WHERE ts > ?1", params![after])
+            .map_err(definite)?;
         tx.commit().map_err(uncertain)
     }
 

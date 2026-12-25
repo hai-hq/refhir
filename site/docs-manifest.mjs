@@ -141,6 +141,12 @@ export const synced = [
     slug: 'docs/operate/migrations',
     description: 'Forward-only schema migrations, how to upgrade safely, and how to add one.',
   },
+  {
+    source: 'docs/import.md',
+    slug: 'docs/operate/import',
+    label: 'Bulk import',
+    description: 'Load an empty database in bulk with refhir import: the files it reads, the rules, errors and what to do after an interruption.',
+  },
 
   // Reference
   {
@@ -245,6 +251,7 @@ export const sidebar = [
       'docs/operate/compose-cluster',
       'docs/operate/helm',
       'docs/operate/migrations',
+      'docs/operate/import',
       'docs/operate/troubleshooting',
     ],
   },

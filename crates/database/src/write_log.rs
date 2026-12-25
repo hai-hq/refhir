@@ -39,6 +39,18 @@ impl WriteLog {
         }
     }
 
+    /// Drops every commit at or before `ts`.
+    pub fn forget_through(&mut self, ts: Timestamp) {
+        let Ok(next) = ts.succ() else {
+            self.by_index.clear();
+            return;
+        };
+        self.by_index.retain(|_, by_ts| {
+            *by_ts = by_ts.split_off(&next);
+            !by_ts.is_empty()
+        });
+    }
+
     pub fn is_stale(&self, reads: &ReadSet, from: Timestamp, to: Timestamp) -> Option<OccConflict> {
         for (index, by_ts) in &self.by_index {
             for (ts, keys) in by_ts.range((Bound::Excluded(from), Bound::Included(to))) {

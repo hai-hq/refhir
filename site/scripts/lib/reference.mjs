@@ -1,7 +1,7 @@
 // Reference pages that are generated from the repository when the site builds, so they cannot drift
 // from what the code and the example configuration say.
 //
-//   Command line        from the help text in crates/refhir/src/main.rs and migrate.rs
+//   Command line        from the help text in crates/refhir/src/main.rs, migrate.rs and import.rs
 //   Configuration file  from refhir.toml.example, shown whole
 //
 // Each function returns { slug, title, description, source, body }. `source` is the repository file
@@ -10,6 +10,7 @@ import { rustStringAfter } from './rust-string.mjs';
 
 export const MAIN_RS = 'crates/refhir/src/main.rs';
 export const MIGRATE_RS = 'crates/refhir/src/migrate.rs';
+export const IMPORT_RS = 'crates/refhir/src/import.rs';
 export const EXAMPLE_TOML = 'refhir.toml.example';
 
 /** `refhir --help`, exactly as the binary prints it. */
@@ -24,7 +25,12 @@ export function migrateHelp(migrateRs) {
   return rustStringAfter(migrateRs, 'pub const HELP: &str =');
 }
 
-export function cliPage({ mainRs, migrateRs }) {
+/** `refhir import --help`. */
+export function importHelp(importRs) {
+  return rustStringAfter(importRs, 'pub const HELP: &str =');
+}
+
+export function cliPage({ mainRs, migrateRs, importRs }) {
   const body = `This page is generated from the help text in the source when the site is built, so it is what
 \`refhir --help\` prints. Every flag also has a place in the configuration file, and a flag overrides
 the file. [Configuration](/docs/reference/configuration/) explains each flag in a table, and
@@ -43,11 +49,19 @@ ${migrateHelp(migrateRs)}
 \`\`\`
 
 See [Schema migrations](/docs/operate/migrations/) for what the exit codes mean in an upgrade.
+
+## refhir import
+
+\`\`\`text
+${importHelp(importRs)}
+\`\`\`
+
+See [Bulk import](/docs/operate/import/) for the order of the files and what to do after an interruption.
 `;
   return {
     slug: 'docs/reference/cli',
     title: 'Command line',
-    description: 'Every flag of the refhir command and of refhir migrate, generated from the source.',
+    description: 'Every flag of the refhir command, refhir migrate and refhir import, generated from the source.',
     source: MAIN_RS,
     body,
   };

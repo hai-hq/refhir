@@ -503,6 +503,14 @@ impl Database {
         Transaction::new(ts.min(self.latest_ts()), self.reader.clone())
     }
 
+    /// Drops what the write log holds of commits at or before `ts`. A transaction that began
+    /// before `ts` can then no longer be checked for conflicts, so only a caller that runs one
+    /// transaction at a time may call it: a bulk load, whose log would otherwise keep every key
+    /// it wrote.
+    pub fn forget_writes_through(&self, ts: Timestamp) {
+        self.state.lock().expect("committer").log.forget_through(ts);
+    }
+
     pub fn commit(&self, tx: Transaction) -> Result<Timestamp, CommitError> {
         self.commit_with(tx, |_json, _ts| {})
     }

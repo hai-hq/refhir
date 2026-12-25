@@ -8,7 +8,7 @@ import path from 'node:path';
 
 import { synced } from '../docs-manifest.mjs';
 import { listRepoFiles, repoRoot, siteRoot } from './lib/repo.mjs';
-import { cliPage, configFilePage, EXAMPLE_TOML, MAIN_RS, MIGRATE_RS } from './lib/reference.mjs';
+import { cliPage, configFilePage, EXAMPLE_TOML, IMPORT_RS, MAIN_RS, MIGRATE_RS } from './lib/reference.mjs';
 import { findH1, GITHUB, githubSlug, syncedFileName, transformDocument } from './lib/transform.mjs';
 
 const outDir = path.join(siteRoot, 'src/content/docs/synced');
@@ -64,7 +64,7 @@ for (const entry of synced) {
 const generatedPages = [];
 try {
   const read = (file) => fs.readFileSync(path.join(repoRoot, file), 'utf8');
-  generatedPages.push(cliPage({ mainRs: read(MAIN_RS), migrateRs: read(MIGRATE_RS) }));
+  generatedPages.push(cliPage({ mainRs: read(MAIN_RS), migrateRs: read(MIGRATE_RS), importRs: read(IMPORT_RS) }));
   generatedPages.push(configFilePage({ exampleToml: read(EXAMPLE_TOML) }));
 } catch (error) {
   errors.push(`reference pages: ${error.message}`);

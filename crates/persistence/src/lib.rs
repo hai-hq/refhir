@@ -55,6 +55,9 @@ pub enum PersistenceGlobalKey {
     /// its own catalog in place. A replica or a standby that sees only this one move reloads the
     /// terminology and nothing else, so it never loads a search parameter on the way.
     TerminologyVersion,
+    /// Set while `refhir import` loads the database: the published timestamp when it started.
+    /// A primary does not start while it is set, so an interrupted import is never published.
+    ImportInProgress,
 }
 
 impl PersistenceGlobalKey {
@@ -66,6 +69,7 @@ impl PersistenceGlobalKey {
             PersistenceGlobalKey::CatalogVersion => "catalog_version",
             PersistenceGlobalKey::CatalogRevision => "catalog_revision",
             PersistenceGlobalKey::TerminologyVersion => "terminology_version",
+            PersistenceGlobalKey::ImportInProgress => "import_in_progress",
         }
     }
 }
@@ -516,6 +520,50 @@ pub trait Persistence: PersistenceReader {
         key: PersistenceGlobalKey,
         value: &JsonValue,
     ) -> Result<(), PersistError>;
+
+    /// Whether the document log holds any row.
+    fn has_documents(&self) -> Result<bool, PersistError> {
+        let Some(max) = self.max_ts()? else {
+            return Ok(false);
+        };
+        let end = max
+            .succ()
+            .map_err(|_| PersistError::Definite("timestamp overflow".into()))?;
+        let range = TimestampRange {
+            start_inclusive: Timestamp::ZERO,
+            end_exclusive: end,
+        };
+        Ok(!self.load_documents(range, Order::Asc)?.is_empty())
+    }
+
+    /// Prepares the connection that writes for `write_bulk`. Only `refhir import` calls the bulk
+    /// methods, while it holds the writer lease.
+    fn begin_bulk_load(&self) -> Result<(), PersistError> {
+        Ok(())
+    }
+
+    /// `write` for a bulk load: the rows of one large commit, written the fastest way the backend
+    /// has. A crash may lose the commit, so the caller must be able to start again.
+    fn write_bulk(
+        &self,
+        documents: &[DocumentLogEntry],
+        indexes: &[PersistenceIndexEntry],
+    ) -> Result<(), PersistError> {
+        self.write(documents, indexes, ConflictStrategy::Error)
+    }
+
+    /// Ends a bulk load: makes what it wrote durable and puts the connection back as it was.
+    fn end_bulk_load(&self) -> Result<(), PersistError> {
+        Ok(())
+    }
+
+    /// Removes every document and index row written after `ts`: what an interrupted import wrote
+    /// above the watermark it started from.
+    fn discard_after(&self, _ts: Timestamp) -> Result<(), PersistError> {
+        Err(PersistError::Definite(
+            "this backend cannot remove an unfinished import".into(),
+        ))
+    }
 }
 
 /// Search parameter row state. `ready` is what search may use.

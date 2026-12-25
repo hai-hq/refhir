@@ -25,6 +25,8 @@ type Refusal struct {
 
 // Loaded is what loading a data set did.
 type Loaded struct {
+	// Method is "api" for POST / on Threads connections, or "import" for `refhir import`.
+	Method    string    `json:"method"`
 	Threads   int       `json:"threads"`
 	Bundles   int       `json:"bundles"`
 	Resources int64     `json:"resources"`
@@ -43,7 +45,7 @@ func Load(ctx context.Context, c *fhir.Client, dir string, threads int, each fun
 	if err != nil {
 		return nil, err
 	}
-	out := &Loaded{Threads: threads, Bundles: len(shared) + len(patients), Refusals: []Refusal{}}
+	out := &Loaded{Method: "api", Threads: threads, Bundles: len(shared) + len(patients), Refusals: []Refusal{}}
 	var resources, bytes atomic.Int64
 	var mu sync.Mutex
 	post := func(path string) error {

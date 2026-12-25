@@ -1,5 +1,6 @@
 mod config;
 mod host;
+mod import;
 mod migrate;
 mod package_bundle;
 mod tenant;
@@ -50,6 +51,9 @@ fn main() -> ExitCode {
     }
     if args.first().map(String::as_str) == Some("tenant") {
         return tenant::run(&args[1..]);
+    }
+    if args.first().map(String::as_str) == Some("import") {
+        return import::run(&args[1..]);
     }
     match serve(args) {
         Ok(()) => ExitCode::SUCCESS,
@@ -481,52 +485,11 @@ fn serve(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
         return host::run(cfg, &runtime, listener, bootstrap);
     }
 
-    let pool_size = cfg.db_pool.unwrap_or(DEFAULT_DB_POOL);
-    let (persistence, store, auth_store, job_store, governance_store): Stores =
-        if let Some(url) = &cfg.postgres {
-            let options = ConnectOptions {
-                pool_size,
-                // A replica never runs DDL: it waits for the primary to have created the tables.
-                create_schema: role != Role::Replica,
-                tenant: cfg.tenant.clone(),
-                ..ConnectOptions::default()
-            };
-            let persistence = Arc::new(PostgresPersistence::connect_with(url, &options)?);
-            (
-                persistence.clone(),
-                persistence.clone(),
-                persistence.clone(),
-                persistence.clone(),
-                persistence,
-            )
-        } else if cfg.memory {
-            let persistence = Arc::new(SqlitePersistence::open_in_memory()?);
-            (
-                persistence.clone(),
-                persistence.clone(),
-                persistence.clone(),
-                persistence.clone(),
-                persistence,
-            )
-        } else {
-            let path = cfg
-                .sqlite
-                .clone()
-                .unwrap_or_else(|| "refhir.sqlite".to_string());
-            let options = SqliteOptions {
-                read_connections: cfg
-                    .db_pool
-                    .unwrap_or(SqliteOptions::default().read_connections),
-            };
-            let persistence = Arc::new(SqlitePersistence::open_with(Path::new(&path), &options)?);
-            (
-                persistence.clone(),
-                persistence.clone(),
-                persistence.clone(),
-                persistence.clone(),
-                persistence,
-            )
-        };
+    let (persistence, store, auth_store, job_store, governance_store) = open_stores(
+        &cfg,
+        cfg.db_pool.unwrap_or(DEFAULT_DB_POOL),
+        role != Role::Replica,
+    )?;
 
     // A standby loads the catalog now, while it waits, and keeps it current. Loading the full
     // R4 catalog takes seconds, and doing that only after the lease is won would leave the
@@ -578,6 +541,7 @@ fn serve(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
+        import::refuse_unfinished(persistence.as_ref())?;
         let started = std::time::Instant::now();
         let db = Arc::new(Database::open(persistence)?);
         let opened = started.elapsed();
@@ -597,29 +561,13 @@ fn serve(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
             None => Arc::new(RwLock::new(Catalog::open(store.as_ref())?)),
         };
         let loaded = started.elapsed();
-        // Nothing serves from the catalog yet, so rebuilding it need not keep the old one alive.
-        catalog.write().expect("catalog").set_rebuild_in_place(true);
-        check_release_matches_database(release_from_plan(&cfg.packages), store.as_ref())?;
-        // What an earlier start or install replaced goes now, before this one replaces more.
-        refhir_fhir::collect_superseded(store.as_ref(), &db, &catalog);
-        install_packages(store.as_ref(), &db, &catalog, &cfg.packages)?;
-        let installed = started.elapsed();
-
-        refhir_fhir::run_backfills(store.as_ref(), &db, &catalog)?;
-        let backfilled = started.elapsed();
-        refhir_fhir::repair_conformance(store.as_ref(), &db, &catalog)?;
-        let repaired = started.elapsed();
-        catalog
-            .write()
-            .expect("catalog")
-            .set_rebuild_in_place(false);
+        let (packages, backfills, repair) =
+            install_and_backfill(&cfg.packages, store.as_ref(), &db, &catalog)?;
         tracing::info!(
-            "startup after the lease: {repaired:.1?} (database {opened:.1?}, catalog {:.1?}, \
-             packages {:.1?}, backfills {:.1?}, repair {:.1?})",
+            "startup after the lease: {:.1?} (database {opened:.1?}, catalog {:.1?}, \
+             packages {packages:.1?}, backfills {backfills:.1?}, repair {repair:.1?})",
+            started.elapsed(),
             loaded.saturating_sub(opened),
-            installed.saturating_sub(loaded),
-            backfilled.saturating_sub(installed),
-            repaired.saturating_sub(backfilled)
         );
         (db, catalog, auth_store)
     };
@@ -703,6 +651,60 @@ fn serve(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
         },
     ))?;
     Ok(())
+}
+
+/// Opens the database `cfg` names. `create_schema` is false for a replica, which waits for the
+/// primary to create the tables.
+fn open_stores(
+    cfg: &ResolvedConfig,
+    pool_size: usize,
+    create_schema: bool,
+) -> Result<Stores, Box<dyn std::error::Error>> {
+    let stores: Stores = if let Some(url) = &cfg.postgres {
+        let options = ConnectOptions {
+            pool_size,
+            // A replica never runs DDL: it waits for the primary to have created the tables.
+            create_schema,
+            tenant: cfg.tenant.clone(),
+            ..ConnectOptions::default()
+        };
+        let persistence = Arc::new(PostgresPersistence::connect_with(url, &options)?);
+        (
+            persistence.clone(),
+            persistence.clone(),
+            persistence.clone(),
+            persistence.clone(),
+            persistence,
+        )
+    } else if cfg.memory {
+        let persistence = Arc::new(SqlitePersistence::open_in_memory()?);
+        (
+            persistence.clone(),
+            persistence.clone(),
+            persistence.clone(),
+            persistence.clone(),
+            persistence,
+        )
+    } else {
+        let path = cfg
+            .sqlite
+            .clone()
+            .unwrap_or_else(|| "refhir.sqlite".to_string());
+        let options = SqliteOptions {
+            read_connections: cfg
+                .db_pool
+                .unwrap_or(SqliteOptions::default().read_connections),
+        };
+        let persistence = Arc::new(SqlitePersistence::open_with(Path::new(&path), &options)?);
+        (
+            persistence.clone(),
+            persistence.clone(),
+            persistence.clone(),
+            persistence.clone(),
+            persistence,
+        )
+    };
+    Ok(stores)
 }
 
 /// The key that signs SMART Health Cards, read before anything else starts so a key that cannot
@@ -1157,6 +1159,37 @@ fn is_download_error(err: &refhir_fhir::FhirError) -> bool {
     }
 }
 
+/// What a primary does once it holds the lease and has opened the database and the catalog:
+/// installs the packages and finishes the backfills. Returns the time each of the three steps took.
+fn install_and_backfill(
+    plan: &PackagePlan,
+    store: &dyn ConformanceStore,
+    db: &Database,
+    catalog: &Arc<RwLock<Catalog>>,
+) -> Result<(Duration, Duration, Duration), Box<dyn std::error::Error>> {
+    // Nothing serves from the catalog yet, so rebuilding it need not keep the old one alive.
+    catalog.write().expect("catalog").set_rebuild_in_place(true);
+    let started = std::time::Instant::now();
+    check_release_matches_database(release_from_plan(plan), store)?;
+    // What an earlier start or install replaced goes now, before this one replaces more.
+    refhir_fhir::collect_superseded(store, db, catalog);
+    install_packages(store, db, catalog, plan)?;
+    let installed = started.elapsed();
+    refhir_fhir::run_backfills(store, db, catalog)?;
+    let backfilled = started.elapsed();
+    refhir_fhir::repair_conformance(store, db, catalog)?;
+    let repaired = started.elapsed();
+    catalog
+        .write()
+        .expect("catalog")
+        .set_rebuild_in_place(false);
+    Ok((
+        installed,
+        backfilled.saturating_sub(installed),
+        repaired.saturating_sub(backfilled),
+    ))
+}
+
 fn install_packages(
     store: &dyn ConformanceStore,
     db: &Database,
@@ -1197,6 +1230,7 @@ fn print_help() {
          [--admin-bind host:port]]\n\
          refhir migrate --status | --dry-run   (schema versions; see refhir migrate --help)\n\
          refhir tenant create|list|delete      (tenants of a shared Postgres database; see --help)\n\
+         refhir import DIR|FILE...             (load an empty database in bulk; see --help)\n\
          refhir package-bundle [--out file]    (prepare the packages ahead of time; see --help)\n\
          refhir --version | -V                 (print the version and exit)\n\
          \n\

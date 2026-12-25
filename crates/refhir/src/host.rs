@@ -888,6 +888,7 @@ impl Manager {
                 self.host.set_role("primary");
                 self.clone().start_warm_up();
             }
+            crate::import::refuse_unfinished(as_persistence.as_ref())?;
             let db = Arc::new(Database::open(as_persistence).map_err(|err| err.to_string())?);
             let catalog = Arc::new(RwLock::new(
                 Catalog::open(store.as_ref()).map_err(|err| err.to_string())?,

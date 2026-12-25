@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 
-import { cliPage, configFilePage, migrateHelp, serverHelp } from './lib/reference.mjs';
+import { cliPage, configFilePage, importHelp, migrateHelp, serverHelp } from './lib/reference.mjs';
 import { repoRoot, siteRoot } from './lib/repo.mjs';
 import { rustStringAfter } from './lib/rust-string.mjs';
 
@@ -50,11 +50,18 @@ test('the generated help equals what the binary prints', { skip: binary ? false 
   assert.equal(`${serverHelp(read('crates/refhir/src/main.rs'))}\n`, printed);
   const migrate = execFileSync(binary, ['migrate', '--help'], { encoding: 'utf8' });
   assert.equal(`${migrateHelp(read('crates/refhir/src/migrate.rs'))}\n`, migrate);
+  const imported = execFileSync(binary, ['import', '--help'], { encoding: 'utf8' });
+  assert.equal(`${importHelp(read('crates/refhir/src/import.rs'))}\n`, imported);
 });
 
 test('the command-line page holds both helps and the config page holds the example whole', () => {
-  const cli = cliPage({ mainRs: read('crates/refhir/src/main.rs'), migrateRs: read('crates/refhir/src/migrate.rs') });
+  const cli = cliPage({
+    mainRs: read('crates/refhir/src/main.rs'),
+    migrateRs: read('crates/refhir/src/migrate.rs'),
+    importRs: read('crates/refhir/src/import.rs'),
+  });
   assert.match(cli.body, /## refhir migrate/);
+  assert.match(cli.body, /## refhir import/);
   assert.ok(cli.body.includes('Exit codes: 0'));
   const toml = read('refhir.toml.example');
   const config = configFilePage({ exampleToml: toml });

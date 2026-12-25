@@ -1,6 +1,7 @@
 package target
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -10,6 +11,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -154,6 +157,11 @@ func startLocal(ctx context.Context, o *Options, variant Variant) (*Target, erro
 	default:
 		return nil, fmt.Errorf("no backend %q", o.Backend)
 	}
+	if len(o.Import) > 0 {
+		if t.Imported, err = l.runImport(ctx, database, o.Import); err != nil {
+			return nil, err
+		}
+	}
 	flags := database
 	if variant.SMART {
 		t.DCRToken = randomHex()
@@ -217,6 +225,49 @@ func (l *localServer) start(ctx context.Context, name string, flags []string) (s
 		l.readyAfter = time.Since(started)
 	}
 	return base, nil
+}
+
+// Imported is what `refhir import` did.
+type Imported struct {
+	Resources int64
+	Seconds   float64
+}
+
+var importedLine = regexp.MustCompile(`imported (\d+) resources`)
+
+// runImport loads dirs into the database with `refhir import`, before the server starts. Its
+// progress goes to stderr and to import.log.
+func (l *localServer) runImport(ctx context.Context, database, dirs []string) (*Imported, error) {
+	args := append([]string{"import", "--config", l.config}, database...)
+	if l.fixture != "" {
+		args = append(args, "--package", l.fixture)
+	}
+	args = append(args, dirs...)
+	log, err := os.Create(filepath.Join(l.dir, "import.log"))
+	if err != nil {
+		return nil, err
+	}
+	defer log.Close()
+	var out bytes.Buffer
+	cmd := exec.CommandContext(ctx, l.bin, args...)
+	cmd.Dir, cmd.Stdout, cmd.Stderr = l.dir, io.MultiWriter(&out, os.Stdout), io.MultiWriter(log, os.Stderr)
+	cmd.Env = os.Environ()
+	if l.fixture != "" {
+		cmd.Env = append(cmd.Env, "REFHIR_SKIP_DEFAULT_PACKAGES=1")
+	}
+	started := time.Now()
+	if err := cmd.Run(); err != nil {
+		return nil, fmt.Errorf("refhir import: %w", err)
+	}
+	found := importedLine.FindStringSubmatch(out.String())
+	if found == nil {
+		return nil, fmt.Errorf("refhir import did not say how many resources it loaded: %q", out.String())
+	}
+	resources, err := strconv.ParseInt(found[1], 10, 64)
+	if err != nil {
+		return nil, err
+	}
+	return &Imported{Resources: resources, Seconds: time.Since(started).Seconds()}, nil
 }
 
 // startPostgres runs Postgres in a container with the settings a published run needs.
