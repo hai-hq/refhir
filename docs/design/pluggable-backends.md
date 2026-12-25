@@ -998,6 +998,7 @@ needs an outside service.
 | [S3-compatible object storage](#s3-compatible-object-storage) | In progress | Off (local disk) | The size of exports and `Binary` content (Suite D-5) |
 | [Durable Subscription delivery](#durable-subscription-delivery) | In progress | On, when it passes its tests | None |
 | [Search profiling and planner fixes](#search-profiling-and-planner-fixes) | In progress | On (fixes to the default path) | Parity tests, and lower row counts |
+| [Ingest fix](#ingest-fix) | In progress | On (fixes to the default path) | Tests, and work that no longer grows with the data |
 
 ### Change feed endpoint
 
@@ -1059,11 +1060,17 @@ documents it decodes. Row counts do not depend on the hardware, so tests can fin
 read far more than they return, with no load test. The planner fixes make those searches read
 less. A short profiling run on AWS waits for the user's approval.
 
+### Ingest fix
+
+Ingest fell from 1,060 resources/s at XS to 131 at S, so the cost of each write grows with the
+data. Counters in the write path show the work for each write. Tests load the same Bundles into a
+small and a larger database and compare the counts. A count that grows with the data is a cause,
+and the fix makes it stop growing. A short profiling run on AWS waits for the user's approval.
+
 ### Not started yet
 
 These steps are in the plan for v1, but no work has started:
 
-- Find out why ingest falls from 1,060 resources/s at XS to 131 at S.
 - Build the Suite D harness, and run Suite D on AWS.
 
 ## Decisions from the review
