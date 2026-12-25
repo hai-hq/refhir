@@ -277,7 +277,13 @@ struct Checks<'a> {
 
 /// What a search did, so a test can see that the work follows the page, not the matches.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Work {
+pub struct Work {
+    /// Searches run, nested ones (a chain, a `_has`) included.
+    pub searches: usize,
+    /// Index ranges read for the matches.
+    pub ranges: usize,
+    /// Index rows counted to choose the range to read.
+    pub sized: usize,
     /// Rows the index range returned.
     pub rows: usize,
     /// Documents decoded from JSON text.
@@ -286,6 +292,8 @@ pub(crate) struct Work {
     pub fetched: usize,
     /// Rows the search parameters were evaluated against.
     pub checked: usize,
+    /// Checked rows that did not match.
+    pub dropped: usize,
     /// Sort keys worked out: one for each match and sort term, however the matches compare.
     pub keyed: usize,
     /// Most matches held at once while the page was picked out of them.
@@ -295,6 +303,82 @@ pub(crate) struct Work {
     pub probed: usize,
     /// `_has` clauses answered by running their search over the whole type.
     pub searched: usize,
+    /// Pages served from index rows alone (`page_from_index`).
+    pub index_pages: usize,
+    /// Pages served by decoding and checking rows (`page_by_checking`).
+    pub checked_pages: usize,
+}
+
+impl Work {
+    const NONE: Work = Work {
+        searches: 0,
+        ranges: 0,
+        sized: 0,
+        rows: 0,
+        decoded: 0,
+        fetched: 0,
+        checked: 0,
+        dropped: 0,
+        keyed: 0,
+        retained: 0,
+        probed: 0,
+        searched: 0,
+        index_pages: 0,
+        checked_pages: 0,
+    };
+
+    fn plus(self, other: &Work) -> Work {
+        Work {
+            searches: self.searches + other.searches,
+            ranges: self.ranges + other.ranges,
+            sized: self.sized + other.sized,
+            rows: self.rows + other.rows,
+            decoded: self.decoded + other.decoded,
+            fetched: self.fetched + other.fetched,
+            checked: self.checked + other.checked,
+            dropped: self.dropped + other.dropped,
+            keyed: self.keyed + other.keyed,
+            retained: self.retained.max(other.retained),
+            probed: self.probed + other.probed,
+            searched: self.searched + other.searched,
+            index_pages: self.index_pages + other.index_pages,
+            checked_pages: self.checked_pages + other.checked_pages,
+        }
+    }
+}
+
+impl std::fmt::Display for Work {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "searches={} ranges={} sized={} rows={} decoded={} fetched={} checked={} dropped={} \
+             keyed={} retained={} probed={} searched={} index_pages={} checked_pages={}",
+            self.searches,
+            self.ranges,
+            self.sized,
+            self.rows,
+            self.decoded,
+            self.fetched,
+            self.checked,
+            self.dropped,
+            self.keyed,
+            self.retained,
+            self.probed,
+            self.searched,
+            self.index_pages,
+            self.checked_pages
+        )
+    }
+}
+
+thread_local! {
+    /// The work of the searches this thread ran since `take_search_work` last emptied it.
+    static SPENT: std::cell::Cell<Work> = const { std::cell::Cell::new(Work::NONE) };
+}
+
+/// The work of the searches this thread ran since the last call, and start again from none.
+pub fn take_search_work() -> Work {
+    SPENT.replace(Work::NONE)
 }
 
 /// What a search does with a parameter whose value it cannot read (a date that is not one, a
@@ -370,8 +454,10 @@ pub(crate) fn search_counted(
     controls.near = near;
     let chain_ids = chain_sets(tx, catalog, model, &clauses)?;
     let scan = choose_index(tx, model, &clauses, true)?;
-    let (scan, has_first) =
+    let sized = scan.sized;
+    let (mut scan, has_first) =
         narrow_by_reference(tx, catalog, model, &clauses, &controls, &chain_ids, scan)?;
+    scan.sized = sized;
     // Three costs used to grow with the number of matches, whatever `_count` asked for: reading and
     // decoding every document in the index range, checking the parameter against each one again,
     // and building and sorting the whole result before cutting it to the page. When the range
@@ -384,7 +470,9 @@ pub(crate) fn search_counted(
         && controls.page_is_cheap_to_fetch()
     {
         // A `_has` is never decided by a range, so there is none here.
-        page_from_index(tx, &scan, &controls)?
+        let (page, total, mut work) = page_from_index(tx, &scan, &controls)?;
+        work.index_pages = 1;
+        (page, total, work)
     } else {
         // The rows are read before `_has` is worked out, so that it is asked of the places that
         // are left, not of every resource that could match it.
@@ -421,8 +509,16 @@ pub(crate) fn search_counted(
         work.searched = has_work.searched;
         work.decoded += has_work.decoded;
         work.checked += has_work.checked;
+        work.checked_pages = 1;
         (page, total, work)
     };
+    let work = Work {
+        searches: 1,
+        ranges: scan.intervals.len(),
+        sized: scan.sized,
+        ..work
+    };
+    SPENT.set(SPENT.get().plus(&work));
     let mut bundle = assemble(tx, catalog, model, &ran, &controls, page, total)?;
     // `_summary=count` has no entries to put the outcome in; its `self` link shows what ran.
     if controls.summary.as_deref() != Some("count") {
@@ -600,6 +696,7 @@ fn page_by_checking(
         };
         work.checked += 1;
         if !row_matches(catalog, model, &json, checks, controls, &host) {
+            work.dropped += 1;
             continue;
         }
         if sorted {
@@ -1484,6 +1581,8 @@ struct Scan {
     by_id_order: RowOrder,
     /// The ranges are ids, each read in the order given, not in key order.
     listed: bool,
+    /// Index rows counted to choose this read.
+    sized: usize,
 }
 
 /// The order of the matches of a search with no `_sort`: the order of the index that `first_choice`
@@ -1669,6 +1768,7 @@ impl Candidate {
             order: RowOrder::AsRead,
             by_id_order,
             listed: false,
+            sized: 0,
         }
     }
 
@@ -1682,6 +1782,7 @@ impl Candidate {
             by_id_order: order.clone(),
             order,
             listed: false,
+            sized: 0,
         }
     }
 
@@ -1907,11 +2008,11 @@ fn narrowest(
     model: &ResourceModel,
     candidates: &[Candidate],
     first: usize,
-) -> Result<usize, FhirError> {
+) -> Result<(usize, usize), FhirError> {
     // What names a resource, or a small circle, is as narrow as it gets. And a first choice whose
     // index can miss a match is read as it always was: another index would find that match.
     if candidates[first].rank == 0 || !candidates[first].reads_itself() {
-        return Ok(first);
+        return Ok((first, 0));
     }
     let mut compared: Vec<usize> = (0..candidates.len())
         .filter(|at| {
@@ -1922,7 +2023,7 @@ fn narrowest(
         })
         .collect();
     if compared.len() < 2 {
-        return Ok(first);
+        return Ok((first, 0));
     }
     // `min_by_key` keeps the first of equals.
     compared.sort_by_key(|at| candidates[*at].preference());
@@ -1942,8 +2043,10 @@ fn narrowest(
         })
         .collect();
     let mut limit = SIZE_LIMIT;
+    let mut sized = 0;
     loop {
         let sizes = tx.index_sizes(&ranges, limit)?;
+        sized += sizes.iter().sum::<usize>();
         let mut sizes = sizes.as_slice();
         let ended = compared
             .iter()
@@ -1956,7 +2059,7 @@ fn narrowest(
             })
             .min_by_key(|(size, _)| *size);
         if let Some((_, at)) = ended {
-            return Ok(at);
+            return Ok((at, sized));
         }
         limit = limit.saturating_mul(SIZE_GROWTH);
     }
@@ -1983,16 +2086,19 @@ fn choose_index(
             ..Scan::by_id(model, Vec::new(), RowOrder::AsRead, false)
         });
     };
-    let read = if measured {
+    let (read, sized) = if measured {
         narrowest(tx, model, &candidates, first)?
     } else {
-        first
+        (first, 0)
     };
-    if read == first {
-        return Ok(candidates.swap_remove(first).first(model));
-    }
-    let order = candidates[first].order();
-    Ok(candidates.swap_remove(read).instead(model, order))
+    let mut scan = if read == first {
+        candidates.swap_remove(first).first(model)
+    } else {
+        let order = candidates[first].order();
+        candidates.swap_remove(read).instead(model, order)
+    };
+    scan.sized = sized;
+    Ok(scan)
 }
 
 impl Scan {
@@ -2009,6 +2115,7 @@ impl Scan {
             by_id_order: order.clone(),
             order,
             listed,
+            sized: 0,
         }
     }
 

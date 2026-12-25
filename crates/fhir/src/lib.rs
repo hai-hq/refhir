@@ -77,8 +77,8 @@ pub use run::{
 };
 pub use scopes::scope_allows;
 pub use search::{
-    add_param, definitions_stamp, join_repeated, resource_in_compartment, Criteria, SortOrder, AND,
-    DEFAULT_COUNT, HANDLING, PATIENT_COMPARTMENT,
+    add_param, definitions_stamp, join_repeated, resource_in_compartment, take_search_work,
+    Criteria, SortOrder, Work as SearchWork, AND, DEFAULT_COUNT, HANDLING, PATIENT_COMPARTMENT,
 };
 pub use submit::submission_writes;
 pub use terms::INSTANCE;
