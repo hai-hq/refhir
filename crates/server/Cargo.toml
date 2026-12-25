@@ -38,6 +38,8 @@ tower = { workspace = true }
 [dev-dependencies]
 refhir-database = { path = "../database", features = ["test-util"] }
 refhir-sqlite = { path = "../sqlite" }
+refhir-postgres = { path = "../postgres" }
+postgres = { workspace = true }
 tokio-tungstenite = { workspace = true }
 
 [lints.clippy]
