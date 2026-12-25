@@ -253,7 +253,11 @@ The options: R4 Subscriptions as now, durable Subscription delivery, and the cha
 
 - **Workload.** System `$export`, and group `$export` of 10% of the patients. `Binary` create and
   read at 1 MiB, 5 MiB, and 20 MiB, at 1 and 10 requests/s.
-- **Arms.** Local disk and inline `Binary` (now). AWS S3 in eu-north-1.
+- **Arms.** Local disk and inline `Binary` (now). AWS S3 in eu-north-1, as one S3-compatible
+  store.
+- **Compatibility cell.** The same export and `Binary` cases against Garage, a self-hosted
+  S3-compatible store, on the load machine. This cell checks correctness only, so it needs no
+  extra machine. ReFHIR uses one adapter for every S3-compatible store.
 - **Setup.** Medium, one process, with M1.
 - **Metrics.** Export wall time and throughput. Peak disk use and memory of the server. `Binary`
   p50 and p99 for create and read (through ReFHIR, and through a signed URL). Database size growth.

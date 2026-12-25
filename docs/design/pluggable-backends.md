@@ -745,12 +745,14 @@ reads.
 
 ### Candidates
 
-ReFHIR speaks the S3 API through its own signer, so the store is the operator's choice.
+ReFHIR does not depend on AWS. It speaks the S3 API, signed with AWS Signature V4, through its own
+signer in `s3.rs`. So the store is the operator's choice: any store that accepts that API works.
+Examples are AWS S3, Cloudflare R2, Backblaze B2, Wasabi, Garage, SeaweedFS, MinIO, and Ceph.
 
 | Option | Weight | Processes | JVM | Cluster required | Single binary | Setup | License | Gain |
 | --- | --: | --- | --- | --- | --- | --- | --- | --- |
 | Local disk (now) | 0 | None | No | No | Yes | None | None | Works now |
-| A managed store (AWS S3 or another cloud) | 0 to run | None to run | No | No | Not applicable | A bucket and a policy | Not applicable | No disk limit, signed URLs |
+| A managed S3-compatible store (AWS S3, R2, B2, Wasabi, or another) | 0 to run | None to run | No | No | Not applicable | A bucket and a policy | Not applicable | No disk limit, signed URLs |
 | Garage | 1 | One for each node | No | No | Yes | Install one binary | AGPL-3.0 | A light S3-compatible store on premises |
 | SeaweedFS | 1 | One or more | No | No | Yes | Install one binary | Apache 2.0 | The same |
 | MinIO | 1 | One or more | No | No | Yes | Install one binary | AGPL-3.0 | The same |
@@ -758,8 +760,9 @@ ReFHIR speaks the S3 API through its own signer, so the store is the operator's 
 
 ### Recommendation
 
-Use local disk until an export or the `Binary` content outgrows it. Then use the S3 API: a cloud
-bucket in the cloud, and the lightest S3-compatible store that the operator accepts on premises.
+Use local disk until an export or the `Binary` content outgrows it. Then use the S3 API with any
+S3-compatible store: the bucket of the operator's cloud provider, or the lightest store that the
+operator accepts on premises. ReFHIR has one adapter for all of them.
 Adding `PUT`, multipart upload, and presigned `GET` URLs to the signer adds no dependency, so this
 backend can be in the default build and off by configuration.
 
@@ -777,6 +780,19 @@ pub trait BlobStore: Send + Sync {
 ```
 
 The default is the local directory that ReFHIR uses now.
+
+### What a store must support
+
+A store works with ReFHIR if it accepts these S3 operations with AWS Signature V4:
+
+- `PutObject` and multipart upload, for large export files.
+- `GetObject` and `DeleteObject`.
+- `ListObjectsV2`, for the sweep that deletes orphans.
+- Presigned `GET` URLs (Signature V4 in the query string). This one is optional. Without it,
+  `signed_url` returns nothing, and ReFHIR streams the bytes itself.
+
+Most S3-compatible stores need path-style addresses (`https://host/bucket/key`). ReFHIR uses them
+when an endpoint is set. Without an endpoint, ReFHIR uses AWS S3 with virtual-hosted addresses.
 
 ### Consistency
 
@@ -806,13 +822,18 @@ The default is the local directory that ReFHIR uses now.
 
 ```toml
 [objects]
-backend = "s3"                    # default "local"
+backend = "s3"                    # default "local". Any S3-compatible store.
+endpoint = "https://objects.example.net"  # unset means AWS S3
+region = "auto"                   # part of the signature. Some stores need a set value.
 bucket = "refhir-prod"
 prefix = "{tenant}/"
 binary_inline_limit = "256KiB"    # larger Binary content goes to the store
 ```
 
-The credentials and the endpoint come from the environment variables that `s3.rs` reads now.
+The access keys come from the environment, as `s3.rs` reads them now:
+`REFHIR_S3_ACCESS_KEY_ID`, `REFHIR_S3_SECRET_ACCESS_KEY`, and `REFHIR_S3_SESSION_TOKEN` for
+temporary keys. The endpoint and the region can also come from `REFHIR_S3_ENDPOINT` and
+`REFHIR_S3_REGION`. Secrets never go in the configuration file.
 
 ## Scale before you add a backend
 
@@ -980,5 +1001,5 @@ The user reviewed this design on 2026-12-25.
 | Benchmark at one million patients | Later, with the large tier |
 | Bulk loader (`refhir import`) | Yes, in v1. In progress. |
 | Second release image | No. There is one image, with Tantivy. |
-| Self-hosted or managed services | Any option that fits the budget. Suite D v1 uses AWS S3, and needs no other service. |
+| Self-hosted or managed services | Any option that fits the budget. Object storage is any S3-compatible store. Suite D measures it on AWS S3, and checks one self-hosted store for compatibility. |
 | Budget for Suite D | $100. Suite D covers the small and the medium tier. The large tier and the outside services wait for a larger budget. |
