@@ -40,6 +40,11 @@ pub(crate) static MIGRATIONS: &[Migration] = &[
         name: "composite_pairs",
         sql: include_str!("../migrations/0005_composite_pairs.sql"),
     },
+    Migration {
+        version: 6,
+        name: "feed_checkpoints",
+        sql: include_str!("../migrations/0006_feed_checkpoints.sql"),
+    },
 ];
 
 const CREATE_TABLE: &str = "CREATE TABLE IF NOT EXISTS schema_migrations (

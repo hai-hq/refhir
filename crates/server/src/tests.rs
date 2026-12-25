@@ -4233,7 +4233,7 @@ async fn subscription_rest_hook_runs_after_commit() {
             "id": "sub1",
             "status": "active",
             "criteria": "Patient?active=true",
-            "channel": {"type": "rest-hook", "endpoint": format!("http://127.0.0.1:{port}/hook")}
+            "channel": {"type": "rest-hook", "payload": "application/fhir+json", "endpoint": format!("http://127.0.0.1:{port}/hook")}
         })),
         None,
     )
@@ -4408,7 +4408,7 @@ async fn rest_hook_retries_after_a_failure() {
             "id": "sub-retry",
             "status": "active",
             "criteria": "Patient?active=true",
-            "channel": {"type": "rest-hook", "endpoint": format!("http://127.0.0.1:{port}/hook")}
+            "channel": {"type": "rest-hook", "payload": "application/fhir+json", "endpoint": format!("http://127.0.0.1:{port}/hook")}
         })),
         None,
     )
@@ -4441,6 +4441,12 @@ pub(crate) fn probed_subscription_app() -> (axum::Router, crate::jobs::DeliveryP
         crate::ServerConfig {
             // Its receivers listen on this machine.
             subscription_private_endpoints: true,
+            // Retries a moment apart, so a test that waits for a Subscription to fail is quick.
+            subscription_retry: crate::jobs::HookRetry {
+                attempts: 8,
+                backoff: Duration::from_millis(100),
+                max_backoff: Duration::from_millis(400),
+            },
             delivery: delivery.clone(),
             ..Default::default()
         },
@@ -4469,7 +4475,7 @@ pub(crate) fn subscription_parts() -> (
     .unwrap();
     std::fs::write(
         package.join("StructureDefinition-Subscription.json"),
-        r#"{"resourceType":"StructureDefinition","url":"http://example.org/StructureDefinition/Subscription","name":"Subscription","status":"active","kind":"resource","abstract":false,"type":"Subscription","fhirVersion":"4.0.1","derivation":"specialization","snapshot":{"element":[{"path":"Subscription","min":0,"max":"*"},{"path":"Subscription.status","min":0,"max":"1","type":[{"code":"code"}]},{"path":"Subscription.criteria","min":0,"max":"1","type":[{"code":"string"}]},{"path":"Subscription.error","min":0,"max":"1","type":[{"code":"string"}]},{"path":"Subscription.channel","min":0,"max":"1","type":[{"code":"BackboneElement"}]},{"path":"Subscription.channel.type","min":0,"max":"1","type":[{"code":"code"}]},{"path":"Subscription.channel.endpoint","min":0,"max":"1","type":[{"code":"url"}]},{"path":"Subscription.channel.header","min":0,"max":"*","type":[{"code":"string"}]}]}}"#,
+        r#"{"resourceType":"StructureDefinition","url":"http://example.org/StructureDefinition/Subscription","name":"Subscription","status":"active","kind":"resource","abstract":false,"type":"Subscription","fhirVersion":"4.0.1","derivation":"specialization","snapshot":{"element":[{"path":"Subscription","min":0,"max":"*"},{"path":"Subscription.status","min":0,"max":"1","type":[{"code":"code"}]},{"path":"Subscription.criteria","min":0,"max":"1","type":[{"code":"string"}]},{"path":"Subscription.error","min":0,"max":"1","type":[{"code":"string"}]},{"path":"Subscription.channel","min":0,"max":"1","type":[{"code":"BackboneElement"}]},{"path":"Subscription.channel.type","min":0,"max":"1","type":[{"code":"code"}]},{"path":"Subscription.channel.endpoint","min":0,"max":"1","type":[{"code":"url"}]},{"path":"Subscription.channel.payload","min":0,"max":"1","type":[{"code":"code"}]},{"path":"Subscription.channel.header","min":0,"max":"*","type":[{"code":"string"}]}]}}"#,
     )
     .unwrap();
     let store = Arc::new(SqlitePersistence::open_in_memory().unwrap());
@@ -4556,6 +4562,7 @@ async fn rest_hook_sends_the_channel_headers() {
             "criteria": "Patient?active=true",
             "channel": {
                 "type": "rest-hook",
+                "payload": "application/fhir+json",
                 "endpoint": format!("http://127.0.0.1:{port}/hook"),
                 "header": ["Authorization: Bearer secret-token", "X-Tenant:  acme "]
             }
@@ -4598,6 +4605,7 @@ async fn a_channel_header_replaces_the_default_content_type_whatever_its_case() 
             "criteria": "Patient?active=true",
             "channel": {
                 "type": "rest-hook",
+                "payload": "application/fhir+json",
                 "endpoint": format!("http://127.0.0.1:{port}/hook"),
                 "header": ["content-type: application/json"]
             }
@@ -4631,7 +4639,7 @@ async fn rest_hook_that_always_fails_ends_in_error() {
             "id": "sub-down",
             "status": "active",
             "criteria": "Patient?active=true",
-            "channel": {"type": "rest-hook", "endpoint": format!("http://127.0.0.1:{port}/hook")}
+            "channel": {"type": "rest-hook", "payload": "application/fhir+json", "endpoint": format!("http://127.0.0.1:{port}/hook")}
         }),
     )
     .await;
@@ -4663,7 +4671,7 @@ async fn subscription_in_error_returns_to_active_after_a_delivery() {
             "status": "error",
             "error": "an earlier failure",
             "criteria": "Patient?active=true",
-            "channel": {"type": "rest-hook", "endpoint": format!("http://127.0.0.1:{port}/hook")}
+            "channel": {"type": "rest-hook", "payload": "application/fhir+json", "endpoint": format!("http://127.0.0.1:{port}/hook")}
         }),
     )
     .await;
@@ -4694,6 +4702,7 @@ async fn invalid_channel_header_ends_in_error_and_is_not_repeated() {
             // Nothing listens here: a header that cannot be sent stops the request being made.
             "channel": {
                 "type": "rest-hook",
+                "payload": "application/fhir+json",
                 "endpoint": "http://127.0.0.1:9/hook",
                 "header": ["Authorization Bearer s3cret"]
             }
@@ -4729,7 +4738,7 @@ async fn a_rest_hook_without_an_endpoint_ends_in_error() {
             "id": "sub-nowhere",
             "status": "active",
             "criteria": "Patient?active=true",
-            "channel": {"type": "rest-hook"}
+            "channel": {"type": "rest-hook", "payload": "application/fhir+json"}
         }),
     )
     .await;
@@ -4750,7 +4759,7 @@ async fn a_client_edit_wins_over_the_status_write_and_stops_the_retries() {
         "id": "sub-edited",
         "status": "active",
         "criteria": "Patient?active=true",
-        "channel": {"type": "rest-hook", "endpoint": format!("http://127.0.0.1:{port}/hook")}
+        "channel": {"type": "rest-hook", "payload": "application/fhir+json", "endpoint": format!("http://127.0.0.1:{port}/hook")}
     });
     let created = put(&app, subscription.clone()).await;
     assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
@@ -4793,7 +4802,7 @@ async fn commits_do_not_use_up_the_retries() {
             "id": "sub-busy",
             "status": "active",
             "criteria": "Patient?active=true",
-            "channel": {"type": "rest-hook", "endpoint": format!("http://127.0.0.1:{port}/hook")}
+            "channel": {"type": "rest-hook", "payload": "application/fhir+json", "endpoint": format!("http://127.0.0.1:{port}/hook")}
         }),
     )
     .await;
@@ -4842,7 +4851,7 @@ async fn a_subscription_on_subscriptions_is_not_woken_by_its_own_status_write() 
             "id": "sub-self",
             "status": "active",
             "criteria": "Subscription",
-            "channel": {"type": "rest-hook", "endpoint": "http://127.0.0.1:9/hook", "header": ["bad"]}
+            "channel": {"type": "rest-hook", "payload": "application/fhir+json", "endpoint": "http://127.0.0.1:9/hook", "header": ["bad"]}
         }),
     )
     .await;
@@ -4865,7 +4874,7 @@ async fn a_notification_of_a_subscription_leaves_out_its_header_credentials() {
             "id": "sub-watcher",
             "status": "active",
             "criteria": "Subscription",
-            "channel": {"type": "rest-hook", "endpoint": format!("http://127.0.0.1:{port}/hook")}
+            "channel": {"type": "rest-hook", "payload": "application/fhir+json", "endpoint": format!("http://127.0.0.1:{port}/hook")}
         }),
     )
     .await;
@@ -4879,6 +4888,7 @@ async fn a_notification_of_a_subscription_leaves_out_its_header_credentials() {
             "criteria": "Patient?active=true",
             "channel": {
                 "type": "rest-hook",
+                "payload": "application/fhir+json",
                 "endpoint": "http://127.0.0.1:9/hook",
                 "header": ["Authorization: Bearer s3cret"]
             }
@@ -7523,6 +7533,7 @@ mod cluster {
             governance: crate::Governance::new(crate::GovernanceConfig::default(), false, None),
             ready_probe: Default::default(),
             sockets: Default::default(),
+            delivery_health: Default::default(),
             stop: Default::default(),
             public_url: Default::default(),
             mcp: Default::default(),
@@ -9672,7 +9683,7 @@ async fn a_rest_hook_is_not_sent_to_a_private_address_by_default() {
             "id": "sub-inside",
             "status": "active",
             "criteria": "Patient",
-            "channel": {"type": "rest-hook", "endpoint": format!("http://127.0.0.1:{port}/hook")}
+            "channel": {"type": "rest-hook", "payload": "application/fhir+json", "endpoint": format!("http://127.0.0.1:{port}/hook")}
         }),
     )
     .await;
@@ -9706,7 +9717,7 @@ async fn a_subscription_needs_the_scope_to_search_what_it_sends() {
     let subscription = json!({
         "resourceType": "Subscription", "status": "active",
         "criteria": "Observation",
-        "channel": {"type": "rest-hook", "endpoint": "https://receiver.example.org/hook"}
+        "channel": {"type": "rest-hook", "payload": "application/fhir+json", "endpoint": "https://receiver.example.org/hook"}
     })
     .to_string();
     let create = |token: String| {

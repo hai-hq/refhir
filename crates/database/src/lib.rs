@@ -6,7 +6,9 @@
 //! An uncertain persist exits the process: it cannot tell whether the transaction reached disk.
 
 mod change_log;
+pub mod feed;
 mod reads;
+pub mod sink;
 mod snapshot_manager;
 mod subscription;
 mod transaction;

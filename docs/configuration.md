@@ -20,6 +20,20 @@ Configuration file search order: `./refhir.toml`, `/etc/refhir/refhir.toml`, or 
 
 `[deidentify]` changes what the [de-identified view](fhir-api.md#de-identified-view) hides: `data_types` and `types.<Type>.elements` set an action (`remove`, `mask`, `generalise` or `keep`) for a data type or an element, `types.<Type>.free_text` and `types.<Type>.extensions` keep or remove a type's free text and extensions, and `keep_types` and `keep_extensions` replace the lists of types returned as stored and extensions kept. A host that serves every tenant applies it to each tenant.
 
+## Subscription retries (`[subscriptions]`)
+
+These settings control how the server tries a failed `rest-hook` notification again. For the
+delivery guarantees, see [Subscriptions](fhir-api.md#subscriptions).
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `retry_attempts` | `8` | The attempts in all before the server drops a notification and sets the Subscription's `status` to `error`. The value must be 1 or more. |
+| `retry_backoff_ms` | `1500` | The wait after the first three attempts, which the server makes a moment apart. |
+| `retry_max_backoff_ms` | `60000` | The longest wait. Each wait is two times longer than the one before it, up to this value. |
+
+The notifications that come after a failed one wait for it, so a high value delays the
+Subscription that fails. Other Subscriptions do not wait.
+
 ## Upgrading a package
 
 Start the server with a newer version of a package it already holds (`--package ./ig-0.2.0`, `name@0.2.0`, or `[conformance].packages`) and it serves what that version defines. The newest version of a package is the one in force, so the same `--package` can stay on every start and moving to a new release is a change to it.

@@ -199,6 +199,15 @@ sdc_archiver = false
 # where every receiver is on your own network.
 subscription_private_endpoints = false
 
+[subscriptions]
+# How the server tries a failed rest-hook notification again. It makes three attempts a moment
+# apart, then waits retry_backoff_ms. Each next wait is two times longer, up to
+# retry_max_backoff_ms. After retry_attempts attempts in all, it drops the notification and sets
+# the Subscription's status to error.
+retry_attempts = 8
+retry_backoff_ms = 1500
+retry_max_backoff_ms = 60000
+
 # --- Rate limits, quotas, metering, request logs and the audit trail -----------------------
 # Metering, the request log and the audit trail are ON by default. Nothing is limited until you
 # size a limit for your traffic: a [rate_limit] or [quota] section that is present is ON unless

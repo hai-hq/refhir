@@ -677,6 +677,79 @@ impl Persistence for SqlitePersistence {
             .map_err(definite)?;
         Ok(())
     }
+
+    fn load_feed_checkpoints(
+        &self,
+        prefix: &str,
+    ) -> Result<Vec<(String, Timestamp)>, PersistError> {
+        let guard = self.inner.lock()?;
+        let mut stmt = guard
+            .connection
+            .prepare_cached(
+                "SELECT sink, ts FROM feed_checkpoints WHERE substr(sink, 1, ?2) = ?1 ORDER BY sink",
+            )
+            .map_err(definite)?;
+        let rows = stmt
+            .query_map(params![prefix, prefix.chars().count() as i64], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })
+            .map_err(definite)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(definite)?;
+        rows.into_iter()
+            .map(|(sink, ts)| Ok((sink, ts_from_i64(ts)?)))
+            .collect()
+    }
+
+    fn write_feed_checkpoints(
+        &self,
+        set: &[(String, Timestamp)],
+        remove: &[String],
+    ) -> Result<(), PersistError> {
+        if set.is_empty() && remove.is_empty() {
+            return Ok(());
+        }
+        let mut guard = self.inner.lock()?;
+        let epoch = self.lease.epoch();
+        let behavior = if epoch.is_some() {
+            TransactionBehavior::Immediate
+        } else {
+            TransactionBehavior::Deferred
+        };
+        let tx = guard
+            .connection
+            .transaction_with_behavior(behavior)
+            .map_err(definite)?;
+        if let Some(epoch) = epoch {
+            lease::check_epoch(&tx, epoch)?;
+        }
+        {
+            let mut upsert = tx
+                .prepare_cached(
+                    "INSERT OR REPLACE INTO feed_checkpoints (sink, ts) VALUES (?1, ?2)",
+                )
+                .map_err(definite)?;
+            for (sink, ts) in set {
+                upsert
+                    .execute(params![sink, ts.as_u64() as i64])
+                    .map_err(definite)?;
+            }
+            let mut delete = tx
+                .prepare_cached("DELETE FROM feed_checkpoints WHERE sink = ?1")
+                .map_err(definite)?;
+            for sink in remove {
+                delete.execute(params![sink]).map_err(definite)?;
+            }
+        }
+        tx.commit().map_err(definite)
+    }
+}
+
+fn ts_from_i64(ts: i64) -> Result<Timestamp, PersistError> {
+    u64::try_from(ts)
+        .ok()
+        .and_then(|ts| Timestamp::from_u64(ts).ok())
+        .ok_or_else(|| PersistError::Definite(format!("bad feed checkpoint {ts}")))
 }
 
 /// How many intervals a statement of `index_scan_ranges` holds: the least of these that fits the

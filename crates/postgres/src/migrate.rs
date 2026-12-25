@@ -42,6 +42,11 @@ pub(crate) static MIGRATIONS: &[Migration] = &[
         name: "composite_pairs",
         sql: include_str!("../migrations/0006_composite_pairs.sql"),
     },
+    Migration {
+        version: 7,
+        name: "feed_checkpoints",
+        sql: include_str!("../migrations/0007_feed_checkpoints.sql"),
+    },
 ];
 
 /// The same steps for a database in the shared tenant layout. A database has one stream or the
@@ -91,6 +96,11 @@ pub(crate) static SHARED_MIGRATIONS: &[Migration] = &[
         version: 9,
         name: "composite_pairs",
         sql: include_str!("../migrations-shared/0009_composite_pairs.sql"),
+    },
+    Migration {
+        version: 10,
+        name: "feed_checkpoints",
+        sql: include_str!("../migrations-shared/0010_feed_checkpoints.sql"),
     },
 ];
 

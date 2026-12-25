@@ -36,7 +36,7 @@ fn subscription(id: &str, criteria: &str, port: u16) -> Value {
         "id": id,
         "status": "active",
         "criteria": criteria,
-        "channel": {"type": "rest-hook", "endpoint": format!("http://127.0.0.1:{port}/hook")}
+        "channel": {"type": "rest-hook", "payload": "application/fhir+json", "endpoint": format!("http://127.0.0.1:{port}/hook")}
     })
 }
 
