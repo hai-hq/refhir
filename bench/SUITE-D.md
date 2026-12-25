@@ -26,7 +26,11 @@ these rules too:
   in v1 run inside the ReFHIR process, so most comparisons use the same machines.
 - **Correctness first.** A cell with a wrong answer, a wrong view, or a missed removal fails,
   whatever its speed. Each search answer is checked against the known number of matches in the
-  manifest, and against the ids of the database path.
+  manifest, and against the ids of the database path. A search that the server accepts but answers
+  wrongly counts as a failure, not as a pass.
+- **Every default search parameter.** Each arm indexes every search parameter of the base
+  specification. No arm turns parameters off to save disk or time. The report states the size of
+  the index with all of them.
 - **Same build.** The arms of one comparison use one ReFHIR commit. An arm turns an option on or
   off by configuration only.
 - **Inside the budget.** Each sub-suite has a cost cap. If a sub-suite reaches its cap, stop it,
@@ -46,6 +50,11 @@ A startup that works with 100 hospitals usually holds the records of its own use
 patient in those hospitals. The medium tier sizes for 100,000 patients with recent history. The
 expected peak grows with the number of patients, from the 2,000 requests/s of the large tier in the
 design. Each result states the headroom: the knee divided by the expected peak.
+
+The write rate grows with the number of patients too. A health system with 10 million patients a
+year gets about 2,000 resources/s from its EHR feeds at the peak hour, by a published estimate.
+Scaled by patients, that is about 20 resources/s at the medium tier and 200 at the large tier. The
+write share of each expected peak covers it.
 
 ## Data sets
 
@@ -152,6 +161,16 @@ the ReFHIR binary.
     - `_text` on `Condition` and `Observation`, and `:contains` on `Patient.name`.
     - `_sort=-date` on a broad `Observation` search.
     - `_total=accurate` on a code with more than 10,000 matches (medium only).
+  - Quantity cases on body weight (LOINC 29463-7), each with its count in the manifest:
+    - `value-quantity=gt80`, with no unit.
+    - `value-quantity=gt80|http://unitsofmeasure.org|kg`.
+    - `value-quantity=ap80|http://unitsofmeasure.org|kg`, the approximate prefix.
+    - `code-value-quantity=29463-7$gt80|http://unitsofmeasure.org|kg`, a composite.
+    - A blood pressure search on `component-code-value-quantity`, which only a composite can
+      express.
+  - A paging cell: page through a search with more than 10,000 matches while 300 resources/s are
+    written. No resource comes twice, none is skipped, and every `next` link still works after 10
+    minutes.
   - The same searches while 300 resources/s are written, to measure index lag and the share of
     searches that fall back to the database.
   - A live query on `_text` and on `:contains`, for the text rows arm.
