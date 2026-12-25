@@ -2,32 +2,66 @@
 
 Status: proposal for review. Nothing in this document is built.
 
-This document gives a design for optional backends in ReFHIR. The backends are a search index, a
-cache, a commit bus for live queries across processes, an event stream, and object storage. It
-also gives the order of the steps to serve about one million patients. The benchmark plan that
-decides each step is in [`bench/SUITE-D.md`](../../bench/SUITE-D.md).
+This document gives a design for optional backends in ReFHIR. It covers five concerns: search, a
+cache, live-query fan-out across processes, events for other systems, and object storage. It also
+gives the order of the steps to serve about one million patients. The benchmark plan that decides
+each step is in [`bench/SUITE-D.md`](../../bench/SUITE-D.md).
+
+The goal is a server that is light, simple to run, and fast. The products that this document names
+are examples. For each concern, the design asks first whether a backend is needed at all. Then it
+picks the lightest tool that meets the target, and it names the load at which a heavier tool pays
+off.
 
 ## Summary
 
 - Plain ReFHIR stays a single binary with no required outside services. Each backend is a Cargo
   feature that is off in the default build, and a configuration section that is off by default.
-- The database stays the source of truth for every backend. ReFHIR already has an ordered,
-  append-only change log: the document log and the index log, with one commit timestamp for each
-  commit. Every backend that follows the data reads this log from a checkpoint. ReFHIR does not need
-  a separate outbox table.
-- Live queries always read the database. A search index has no read set, so it cannot tell a live
-  query when its result changes. Live queries keep their guarantee because every process reruns
-  them at a database snapshot, whatever carries the wake-up signal.
-- Scale the database and the number of server processes before you add a backend. First, fix the
-  searches that read too much (PRs #158 and #159), and merge the live-query PRs (#161, #162, and
-  #163). Then move to Postgres, and add replicas behind a load balancer. Find out why ingest slows
-  down as the data grows. No backend fixes ingest.
+- For each concern, the default answer is plain ReFHIR: SQLite or Postgres, and code in the ReFHIR
+  process. Features of SQLite and Postgres count as "no new service".
+- The database stays the source of truth. ReFHIR already has an ordered, append-only change log:
+  the document log and the index log, with one commit timestamp for each commit. Every backend that
+  follows the data reads this log from a checkpoint. ReFHIR does not need a separate outbox table.
+- Live queries always read the database. Live queries keep their guarantee because every process
+  reruns them at a database snapshot, whatever carries the wake-up signal.
+- Scale before you add a backend. First, fix the searches that read too much (PRs #158 and #159),
+  and merge the live-query PRs (#161, #162, and #163). Then move to Postgres, and add replicas
+  behind a load balancer. Find out why ingest slows down as the data grows. No backend fixes
+  ingest.
+- The lightest step for each concern:
+
+  | Concern | First step (no new service) | Light step up | Heavy step up, only when Suite D shows it |
+  | --- | --- | --- | --- |
+  | Search | Planner fixes, and text and trigram rows in ReFHIR's own index | Tantivy, an embedded Rust index, in a `search` role of the same binary | OpenSearch |
+  | Cache | An in-process version cache. Limits shared through Postgres. | Valkey | None expected |
+  | Live-query fan-out | Postgres `NOTIFY`, then a commit stream from the primary to its replicas | NATS | None expected |
+  | Events | Durable Subscription delivery, and a change feed endpoint in ReFHIR | NATS JetStream | Kafka protocol (Apache Kafka or Redpanda) |
+  | Object storage | Local disk | Any S3-compatible store, through the signer that ReFHIR has | None |
+
 - Build the shared change feed first. It needs no new dependency, and the search index and the
-  event stream both use it. Then build object storage for bulk export. Build a search backend only
-  if Suite D shows that the database cannot hold the search target at scale M at equal cost.
-- Do not add Redis or Valkey for live-query fan-out now. Each replica already follows the commit
-  log and invalidates its own live queries. A Valkey commit bus is a later option for deployments
-  with many busy tenants on one Postgres cluster.
+  event options all use it.
+
+## How this design picks a tool
+
+For each concern, the design takes these steps:
+
+1. **Is a backend needed?** Plain ReFHIR is the default answer. A Postgres or SQLite feature is not
+   a new service: for example, full-text search, trigram and GIN indexes, `LISTEN` and `NOTIFY`,
+   logical replication, partitions, and read replicas.
+2. **Compare the candidates on one table.** The table has the same columns for each concern:
+   - **Weight**: 0 is inside the ReFHIR process or the database. 1 is one more single binary with
+     no cluster. 2 is a JVM, a cluster that is required for safe use, or both.
+   - **Processes** and **idle memory**: what the backend costs when nothing happens. The values
+     are orders of size. Suite D measures them.
+   - **JVM**, **cluster required**, and **single binary**.
+   - **Setup**: what an operator does before the first request.
+   - **License**.
+   - **Rust client**: how good the client library is.
+   - **Gain**: what the backend can give that the step below cannot.
+3. **Recommend the lightest option that meets the target.** Recommend a heavier option only where
+   the numbers show that the light one fails. Suite D finds the load at which that happens, and the
+   decision rules in Suite D state it.
+
+Licenses and client libraries change. Check them again before you build an adapter.
 
 ## What ReFHIR does now
 
@@ -101,7 +135,7 @@ Signature V4 signer for `GET`, which ReFHIR uses to download packages. It has no
 
 `crates/refhir/src/config.rs` reads `refhir.toml` (`FileConfig`), and CLI flags and environment
 variables override it. Secrets come from the environment. The workspace has no Cargo features for
-storage today: the binary has SQLite and Postgres in every build.
+storage today: the binary has SQLite and Postgres in every build. The bundled SQLite has FTS5.
 
 ### Seams
 
@@ -135,10 +169,10 @@ stops. They do not show where a cluster stops.
 
 ## Principles
 
-1. **The database is the source of truth.** The search index, the cache, the commit bus, and the
-   event stream hold copies that ReFHIR can rebuild from the database at any time. No resource
-   write goes to them first. Object storage is the one exception: it holds `Binary` content and
-   export files, and the database refers to each object by its key.
+1. **The database is the source of truth.** The search index, the cache, the commit stream, and
+   the event options hold copies that ReFHIR can rebuild from the database at any time. No
+   resource write goes to them first. Object storage is the one exception: it holds `Binary`
+   content and export files, and the database refers to each object by its key.
 2. **No wrong answers when a backend fails.** If a backend is down, slow, or behind, ReFHIR uses
    the database path or answers `503`. It never returns a result that is not true at some
    committed snapshot.
@@ -150,8 +184,8 @@ stops. They do not show where a cluster stops.
    database copy before it returns it.
 5. **No latency cost when off.** The default path stays the same code. A backend that is off adds
    at most one branch on a configuration value to a request.
-6. **Measure first.** Each backend has a decision rule in Suite D. A backend is built only when its
-   rule says so.
+6. **Lightest first, and measure.** Each step up has a decision rule in Suite D. A heavier backend
+   is built only when its rule shows that the lighter one fails.
 
 ## The change feed: the base for every backend
 
@@ -223,10 +257,10 @@ then rebuilds from a snapshot. Compaction is not in ReFHIR today.
 
 ## Search
 
-### What plain ReFHIR does, and where it stops
+### Is a backend needed?
 
-The database path reads one index range and checks the other clauses on decoded documents. This is
-fast when one clause is selective. It costs more when:
+Not yet. The database path reads one index range and checks the other clauses on decoded
+documents. This is fast when one clause is selective. It costs more when:
 
 - No clause is selective, and the search must decode many rows to fill a page.
 - The search asks for `_total=accurate` over a large match set.
@@ -235,23 +269,60 @@ fast when one clause is selective. It costs more when:
 - The search intersects several broad clauses.
 
 At scale S on SQLite, plain searches with `_count=20` saturated 8 cores at about 172/s, with p50
-from 0.7 s to 2.2 s. Nobody has profiled the cause yet. Profile it and fix what reads too much
-before you add a backend, as with the date search (#148) and the compartment search (#158).
-SQLite runs inside the server process, so the server CPU also includes the database work.
+from 0.7 s to 2.2 s. Nobody has profiled the cause yet. Profile it and fix what reads too much,
+as with the date search (#148) and the compartment search (#158). SQLite runs inside the server
+process, so the server CPU also includes the database work.
 
-### Candidates
+Two steps need no new service:
 
-| Candidate | Strengths | Concerns |
-| --- | --- | --- |
-| OpenSearch | Apache 2.0 license. Full text, aggregations, accurate totals, sorting on any field, external versioning. A managed service exists on AWS. | A JVM cluster to run. Refresh interval controls visibility. |
-| Elasticsearch | The same strengths. The client protocol is close to OpenSearch. | License terms differ by version. Its API drifts from OpenSearch. |
-| Postgres full text and trigram (`tsvector`, `pg_trgm`) | No new service. Same transaction as the data. | Only for Postgres. Does not fix broad intersections or large sorts. |
-| Tantivy (an in-process Rust index) | No outside service. Rust. | One process only. Each replica builds its own copy. |
+1. **Planner fixes.** Read fewer rows for each search. This is the first step in every case.
+2. **Text and trigram rows in ReFHIR's own index.** For `_text`, `_content`, and `:contains`, the
+   indexer writes one index row for each word, or for each three-letter sequence (trigram). It
+   writes them in the same commit as the other index rows. This works on SQLite and Postgres alike.
+   Because the rows are in the index log, a live query on `_text` or `:contains` has a read set, and
+   it stays live. The cost is more index rows for each resource with narrative text.
 
-Support **OpenSearch first**. Its license is permissive, it is one REST protocol, and the client
-needs only HTTP and JSON, which ReFHIR already has. Keep the adapter close to the API that both
-OpenSearch and Elasticsearch share, so that a second adapter is small. Consider Postgres full text
-first if Suite D shows that only `_text` and `:contains` are slow.
+   The engines' own text indexes (SQLite FTS5, Postgres `tsvector` and `pg_trgm` with GIN) are
+   the other option at this weight. They rank text better. But they differ between the two engines,
+   and they give no read set, so a live query cannot use them.
+
+### Candidates when a separate index is needed
+
+| Option | Weight | Processes | Idle memory | JVM | Cluster required | Single binary | Setup | License | Rust client | Gain |
+| --- | --: | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Text and trigram rows in ReFHIR's index | 0 | None | None | No | No | Yes (ReFHIR) | None | ReFHIR's | Native | Text search and `:contains` on both engines, with live queries |
+| SQLite FTS5, Postgres `tsvector` and `pg_trgm` | 0 | None | None | No | No | Yes | A migration | Public domain, PostgreSQL | Through SQL | Ranked text search |
+| Tantivy in a ReFHIR `search` role | 0 to 1 | One more ReFHIR process, or none | Small, plus the page cache of the index | No | No | Yes (ReFHIR) | Start ReFHIR with `--role search` | MIT | Native Rust library | Fast intersections, accurate totals, sorts, text |
+| Meilisearch | 1 | One | Small | No | No | Yes | Install one binary | MIT | Official SDK | Text search with typo tolerance. Exact totals are costly, and deep results stop at `maxTotalHits` (1,000 by default). |
+| Typesense | 1 | One | The whole index in memory | No | No | Yes | Install one binary | GPL-3.0 | Newer, less complete | Fast text search when the index fits in memory |
+| Quickwit | 1 | One or more | Small | No | No | Yes | Install, and give it object storage | Apache 2.0 | REST only | Search over append-only data, such as logs. Updates and deletes are weak. |
+| OpenSearch | 2 | Three nodes for safe use | 1 GB heap or more for each node | Yes | Yes | No | Install, size the heap, form a cluster | Apache 2.0 | Official crate, or plain REST | Sharding, replicas, aggregations, scale past one machine |
+| Elasticsearch | 2 | Three nodes for safe use | 1 GB heap or more for each node | Yes | Yes | No | The same as OpenSearch | AGPL-3.0, SSPL, or Elastic License | Official crate with pre-release versions | The same as OpenSearch |
+
+FHIR search needs exact matches, exact totals, any sort, and many updates and deletes. That rules
+out Quickwit (built for append-only data), Typesense at this size (300 million resources do not fit
+in memory), and Meilisearch for `_total=accurate` and deep paging.
+
+### Recommendation
+
+1. **Planner fixes and text rows first.** These need no new service, and they keep live queries
+   live.
+2. **Then Tantivy inside ReFHIR.** Tantivy is a Rust search library, not a server. ReFHIR adds a
+   `search` role, which is a process of the same binary. It holds a Tantivy index of the tenant
+   and follows the change feed. It answers search requests from the other ReFHIR processes over
+   HTTP. A small
+   deployment runs the role inside the primary, with no extra process. A larger one runs two
+   search processes for failover, each with its own copy. There is no JVM and no cluster, and the
+   operator runs only ReFHIR.
+3. **Then OpenSearch, only when one search process is not enough.** Step up when Suite D shows
+   one of these at the deployment's scale:
+   - One Tantivy process cannot hold the search target (p99 ≤ 500 ms) at the deployment's search
+     rate, and a second copy does not fix it. A second copy adds read capacity, but it does not
+     split the index.
+   - The index of one tenant does not fit on the local disk of one machine.
+
+   Keep the adapter close to the API that OpenSearch and Elasticsearch share, so that a second
+   adapter is small.
 
 ### Interface
 
@@ -283,8 +354,9 @@ pub trait SearchIndex: Send + Sync {
 }
 ```
 
-The OpenSearch adapter implements both `SearchIndex` and `ChangeSink`. The default build has no
-`SearchIndex`, and `search_counted` runs as it does now.
+The Tantivy adapter and the OpenSearch adapter each implement both `SearchIndex` and `ChangeSink`.
+A ReFHIR process that is not the `search` role uses a small client that implements `SearchIndex`
+over HTTP. The default build has no `SearchIndex`, and `search_counted` runs as it does now.
 
 ### How a search picks a path
 
@@ -312,11 +384,12 @@ path.
 
 ### Consistency
 
-- **Write order.** The indexer applies commits in order. Each indexed document uses the commit
-  timestamp as an external version, so a retried or late write cannot replace a newer one.
-- **Visibility.** OpenSearch shows new documents after a refresh. The indexer stores the watermark
-  only after the refresh that makes the batch visible (`refresh=wait_for`, or a refresh call). So
-  every search at *W* sees every commit up to *W*.
+- **Write order.** The indexer applies commits in order. Each indexed document carries its commit
+  timestamp as its version, so a retried or late write cannot replace a newer one. Tantivy has one
+  writer for each index. OpenSearch uses external versions.
+- **Visibility.** The indexer stores the watermark only after the batch is visible to searches: a
+  Tantivy commit and reader reload, or an OpenSearch refresh. So every search at *W* sees every
+  commit up to *W*.
 - **Snapshots.** The index answers at *W*, and ReFHIR reads the documents at *W*. The page is one
   committed snapshot, never a mix.
 - **Index lag.** `max_lag` (default 2 s) sets how far behind the index may be. Past it, searches
@@ -326,75 +399,70 @@ path.
 - **Catalog changes.** A new or changed SearchParameter is not in the index until a backfill job
   writes it. Until then, `can_answer` is false for searches that use it.
 - **Reindex.** The indexer builds a new index at snapshot *T*, follows the log from *T*, and
-  moves the alias when the new index has caught up.
+  switches to it when the new index has caught up.
 - **Parity.** A test runs every Suite A search case on both paths and requires the same ids and
   totals. Suite D runs the same check.
 
 ### Security
 
-- The adapter builds each OpenSearch query only from a `SearchPlan`. Callers never send raw
-  queries. `AccessFilter` adds the tenant, the compartments of a patient-scoped token, and the
-  search limits of granular scopes as required filters.
+- The adapter builds each index query only from a `SearchPlan`. Callers never send raw queries.
+  `AccessFilter` adds the tenant, the compartments of a patient-scoped token, and the search
+  limits of granular scopes as required filters.
 - Step 5 above checks each result again against the database copy, with the code that the
   database path uses (`resource_in_compartment` and the scope checks). A bug in the index or in
   the query translation sends the request to the database path. It cannot leak a resource.
 - A bug that leaves out a match is not found at request time. The parity test and Suite D find
   it.
-- The index holds identified data. Treat it as a store of protected health information: TLS,
-  encryption at rest, credentials of its own, the same retention as the database, and no public
-  network access.
-- The de-identified view is a projection after ReFHIR reads the document. The index never
-  returns documents to a caller, only ids. The refusal of a search on an element that the view
-  hides happens before ReFHIR picks a path.
-- **Tenancy.** Use one index for each resource type, with a `tenant` field and routing by tenant.
-  The adapter reaches a tenant only through a filtered alias for that tenant. A tenant that is
-  deleted gets a delete-by-query when its rows are purged. Many small tenants then do not create
-  thousands of indexes.
+- The index holds identified data. Treat it as a store of protected health information: TLS
+  between processes, encryption at rest, the same retention as the database, and no public network
+  access. The `search` role accepts requests only from ReFHIR processes that present the cluster's
+  shared secret.
+- The de-identified view is a projection after ReFHIR reads the document. The index returns only
+  ids, never documents. The refusal of a search on an element that the view hides happens before
+  ReFHIR picks a path.
+- **Tenancy.** Tantivy: one index for each tenant, in a directory of its own. OpenSearch: one index
+  for each resource type, with a `tenant` field, routing by tenant, and a filtered alias for each
+  tenant. When a tenant's rows are purged, its index directory or its documents are deleted too.
 - Audit records the request as now. The path (database or index) is a field of the audit event and
   of the request log.
 
 ### How an operator turns it on
 
 ```bash
-cargo build --release -p refhir --features search-opensearch
+cargo build --release -p refhir --features search-tantivy
 ```
 
 ```toml
 [search]
-backend = "opensearch"            # default "database"
+backend = "tantivy"               # default "database". Or "opensearch".
 route = ["token", "string", "date", "quantity", "text", "total", "sort"]
 max_lag = "2s"
 
-[search.opensearch]
-url = "https://search.internal:9200"
-index_prefix = "refhir"
-# User name and password come from REFHIR_OPENSEARCH_USERNAME and REFHIR_OPENSEARCH_PASSWORD.
+[search.tantivy]
+dir = "/var/lib/refhir/search"
+serve = "primary"                 # or "role": separate processes started with --role search
 ```
 
-The first start with the backend builds the index from a snapshot. The database path answers
-every search until the index has caught up.
+For OpenSearch, build with `--features search-opensearch` and add `[search.opensearch]` with
+`url` and `index_prefix`. The user name and password come from `REFHIR_OPENSEARCH_USERNAME` and
+`REFHIR_OPENSEARCH_PASSWORD`.
+
+The first start with a backend builds the index from a snapshot. The database path answers every
+search until the index has caught up.
 
 ## Cache
 
-### What plain ReFHIR does, and where it stops
+### Is a backend needed?
 
-A read by id is a lookup in the document log. On SQLite it is in the same process. On Postgres it
-is one query, and Postgres keeps hot pages in its buffer cache. In the first run, a read had p99
-2.3 ms at 200 requests/s. ReFHIR has no document cache. SMART tokens and the list of client
-origins have an in-memory cache.
+Probably not. A read by id is a lookup in the document log. On SQLite it is in the same process.
+On Postgres it is one query, and Postgres keeps hot pages in its buffer cache. In the first run, a
+read had p99 2.3 ms at 200 requests/s. ReFHIR has no document cache. SMART tokens and the list of
+client origins have an in-memory cache.
 
 Rate limits, quotas, and tenant limits count in each process. With *N* processes behind a load
-balancer, a tenant can use *N* times its limit.
-
-### Candidates
-
-| Candidate | Notes |
-| --- | --- |
-| Valkey | BSD license. The Redis protocol. A managed service exists on AWS. |
-| Redis | The same protocol. Recent versions have other license terms. |
-| An in-process cache | No outside service. Each process has its own copy. |
-
-Support the **Redis protocol, and test with Valkey**. One client works with both.
+balancer, a tenant can use *N* times its limit. Postgres can fix this with no new service. Each
+process takes a share of a tenant's budget from a row in Postgres every second. It gives back
+what it did not use, so the share follows the traffic that each process gets.
 
 ### What a cache can hold safely
 
@@ -405,6 +473,25 @@ still goes to the database, because it is cheap and it is what keeps the snapsho
 
 Do not cache search results or "the latest version of X" across processes. Those need
 invalidation, and an invalidation that is late gives a wrong answer.
+
+### Candidates
+
+| Option | Weight | Processes | Idle memory | JVM | Cluster required | Single binary | Setup | License | Rust client | Gain |
+| --- | --: | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| In-process version cache | 0 | None | What the operator gives it | No | No | Yes (ReFHIR) | One setting | ReFHIR's | Native | Fewer database reads for hot documents |
+| Limits shared through Postgres | 0 | None | None | No | No | Yes | None | PostgreSQL | Through SQL | One limit across processes, to within one second of traffic |
+| memcached | 1 | One | A few MB | No | No | Yes | Install one binary | BSD | Basic | A version cache that every process shares |
+| Valkey | 1 | One | A few MB | No | No | Yes | Install one binary | BSD | Mature (`redis-rs`, `fred`) | A shared version cache, and exact shared limits |
+| Redis | 1 | One | A few MB | No | No | Yes | Install one binary | Source-available, or AGPL-3.0 from Redis 8 | Mature, the same clients | The same as Valkey |
+| Dragonfly | 1 | One | Tens of MB | No | No | Yes | Install one binary | Source-available (not open source) | The Redis clients | More threads on one machine than Valkey |
+
+### Recommendation
+
+1. **In-process version cache, and limits shared through Postgres.** No new service. Turn on the
+   cache only when Suite D shows a gain at scale M.
+2. **Valkey, only when Suite D shows that a shared cache beats one more replica.** It is one small
+   binary with a permissive license and mature Rust clients. Dragonfly is an option when one Valkey
+   process is the limit, but its license is not open source.
 
 ### Interface
 
@@ -421,15 +508,15 @@ pub trait SharedCounters: Send + Sync {
 }
 ```
 
-The defaults are a bounded in-process `VersionCache` (off until Suite D shows a gain) and the
-in-process counters that ReFHIR has now.
+The defaults are a bounded in-process `VersionCache` (off until Suite D shows a gain), the
+in-process counters that ReFHIR has now, and a Postgres implementation of `SharedCounters`.
 
 ### Consistency
 
 - A version cache cannot be stale, because its keys name immutable content. A deleted tenant's
   keys carry the tenant in the key, and they expire with a time to live.
-- If Valkey is down, a cache miss reads the database. Shared counters fall back to counting in
-  each process, and ReFHIR logs a warning.
+- If Valkey or Postgres cannot answer, a cache miss reads the database. Shared counters fall back
+  to counting in each process, and ReFHIR logs a warning.
 
 ### Security
 
@@ -439,26 +526,20 @@ in-process counters that ReFHIR has now.
 
 ### How an operator turns it on
 
-```bash
-cargo build --release -p refhir --features cache-redis
-```
-
 ```toml
 [cache]
-backend = "redis"                 # default "memory"
-versions = true
-shared_limits = true
-
-[cache.redis]
-url = "rediss://cache.internal:6379"
-# The password comes from REFHIR_REDIS_PASSWORD.
+versions = "256MiB"               # in-process, default off
+shared_limits = "database"        # default "process". Or "redis".
 ```
+
+For Valkey, build with `--features cache-redis` and add `[cache.redis]` with `url`. The password
+comes from `REFHIR_REDIS_PASSWORD`.
 
 ## Live-query fan-out across processes
 
-### What plain ReFHIR does, and where it stops
+### Is a backend needed?
 
-Each replica follows the commit log and invalidates its own live queries (see
+No. Each replica follows the commit log and invalidates its own live queries (see
 [Live queries](#live-queries)). So each process serves its own sockets, and more replicas serve
 more sockets. The costs that grow with the number of processes are:
 
@@ -474,15 +555,26 @@ Suite B has not yet measured these costs with replicas on AWS.
 
 ### Candidates
 
-| Candidate | Use |
-| --- | --- |
-| Postgres `LISTEN` and `NOTIFY` (now) | Wake-up only. The replica then reads the log. |
-| Valkey streams or pub/sub | Carry each commit's keys to every process, so that replicas do not read them from Postgres. |
-| NATS | The same use. Lighter than Kafka. |
+| Option | Weight | Processes | Idle memory | JVM | Cluster required | Single binary | Setup | License | Rust client | Gain |
+| --- | --: | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Postgres `NOTIFY` and log reads (now) | 0 | None | None | No | No | Yes | None | PostgreSQL | Through SQL | Works now |
+| Commit stream from the primary | 0 | None | None | No | No | Yes (ReFHIR) | None. Replicas use `--primary-url`. | ReFHIR's | Native | No log reads on Postgres, and no `NOTIFY` lock |
+| Postgres logical decoding | 0 | None | None | No | No | Yes | A replication slot for each replica | PostgreSQL | Through the replication protocol | No log reads. A slot of a stopped replica keeps WAL on the primary. |
+| NATS | 1 | One | Tens of MB | No | No | Yes | Install one binary | Apache 2.0 | Official (`async-nats`) | One connection for each process, for any number of primaries and replicas |
+| Valkey pub/sub or streams | 1 | One | A few MB | No | No | Yes | Install one binary | BSD | Mature | The same as NATS. Useful if Valkey is already there for the cache. |
 
-Keep **Postgres `NOTIFY` as the default**. Add a Valkey commit bus only if Suite D shows a cost
-that the bus removes. Examples are log reads that use a large share of Postgres CPU, or a `NOTIFY`
-lock that slows many tenants.
+### Recommendation
+
+1. **Keep `NOTIFY` and log reads.** They work now.
+2. **Then a commit stream from the primary.** The primary already has the keys of each commit in
+   memory. Each replica opens one WebSocket to its primary, on the `--primary-url` that it already
+   has, and gets a stream of commit notes. Postgres then answers no log reads for live queries, and
+   there is no `NOTIFY` lock. A process that serves every tenant (`--all-tenants`) gets every
+   tenant's notes on one connection.
+3. **Then NATS, only when the connections between processes become the limit.** Take many
+   primaries (one for each tenant) and many replicas that each serve every tenant. The commit
+   stream needs one connection for each pair. NATS needs one for each process. Suite D gives the
+   number of processes at which this matters.
 
 ### Interface
 
@@ -502,12 +594,12 @@ pub trait CommitBus: Send + Sync {
 ```
 
 The defaults are the Postgres announcer and listener that exist now, and an in-process bus for
-SQLite.
+SQLite. The primary stream needs no new dependency: ReFHIR already has WebSocket code for `/sync`.
 
 ### How fan-out keeps "never a wrong view"
 
 A wrong view is a result that was not true at any commit. Fan-out keeps the guarantee with these
-rules:
+rules, whatever carries the notes:
 
 1. A note is a hint. A process never builds a result from a note. It reruns the query, or applies
    the changes of #161, from the database at a snapshot.
@@ -518,7 +610,7 @@ rules:
 4. The published watermark in the database decides what is committed. A note for a commit above
    the watermark waits until the watermark reaches it.
 
-These rules make the bus a transport for speed only. Its failures cost freshness and never
+These rules make the stream a transport for speed only. Its failures cost freshness and never
 correctness.
 
 ### Resume on another process
@@ -540,47 +632,60 @@ This is a follow-up to #163. It needs no backend.
 ### Security
 
 A process applies the caller's scopes, compartments, and view when it reruns the query, as now.
-A note carries index keys only, never documents. A token is bound to one tenant and one caller.
+A note carries index keys only, never documents. The primary stream accepts only ReFHIR processes
+that present the cluster's shared secret. A resume token is bound to one tenant and one caller.
 
 ### How an operator turns it on
 
-```bash
-cargo build --release -p refhir --features bus-redis
-```
-
 ```toml
 [cluster]
-commit_bus = "redis"              # default "database"
+commit_bus = "primary"            # default "database". Or "nats".
 ```
 
-The bus uses the `[cache.redis]` connection settings.
+For NATS, build with `--features bus-nats` and add `[cluster.nats]` with `url`. The credentials
+come from `REFHIR_NATS_CREDS`.
 
-## Events and the change feed for other systems
+## Events for other systems
 
-### What plain ReFHIR does, and where it stops
+### Is a backend needed?
 
-R4 Subscriptions send rest-hook and websocket notifications from the primary. Delivery progress is
-in memory, so a restart drops notifications that wait in memory. There is no stream of every
-change for a data platform, a warehouse, or another service.
+Often not. R4 Subscriptions send rest-hook and websocket notifications from the primary, and the
+change feed above can make their delivery durable. What is missing is a stream of every change for
+a data platform, a warehouse, or another service. ReFHIR can serve that stream itself from the
+log, with no broker.
 
 ### Candidates
 
-| Candidate | Notes |
-| --- | --- |
-| Kafka protocol (Apache Kafka, Redpanda, or a managed Kafka service) | The common protocol for data platforms. Durable, ordered by partition, replayable. |
-| NATS JetStream | Lighter to run. Less common in health data platforms. |
-| A ReFHIR change feed endpoint over HTTP | No outside service. A consumer reads NDJSON from a checkpoint. |
+| Option | Weight | Processes | Idle memory | JVM | Cluster required | Single binary | Setup | License | Rust client | Gain |
+| --- | --: | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Durable Subscription delivery | 0 | None | None | No | No | Yes (ReFHIR) | None | ReFHIR's | Native | No lost notifications after a restart |
+| A change feed endpoint in ReFHIR | 0 | None | None | No | No | Yes (ReFHIR) | None | ReFHIR's | Native | Every change, from any checkpoint, over HTTP. The consumer keeps its checkpoint. |
+| Postgres logical decoding | 0 | None | None | No | No | Yes | A slot for each consumer | PostgreSQL | Through the replication protocol | Consumers read the database's changes. It ties them to ReFHIR's tables. |
+| NDJSON files in object storage | 0 to 1 | None | None | No | No | Yes | A bucket | None | The signer that ReFHIR has | Batches for a warehouse, every few minutes |
+| NATS JetStream | 1 | One (three for failover) | Tens of MB | No | No | Yes | Install one binary | Apache 2.0 | Official (`async-nats`) | Many consumer groups and retention, without load on the ReFHIR primary |
+| Redpanda | 1 to 2 | One (three for failover) | Large: it reserves memory and cores | No | For failover | Yes | Install, tune memory and cores | Source-available (BSL) | Kafka clients | The Kafka protocol without a JVM |
+| Apache Kafka | 2 | Three for failover | 1 GB heap or more | Yes | For failover | No | Install, size the heap, set up KRaft | Apache 2.0 | `rdkafka` (wraps a C library), or `rskafka` (pure Rust, fewer features) | The largest set of tools that consume a stream (Kafka Connect, stream processors) |
 
-Support the **Kafka protocol first**, and test with Redpanda, because data platforms consume
-Kafka. Offer a built-in HTTP change feed as the default that needs no broker, if you approve a new
-endpoint (see [Questions](#questions-for-you)).
+### Recommendation
 
-### Interface
+1. **Durable Subscription delivery, and a change feed endpoint in ReFHIR.** No new service. The
+   endpoint streams NDJSON from a checkpoint, as the log holds it. This needs your approval,
+   because it is a new public endpoint (see [Questions](#questions-for-you)).
+2. **Then NATS JetStream.** Step up when several consumers each need their own retention and
+   replay. Also step up when the readers of the feed put too much load on the ReFHIR primary. Suite
+   D gives the number of consumers and the rate at which this happens.
+3. **Then the Kafka protocol, only when it is necessary.** Step up when the consumers require
+   Kafka, for example an existing Kafka platform or Kafka Connect. Also step up when Suite D shows
+   that one JetStream node cannot hold the rate. Test with Apache Kafka (KRaft) and with Redpanda,
+   and let the operator choose. Redpanda is lighter to run, and its license is source-available.
 
-The Kafka sink is a `ChangeSink`. It writes one message for each changed resource:
+### Message format
 
-- Topic: one for each tenant, or one shared topic with a `tenant` header.
-- Key: `{type}/{id}`. Changes to one resource go to one partition, in order.
+Each event sink (the endpoint, JetStream, or Kafka) is a `ChangeSink`, and it writes one message
+for each changed resource:
+
+- Subject or topic: one for each tenant, or one shared subject with a `tenant` header.
+- Key: `{type}/{id}`. Changes to one resource stay in order.
 - Value: the resource as stored, or a tombstone for a delete, with the commit timestamp and the
   version.
 - Headers: the commit timestamp, the number of resources in the commit, and the position of the
@@ -588,10 +693,11 @@ The Kafka sink is a `ChangeSink`. It writes one message for each changed resourc
 
 ### Consistency
 
-- The sink delivers at least once. A consumer removes duplicates by (resource, version), or it
+- Every sink delivers at least once. A consumer removes duplicates by (resource, version), or it
   uses the commit timestamp as an idempotency key.
-- The sink stores its checkpoint after the broker acknowledges a batch. After a crash, it sends the
-  batch again.
+- A broker sink stores its checkpoint after the broker acknowledges a batch. After a crash, it
+  sends the batch again. The endpoint keeps no state: the consumer sends the checkpoint that it
+  has.
 - Order holds for one resource. Order across resources holds through the commit timestamp.
 - If the broker is down, the sink stops and its lag grows. Writes to ReFHIR go on. The log keeps
   every commit, so the sink catches up when the broker is back. `/healthz?verbose=1` shows the lag,
@@ -599,47 +705,55 @@ The Kafka sink is a `ChangeSink`. It writes one message for each changed resourc
 
 ### Security
 
-- A stream of every change carries protected health information. Each tenant has its own topic or
-  its own access control list. The sink uses TLS and its own credentials.
-- SMART scopes are not on the stream, because its consumers are systems that the operator
-  trusts. An operator can choose a de-identified stream: the sink applies the de-identified view
-  before it writes.
-- The audit trail records that a sink was turned on, and for which tenant.
+- A stream of every change carries protected health information. The endpoint needs a SMART token
+  with a system scope for each type that it streams, and it applies the token's scopes. A broker
+  sink uses TLS, its own credentials, and a subject or topic for each tenant.
+- An operator can choose a de-identified stream: the sink applies the de-identified view before it
+  writes.
+- The audit trail records each read of the endpoint, and each sink that is turned on.
 
 ### How an operator turns it on
 
-```bash
-cargo build --release -p refhir --features events-kafka
-```
-
 ```toml
 [events]
-sink = "kafka"                    # default "none"
+feed_endpoint = true              # default false
+sink = "none"                     # or "nats" or "kafka"
 view = "full"                     # or "deidentified"
-
-[events.kafka]
-brokers = ["kafka-1.internal:9092"]
-topic = "refhir.{tenant}.changes"
-# SASL settings come from REFHIR_KAFKA_USERNAME and REFHIR_KAFKA_PASSWORD.
 ```
 
-Choose a pure-Rust Kafka client if it meets Suite D. A client that wraps a C library adds a
-build dependency to this feature only.
+For JetStream, build with `--features events-nats`. For Kafka, build with
+`--features events-kafka`. Each has a section with its addresses, and its credentials come from the
+environment.
 
 ## Object storage for bulk export and `Binary`
 
-### What plain ReFHIR does, and where it stops
+### Is a backend needed?
 
-`$export` writes NDJSON to a local directory on the primary. A system export at one million
-patients is between 0.4 TB of JSON (300 resources for each patient) and 1.2 TB (the density of
-S). This is more than the local disk of most servers. Large `Binary` content is base64 in the
-document log, so it adds to the database size, to backups, and to the replicas' reads.
+Not for small deployments. `$export` writes NDJSON to a local directory on the primary. A system
+export at one million patients is between 0.4 TB of JSON (300 resources for each patient) and
+1.2 TB (the density of S). This is more than the local disk of most servers. Large `Binary` content
+is base64 in the document log, so it adds to the database size, to backups, and to the replicas'
+reads.
 
 ### Candidates
 
-Support **S3 and S3-compatible stores** (MinIO, Ceph, and others) first. ReFHIR already has an
-AWS Signature V4 signer with no SDK. Adding `PUT`, multipart upload, and presigned `GET` URLs to it
-adds no dependency, so this backend can be in the default build and off by configuration.
+ReFHIR speaks the S3 API through its own signer, so the store is the operator's choice.
+
+| Option | Weight | Processes | JVM | Cluster required | Single binary | Setup | License | Gain |
+| --- | --: | --- | --- | --- | --- | --- | --- | --- |
+| Local disk (now) | 0 | None | No | No | Yes | None | None | Works now |
+| A managed store (AWS S3 or another cloud) | 0 to run | None to run | No | No | Not applicable | A bucket and a policy | Not applicable | No disk limit, signed URLs |
+| Garage | 1 | One for each node | No | No | Yes | Install one binary | AGPL-3.0 | A light S3-compatible store on premises |
+| SeaweedFS | 1 | One or more | No | No | Yes | Install one binary | Apache 2.0 | The same |
+| MinIO | 1 | One or more | No | No | Yes | Install one binary | AGPL-3.0 | The same |
+| Ceph | 2 | Many | No | Yes | No | A cluster | LGPL | Large on-premises storage |
+
+### Recommendation
+
+Use local disk until an export or the `Binary` content outgrows it. Then use the S3 API: a cloud
+bucket in the cloud, and the lightest S3-compatible store that the operator accepts on premises.
+Adding `PUT`, multipart upload, and presigned `GET` URLs to the signer adds no dependency, so this
+backend can be in the default build and off by configuration.
 
 ### Interface
 
@@ -711,8 +825,8 @@ ReFHIR a single binary.
 4. **Add server processes.** Add replicas behind a load balancer for reads, searches, and live
    queries, and a standby for failover. ReFHIR has this now.
 5. **Add Postgres read replicas.** Point ReFHIR replicas at Postgres hot standbys. This needs a
-   change: a hot standby cannot `LISTEN`, so a ReFHIR replica on one follows the log on a timer, or
-   through the commit bus. It also needs a setting for a read URL next to the primary URL.
+   change: a hot standby cannot `LISTEN`, so a ReFHIR replica on one uses the commit stream from
+   the primary, or a timer. It also needs a setting for a read URL next to the primary URL.
 6. **Partition the large tables.** At about 2.6 TB, the document log and the index log need
    Postgres partitions. For many tenants, partition by a hash of the tenant. For one large tenant,
    partition by a hash of the index id or of the document id. This is a migration.
@@ -741,36 +855,42 @@ Then add backends, in the order of the next section.
 
 ### Architecture
 
+The expected end state runs only ReFHIR and Postgres, plus object storage for export. Each heavier
+box appears only if its Suite D rule says so.
+
 ```text
                  load balancer (HTTP and /sync)
                  |            |            |
           primary          replica 1 ... replica N        (ReFHIR, 8 vCPU each)
-          (writer, feed     (reads, search, live queries)
-           driver, export,
-           Subscriptions)
+          (writer, feed     (reads, search, live queries,
+           driver, export,   commit stream from the primary)
+           Subscriptions,
+           change feed)
                  |                 |
            Postgres primary  --->  Postgres hot standbys   (NVMe, partitioned tables)
                  |
-      optional:  S3 (export files, large Binary)
-      optional:  OpenSearch (search routes that the database cannot hold)
-      optional:  Kafka or Redpanda (change stream for other systems)
-      optional:  Valkey (shared limits, commit bus)
+      expected:  S3-compatible store (export files, large Binary)
+      if needed: ReFHIR search role with Tantivy, then OpenSearch
+      if needed: NATS (JetStream for events, or the commit bus), then Kafka for events
+      if needed: Valkey (shared version cache)
 ```
 
 ### Order of the steps
 
-| Step | What | Gate |
-| --- | --- | --- |
-| 1 | Fixes: #158, #159, a search profile, an ingest fix | Suite A at S on SQLite: search ≥ 500/s on 8 vCPU, ingest at S ≥ 50% of XS |
-| 2 | Live-query PRs #161, #162, #163 | Suite B scenarios 2, 3, 5, 7, and 11: no wrong views |
-| 3 | Postgres, tuned, on its own NVMe machine | Suite D-0 at S and M |
-| 4 | Replicas behind a load balancer | Suite D-0: reads and searches scale with replicas |
-| 5 | The change feed with stored checkpoints, and durable Subscription delivery | A restart loses no notification |
-| 6 | S3 for export and large `Binary` | Suite D-5 |
-| 7 | Postgres hot standbys and partitions | Suite D-0 at M: Postgres CPU or I/O is the limit |
-| 8 | OpenSearch, for the routes that fail | Suite D-1 decision rule |
-| 9 | Kafka sink | An operator needs a stream, and Suite D-4 passes |
-| 10 | Valkey commit bus or shared limits | Suite D-2 or D-3 decision rule |
+| Step | What | Weight | Gate |
+| --- | --- | --: | --- |
+| 1 | Fixes: #158, #159, a search profile, an ingest fix | 0 | Suite A at S on SQLite: search ≥ 500/s on 8 vCPU, ingest at S ≥ 50% of XS |
+| 2 | Live-query PRs #161, #162, #163 | 0 | Suite B scenarios 2, 3, 5, 7, and 11: no wrong views |
+| 3 | Postgres, tuned, on its own NVMe machine | 0 | Suite D-0 at S and M |
+| 4 | Replicas behind a load balancer | 0 | Suite D-0: reads and searches scale with replicas |
+| 5 | The change feed, durable Subscription delivery, and limits shared through Postgres | 0 | A restart loses no notification |
+| 6 | Text and trigram rows in ReFHIR's index | 0 | Suite D-1 |
+| 7 | The commit stream from the primary | 0 | Suite D-2 |
+| 8 | S3 API for export and large `Binary` | 0 to 1 | Suite D-5 |
+| 9 | Postgres hot standbys and partitions | 0 | Suite D-0 at M: Postgres CPU or I/O is the limit |
+| 10 | Tantivy in a ReFHIR `search` role | 0 to 1 | Suite D-1 step-up rule |
+| 11 | Change feed endpoint, then NATS JetStream | 0, then 1 | An operator needs a stream, and Suite D-4 |
+| 12 | OpenSearch, Kafka, NATS for the bus, or Valkey | 1 to 2 | Each one's step-up rule in Suite D |
 
 A rough sizing for the peak mix is one primary and three or four replicas of 8 vCPU. Postgres has
 one primary of 16 vCPU with about 4 TB of NVMe, and one hot standby. This estimate divides the peak
@@ -781,14 +901,16 @@ search stops growing with the data after step 1. Suite D-0 replaces it with meas
 
 | Feature | Backend | New dependencies (only with the feature) |
 | --- | --- | --- |
-| none | S3 objects | None. It extends `s3.rs`. |
+| none | Change feed, text rows, commit stream, limits through Postgres, version cache, change feed endpoint, S3 API | None |
+| `search-tantivy` | Tantivy and the `search` role | `tantivy` (pure Rust) |
 | `search-opensearch` | OpenSearch | None beyond an HTTP client and JSON, which the workspace has |
-| `cache-redis` | Valkey or Redis cache and shared limits | A Redis protocol client |
-| `bus-redis` | Valkey or Redis commit bus | The same client |
-| `events-kafka` | Kafka or Redpanda | A Kafka client |
+| `bus-nats`, `events-nats` | NATS and JetStream | `async-nats` (pure Rust) |
+| `events-kafka` | Apache Kafka or Redpanda | A Kafka client. `rdkafka` wraps a C library. |
+| `cache-redis` | Valkey | A Redis protocol client |
 
-The release archives and the container image keep the default build. A second image with every
-feature is an option (see [Questions](#questions-for-you)).
+The options with no feature are still off by default in the configuration. The release archives and
+the container image keep the default build. A second image with every feature is an option (see
+[Questions](#questions-for-you)).
 
 A new crate, `refhir-backends`, holds the traits and the default implementations. Each adapter is
 a module behind its feature. `refhir` (the binary) reads the configuration and builds the chosen
@@ -798,8 +920,11 @@ implementations at start.
 
 - **Two search paths can disagree.** The parity test and the check of each result against the
   database copy limit this. The database path stays the reference.
-- **More to run.** Each backend adds a service to operate, to secure, and to back up. The decision
-  rules in Suite D require a clear gain at equal cost before a backend is built.
+- **More to run.** Each backend adds a service to operate, to secure, and to back up. This is why
+  the design prefers options of weight 0, and requires a measured failure before each step up.
+- **More code in ReFHIR.** The light options (text rows, the commit stream, the `search` role, the
+  change feed endpoint) move work into ReFHIR. ReFHIR then owns that code. Each one must keep the
+  default path unchanged.
 - **Latency on the hot path.** Routing a search adds a branch and, on the index path, one network
   call before the database read. ReFHIR changes must not add latency to the default path. When
   this is built, Suite A runs again on AWS with the default build to check it.
@@ -814,20 +939,24 @@ implementations at start.
    workloads, such as analytics queries or many agents, that the target must serve?
 3. **One large tenant or many.** Does the million-patient deployment run as one tenant? This
    decides whether partitions or tenants come first for write capacity.
-4. **The near-one-million benchmark scale.** Scale L (one million patients at the S density) needs
-   about 1.35 TB of Synthea output and days of loading. Do you approve a thinner set,
-   `L1` (one million patients, one year of history), as the near-one-million scale? See
-   [Suite D](../../bench/SUITE-D.md#scales).
-5. **A bulk loader.** Do you want `refhir import` (a loader that writes rows in bulk, for an empty
-   database) for scale M and above? Without it, scale M takes days to load at the current ingest
-   rate.
+4. **A `search` role in ReFHIR.** Do you accept a search role with Tantivy in the ReFHIR binary as
+   the first separate index? It keeps one binary to run, but ReFHIR owns more code.
+5. **Text rows in the index.** Do you accept more index rows for `_text`, `_content`, and
+   `:contains`, so that these searches work on both engines and in live queries?
 6. **A built-in change feed endpoint.** Do you want a new HTTP endpoint that streams every change
    from a checkpoint, as the default event option that needs no broker?
-7. **The second image.** Do you want a release image with every backend feature, next to the
-   default image?
-8. **Managed services.** Do the benchmarks use self-hosted OpenSearch, Valkey, and Redpanda on EC2
-   (the default in Suite D), or the managed AWS services? Managed services have quotas of their own,
-   apart from the EC2 vCPU quota. Their results depend on the service's settings.
-9. **Elasticsearch.** Is an Elasticsearch adapter needed, or is OpenSearch enough?
-10. **The budget for Suite D.** Suite D costs about $340 to $450 on AWS on demand (see the cost
+7. **The commit stream from the primary.** Do you accept a stream from the primary to its replicas
+   in place of Postgres log reads, when Suite D-2 shows a gain?
+8. **The near-one-million benchmark scale.** Scale L (one million patients at the S density) needs
+   about 1.35 TB of Synthea output and days of loading. Do you approve a thinner set, `L1` (one
+   million patients, one year of history)? See [Suite D](../../bench/SUITE-D.md#scales).
+9. **A bulk loader.** Do you want `refhir import` (a loader that writes rows in bulk, for an empty
+   database) for scale M and above? Without it, scale M takes days to load at the current ingest
+   rate.
+10. **The second image.** Do you want a release image with every backend feature, next to the
+    default image?
+11. **Self-hosted or managed.** Do the benchmarks use self-hosted backends on EC2 (the default in
+    Suite D), or managed AWS services? Managed services have quotas of their own, apart from the
+    EC2 vCPU quota. Their results depend on the service's settings.
+12. **The budget for Suite D.** Suite D costs about $420 to $530 on AWS on demand (see the cost
     table in Suite D). Do you approve this budget, and the 32 vCPU quota when AWS grants it?
