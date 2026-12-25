@@ -7,7 +7,14 @@ import {
   UpgradeError,
 } from "./errors.js";
 import type { Assumption } from "./assume.js";
-import { modifyQuerySet, mutationMessage, type QueryModification, type StateModification } from "./protocol.js";
+import {
+  modifyQuerySet,
+  mutationMessage,
+  resumeMessage,
+  type QueryModification,
+  type StateModification,
+  type TransitionMessage,
+} from "./protocol.js";
 import type { SocketConnection } from "./socket.js";
 import { SOCKET_OPEN } from "./socket.js";
 import type { Args, JsonValue } from "./types.js";
@@ -125,6 +132,10 @@ export class Client {
   ) => Promise<SocketConnection>;
   private gen = 0;
   private version = 0;
+  /** The id the server gave for resuming this connection. */
+  private session: string | null = null;
+  /** True from sending Resume until its answer. No change to the query set is sent meanwhile. */
+  private resuming = false;
   private nextQuery = 1;
   private nextReq = 1;
   private closing = false;
@@ -298,12 +309,34 @@ export class Client {
     this.flight = null;
     this.queue = [];
     this.socket = null;
+    if (this.resuming) {
+      // The socket dropped before the resume was answered: the next connection starts afresh.
+      this.resuming = false;
+      this.session = null;
+    }
     await this.reconnect();
     if (this.closing) return;
-    this.version = 0;
-    // Watches added while offline are already in `subs`; resubscribe re-adds all of them.
+    // Watches added while offline are already in `subs`; both paths send all of them.
     this.queue = [];
-    this.resubscribe();
+    if (!this.resume()) {
+      this.session = null;
+      this.version = 0;
+      this.resubscribe();
+    }
+  }
+
+  /** Asks the server to carry on from the last version seen. False when there is nothing to resume. */
+  private resume(): boolean {
+    if (this.session === null || this.version === 0) return false;
+    const ids = [...this.subs.keys()].sort((a, b) => a - b);
+    const queries = ids.map((id) => {
+      const sub = this.subs.get(id)!;
+      sub.sent = true;
+      return { queryId: id, udfPath: sub.path, args: sub.args };
+    });
+    this.resuming = true;
+    this.send(resumeMessage(this.session, this.version, queries));
+    return true;
   }
 
   /** Dial again until it works or the client closes: 50ms doubling to 1s, with jitter. */
@@ -390,7 +423,7 @@ export class Client {
   }
 
   private flush(): void {
-    if (this.flight || !this.socket || this.queue.length === 0) return;
+    if (this.flight || this.resuming || !this.socket || this.queue.length === 0) return;
     const mods = this.queue.splice(0);
     const want = new Map<number, string>();
     for (const mod of mods) {
@@ -415,11 +448,18 @@ export class Client {
     }
     switch (env.type) {
       case "Transition":
-        this.onTransition(JSON.parse(text) as {
-          startVersion: number;
-          endVersion: number;
-          modifications: StateModification[];
-        });
+        this.onTransition(JSON.parse(text) as TransitionMessage);
+        break;
+      case "ResumeFailed":
+        if (!this.resuming) {
+          void this.dropSocket();
+          break;
+        }
+        // The server cannot resume: start again from version 0.
+        this.resuming = false;
+        this.session = null;
+        this.version = 0;
+        this.resubscribe();
         break;
       case "MutationResponse": {
         const msg = JSON.parse(text) as {
@@ -439,18 +479,24 @@ export class Client {
     }
   }
 
-  private onTransition(msg: {
-    startVersion: number;
-    endVersion: number;
-    modifications: StateModification[];
-  }): void {
-    if (msg.startVersion !== this.version || msg.endVersion <= msg.startVersion) {
+  private onTransition(msg: TransitionMessage): void {
+    if (
+      msg.startVersion !== this.version ||
+      msg.endVersion <= msg.startVersion ||
+      (msg.resumed === true) !== this.resuming
+    ) {
       void this.dropSocket();
       return;
     }
     this.version = msg.endVersion;
+    if (msg.session) this.session = msg.session;
     for (const mod of msg.modifications) {
       this.apply(mod);
+    }
+    if (msg.resumed) {
+      this.resuming = false;
+      this.flush();
+      return;
     }
     // A push can land between the change being sent and its answer, so the answer is not at the
     // version the change was based on. It is found by what it holds: one item for each

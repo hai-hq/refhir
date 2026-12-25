@@ -9,6 +9,21 @@ type modifyQuerySet struct {
 	BaseVersion   uint64         `json:"baseVersion"`
 	NewVersion    uint64         `json:"newVersion"`
 	Modifications []modification `json:"modifications"`
+	// Resumable asks the server for a session id, so that a later connection can resume this one.
+	Resumable bool `json:"resumable,omitempty"`
+}
+
+type resumeMessage struct {
+	Type    string         `json:"type"`
+	Session string         `json:"session"`
+	Version uint64         `json:"version"`
+	Queries []resumedQuery `json:"queries"`
+}
+
+type resumedQuery struct {
+	QueryID uint64          `json:"queryId"`
+	UdfPath string          `json:"udfPath"`
+	Args    json.RawMessage `json:"args"`
 }
 
 type modification struct {
@@ -32,6 +47,8 @@ type transitionMessage struct {
 	StartVersion  uint64              `json:"startVersion"`
 	EndVersion    uint64              `json:"endVersion"`
 	Modifications []stateModification `json:"modifications"`
+	Session       string              `json:"session"`
+	Resumed       bool                `json:"resumed"`
 }
 
 type stateModification struct {
