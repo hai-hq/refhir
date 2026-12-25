@@ -676,6 +676,17 @@ impl Transaction {
         }
     }
 
+    pub(crate) fn written_documents(&self) -> Vec<crate::change_log::Written> {
+        self.writes
+            .values()
+            .map(|write| crate::change_log::Written {
+                tablet: write.tablet.clone(),
+                id: write.id.clone(),
+                index_only: write.index_only,
+            })
+            .collect()
+    }
+
     pub(crate) fn occ_keys(&self) -> Vec<(IndexId, Vec<u8>)> {
         let mut keys = Vec::new();
         for write in self.writes.values() {

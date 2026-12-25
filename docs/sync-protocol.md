@@ -334,6 +334,19 @@ A commit can land on what a live query reads while the server is running that qu
 
 A server up to version 0.1.2 gave up after 8 runs instead, and ended the query with `QueryFailed`, code `transient` and the text `query stayed stale`.
 
+### Updates without a full run
+
+For some searches, the server keeps the last result and changes only the entries that a commit wrote. The client gets the same `Transition` that a full run gives: the same `value`, at the same moments. The protocol does not change.
+
+The server keeps the result of a search when all of these are true:
+
+- The operation is `{type}/search`, with `_sort`.
+- The other arguments are search parameters of that type, `_count`, or `_id`, `_lastUpdated`, `_tag`, `_profile`, `_security`, and `_source`. A modifier is `:exact`, `:contains`, `:missing`, `:not`, or none.
+- The page holds every match: it has fewer entries than `_count`, or there is no `_count`.
+- The search reads only the indexes of its own type, and the search parameter definitions do not change.
+
+The server runs the search in full in every other case. Examples are `_include`, `_revinclude`, a chain, `_has`, `_compartment`, a patient-scoped token, `_total`, `_elements`, `_summary`, a page past the first, a full page, a de-identified view, and a scope that a search limits. The server also runs it in full when more than 64 resources of the type changed since the last result, on a replica, and after a commit that wrote index rows alone.
+
 ### Transactions
 
 `Bundle/transaction` runs as one database transaction. It commits at one timestamp or, if any entry fails, not at all, and the error comes back as a failed `MutationResponse`. Live queries are told about the commit once, with all the keys it wrote, and each affected query is re-run once afterwards. A subscriber therefore sees all of a transaction's effects on a query result, or none of them. The transaction shows up as one `QueryUpdated` per affected query, normally in one `Transition`. The resources it wrote all carry the same `meta.versionId`, equal to the response's `ts`.

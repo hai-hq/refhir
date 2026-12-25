@@ -10,6 +10,14 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
 
 ## [Unreleased]
 
+### Changed
+
+- **A live sorted search changes only the entries that a commit wrote.** Before, each write that
+  touched a live query ran the whole search again. Now the server keeps the last result of a plain
+  sorted search whose page holds every match. It searches only the resources that the commits
+  changed, and puts them in place. The client gets the same `Transition` as before. Other searches
+  run in full, as before ([Updates without a full run](docs/sync-protocol.md#updates-without-a-full-run)).
+
 ## [0.2.1] - 2026-12-23
 
 ### Fixed
