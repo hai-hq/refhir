@@ -13,7 +13,7 @@ use refhir_fhir::{Catalog, SortOrder};
 use refhir_types::{TabletId, Timestamp};
 use serde_json::{json, Value};
 
-use super::{execute_keyed, Engine};
+use super::{execute_keyed, Source};
 
 #[cfg(test)]
 thread_local! {
@@ -243,16 +243,16 @@ fn limited(args: &Value, ids: &BTreeSet<String>) -> Value {
 /// Applies to `kept` what the commits since it changed, and gives the result a full run would
 /// give now. `None` when that cannot be proven: the caller then runs the search in full.
 pub(super) async fn step(
-    engine: &Engine,
+    source: &Source,
     plan: &Plan,
     kept: &mut Kept,
     path: &str,
     args: &Value,
     key: &str,
 ) -> Option<Step> {
-    let db: &Database = &engine.db;
+    let db: &Database = &source.db;
     {
-        let catalog = engine.catalog.read().expect("catalog");
+        let catalog = source.catalog.read().expect("catalog");
         if plan.stamp(&catalog) != kept.stamp {
             return None;
         }
@@ -283,7 +283,7 @@ pub(super) async fn step(
         if ids.len() > MOST_CHANGED {
             return None;
         }
-        let result = execute_keyed(engine, path, limited(args, &ids), key)
+        let result = execute_keyed(source, path, limited(args, &ids), key)
             .await
             .ok()?;
         if result.wrote || !plan.reads_own_type(&result.reads) {
@@ -296,7 +296,7 @@ pub(super) async fn step(
         }
         let found = all_matches(plan, &result.value)?;
         let found_ranked = {
-            let catalog = engine.catalog.read().expect("catalog");
+            let catalog = source.catalog.read().expect("catalog");
             ranked_of(plan, &catalog, &found)?
         };
         if found_ranked.iter().any(|(_, id)| !ids.contains(id)) {

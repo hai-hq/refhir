@@ -105,7 +105,7 @@ An `Add` item has `type: "Add"`, `queryId` (unsigned integer chosen by the clien
 Rules:
 
 - The server processes the items in order and answers with one `Transition` that holds exactly one item per modification, in the same order. An `Add` yields `QueryUpdated` or `QueryFailed`. A `Remove` yields `QueryRemoved`, even for a `queryId` the server does not hold.
-- `queryId` is scoped to the connection and has no meaning to the server beyond matching. The server does not deduplicate identical queries: two `Add` items with the same `udfPath` and `args` and different ids are two live queries.
+- `queryId` is scoped to the connection and has no meaning to the server beyond matching. Two `Add` items with the same `udfPath` and `args` and different ids are two live queries: each gets its own items. The server runs the search once for both (see [Shared runs](#shared-runs)).
 - An `Add` with a `queryId` that is already live replaces it. The old query is dropped only once the new one has been accepted by the limits, so a refused replacement leaves the old query running. If the replacement is accepted but then fails scope checks or execution, the old query is already gone.
 - A failed `Add` registers nothing.
 - The server runs the `Add` operation once, immediately, and its result is the first `QueryUpdated`. The result is the state after some commit, no older than the last one when the server took the `Add`. If a write lands while the query runs, the result does not hold it, and a pushed `QueryUpdated` follows (see [Bursts of writes](#bursts-of-writes)).
@@ -346,6 +346,18 @@ The server keeps the result of a search when all of these are true:
 - The search reads only the indexes of its own type, and the search parameter definitions do not change.
 
 The server runs the search in full in every other case. Examples are `_include`, `_revinclude`, a chain, `_has`, `_compartment`, a patient-scoped token, `_total`, `_elements`, `_summary`, a page past the first, a full page, a de-identified view, and a scope that a search limits. The server also runs it in full when more than 64 resources of the type changed since the last result, on a replica, and after a commit that wrote index rows alone.
+
+### Shared runs
+
+When several connections watch the same query, the server runs it once and sends the result to each of them. Each connection still gets its own `Transition`, with its own versions. A query is the same when all of these are equal:
+
+- The server, or the tenant.
+- `udfPath`, and `args` as the server reads them after it checks the token. These include the token's scopes in the order that the token lists them, and the patient that a patient-scoped token is limited to.
+- The token's scopes and patient.
+
+So two callers with different access never share a result. A query with a de-identified view is never shared, because each watch has its own pseudonyms.
+
+The first `QueryUpdated` of an `Add` that joins a running query is the result that the query has, when no commit since then changes it. Otherwise the server runs the query for that `Add`. The rule in [ModifyQuerySet](#modifyqueryset) does not change: the answer is no older than the last commit when the server took the `Add`.
 
 ### Transactions
 

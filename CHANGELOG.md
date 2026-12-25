@@ -31,6 +31,11 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   sorted search whose page holds every match. It searches only the resources that the commits
   changed, and puts them in place. The client gets the same `Transition` as before. Other searches
   run in full, as before ([Updates without a full run](docs/sync-protocol.md#updates-without-a-full-run)).
+- **Connections that watch the same live query share one run.** Before, each connection ran its
+  own copy of each query after each commit. Now the server runs a query once for every connection
+  with the same arguments and the same access, and sends each connection its own `Transition`.
+  Callers with different scopes or a different patient never share a result
+  ([Shared runs](docs/sync-protocol.md#shared-runs)).
 
 ### Fixed
 

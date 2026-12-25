@@ -364,6 +364,18 @@ impl SyncSession {
         Ok(args)
     }
 
+    /// Who asks, as far as what a live query can show: the scopes and the patient. Two sockets
+    /// share a result only when this is the same.
+    pub fn share_owner(&self) -> String {
+        let mut scopes = self.scopes.clone();
+        scopes.sort();
+        format!(
+            "{}|{}",
+            scopes.join(" "),
+            self.patient.as_deref().unwrap_or_default()
+        )
+    }
+
     fn stamp_controls(&self, args: &mut Value) {
         let Some(object) = args.as_object_mut() else {
             return;
