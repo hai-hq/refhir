@@ -278,8 +278,8 @@ and in its own `limits` when it is created:
 | `connections` | The tenant's share of the pool, above |
 
 Counters for each tenant (responses by class, throttled and refused requests, requests in flight,
-time spent, storage, connections) are at `GET /admin/metrics` in the Prometheus text format, with
-a `tenant` label.
+time spent, storage, [disk](#what-a-tenant-takes-on-disk), connections) are at `GET /admin/metrics`
+in the Prometheus text format, with a `tenant` label.
 
 ### The admin API
 
@@ -298,7 +298,7 @@ or to a request with the admin token; anyone else gets only `status` and `role`.
 |---------|------|
 | `POST /admin/tenants` | Creates a tenant and opens it before it answers: `201` with the tenant. Idempotent: the same body again is `200` with the tenant that is there, and a different body for an existing name is `409`. A tenant that cannot be opened is not kept (`422`), so the request can be sent again once it is fixed |
 | `GET /admin/tenants` | Every tenant, with its status and how this process serves it |
-| `GET /admin/tenants/{name}` | One tenant: status, settings, its public URL, the packages and versions it holds, its size (documents and index rows, in rows and bytes), whether it holds the compiled catalog that tenants with the same definitions share (`served.shared_catalog`), and this process's counters for it |
+| `GET /admin/tenants/{name}` | One tenant: status, settings, its public URL, the packages and versions it holds, its size (documents and index rows, in rows and bytes), [the disk it takes](#what-a-tenant-takes-on-disk) (`served.disk_bytes`, `served.audit_bytes`), whether it holds the compiled catalog that tenants with the same definitions share (`served.shared_catalog`), and this process's counters for it |
 | `PATCH /admin/tenants/{name}` | Changes what the body names of a tenant that exists, and leaves the rest. Today that is `packages`, `health_cards`, `public_url` and `smart_trust` (below). The change is kept in the registry and every process that serves the tenant applies it within moments, with no restart; a request that is not valid is a `400` and changes nothing |
 | `POST /admin/tenants/{name}/health-cards/rotate` | Makes a new Health Cards signing key for the tenant, which signs from then on, and keeps the replaced key's public half in the tenant's key set: `200` with `{"tenant", "kid", "replaced_kid", "keys"}`. `409` for a tenant that does not issue cards or whose key was changed by a request at the same time (ask again), `404` for no such tenant |
 | `DELETE /admin/tenants/{name}` | Soft delete: the tenant is not served from then on, and its rows are removed once the grace period is over. `?grace=24h` (`30s`, `15m`, `24h`, `7d`; default `[tenants] delete_grace`, 7 days) and `?export=false` change that. `grace=0` removes it at once |
@@ -338,6 +338,69 @@ reports `settings.health_cards` as `{"enabled", "issuer"}` and, for a tenant tha
 `health_cards` as `{"kid", "keys"}`: the thumbprint of the key that signs and of every key its key
 set holds. Replacing a tenant's key, keeping the cards it signed valid, and the audit trail of both
 are described under [a tenant's issuer and keys](health-cards.md#a-tenants-issuer-and-keys).
+
+#### What a tenant takes on disk
+
+`GET /admin/tenants/{name}` answers three sizes under `served`, each a whole number of bytes:
+
+| Field | Metric | What it is |
+|-------|--------|------------|
+| `storage_bytes` | `refhir_tenant_storage_bytes` | The rows of the document log and the search index, without the Postgres indexes on them. This is what `limits.storage_bytes` is compared with |
+| `disk_bytes` | `refhir_tenant_disk_bytes` | The disk the tenant's records take: those rows as they lie on disk, and their share of the tables' Postgres indexes. For ordinary records it is about twice `storage_bytes` |
+| `audit_bytes` | `refhir_tenant_audit_bytes` | The disk the tenant's audit trail (`audit_log`) takes, with its share of that table's indexes. It is never part of `disk_bytes` |
+
+`storage_measured_seconds_ago` is the age of the first, and `disk_measured_seconds_ago` the age of
+the other two (`refhir_tenant_disk_measured_seconds_ago` in the metrics). A field is absent until its
+first measurement.
+
+Asking for one tenant measures all three then. In between, the process measures `storage_bytes` every
+`storage_check_interval`, since a limit rests on it, and **the disk not at all**: `GET /admin/tenants` and
+`/admin/metrics` show the figures of the last time the tenant was asked for, and never measure. To have
+the disk of every tenant measured in the background too, set how often:
+
+```toml
+[tenants]
+disk_check_interval = "24h"
+```
+
+Each process keeps its own figures, and starts without any. A replica measures nothing in the background.
+
+`disk_bytes` counts:
+
+- **every version of every resource**, deleted resources included. A delete adds a version and keeps
+  the ones before it, so deleting a resource does not make the figure smaller;
+- **attachments**, such as the content of a `Binary`, as Postgres stores them. Postgres compresses
+  what it can, and `storage_bytes` counts a large value before compression, so a tenant whose
+  records are mostly large values that compress well can have a `disk_bytes` below its
+  `storage_bytes`;
+- **search rows**, and the Postgres indexes on them and on the document log.
+
+It does not count **installed packages** (those of the release, of `packages`, or of `$install`), nor
+the tenant's own copies of their search parameters and value set expansions: a new tenant with packages
+and no records reports 0. A conformance resource written through the FHIR API is a record like any
+other, and is counted. The request log, usage counters, jobs and sign-in state are in neither
+figure.
+
+**Both are estimates.** Tenants share tables, and Postgres gives the size of a table or an index, not
+of one tenant's part of it. ReFHIR counts the tenant's rows, works out from a sample of them what
+they take in the table and in each index, and allows for how full the pages are. The space that
+deleted rows leave (when another tenant is removed, for example) is not put on the tenants that
+remain. How far off to expect it:
+
+- For one tenant alone in a database, or tenants with records of similar size, it is within a few
+  percent of what Postgres reports, and the tenants' figures add up to about the tables' size.
+- Beside tenants whose records are of a very different size, it was 9% low and 12% high in a test
+  where one tenant's records and search keys were less than half the size of the other's.
+- After a large tenant is removed, the figure of one that remains can rise by about a tenth, until
+  the tables are rewritten (`VACUUM FULL`, `REINDEX`).
+- A type with more than 8,000 versions is sampled. Where a few of them hold a large file and most
+  do not, that part of the figure can be off by several percent more.
+
+A measurement reads the entries of the tenant's rows in the smallest indexes, and a bounded number
+of the rows themselves, so its time grows with the tenant and not with the tables. For a tenant of
+164,000 resource versions and 3.2 million search rows (1.4 GB) it took about a second, and up to 5 seconds
+when the rows were not in memory, on a laptop. It holds one of the tenant's connections meanwhile, and
+gives up after 30 seconds: the last figures then stay, with their age.
 
 #### A tenant's packages
 

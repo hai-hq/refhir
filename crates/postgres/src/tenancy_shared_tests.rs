@@ -716,6 +716,187 @@ fn storage_is_measured_per_tenant() {
     assert!(small.bytes() < 1_000, "{small:?}");
 }
 
+/// The disk a tenant takes is estimated from its own rows, so it is held to what Postgres says the
+/// tables take: alone in a database, a tenant takes about all of them; beside another, the two add
+/// up to about all of them; and when the larger is removed, the space its rows leave is not put on
+/// the one that remains. The tolerance is a tenth where the tables hold no dead rows: the estimate
+/// leaves out the pages above a B-tree's leaves, the free space map and the end of each last page,
+/// and learns the width of rows from a sample.
+#[test]
+fn disk_is_estimated_per_tenant_from_its_own_rows() {
+    use refhir_persistence::{AuditRow, GovernanceStore, PersistenceIndexEntry};
+
+    let Some(admin) = test_url("tenancy: disk") else {
+        return;
+    };
+    let url = shared(&admin, "tshdisk", &["large", "small", "idle"]);
+    let pool = connections(&operator_url(&url), 2);
+    let open = |name: &str| PostgresPersistence::open_tenant(&pool, name, 1).unwrap();
+    let (large, small, idle) = (open("large"), open("small"), open("idle"));
+
+    // Letters in no order, which neither compress nor arrive sorted.
+    let mut seed: u64 = 0x2545_f491_4f6c_dd1d;
+    let mut letters = move |count: usize| -> String {
+        (0..count)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                char::from(b'a' + (seed % 26) as u8)
+            })
+            .collect()
+    };
+    let fill = |tenant: &PostgresPersistence,
+                letters: &mut dyn FnMut(usize) -> String,
+                commits: u64,
+                each: u64| {
+        for ts in 1..=commits {
+            let docs: Vec<_> = (0..each)
+                .map(|_| doc(&letters(36), ts, &letters(600)))
+                .collect();
+            let rows: Vec<_> = docs
+                .iter()
+                .flat_map(|doc| ["code", "date", "subject", "_id"].map(|name| (doc, name)))
+                .map(|(doc, name)| PersistenceIndexEntry {
+                    ts: doc.ts,
+                    index_id: refhir_types::IndexId::new(format!("Patient/{name}")),
+                    key: letters(60).into_bytes(),
+                    value: Some(doc.id.clone()),
+                })
+                .collect();
+            tenant.write(&docs, &rows, ConflictStrategy::Error).unwrap();
+        }
+    };
+    let mut client = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    let mut on_disk = |then: &str| -> f64 {
+        client.batch_execute(then).unwrap();
+        client
+            .batch_execute("VACUUM ANALYZE documents, indexes, audit_log")
+            .unwrap();
+        client
+            .query_one(
+                "SELECT (pg_total_relation_size('documents') + \
+                 pg_total_relation_size('indexes'))::float8",
+                &[],
+            )
+            .unwrap()
+            .get(0)
+    };
+    let near = |estimate: u64, real: f64, off: f64| {
+        let ratio = estimate as f64 / real;
+        assert!((ratio - 1.0).abs() < off, "{estimate} for {real}: {ratio}");
+    };
+
+    // Enough of both kinds of row for their size to be learned from a sample.
+    fill(&large, &mut letters, 100, 90);
+    let real = on_disk("");
+    let alone = large.disk_usage().unwrap();
+    near(alone.records(), real, 0.1);
+    assert!(alone.records() > large.storage_usage().unwrap().bytes());
+    assert_eq!(idle.disk_usage().unwrap(), crate::DiskUsage::default());
+
+    // Attachments are held out of line, and are counted, each once, though they are a few among
+    // thousands of small rows of their type and those are sampled.
+    for ts in 201..=203 {
+        let binary = doc(&letters(36), ts, &letters(1_330_000));
+        large
+            .write(&[binary], &[], ConflictStrategy::Error)
+            .unwrap();
+    }
+    let real = on_disk("");
+    let with_binaries = large.disk_usage().unwrap();
+    near(with_binaries.records(), real, 0.1);
+    let added = with_binaries.records() - alone.records();
+    near(added, 3.0 * 1_330_000.0, 0.1);
+
+    fill(&small, &mut letters, 5, 40);
+    let real = on_disk("");
+    let beside = small.disk_usage().unwrap();
+    let both = large.disk_usage().unwrap().records() + beside.records();
+    near(both, real, 0.1);
+    near(
+        beside.records(),
+        alone.records() as f64 * 200.0 / 9000.0,
+        0.15,
+    );
+
+    // The audit trail is a figure of its own.
+    let rows: Vec<AuditRow> = (0..5_000u64)
+        .map(|at| AuditRow {
+            ts_ms: 1_700_000_000_000 + at,
+            request_id: letters(26),
+            source: "rest".into(),
+            action: "R".into(),
+            subtype: "read".into(),
+            status: 200,
+            principal: "client:app".into(),
+            resource_type: Some("Patient".into()),
+            resource_id: Some(letters(36)),
+            patient: (at % 2 == 0).then(|| format!("Patient/{}", letters(36))),
+            ..AuditRow::default()
+        })
+        .collect();
+    small.audit_append(&rows, None).unwrap();
+    on_disk("");
+    let audited = small.disk_usage().unwrap();
+    assert_eq!(audited.records(), beside.records());
+    assert_eq!((beside.audit, large.disk_usage().unwrap().audit), (0, 0));
+    let trail: f64 = postgres::Client::connect(&url, postgres::NoTls)
+        .unwrap()
+        .query_one("SELECT pg_total_relation_size('audit_log')::float8", &[])
+        .unwrap()
+        .get(0);
+    near(audited.audit, trail, 0.1);
+
+    // The larger tenant's rows go. `VACUUM` leaves the tables nearly as large as they were.
+    let real = on_disk(&format!(
+        "DELETE FROM documents WHERE instance_id = {id}; DELETE FROM indexes WHERE instance_id = {id}",
+        id = large.tenant_id().unwrap()
+    ));
+    let left = small.disk_usage().unwrap();
+    assert!(real > 10.0 * left.records() as f64, "{left:?} of {real}");
+    near(left.records(), beside.records() as f64, 0.2);
+}
+
+/// Every index on the tables that are measured is one the measurement knows, with these columns.
+/// A migration that adds or changes one has to be put into `disk.rs` as well as here.
+#[test]
+fn every_index_of_a_tenants_rows_is_in_the_disk_estimate() {
+    let Some(admin) = test_url("tenancy: disk indexes") else {
+        return;
+    };
+    let url = shared(&admin, "tshdiskidx", &["a"]);
+    let found: Vec<String> = postgres::Client::connect(&url, postgres::NoTls)
+        .unwrap()
+        .query(
+            "SELECT regexp_replace(pg_get_indexdef(indexrelid), \
+               '^CREATE (UNIQUE )?INDEX (\\w+) .*\\((.*)\\)$', '\\2: \\3') FROM pg_index \
+             WHERE indrelid IN ('documents'::regclass, 'indexes'::regclass, 'audit_log'::regclass) \
+             ORDER BY 1",
+            &[],
+        )
+        .unwrap()
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    assert_eq!(
+        found,
+        [
+            "audit_log_by_instance: instance_id, id",
+            "audit_log_by_patient: instance_id, patient, id",
+            "audit_log_by_principal: instance_id, principal, id",
+            "audit_log_by_request: instance_id, request_id",
+            "audit_log_by_resource: instance_id, resource_type, resource_id, id",
+            "audit_log_by_ts: instance_id, ts",
+            "audit_log_pkey: id",
+            "documents_by_table_and_id: instance_id, table_id, id, ts",
+            "documents_pkey: instance_id, ts, table_id, id",
+            "indexes_by_ts: instance_id, ts",
+            "indexes_pkey: instance_id, index_id, key, ts",
+        ]
+    );
+}
+
 /// What a tenant of a shared pool says about the catalog it can share with others (the SQL behind
 /// it reads instance 0 and the tenant's own rows, as the application's role): tenants holding the
 /// same definitions say the same key and read the same rows, a tenant's own terminology or a

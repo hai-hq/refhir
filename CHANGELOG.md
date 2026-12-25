@@ -10,6 +10,20 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
 
 ## [Unreleased]
 
+### Added
+
+- **What a tenant takes on disk.** `GET /admin/tenants/{name}` answers `served.disk_bytes`, the disk
+  the tenant's records take: every version of every resource (deleted ones included), attachments,
+  search rows, and the tenant's share of the Postgres indexes on them. `served.audit_bytes` is the
+  same for its audit trail, and is not part of `disk_bytes`. Installed packages are in neither. Both
+  are estimates, since tenants share tables, and `served.disk_measured_seconds_ago` is their age.
+  They are measured when that tenant is asked for. The list of tenants and `GET /admin/metrics`
+  (`refhir_tenant_disk_bytes`, `refhir_tenant_audit_bytes`, `refhir_tenant_disk_measured_seconds_ago`)
+  show the last figures and measure nothing. The new `[tenants] disk_check_interval`, off by default,
+  also measures every tenant in the background that often.
+  `storage_bytes` and the limit on it do not change. See
+  [What a tenant takes on disk](docs/clustering.md#what-a-tenant-takes-on-disk).
+
 ## [0.2.1] - 2026-12-23
 
 ### Fixed
