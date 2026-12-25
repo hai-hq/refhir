@@ -961,6 +961,7 @@ async fn the_admin_api_refuses_requests_without_the_admin_token() {
         "refhir_tenant_storage_bytes{tenant=\"a\"} 100",
         "refhir_tenant_disk_bytes{tenant=\"a\"} 220",
         "refhir_tenant_audit_bytes{tenant=\"a\"} 30",
+        "refhir_tenant_disk_measured_seconds_ago{tenant=\"a\"} ",
     ] {
         assert!(text.contains(line), "{line}: {text}");
     }

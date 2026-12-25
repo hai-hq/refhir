@@ -791,7 +791,7 @@ async fn metrics(State(host): State<Arc<TenantHost>>, headers: HeaderMap) -> Res
                 format!("refhir_tenant_storage_bytes{{tenant=\"{name}\"}} {bytes}"),
             );
         }
-        if let Some((disk, _)) = host.disk(name) {
+        if let Some((disk, age)) = host.disk(name) {
             add(
                 "refhir_tenant_disk_bytes",
                 "gauge",
@@ -808,6 +808,15 @@ async fn metrics(State(host): State<Arc<TenantHost>>, headers: HeaderMap) -> Res
                 format!(
                     "refhir_tenant_audit_bytes{{tenant=\"{name}\"}} {}",
                     disk.audit
+                ),
+            );
+            add(
+                "refhir_tenant_disk_measured_seconds_ago",
+                "gauge",
+                "Age of the tenant's disk and audit sizes",
+                format!(
+                    "refhir_tenant_disk_measured_seconds_ago{{tenant=\"{name}\"}} {}",
+                    age.as_secs()
                 ),
             );
         }

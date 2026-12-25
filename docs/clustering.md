@@ -350,9 +350,20 @@ are described under [a tenant's issuer and keys](health-cards.md#a-tenants-issue
 | `audit_bytes` | `refhir_tenant_audit_bytes` | The disk the tenant's audit trail (`audit_log`) takes, with its share of that table's indexes. It is never part of `disk_bytes` |
 
 `storage_measured_seconds_ago` is the age of the first, and `disk_measured_seconds_ago` the age of
-the other two. Asking for one tenant measures all three then. In between, the process measures
-`storage_bytes` every `storage_check_interval`, and the disk of each tenant about once an hour, which is
-what `GET /admin/tenants` and `/admin/metrics` show. A field is absent until its first measurement.
+the other two (`refhir_tenant_disk_measured_seconds_ago` in the metrics). A field is absent until its
+first measurement.
+
+Asking for one tenant measures all three then. In between, the process measures `storage_bytes` every
+`storage_check_interval`, since a limit rests on it, and **the disk not at all**: `GET /admin/tenants` and
+`/admin/metrics` show the figures of the last time the tenant was asked for, and never measure. To have
+the disk of every tenant measured in the background too, set how often:
+
+```toml
+[tenants]
+disk_check_interval = "24h"
+```
+
+Each process keeps its own figures, and starts without any. A replica measures nothing in the background.
 
 `disk_bytes` counts:
 

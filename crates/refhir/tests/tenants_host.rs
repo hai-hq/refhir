@@ -305,6 +305,14 @@ fn cli(database: &str, args: &[&str]) -> (i32, String) {
     (output.status.code().unwrap_or(-1), text)
 }
 
+/// What the list of tenants says of how tenant `name` is served.
+fn listed(host: &Host, name: &str) -> Value {
+    let (_, body) = host.admin("GET", "/admin/tenants", None);
+    let tenants = body["tenants"].as_array().expect("tenants");
+    let tenant = tenants.iter().find(|tenant| tenant["name"] == name);
+    tenant.expect("a listed tenant")["served"].clone()
+}
+
 fn create_body(name: &str) -> Value {
     json!({"name": name, "update_as_create": true, "smart": false})
 }
@@ -648,7 +656,14 @@ fn a_restart_serves_every_tenant_as_it_was() {
         return;
     };
     let (_database, app) = database_of_an_ordinary_role(&admin, "hostrestart");
-    let mut host = Host::start("restart", &app, &[]);
+    let settings = types_package("restart");
+    let config = |file: &str, tenants: &str| {
+        let path = settings.join(file);
+        std::fs::write(&path, format!("[tenants]\n{tenants}\n")).unwrap();
+        path.to_str().unwrap().to_string()
+    };
+    let often = config("storage.toml", "storage_check_interval = \"1s\"");
+    let mut host = Host::start("restart", &app, &["--config", &often]);
     host.wait_ready();
     let names: Vec<String> = (0..6).map(|n| format!("t{n}")).collect();
     for name in &names {
@@ -656,12 +671,53 @@ fn a_restart_serves_every_tenant_as_it_was() {
         assert_eq!(status, 201, "{body}");
         assert_eq!(put_patient(&host, name, "p1", name), 201);
     }
+
+    // A tenant's disk is measured when it is asked for and not otherwise, by default: not by the
+    // background, which has been round again once it has seen another write, nor by the list or
+    // the metrics, which leave out what was never measured.
+    let metrics = |host: &Host| host.admin("GET", "/admin/metrics", None).1.to_string();
+    let another_round = |id: &str| {
+        wait_until("a measurement of storage", &host, || {
+            listed(&host, "t0")["storage_bytes"].is_u64()
+        });
+        let before = listed(&host, "t0")["storage_bytes"].clone();
+        assert_eq!(put_patient(&host, "t0", id, "more"), 201);
+        wait_until("another measurement of storage", &host, || {
+            listed(&host, "t0")["storage_bytes"] != before
+        });
+    };
+    another_round("more1");
+    for name in &names {
+        let served = listed(&host, name);
+        assert_eq!(served["disk_bytes"], Value::Null, "{name}: {served}");
+        assert_eq!(served["audit_bytes"], Value::Null, "{name}: {served}");
+    }
+    assert!(!metrics(&host).contains("refhir_tenant_disk_bytes"));
+    let (_, asked) = host.admin("GET", "/admin/tenants/t0", None);
+    let disk = asked["served"]["disk_bytes"].as_u64().unwrap();
+    assert!(disk > 0, "{asked}");
+    another_round("more2");
+    let served = listed(&host, "t0");
+    assert_eq!(served["disk_bytes"], disk, "the last figure: {served}");
+    assert!(served["disk_measured_seconds_ago"].is_u64(), "{served}");
+    assert_eq!(listed(&host, "t1")["disk_bytes"], Value::Null);
+    let text = metrics(&host);
+    assert_eq!(text.matches("refhir_tenant_disk_bytes{").count(), 1);
+
     let (status, _) = host.admin("DELETE", "/admin/tenants/t5?export=false", None);
     assert_eq!(status, 200);
     host.kill();
 
-    let mut host = Host::start("restart-again", &app, &[]);
+    // With `disk_check_interval` the background measures every tenant, with nobody asking.
+    let disks = config("disk.toml", "disk_check_interval = \"1s\"");
+    let mut host = Host::start("restart-again", &app, &["--config", &disks]);
     host.wait_ready();
+    wait_until("a measurement of every tenant's disk", &host, || {
+        names[..5]
+            .iter()
+            .all(|name| listed(&host, name)["disk_bytes"].is_u64())
+    });
+    let disk = listed(&host, "t0")["disk_bytes"].clone();
     for name in &names[..5] {
         host.wait_serving(name);
         assert_eq!(family(&host, name, "p1"), (200, json!(name)));
@@ -679,6 +735,9 @@ fn a_restart_serves_every_tenant_as_it_was() {
     // And what the tenants have in common did not leak: one tenant's writes since are its own.
     assert_eq!(put_patient(&host, "t0", "p2", "new"), 201);
     assert_eq!(family(&host, "t1", "p2").0, 404);
+    wait_until("another measurement of the disk", &host, || {
+        listed(&host, "t0")["disk_bytes"] != disk
+    });
 }
 
 #[test]

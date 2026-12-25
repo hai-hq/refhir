@@ -41,8 +41,9 @@ use crate::config::{release_from_plan, PackagePlan, ResolvedConfig, Role};
 const DEFAULT_HOST_POOL: usize = 16;
 /// How often the registry is read even when no change was announced.
 const REGISTRY_POLL: Duration = Duration::from_secs(5);
-/// How often each tenant's disk is measured in the background. Asking for a tenant measures it too.
-const DISK_EVERY: Duration = Duration::from_secs(3600);
+/// How often tenants whose disk is due to be measured are looked for, when `[tenants]
+/// disk_check_interval` is set.
+const DISK_POLL: Duration = Duration::from_secs(60);
 /// How often deleted tenants past their grace period are looked for.
 const PURGE_EVERY: Duration = Duration::from_secs(60);
 /// How often a tenant whose lease another process holds asks for it again.
@@ -421,15 +422,26 @@ impl Manager {
                     manager.purge_due();
                 })
                 .expect("purge thread");
+            // A thread of its own, so that `storage_bytes`, which a limit rests on, never waits.
+            if let Some(every) = self.cfg.tenants.disk_check_interval {
+                let manager = self.clone();
+                std::thread::Builder::new()
+                    .name("refhir-disk".into())
+                    .spawn(move || {
+                        let mut measured = HashMap::new();
+                        loop {
+                            manager.measure_disks(every, &mut measured);
+                            std::thread::sleep(every.min(DISK_POLL));
+                        }
+                    })
+                    .expect("disk thread");
+            }
             let manager = self;
             std::thread::Builder::new()
                 .name("refhir-storage".into())
-                .spawn(move || {
-                    let mut disk_measured = HashMap::new();
-                    loop {
-                        manager.measure_storage(&mut disk_measured);
-                        std::thread::sleep(manager.cfg.tenants.storage_check_interval);
-                    }
+                .spawn(move || loop {
+                    manager.measure_storage();
+                    std::thread::sleep(manager.cfg.tenants.storage_check_interval);
                 })
                 .expect("storage thread");
         }
@@ -1169,30 +1181,35 @@ impl Manager {
         }
     }
 
-    /// Measures what every open tenant stores, and the disk of those not in `disk_measured` within
-    /// [`DISK_EVERY`]. That one takes longer, and no limit rests on it.
-    fn measure_storage(&self, disk_measured: &mut HashMap<String, Instant>) {
-        let opened: Vec<(String, Arc<Opened>)> = self
-            .entries
+    fn opened_tenants(&self) -> Vec<(String, Arc<Opened>)> {
+        self.entries
             .lock()
             .expect("entries")
             .iter()
             .filter_map(|(name, entry)| entry.opened.clone().map(|opened| (name.clone(), opened)))
-            .collect();
-        for (name, opened) in opened {
+            .collect()
+    }
+
+    fn measure_storage(&self) {
+        for (name, opened) in self.opened_tenants() {
             match opened.persistence.storage_usage() {
                 Ok(usage) => self.host.set_storage(&name, usage.bytes()),
                 Err(err) => tracing::warn!("cannot measure what tenant `{name}` stores: {err}"),
             }
-            if disk_measured
-                .get(&name)
-                .is_none_or(|at| at.elapsed() >= DISK_EVERY)
-            {
-                self.measure_disk(&name, &opened);
-                disk_measured.insert(name, Instant::now());
-            }
         }
-        disk_measured.retain(|_, at| at.elapsed() < DISK_EVERY);
+    }
+
+    /// Measures the disk of the open tenants that are not in `measured` within `every`. One that
+    /// could not be measured waits its turn again like the rest.
+    fn measure_disks(&self, every: Duration, measured: &mut HashMap<String, Instant>) {
+        measured.retain(|_, at| at.elapsed() < every);
+        for (name, opened) in self.opened_tenants() {
+            if measured.contains_key(&name) {
+                continue;
+            }
+            self.measure_disk(&name, &opened);
+            measured.insert(name, Instant::now());
+        }
     }
 
     /// Apart from `storage_usage`, whose figure a limit rests on: if this one cannot be had, that
