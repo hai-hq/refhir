@@ -997,6 +997,7 @@ needs an outside service.
 | [Commit stream from the primary](#commit-stream-from-the-primary) | In progress | Off | Suite D-2 |
 | [S3-compatible object storage](#s3-compatible-object-storage) | In progress | Off (local disk) | The size of exports and `Binary` content (Suite D-5) |
 | [Durable Subscription delivery](#durable-subscription-delivery) | In progress | On, when it passes its tests | None |
+| [Search profiling and planner fixes](#search-profiling-and-planner-fixes) | In progress | On (fixes to the default path) | Parity tests, and lower row counts |
 
 ### Change feed endpoint
 
@@ -1051,11 +1052,17 @@ checkpoint in the database. After a restart or a failover, the new primary resum
 checkpoint. Each notification goes out at least once, in order for each Subscription, and a failing
 endpoint does not delay the others.
 
+### Search profiling and planner fixes
+
+Counters in the search path show, for each search, how many index rows it reads and how many
+documents it decodes. Row counts do not depend on the hardware, so tests can find the searches that
+read far more than they return, with no load test. The planner fixes make those searches read
+less. A short profiling run on AWS waits for the user's approval.
+
 ### Not started yet
 
 These steps are in the plan for v1, but no work has started:
 
-- Profile the slow plain searches at scale S, and fix what reads too much.
 - Find out why ingest falls from 1,060 resources/s at XS to 131 at S.
 - Build the Suite D harness, and run Suite D on AWS.
 
