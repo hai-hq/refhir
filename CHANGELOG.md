@@ -23,6 +23,13 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   also measures every tenant in the background that often.
   `storage_bytes` and the limit on it do not change. See
   [What a tenant takes on disk](docs/clustering.md#what-a-tenant-takes-on-disk).
+- **A client that dials again resumes its connection.** Before, a client added every live query
+  again after a dropped socket, and the server sent every result in full. Now a client asks for a
+  `session` id with `"resumable": true`. After a drop, it sends `Resume` with that id and the last
+  version it saw. The server sends only the results that changed. When the server cannot resume,
+  it sends `ResumeFailed`, and the client does the full start. The Go and TypeScript clients do
+  this on their own. A client that does not ask gets the same protocol as before
+  ([Resume](docs/sync-protocol.md#resume)).
 
 ### Changed
 

@@ -54,6 +54,7 @@ pub(super) struct Told {
     pub text: String,
     pub ts: Timestamp,
     reads: ReadSet,
+    fingerprint: std::sync::OnceLock<super::resume::Fingerprint>,
 }
 
 impl Told {
@@ -63,7 +64,15 @@ impl Told {
             value: result.value,
             ts: result.ts,
             reads: result.reads,
+            fingerprint: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Made once, for the sockets that keep what they told their client.
+    pub(super) fn fingerprint(&self) -> super::resume::Fingerprint {
+        *self
+            .fingerprint
+            .get_or_init(|| super::resume::fingerprint(&self.text))
     }
 }
 

@@ -9,6 +9,14 @@ export type StateModification =
   | { type: "QueryFailed"; queryId: number; error: string; code?: string; logLines?: unknown[] }
   | { type: "QueryRemoved"; queryId: number };
 
+export interface TransitionMessage {
+  startVersion: number;
+  endVersion: number;
+  modifications: StateModification[];
+  session?: string;
+  resumed?: boolean;
+}
+
 export function modifyQuerySet(
   baseVersion: number,
   newVersion: number,
@@ -19,7 +27,19 @@ export function modifyQuerySet(
     baseVersion,
     newVersion,
     modifications,
+    // Asks the server for a session id, so that a later connection can resume this one.
+    resumable: true,
   };
+}
+
+export interface ResumedQuery {
+  queryId: number;
+  udfPath: string;
+  args: JsonValue;
+}
+
+export function resumeMessage(session: string, version: number, queries: ResumedQuery[]): JsonValue {
+  return { type: "Resume", session, version, queries: queries as unknown as JsonValue };
 }
 
 export function mutationMessage(
