@@ -853,8 +853,8 @@ later.
 
 | Tier | Who it is | Patients | Resources (about) | Expected peak | Setup |
 | --- | --- | --: | --: | --: | --- |
-| Small | One clinic or a small practice | 1,000 | 1 million | 20 requests/s | One ReFHIR process with SQLite |
-| Medium | A health startup that works with about 100 hospitals, or a network of clinics | 100,000, with recent history | 10 million | 200 requests/s | ReFHIR with Postgres, one or two processes |
+| Small | One clinic or a small practice | 1,000 | 1 million | 50 requests/s | One ReFHIR process with SQLite |
+| Medium | A health startup that works with about 100 hospitals, or a network of clinics | 100,000, with recent history | 10 million | 500 requests/s | ReFHIR with Postgres, one or two processes |
 | Large (later) | A region or a country | 1,000,000 | 300 million | 2,000 requests/s | The architecture below |
 
 A startup that works with 100 hospitals usually holds the records of its own users, not of every
@@ -968,7 +968,10 @@ The user reviewed this design on 2026-12-25.
 | Question | Decision |
 | --- | --- |
 | Data shape for the large tier | 300 resources for each patient. Suite D does not build the large tier now. |
-| Request mix | 2,000 requests/s with the `mixed` ratios, for the large tier. The small and the medium tier scale it by the number of patients. |
+| Request mix | 2,000 requests/s with the `mixed` ratios, for the large tier |
+| Medium tier | 100,000 patients with one year of history |
+| Expected peaks | 50 requests/s for a clinic and 500 requests/s for the medium tier. These are the large tier's rate scaled by patients, with room for bursts, integrations, and AI agents. |
+| Publication | The small and the medium tier together, in one report |
 | Tenancy | A few large tenants and a few small tenants |
 | Tantivy | Bundled in the default binary. It becomes the default search path if Suite D-1 shows that it does better. OpenSearch only for a region or a country. |
 | Text and trigram rows | Yes |
@@ -979,11 +982,3 @@ The user reviewed this design on 2026-12-25.
 | Second release image | No. There is one image, with Tantivy. |
 | Self-hosted or managed services | Any option that fits the budget. Suite D v1 uses AWS S3, and needs no other service. |
 | Budget for Suite D | $100. Suite D covers the small and the medium tier. The large tier and the outside services wait for a larger budget. |
-
-## Open questions
-
-1. **The medium tier.** Is 100,000 patients with one year of history right for a startup that works
-   with about 100 hospitals? Or do you want fewer patients with more history each?
-2. **Expected peaks.** Are 20 requests/s for a clinic and 200 requests/s for the medium tier right?
-3. **What to publish first.** Do you want the small tier published when its D-0 run finishes, or
-   together with the medium tier?

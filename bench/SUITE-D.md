@@ -42,14 +42,18 @@ Each tier is a real-world deployment, with a data set and machines to match it.
 
 | Tier | Who it is | Data set | Expected peak | Machines |
 | --- | --- | --- | --: | --- |
-| Small | One clinic or a small practice | S | 20 requests/s | ReFHIR on one 4 vCPU machine, SQLite |
-| Medium | A health startup that works with about 100 hospitals, or a network of clinics | M1 | 200 requests/s | ReFHIR on 8 vCPU (one or two processes), Postgres on 4 vCPU |
+| Small | One clinic or a small practice | S | 50 requests/s | ReFHIR on one 4 vCPU machine, SQLite |
+| Medium | A health startup that works with about 100 hospitals, or a network of clinics | M1 | 500 requests/s | ReFHIR on 8 vCPU (one or two processes), Postgres on 4 vCPU |
 | Large (later) | A region or a country | M, L1, L | 2,000 requests/s | 32 vCPU or more. Not in this suite. |
 
 A startup that works with 100 hospitals usually holds the records of its own users, not of every
-patient in those hospitals. The medium tier sizes for 100,000 patients with recent history. The
-expected peak grows with the number of patients, from the 2,000 requests/s of the large tier in the
-design. Each result states the headroom: the knee divided by the expected peak.
+patient in those hospitals. The medium tier sizes for 100,000 patients with recent history.
+
+The expected peak starts from the 2,000 requests/s of the large tier in the design, scaled by the
+number of patients: 2 requests/s for a clinic and 200 for the medium tier. Each tier then adds room
+for bursts, integrations, sync clients, and AI agents through MCP. The small tier uses 25 times its
+scaled rate, and the medium tier 2.5 times. Each result states the headroom: the knee divided by the
+expected peak.
 
 The write rate grows with the number of patients too. A health system with 10 million patients a
 year gets about 2,000 resources/s from its EHR feeds at the peak hour, by a published estimate.
@@ -143,7 +147,8 @@ every other sub-suite.
   CPU, Postgres CPU, Postgres I/O, or locks.
 - **Decision rules.**
   - **Recommended setup.** The docs recommend, for each tier, the cheapest arm that holds every
-    target at 2 times the expected peak.
+    target at the expected peak, with each process below 70% CPU. If no arm passes, the report
+    states the vCPU that the tier needs, from the knee.
   - **Add a replica.** Recommend a replica when one process passes 70% CPU at the expected peak.
   - **Tenants.** If writes spread across three tenants reach at least 2 times the rate of one
     tenant, the docs recommend tenants for write capacity.
@@ -278,7 +283,7 @@ quota.
 
 ## Order of the runs
 
-1. D-0 at the small tier. It needs only the existing harness. Its results can be published first.
+1. D-0 at the small tier. It needs only the existing harness.
 2. Build M1, after `refhir import` is merged.
 3. D-0 at the medium tier.
 4. D-5. It needs only S3 and the export path.
@@ -286,7 +291,8 @@ quota.
 6. D-4, after the change feed endpoint is merged.
 7. D-2, if D-0 shows that the commit stream is worth building, and after it is built.
 
-If the budget runs out, publish the small tier and the sub-suites that finished at the medium tier.
+Publish the small and the medium tier together, in one report. If the budget runs out, publish the
+small tier and the sub-suites that finished at the medium tier.
 
 ## Harness work that Suite D needs
 
