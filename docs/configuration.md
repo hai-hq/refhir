@@ -99,7 +99,7 @@ Read when the process is started with `--all-tenants`. See
 | `delete_grace` | `"7d"` | How long a deleted tenant's rows are kept (`30s`, `15m`, `24h`, `7d`) |
 | `export_on_delete` | `true` | Write a tenant's resources out before it is deleted |
 | `delete_hook` | none | A URL sent a `POST` when a tenant is deleted |
-| `storage_check_interval` | `"5m"` | How often each tenant's storage is measured |
+| `storage_check_interval` | `"5m"` | How often each tenant's storage (`storage_bytes`) is measured. [Its disk](clustering.md#what-a-tenant-takes-on-disk) is measured about once an hour |
 | `limits.requests_per_second`, `limits.burst`, `limits.storage_bytes`, `limits.connections` | none | The limits of a tenant that sets none of its own |
 
 With `--all-tenants`, `--db-pool` defaults to 16, `[health_cards] key_file` is refused (each tenant

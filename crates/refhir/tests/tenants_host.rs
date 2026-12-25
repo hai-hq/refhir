@@ -394,6 +394,11 @@ fn tenants_are_created_over_http_and_served_at_once_by_the_one_process() {
     let (status, _) = host.admin("POST", "/admin/tenants", Some(create_body("beta")));
     assert_eq!(status, 201);
 
+    // What an operator installs is not counted against the tenant that is given it.
+    let (_, empty) = host.admin("GET", "/admin/tenants/acme", None);
+    assert_eq!(empty["served"]["disk_bytes"], 0, "{empty}");
+    assert_eq!(empty["served"]["audit_bytes"], 0, "{empty}");
+
     // Each is its own server at its own address.
     assert_eq!(put_patient(&host, "acme", "p1", "Ann"), 201);
     assert_eq!(put_patient(&host, "beta", "p1", "Bee"), 201);
@@ -427,6 +432,17 @@ fn tenants_are_created_over_http_and_served_at_once_by_the_one_process() {
     assert_eq!(status, 200);
     assert!(shown["size"]["documents"].as_u64().unwrap() >= 1, "{shown}");
     assert!(shown["size"]["bytes"].as_u64().unwrap() > 0);
+    // Records take more disk than their rows alone, for the indexes on them.
+    let served = &shown["served"];
+    assert_eq!(served["storage_bytes"], shown["size"]["bytes"], "{shown}");
+    assert!(
+        served["disk_bytes"].as_u64().unwrap() > served["storage_bytes"].as_u64().unwrap(),
+        "{shown}"
+    );
+    assert!(
+        served["disk_measured_seconds_ago"].as_u64().is_some(),
+        "{shown}"
+    );
     let packages = shown["packages"].to_string();
     assert!(
         packages.contains("example.acme") && packages.contains("1.2.3"),

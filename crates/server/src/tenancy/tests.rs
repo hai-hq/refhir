@@ -927,6 +927,26 @@ async fn the_admin_api_refuses_requests_without_the_admin_token() {
     .await;
     assert_eq!(unknown_field.status, StatusCode::BAD_REQUEST);
 
+    // What a tenant takes on disk is told beside what its storage limit counts, once measured.
+    host.set_storage("a", 100);
+    let signed = [("authorization", bearer.as_str())];
+    let show = || call(&router, "GET", "/admin/tenants/a", &signed, None);
+    let served = show().await.body["served"].clone();
+    assert_eq!(served["storage_bytes"], 100, "{served}");
+    assert_eq!(served["disk_bytes"], Value::Null, "{served}");
+    host.set_disk(
+        "a",
+        DiskBytes {
+            records: 220,
+            audit: 30,
+        },
+    );
+    let served = show().await.body["served"].clone();
+    assert_eq!(served["storage_bytes"], 100, "{served}");
+    assert_eq!(served["disk_bytes"], 220, "{served}");
+    assert_eq!(served["audit_bytes"], 30, "{served}");
+    assert_eq!(served["disk_measured_seconds_ago"], 0, "{served}");
+
     let metrics = call(
         &router,
         "GET",
@@ -937,6 +957,13 @@ async fn the_admin_api_refuses_requests_without_the_admin_token() {
     .await;
     let text = metrics.body.as_str().unwrap().to_string();
     assert!(text.contains("refhir_tenant_up{tenant=\"a\"} 1"), "{text}");
+    for line in [
+        "refhir_tenant_storage_bytes{tenant=\"a\"} 100",
+        "refhir_tenant_disk_bytes{tenant=\"a\"} 220",
+        "refhir_tenant_audit_bytes{tenant=\"a\"} 30",
+    ] {
+        assert!(text.contains(line), "{line}: {text}");
+    }
     assert!(
         text.contains("# TYPE refhir_tenant_responses_total counter"),
         "{text}"

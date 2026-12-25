@@ -18,7 +18,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::http::StatusCode;
 use refhir_database::Database;
@@ -26,7 +26,7 @@ use refhir_fhir::{Catalog, CatalogClock};
 use refhir_persistence::{AuthStore, ConformanceStore, Lease, Persistence};
 use refhir_postgres::{Created, PostgresPersistence, SharedConnections, SharedOptions, Tenant};
 use refhir_server::tenancy::{
-    tenant_secret, validate_public_url, AdminError, CreateTenant, DeleteTenant,
+    tenant_secret, validate_public_url, AdminError, CreateTenant, DeleteTenant, DiskBytes,
     HealthCardsSettings, HostConfig, Routing, TenantAdmin, TenantHost, TenantLimits,
     TenantSettings, TenantState, UpdateTenant,
 };
@@ -41,6 +41,8 @@ use crate::config::{release_from_plan, PackagePlan, ResolvedConfig, Role};
 const DEFAULT_HOST_POOL: usize = 16;
 /// How often the registry is read even when no change was announced.
 const REGISTRY_POLL: Duration = Duration::from_secs(5);
+/// How often each tenant's disk is measured in the background. Asking for a tenant measures it too.
+const DISK_EVERY: Duration = Duration::from_secs(3600);
 /// How often deleted tenants past their grace period are looked for.
 const PURGE_EVERY: Duration = Duration::from_secs(60);
 /// How often a tenant whose lease another process holds asks for it again.
@@ -422,9 +424,12 @@ impl Manager {
             let manager = self;
             std::thread::Builder::new()
                 .name("refhir-storage".into())
-                .spawn(move || loop {
-                    manager.measure_storage();
-                    std::thread::sleep(manager.cfg.tenants.storage_check_interval);
+                .spawn(move || {
+                    let mut disk_measured = HashMap::new();
+                    loop {
+                        manager.measure_storage(&mut disk_measured);
+                        std::thread::sleep(manager.cfg.tenants.storage_check_interval);
+                    }
                 })
                 .expect("storage thread");
         }
@@ -1164,7 +1169,9 @@ impl Manager {
         }
     }
 
-    fn measure_storage(&self) {
+    /// Measures what every open tenant stores, and the disk of those not in `disk_measured` within
+    /// [`DISK_EVERY`]. That one takes longer, and no limit rests on it.
+    fn measure_storage(&self, disk_measured: &mut HashMap<String, Instant>) {
         let opened: Vec<(String, Arc<Opened>)> = self
             .entries
             .lock()
@@ -1177,6 +1184,29 @@ impl Manager {
                 Ok(usage) => self.host.set_storage(&name, usage.bytes()),
                 Err(err) => tracing::warn!("cannot measure what tenant `{name}` stores: {err}"),
             }
+            if disk_measured
+                .get(&name)
+                .is_none_or(|at| at.elapsed() >= DISK_EVERY)
+            {
+                self.measure_disk(&name, &opened);
+                disk_measured.insert(name, Instant::now());
+            }
+        }
+        disk_measured.retain(|_, at| at.elapsed() < DISK_EVERY);
+    }
+
+    /// Apart from `storage_usage`, whose figure a limit rests on: if this one cannot be had, that
+    /// one still is, and the last disk figures stand with their age.
+    fn measure_disk(&self, name: &str, opened: &Opened) {
+        match opened.persistence.disk_usage() {
+            Ok(usage) => self.host.set_disk(
+                name,
+                DiskBytes {
+                    records: usage.records(),
+                    audit: usage.audit,
+                },
+            ),
+            Err(err) => tracing::warn!("cannot measure the disk tenant `{name}` takes: {err}"),
         }
     }
 
@@ -1471,6 +1501,7 @@ impl TenantAdmin for Manager {
                     "bytes": usage.bytes(),
                 });
             }
+            self.measure_disk(name, &opened);
         }
         Ok(body)
     }
