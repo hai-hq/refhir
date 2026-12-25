@@ -999,6 +999,7 @@ needs an outside service.
 | [Durable Subscription delivery](#durable-subscription-delivery) | In progress | On, when it passes its tests | None |
 | [Search profiling and planner fixes](#search-profiling-and-planner-fixes) | In progress | On (fixes to the default path) | Parity tests, and lower row counts |
 | [Ingest fix](#ingest-fix) | In progress | On (fixes to the default path) | Tests, and work that no longer grows with the data |
+| [Suite D harness](#suite-d-harness) | In progress | Not applicable (benchmark code) | None |
 
 ### Change feed endpoint
 
@@ -1067,11 +1068,15 @@ data. Counters in the write path show the work for each write. Tests load the sa
 small and a larger database and compare the counts. A count that grows with the data is a cause,
 and the fix makes it stop growing. A short profiling run on AWS waits for the user's approval.
 
+### Suite D harness
+
+The benchmark code for [Suite D](../../bench/SUITE-D.md): the AWS setups for each tier, the M1 data
+set, the new search, paging, tenant, and restart cases, a consumer for the change feed, and a report
+with a table of each decision rule. An arm whose option is not built yet is marked as not run.
+
 ### Not started yet
 
-These steps are in the plan for v1, but no work has started:
-
-- Build the Suite D harness, and run Suite D on AWS.
+Suite D itself has not run. Each AWS run waits for the user's approval, inside the budget of $100.
 
 ## Decisions from the review
 
