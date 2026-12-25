@@ -1,11 +1,13 @@
 # Design: optional, pluggable backends
 
-Status: proposal for review. Nothing in this document is built.
+Status: reviewed on 2026-12-25. The [decisions](#decisions-from-the-review) say what ReFHIR v1
+builds. The change feed endpoint and `refhir import` are in progress. Nothing else is built.
 
 This document gives a design for optional backends in ReFHIR. It covers five concerns: search, a
 cache, live-query fan-out across processes, events for other systems, and object storage. It also
-gives the order of the steps to serve about one million patients. The benchmark plan that decides
-each step is in [`bench/SUITE-D.md`](../../bench/SUITE-D.md).
+sizes ReFHIR v1 for small and medium deployments, and it gives the order of the steps to serve
+about one million patients later. The benchmark plan that decides each step is in
+[`bench/SUITE-D.md`](../../bench/SUITE-D.md).
 
 The goal is a server that is light, simple to run, and fast. The products that this document names
 are examples. For each concern, the design asks first whether a backend is needed at all. Then it
@@ -14,8 +16,10 @@ off.
 
 ## Summary
 
-- Plain ReFHIR stays a single binary with no required outside services. Each backend is a Cargo
-  feature that is off in the default build, and a configuration section that is off by default.
+- Plain ReFHIR stays a single binary with no required outside services. ReFHIR v1 builds only
+  options that run inside the ReFHIR process or the database. Tantivy, a search library, is part of
+  the default build. Each adapter for an outside service is a Cargo feature that is off by default,
+  and v1 builds none of them.
 - For each concern, the default answer is plain ReFHIR: SQLite or Postgres, and code in the ReFHIR
   process. Features of SQLite and Postgres count as "no new service".
 - The database stays the source of truth. ReFHIR already has an ordered, append-only change log:
@@ -27,15 +31,18 @@ off.
   and merge the live-query PRs (#161, #162, and #163). Then move to Postgres, and add replicas
   behind a load balancer. Find out why ingest slows down as the data grows. No backend fixes
   ingest.
-- The lightest step for each concern:
+- The steps for each concern:
 
-  | Concern | First step (no new service) | Light step up | Heavy step up, only when Suite D shows it |
-  | --- | --- | --- | --- |
-  | Search | Planner fixes, and text and trigram rows in ReFHIR's own index | Tantivy, an embedded Rust index, in a `search` role of the same binary | OpenSearch |
-  | Cache | An in-process version cache. Limits shared through Postgres. | Valkey | None expected |
-  | Live-query fan-out | Postgres `NOTIFY`, then a commit stream from the primary to its replicas | NATS | None expected |
-  | Events | Durable Subscription delivery, and a change feed endpoint in ReFHIR | NATS JetStream | Kafka protocol (Apache Kafka or Redpanda) |
-  | Object storage | Local disk | Any S3-compatible store, through the signer that ReFHIR has | None |
+  | Concern | ReFHIR v1 (no new service) | Later, for a region or a country |
+  | --- | --- | --- |
+  | Search | Planner fixes, text and trigram rows in ReFHIR's own index, and Tantivy bundled in the binary. Tantivy becomes the default search path if Suite D shows that it does better. | A Tantivy `search` role on machines of its own, then OpenSearch |
+  | Cache | None. An in-process version cache comes first when a deployment needs one. | Valkey |
+  | Live-query fan-out | Postgres `NOTIFY`, then a commit stream from the primary if Suite D shows a gain | NATS |
+  | Events | Durable Subscription delivery, and a change feed endpoint in ReFHIR | NATS JetStream, then the Kafka protocol (Apache Kafka or Redpanda) |
+  | Object storage | Local disk, and any S3-compatible store through the signer that ReFHIR has | None |
+
+- The outside services stay in this design as the path for a region or a country. ReFHIR does not
+  build them until a deployment at that scale needs them, and Suite D measures them only then.
 
 - Build the shared change feed first. It needs no new dependency, and the search index and the
   event options all use it.
@@ -176,9 +183,10 @@ stops. They do not show where a cluster stops.
 2. **No wrong answers when a backend fails.** If a backend is down, slow, or behind, ReFHIR uses
    the database path or answers `503`. It never returns a result that is not true at some
    committed snapshot.
-3. **The default build has no new required dependency.** Each backend is a Cargo feature that is
-   off by default. A binary that does not have the feature refuses a configuration that names the
-   backend, with a clear message. It does not fall back in silence.
+3. **The default build needs no outside service.** Tantivy is a library, and it is part of the
+   default build. Each adapter for an outside service is a Cargo feature that is off by default. A
+   binary that does not have the feature refuses a configuration that names the backend, with a
+   clear message. It does not fall back in silence.
 4. **One security model.** ReFHIR authorizes and parses each request before it picks a path.
    Every backend gets the same filters, and ReFHIR checks every result again against the
    database copy before it returns it.
@@ -307,15 +315,17 @@ in memory), and Meilisearch for `_total=accurate` and deep paging.
 
 1. **Planner fixes and text rows first.** These need no new service, and they keep live queries
    live.
-2. **Then Tantivy inside ReFHIR.** Tantivy is a Rust search library, not a server. ReFHIR adds a
-   `search` role, which is a process of the same binary. It holds a Tantivy index of the tenant
-   and follows the change feed. It answers search requests from the other ReFHIR processes over
-   HTTP. A small
-   deployment runs the role inside the primary, with no extra process. A larger one runs two
-   search processes for failover, each with its own copy. There is no JVM and no cluster, and the
-   operator runs only ReFHIR.
-3. **Then OpenSearch, only when one search process is not enough.** Step up when Suite D shows
-   one of these at the deployment's scale:
+2. **Then Tantivy, bundled in ReFHIR.** Tantivy is a Rust search library, not a server, and it
+   is part of the default build. Each ReFHIR process can hold a Tantivy index of each tenant and
+   follow the change feed. A replica already applies every commit, so it can keep its own copy.
+   There is no JVM, no cluster, and no extra process.
+   - If Suite D-1 shows that Tantivy does better than the database path at the small and the
+     medium tier, Tantivy becomes the default search path.
+   - Live queries and searches inside a write stay on the database path in every case.
+   - For a larger deployment, a `search` role runs the index in processes of its own. The other
+     ReFHIR processes ask it over HTTP.
+3. **Then OpenSearch, only when one search process is not enough.** This is for a region or a
+   country, not for v1. Step up when the large tier shows one of these:
    - One Tantivy process cannot hold the search target (p99 ≤ 500 ms) at the deployment's search
      rate, and a second copy does not fix it. A second copy adds read capacity, but it does not
      split the index.
@@ -356,7 +366,8 @@ pub trait SearchIndex: Send + Sync {
 
 The Tantivy adapter and the OpenSearch adapter each implement both `SearchIndex` and `ChangeSink`.
 A ReFHIR process that is not the `search` role uses a small client that implements `SearchIndex`
-over HTTP. The default build has no `SearchIndex`, and `search_counted` runs as it does now.
+over HTTP. With `backend = "database"`, there is no `SearchIndex`, and `search_counted` runs as it
+does now.
 
 ### How a search picks a path
 
@@ -428,19 +439,17 @@ path.
 
 ### How an operator turns it on
 
-```bash
-cargo build --release -p refhir --features search-tantivy
-```
+Tantivy is in the default build, so it needs no build flag.
 
 ```toml
 [search]
-backend = "tantivy"               # default "database". Or "opensearch".
+backend = "tantivy"               # default "database" until Suite D-1 decides. Or "opensearch".
 route = ["token", "string", "date", "quantity", "text", "total", "sort"]
 max_lag = "2s"
 
 [search.tantivy]
 dir = "/var/lib/refhir/search"
-serve = "primary"                 # or "role": separate processes started with --role search
+serve = "each"                    # each process holds a copy. Or "role": --role search processes
 ```
 
 For OpenSearch, build with `--features search-opensearch` and add `[search.opensearch]` with
@@ -488,7 +497,7 @@ invalidation, and an invalidation that is late gives a wrong answer.
 ### Recommendation
 
 1. **In-process version cache, and limits shared through Postgres.** No new service. Turn on the
-   cache only when Suite D shows a gain at scale M.
+   cache only when Suite D shows a gain at the large tier.
 2. **Valkey, only when Suite D shows that a shared cache beats one more replica.** It is one small
    binary with a permissive license and mature Rust clients. Dragonfly is an option when one Valkey
    process is the limit, but its license is not open source.
@@ -669,8 +678,7 @@ log, with no broker.
 ### Recommendation
 
 1. **Durable Subscription delivery, and a change feed endpoint in ReFHIR.** No new service. The
-   endpoint streams NDJSON from a checkpoint, as the log holds it. This needs your approval,
-   because it is a new public endpoint (see [Questions](#questions-for-you)).
+   endpoint streams NDJSON from a checkpoint, as the log holds it. The review approved it for v1.
 2. **Then NATS JetStream.** Step up when several consumers each need their own retention and
    replay. Also step up when the readers of the feed put too much load on the ReFHIR primary. Suite
    D gives the number of consumers and the rate at which this happens.
@@ -838,7 +846,22 @@ Then add backends, in the order of the next section.
 
 ## Target architecture for about one million patients
 
-### Assumptions
+### Tiers
+
+ReFHIR v1 targets the small and the medium tier. The rest of this section is the large tier, for
+later.
+
+| Tier | Who it is | Patients | Resources (about) | Expected peak | Setup |
+| --- | --- | --: | --: | --: | --- |
+| Small | One clinic or a small practice | 1,000 | 1 million | 20 requests/s | One ReFHIR process with SQLite |
+| Medium | A health startup that works with about 100 hospitals, or a network of clinics | 100,000, with recent history | 10 million | 200 requests/s | ReFHIR with Postgres, one or two processes |
+| Large (later) | A region or a country | 1,000,000 | 300 million | 2,000 requests/s | The architecture below |
+
+A startup that works with 100 hospitals usually holds the records of its own users, not of every
+patient in those hospitals. Suite D measures the small and the medium tier on a budget of $100.
+The large tier waits for a larger budget.
+
+### Assumptions for the large tier
 
 - **Data.** One million patients. The S data set has about 850 resources for each patient,
   because Synthea writes ten years of dense history. A production record that holds less history
@@ -851,7 +874,8 @@ Then add backends, in the order of the next section.
 - **Live queries.** 20,000 open live queries on 5,000 sockets, at 300 commits/s.
 - **Subscriptions.** 100 rest-hook Subscriptions.
 - **Export.** One group export of 50,000 patients each night. One system export each month.
-- **Tenancy.** One large tenant, and a small number of smaller tenants on the same cluster.
+- **Tenancy.** A few large tenants and a few small tenants on the same cluster. One tenant can
+  still be large, so the design keeps partitions for one tenant.
 
 ### Architecture
 
@@ -879,18 +903,21 @@ box appears only if its Suite D rule says so.
 
 | Step | What | Weight | Gate |
 | --- | --- | --: | --- |
-| 1 | Fixes: #158, #159, a search profile, an ingest fix | 0 | Suite A at S on SQLite: search ≥ 500/s on 8 vCPU, ingest at S ≥ 50% of XS |
+| 1 | Fixes: #158, #159, a search profile, an ingest fix, and `refhir import` | 0 | Suite A at S on SQLite: search ≥ 500/s on 8 vCPU, ingest at S ≥ 50% of XS |
 | 2 | Live-query PRs #161, #162, #163 | 0 | Suite B scenarios 2, 3, 5, 7, and 11: no wrong views |
-| 3 | Postgres, tuned, on its own NVMe machine | 0 | Suite D-0 at S and M |
+| 3 | Postgres, tuned, on its own NVMe machine | 0 | Suite D-0 at the medium tier |
 | 4 | Replicas behind a load balancer | 0 | Suite D-0: reads and searches scale with replicas |
 | 5 | The change feed, durable Subscription delivery, and limits shared through Postgres | 0 | A restart loses no notification |
 | 6 | Text and trigram rows in ReFHIR's index | 0 | Suite D-1 |
 | 7 | The commit stream from the primary | 0 | Suite D-2 |
 | 8 | S3 API for export and large `Binary` | 0 to 1 | Suite D-5 |
-| 9 | Postgres hot standbys and partitions | 0 | Suite D-0 at M: Postgres CPU or I/O is the limit |
-| 10 | Tantivy in a ReFHIR `search` role | 0 to 1 | Suite D-1 step-up rule |
+| 9 | Postgres hot standbys and partitions | 0 | The large tier: Postgres CPU or I/O is the limit |
+| 10 | Tantivy bundled in ReFHIR, then a `search` role | 0, then 1 | Suite D-1, then the large tier |
 | 11 | Change feed endpoint, then NATS JetStream | 0, then 1 | An operator needs a stream, and Suite D-4 |
 | 12 | OpenSearch, Kafka, NATS for the bus, or Valkey | 1 to 2 | Each one's step-up rule in Suite D |
+
+ReFHIR v1 covers steps 1 to 8, the bundled Tantivy index of step 10, and the change feed endpoint
+of step 11. The other steps wait for the large tier.
 
 A rough sizing for the peak mix is one primary and three or four replicas of 8 vCPU. Postgres has
 one primary of 16 vCPU with about 4 TB of NVMe, and one hot standby. This estimate divides the peak
@@ -899,18 +926,19 @@ search stops growing with the data after step 1. Suite D-0 replaces it with meas
 
 ## Cargo features and dependencies
 
-| Feature | Backend | New dependencies (only with the feature) |
-| --- | --- | --- |
-| none | Change feed, text rows, commit stream, limits through Postgres, version cache, change feed endpoint, S3 API | None |
-| `search-tantivy` | Tantivy and the `search` role | `tantivy` (pure Rust) |
-| `search-opensearch` | OpenSearch | None beyond an HTTP client and JSON, which the workspace has |
-| `bus-nats`, `events-nats` | NATS and JetStream | `async-nats` (pure Rust) |
-| `events-kafka` | Apache Kafka or Redpanda | A Kafka client. `rdkafka` wraps a C library. |
-| `cache-redis` | Valkey | A Redis protocol client |
+| Feature | Backend | New dependencies | When |
+| --- | --- | --- | --- |
+| none | Change feed, change feed endpoint, text rows, Tantivy, commit stream, limits through Postgres, version cache, S3 API | `tantivy` (pure Rust) | v1 |
+| `search-opensearch` | OpenSearch | None beyond an HTTP client and JSON, which the workspace has | Later |
+| `bus-nats`, `events-nats` | NATS and JetStream | `async-nats` (pure Rust) | Later |
+| `events-kafka` | Apache Kafka or Redpanda | A Kafka client. `rdkafka` wraps a C library. | Later |
+| `cache-redis` | Valkey | A Redis protocol client | Later |
 
-The options with no feature are still off by default in the configuration. The release archives and
-the container image keep the default build. A second image with every feature is an option (see
-[Questions](#questions-for-you)).
+The options with no feature are still off by default in the configuration.
+
+There is one release image, with the default build. The outside services are never part of an
+image: an operator runs them apart from ReFHIR. Only their client code is in ReFHIR, behind the
+features above.
 
 A new crate, `refhir-backends`, holds the traits and the default implementations. Each adapter is
 a module behind its feature. `refhir` (the binary) reads the configuration and builds the chosen
@@ -928,35 +956,34 @@ implementations at start.
 - **Latency on the hot path.** Routing a search adds a branch and, on the index path, one network
   call before the database read. ReFHIR changes must not add latency to the default path. When
   this is built, Suite A runs again on AWS with the default build to check it.
+- **A larger default build.** Tantivy adds to the binary size and the build time of every build.
+  Measure both when it is added, and state them in the release notes.
 - **Lag that users see.** A search on the index can be up to `max_lag` behind. `X-Refhir-Min-Ts`
   and the fallback keep read-your-writes for clients that send it.
 
-## Questions for you
+## Decisions from the review
 
-1. **Data shape for the target.** Is 300 resources for each patient (300 million in total) right?
-   Or do you want to size for the full Synthea density (850 million)?
-2. **Request mix.** Is 2,000 requests/s at peak with the `mixed` ratios right? Are there other
-   workloads, such as analytics queries or many agents, that the target must serve?
-3. **One large tenant or many.** Does the million-patient deployment run as one tenant? This
-   decides whether partitions or tenants come first for write capacity.
-4. **A `search` role in ReFHIR.** Do you accept a search role with Tantivy in the ReFHIR binary as
-   the first separate index? It keeps one binary to run, but ReFHIR owns more code.
-5. **Text rows in the index.** Do you accept more index rows for `_text`, `_content`, and
-   `:contains`, so that these searches work on both engines and in live queries?
-6. **A built-in change feed endpoint.** Do you want a new HTTP endpoint that streams every change
-   from a checkpoint, as the default event option that needs no broker?
-7. **The commit stream from the primary.** Do you accept a stream from the primary to its replicas
-   in place of Postgres log reads, when Suite D-2 shows a gain?
-8. **The near-one-million benchmark scale.** Scale L (one million patients at the S density) needs
-   about 1.35 TB of Synthea output and days of loading. Do you approve a thinner set, `L1` (one
-   million patients, one year of history)? See [Suite D](../../bench/SUITE-D.md#scales).
-9. **A bulk loader.** Do you want `refhir import` (a loader that writes rows in bulk, for an empty
-   database) for scale M and above? Without it, scale M takes days to load at the current ingest
-   rate.
-10. **The second image.** Do you want a release image with every backend feature, next to the
-    default image?
-11. **Self-hosted or managed.** Do the benchmarks use self-hosted backends on EC2 (the default in
-    Suite D), or managed AWS services? Managed services have quotas of their own, apart from the
-    EC2 vCPU quota. Their results depend on the service's settings.
-12. **The budget for Suite D.** Suite D costs about $420 to $530 on AWS on demand (see the cost
-    table in Suite D). Do you approve this budget, and the 32 vCPU quota when AWS grants it?
+The user reviewed this design on 2026-12-25.
+
+| Question | Decision |
+| --- | --- |
+| Data shape for the large tier | 300 resources for each patient. Suite D does not build the large tier now. |
+| Request mix | 2,000 requests/s with the `mixed` ratios, for the large tier. The small and the medium tier scale it by the number of patients. |
+| Tenancy | A few large tenants and a few small tenants |
+| Tantivy | Bundled in the default binary. It becomes the default search path if Suite D-1 shows that it does better. OpenSearch only for a region or a country. |
+| Text and trigram rows | Yes |
+| Change feed endpoint | Yes, in v1. In progress. |
+| Commit stream from the primary | Yes, if Suite D-2 shows a gain |
+| Benchmark at one million patients | Later, with the large tier |
+| Bulk loader (`refhir import`) | Yes, in v1. In progress. |
+| Second release image | No. There is one image, with Tantivy. |
+| Self-hosted or managed services | Any option that fits the budget. Suite D v1 uses AWS S3, and needs no other service. |
+| Budget for Suite D | $100. Suite D covers the small and the medium tier. The large tier and the outside services wait for a larger budget. |
+
+## Open questions
+
+1. **The medium tier.** Is 100,000 patients with one year of history right for a startup that works
+   with about 100 hospitals? Or do you want fewer patients with more history each?
+2. **Expected peaks.** Are 20 requests/s for a clinic and 200 requests/s for the medium tier right?
+3. **What to publish first.** Do you want the small tier published when its D-0 run finishes, or
+   together with the medium tier?
