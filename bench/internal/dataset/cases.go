@@ -329,10 +329,15 @@ func Describe(dir string, settings Settings) (*Manifest, error) {
 	}
 
 	cases := choose(all, ids)
+	// visit runs on many patients at once and merge writes the cases, so visit reads only these.
+	matchers := make([]func(*bundle) int, len(cases))
+	for i, c := range cases {
+		matchers[i] = c.matches
+	}
 	err = each(patients, func(b *bundle) []int {
-		out := make([]int, len(cases))
-		for i, c := range cases {
-			out[i] = c.matches(b)
+		out := make([]int, len(matchers))
+		for i, match := range matchers {
+			out[i] = match(b)
 		}
 		return out
 	}, func(b *bundle, _ int64, got []int) {
