@@ -982,6 +982,83 @@ implementations at start.
 - **Lag that users see.** A search on the index can be up to `max_lag` behind. `X-Refhir-Min-Ts`
   and the fallback keep read-your-writes for clients that send it.
 
+## What ReFHIR v1 builds
+
+The user confirmed these builds in the review. Each one is a separate pull request. None of them
+needs an outside service.
+
+| Build | Status | Default | What decides the default |
+| --- | --- | --- | --- |
+| [Change feed endpoint](#change-feed-endpoint) | In progress | Off | An operator needs a stream (Suite D-4 checks the cost) |
+| [Bulk loader](#bulk-loader) | In progress | Not applicable (a command) | None |
+| [Quantity, composite, and paging tests](#quantity-composite-and-paging-tests) | In progress | Not applicable (tests) | None |
+| [Tantivy search index](#tantivy-search-index) | In progress | Off | Suite D-1 |
+| [Text and trigram rows](#text-and-trigram-rows) | In progress | Off | Suite D-1 |
+| [Commit stream from the primary](#commit-stream-from-the-primary) | In progress | Off | Suite D-2 |
+| [S3-compatible object storage](#s3-compatible-object-storage) | In progress | Off (local disk) | The size of exports and `Binary` content (Suite D-5) |
+| [Durable Subscription delivery](#durable-subscription-delivery) | In progress | On, when it passes its tests | None |
+
+### Change feed endpoint
+
+An HTTP endpoint that streams every committed change after a checkpoint, in commit order, as NDJSON.
+The consumer keeps its checkpoint. A data platform or another service can follow ReFHIR with no
+broker. It also adds the log reader that the other builds use. See
+[Events for other systems](#events-for-other-systems).
+
+### Bulk loader
+
+`refhir import` loads Synthea Bundles and NDJSON files into an empty tenant. It writes the same rows
+as the API, in large batches. It makes the medium data set of Suite D affordable to load, and it
+serves real migrations.
+
+### Quantity, composite, and paging tests
+
+Tests with exact expected results for quantity searches (with and without units, and the `ap`
+prefix), composite searches such as blood pressure, and paging while writes happen. A search that
+ReFHIR accepts but answers wrongly fails the test.
+
+### Tantivy search index
+
+A Tantivy index of each tenant, bundled in the ReFHIR binary. Each process keeps its own copy from
+the commits that it applies. Plain searches can use it. Live queries and searches inside a write
+always use the database path. Every result is checked again against the database. See
+[Search](#search).
+
+### Text and trigram rows
+
+Index rows for each word (`_text` and `_content`) and for each three-character sequence
+(`:contains`), written in the same commit as the other index rows. These searches then use an
+index range on both engines, and live queries on them stay live.
+
+### Commit stream from the primary
+
+The primary sends a short note for each commit to each replica over one WebSocket. The replica then
+reads no index writes from Postgres for live queries, and the `NOTIFY` lock goes away. A missed or
+out-of-order note makes the replica read the log, so the stream can delay a view but not change it.
+See [Live-query fan-out across processes](#live-query-fan-out-across-processes).
+
+### S3-compatible object storage
+
+Export files and large `Binary` content go to any store that accepts the S3 API: a cloud provider's
+bucket or a self-hosted store. ReFHIR uses its own signer, with no AWS SDK. Clients see no change.
+See [Object storage](#object-storage-for-bulk-export-and-binary).
+
+### Durable Subscription delivery
+
+Today, R4 Subscription delivery keeps its progress in the memory of the primary, so a restart drops
+the notifications that were not sent. With this build, delivery follows the change log from a
+checkpoint in the database. After a restart or a failover, the new primary resumes from that
+checkpoint. Each notification goes out at least once, in order for each Subscription, and a failing
+endpoint does not delay the others.
+
+### Not started yet
+
+These steps are in the plan for v1, but no work has started:
+
+- Profile the slow plain searches at scale S, and fix what reads too much.
+- Find out why ingest falls from 1,060 resources/s at XS to 131 at S.
+- Build the Suite D harness, and run Suite D on AWS.
+
 ## Decisions from the review
 
 The user reviewed this design on 2026-12-25.
