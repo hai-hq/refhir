@@ -1,7 +1,9 @@
-// rest is Suite A: a standard FHIR workload, sent at a fixed arrival rate.
+// rest is Suite A: a standard FHIR workload, sent at a fixed arrival rate. With a Suite D workload
+// it runs the REST parts of Suite D once for each arm of --arms.
 //
 //	go run ./rest --local --dataset data/sets/S --backend sqlite
 //	go run ./rest --targets targets.json --dataset data/sets/M --workloads crud,search,mixed
+//	go run ./rest --targets targets.json --dataset data/sets/M1 --tier medium --arms database,tantivy --workloads search-d,saturation
 //
 // bench/README.md says how to run it, and what each field of the result means.
 package main
@@ -45,6 +47,7 @@ type options struct {
 	onServer    bool
 	backends    []string
 	readYourOwn bool
+	d           dOptions
 }
 
 func main() {
@@ -72,15 +75,17 @@ func start(ctx context.Context) error {
 	flag.StringVar(&o.image, "image", "", "coldstart: also time this Docker image, which must be on the machine")
 	flag.BoolVar(&o.onServer, "on-server", false, "coldstart: this is the server machine of a published run, so the result is not marked local")
 	flag.BoolVar(&o.readYourOwn, "read-your-writes", true, "with replicas: each read waits for the last write this client made")
+	o.d.flags(flag.CommandLine)
 	flag.Parse()
 
 	o.workloads = list(*workloads)
+	every := append(append(slices.Clone(shared), alone...), suiteD...)
 	for _, name := range o.workloads {
-		if !slices.Contains(shared, name) && !slices.Contains(alone, name) {
-			return fmt.Errorf("no workload %q: use %s", name, strings.Join(append(slices.Clone(shared), alone...), ", "))
+		if !slices.Contains(every, name) {
+			return fmt.Errorf("no workload %q: use %s", name, strings.Join(every, ", "))
 		}
 	}
-	o.rates = map[string]float64{"transaction-1": 20, "transaction-10": 20, "transaction-100": 2, "everything": 5}
+	o.rates = map[string]float64{"transaction-1": 20, "transaction-10": 20, "transaction-100": 2, "everything": 5, "restart": 50}
 	for _, pair := range list(*rates) {
 		name, value, _ := strings.Cut(pair, "=")
 		var rate float64
@@ -102,6 +107,9 @@ func start(ctx context.Context) error {
 			return fmt.Errorf("--backends is for --local: a targets file describes one backend")
 		}
 		o.backends = list(*backends)
+	}
+	if o.isSuiteD() {
+		return o.suiteD(ctx)
 	}
 	for _, backend := range o.backends {
 		each := *o
@@ -187,18 +195,25 @@ type bench struct {
 	cases    []dataset.Case
 	stock    *stock
 	repeat   int
+	dRun
 }
 
 func (o *options) open(ctx context.Context, variant target.Variant) (*bench, error) {
 	if o.dataset == "" {
 		return nil, fmt.Errorf("give --dataset")
 	}
-	manifest, err := dataset.Read(o.dataset)
+	t, err := target.Open(ctx, o.Options, variant)
 	if err != nil {
 		return nil, err
 	}
-	t, err := target.Open(ctx, o.Options, variant)
+	return o.with(ctx, t)
+}
+
+// with is a bench on a server that is running. It closes t when it fails.
+func (o *options) with(ctx context.Context, t *target.Target) (*bench, error) {
+	manifest, err := dataset.Read(o.manifestDir())
 	if err != nil {
+		t.Close()
 		return nil, err
 	}
 	b := &bench{options: o, t: t, manifest: manifest}
@@ -209,7 +224,7 @@ func (o *options) open(ctx context.Context, variant target.Variant) (*bench, err
 	if err != nil {
 		return fail(err)
 	}
-	sum, err := run.FileSHA256(filepath.Join(o.dataset, "manifest.json"))
+	sum, err := run.FileSHA256(filepath.Join(o.manifestDir(), "manifest.json"))
 	if err != nil {
 		return fail(err)
 	}

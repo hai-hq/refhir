@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use refhir_persistence::{
-    DocumentLogEntry, PersistError, PersistenceIndexEntry, PersistenceReader, TimestampRange,
+    work, DocumentLogEntry, PersistError, PersistenceIndexEntry, PersistenceReader, TimestampRange,
 };
 use refhir_types::{exact_key, DocumentId, IndexId, Interval, Order, TabletId, Timestamp};
 use serde_json::Value;
@@ -132,6 +132,20 @@ impl Transaction {
         self.begin_ts
     }
 
+    /// Reads at the earlier snapshot `ts` from now on. Only a transaction that has read and written
+    /// nothing can move, so that it never mixes two snapshots. Returns whether it moved.
+    pub fn rewind(&mut self, ts: Timestamp) -> bool {
+        if ts >= self.begin_ts
+            || !self.writes.is_empty()
+            || !self.known.is_empty()
+            || !self.reads.is_empty()
+        {
+            return false;
+        }
+        self.begin_ts = ts;
+        true
+    }
+
     pub fn read_set(&self) -> &ReadSet {
         &self.reads
     }
@@ -161,6 +175,7 @@ impl Transaction {
         let rows = self
             .reader
             .index_scan(index, self.begin_ts, &Interval::all(), Order::Asc)?;
+        count_rows(rows.len());
         let mut keys = Vec::new();
         for row in rows {
             let Some(id) = row.document.id.id_str() else {
@@ -214,6 +229,7 @@ impl Transaction {
                 &DocumentId::new(tablet.clone(), id.as_bytes()),
                 self.begin_ts,
             )?;
+            count_documents(usize::from(entry.is_some()));
             self.known.insert(map_key.clone(), entry);
         }
         let Some(Some(entry)) = self.known.get(&map_key) else {
@@ -285,9 +301,11 @@ impl Transaction {
         interval: Interval,
     ) -> Result<Vec<ScannedText>, PersistError> {
         self.reads.record(index.clone(), interval.clone());
-        let persisted = self
+        let scanned = self
             .reader
-            .index_scan(index, self.begin_ts, &interval, Order::Asc)?
+            .index_scan(index, self.begin_ts, &interval, Order::Asc)?;
+        count_rows(scanned.len());
+        let persisted = scanned
             .into_iter()
             .map(|row| {
                 (
@@ -319,6 +337,10 @@ impl Transaction {
         limit: usize,
     ) -> Result<Vec<usize>, PersistError> {
         let sizes = self.reader.index_sizes(self.begin_ts, ranges, limit)?;
+        work::add(|work| {
+            work.calls += 1;
+            work.index_rows_counted += sizes.iter().sum::<usize>() as u64;
+        });
         if sizes.len() != ranges.len() {
             return Err(PersistError::Definite(format!(
                 "a measure of {} index ranges came back with {} sizes",
@@ -343,6 +365,7 @@ impl Transaction {
         let scanned = self
             .reader
             .index_scan_ranges(index, self.begin_ts, intervals)?;
+        count_rows(scanned.iter().map(Vec::len).sum());
         // A list too few would drop the last intervals' rows without a sign.
         if scanned.len() != intervals.len() {
             return Err(PersistError::Definite(format!(
@@ -379,9 +402,11 @@ impl Transaction {
         interval: Interval,
     ) -> Result<Vec<ScannedEntry>, PersistError> {
         self.reads.record(index.clone(), interval.clone());
-        let persisted = self
-            .reader
-            .index_scan_ids(index, self.begin_ts, &interval, Order::Asc, None)?
+        let scanned =
+            self.reader
+                .index_scan_ids(index, self.begin_ts, &interval, Order::Asc, None)?;
+        count_rows(scanned.len());
+        let persisted = scanned
             .into_iter()
             .map(|row| (row.key, None, row.id, None))
             .collect();
@@ -419,6 +444,7 @@ impl Transaction {
                 Order::Asc,
                 Some(limit),
             )?;
+            count_rows(entries.len());
             let exhausted = entries.len() < limit;
             let persisted = entries
                 .into_iter()
@@ -507,6 +533,7 @@ impl Transaction {
         ids: &[DocumentId],
     ) -> Result<Vec<Option<DocumentLogEntry>>, PersistError> {
         let found = self.reader.latest_documents(ids, self.begin_ts)?;
+        count_documents(found.iter().flatten().count());
         if found.len() != ids.len() {
             return Err(PersistError::Definite(format!(
                 "a read of {} documents came back with {} answers",
@@ -581,6 +608,7 @@ impl Transaction {
             &DocumentId::new(tablet.clone(), id.as_bytes()),
             self.begin_ts,
         )?;
+        count_documents(entries.len());
         entries.into_iter().map(revision_from_entry).collect()
     }
 
@@ -588,13 +616,15 @@ impl Transaction {
     /// `start` is inclusive. Callers record the read set that should wake subscribers.
     pub fn log_since(&self, start: Timestamp) -> Result<Vec<DocumentLogEntry>, PersistError> {
         let end = self.begin_ts.succ().unwrap_or(Timestamp::MAX_PERSISTED);
-        self.reader.load_documents(
+        let entries = self.reader.load_documents(
             TimestampRange {
                 start_inclusive: start,
                 end_exclusive: end,
             },
             Order::Desc,
-        )
+        )?;
+        count_documents(entries.len());
+        Ok(entries)
     }
 
     pub fn record_span(&mut self, index: IndexId, interval: Interval) {
@@ -611,10 +641,11 @@ impl Transaction {
         if ts > self.begin_ts {
             return Ok(None);
         }
-        let Some(entry) = self
+        let found = self
             .reader
-            .exact_revision(&DocumentId::new(tablet.clone(), id.as_bytes()), ts)?
-        else {
+            .exact_revision(&DocumentId::new(tablet.clone(), id.as_bytes()), ts)?;
+        count_documents(usize::from(found.is_some()));
+        let Some(entry) = found else {
             return Ok(None);
         };
         revision_from_entry(entry).map(Some)
@@ -756,6 +787,11 @@ impl Transaction {
                 });
             }
         }
+        // In primary-key order, so the inserts walk each B-tree once instead of jumping between
+        // its pages. Documents are in that order already: `writes` is keyed by (tablet, id).
+        indexes.sort_unstable_by(|left, right| {
+            (&left.index_id, &left.key).cmp(&(&right.index_id, &right.key))
+        });
         (documents, indexes)
     }
 
@@ -804,6 +840,22 @@ fn diff_keys(write: &BufferedWrite) -> (Vec<IndexDraft>, Vec<(IndexId, Vec<u8>)>
         }
     }
     (drafts, occ)
+}
+
+/// One call to storage that read `rows` index rows.
+fn count_rows(rows: usize) {
+    work::add(|work| {
+        work.calls += 1;
+        work.index_rows_read += rows as u64;
+    });
+}
+
+/// One call to storage that read `documents` documents.
+fn count_documents(documents: usize) {
+    work::add(|work| {
+        work.calls += 1;
+        work.documents_read += documents as u64;
+    });
 }
 
 fn parse_json(text: &str) -> Result<Value, PersistError> {

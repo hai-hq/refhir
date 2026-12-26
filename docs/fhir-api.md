@@ -243,6 +243,12 @@ resource gets its time the next time it is written.
   delete, the searches behind a chain, `_has` or `_include`, a live query, `$export` and the
   entries of a Bundle read every match. Without `_sort`, a page is in
   index order, which is not an order a client can rely on: send `_sort` for a stable one.
+- **All the pages of a search read the same snapshot.** The `next` link holds the time of the
+  first page. Each later page reads the resources as they were at that time. A write between two
+  pages does not move a resource to another page, so no resource is on two pages and none is
+  skipped. A resource that changes after the first page shows its version from the first page. To
+  see the changes, start the search again. A `next` link stays valid while the server keeps the
+  versions it reads.
 - `_sort` with a small `_count` costs about what the same search costs unsorted: it reads each
   match once and keeps only the first page. The time follows the number of matches the filters
   leave to be read, so a parameter whose index decides the match (`status`, `schedule`) keeps a
@@ -387,6 +393,35 @@ is every parameter of the type: `date` on an `Encounter` or an `Observation`, `c
 - **`_sort`** on a date, `_sort=date` or `_sort=-date`, orders by the moment each one starts, so the
   order is the same whatever zones were written. Dates that start at the same moment are in the
   order of their ids.
+
+### Searching by a quantity
+
+A `quantity` parameter, such as `value-quantity` on an `Observation`, takes a number, an optional
+prefix, and an optional unit: `[prefix]number|system|code`.
+
+- **A search with no unit compares the numbers only.** `value-quantity=gt80` finds 81 kg, 85000 g,
+  and 190 [lb_av].
+- **A search in a UCUM unit converts the UCUM values of the same dimension.**
+  `value-quantity=gt80|http://unitsofmeasure.org|kg` finds 81 kg, 85000 g, and 190 [lb_av],
+  because each is more than 80 kg. It does not find 180 cm, which is a length. A value converts
+  only when its system is `http://unitsofmeasure.org`.
+- **Some UCUM units do not convert.** A unit with an offset, such as `Cel`, does not convert, and
+  neither does a unit whose size varies, such as `mo` or `a`. A unit that the server does not know,
+  such as `mm[Hg]` or `mmol/L`, does not convert either. A search in one of these units finds only
+  the values stored in that unit.
+- **A code with no system, `gt80||kg`, matches the code or the unit text of the value.** It finds
+  a value of `{"value": 85, "unit": "kg"}` that has no system and no code. It does not convert.
+- **`ap` finds the values within 10% of the number.** `ap80|http://unitsofmeasure.org|kg` finds
+  the values from 72 kg to 88 kg, both included, in any unit of mass. When the number has few
+  decimals, the range is at least the precision of the number.
+- **A composite parameter compares the parts of one item.**
+  `code-value-quantity=http://loinc.org|29463-7$gt80|http://unitsofmeasure.org|kg` finds the body
+  weights above 80 kg. A composite parameter does not convert: this search does not find
+  85000 g. `component-code-value-quantity=http://loinc.org|8480-6$gt140` finds a
+  systolic pressure above 140. It does not find a blood pressure whose diastolic is above 140 and
+  whose systolic is not. Two separate parameters, `component-code` and
+  `component-value-quantity`, find that blood pressure too, because each can match a different
+  component.
 
 ## Operations
 

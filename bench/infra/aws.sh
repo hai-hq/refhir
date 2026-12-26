@@ -3,7 +3,12 @@
 #
 #   bench/infra/aws.sh up            server, database and load machines
 #   REPLICAS=2 bench/infra/aws.sh up and two replica machines
+#   DATABASE=0 bench/infra/aws.sh up no database machine, for SQLite runs
+#   SETUP=medium-two bench/infra/aws.sh up   a setup of Suite D (bench/SUITE-D.md), in eu-north-1
 #   bench/infra/aws.sh down          removes everything `up` made
+#
+# The setups of Suite D: small-sqlite, small-postgres, medium-one, medium-two, and m1-build (one
+# load machine that builds the M1 data set). aws.sh refuses a setup that has more vCPU than QUOTA.
 #
 # This costs money for as long as the machines run. It uses your own AWS sign-in (the aws command
 # line) and writes hosts.env, which setup.sh and reset.sh read. Every resource has the tag
@@ -14,12 +19,29 @@
 set -euo pipefail
 
 NAME=${NAME:-refhir-bench}
+SETUP=${SETUP:-}
+# A setup is a set of machine types, as bench/SUITE-D.md lists them. Its variables come first, so
+# that a variable on the command line still wins.
+case "$SETUP" in
+  '') ;;
+  small-sqlite) : "${SERVER_TYPE:=m8id.xlarge}" "${DATABASE:=0}" "${LOAD_TYPE:=c7i.xlarge}" ;;
+  small-postgres) : "${SERVER_TYPE:=m8id.xlarge}" "${DATABASE_TYPE:=i4i.xlarge}" "${LOAD_TYPE:=c7i.xlarge}" ;;
+  medium-one) : "${SERVER_TYPE:=m8id.2xlarge}" "${DATABASE_TYPE:=i4i.xlarge}" "${LOAD_TYPE:=c7i.xlarge}" ;;
+  medium-two) : "${SERVER_TYPE:=m8id.xlarge}" "${REPLICAS:=1}" "${DATABASE_TYPE:=i4i.xlarge}" "${LOAD_TYPE:=c7i.xlarge}" ;;
+  m1-build) : "${SERVER:=0}" "${DATABASE:=0}" "${LOAD_TYPE:=c6i.4xlarge}" "${LOAD_DISK:=800}" ;;
+  *) echo "aws.sh: no setup $SETUP: use small-sqlite, small-postgres, medium-one, medium-two or m1-build" >&2; exit 2 ;;
+esac
+[ -z "$SETUP" ] || : "${REGION:=eu-north-1}"
 REGION=${REGION:-us-east-1}
 ZONE=${ZONE:-${REGION}a}
 SERVER_TYPE=${SERVER_TYPE:-m6id.2xlarge} # 8 vCPU, 32 GB, local NVMe
 LOAD_TYPE=${LOAD_TYPE:-c6i.4xlarge}      # 16 vCPU
 LOAD_DISK=${LOAD_DISK:-200}              # GB, with room to build a data set
+DATABASE_TYPE=${DATABASE_TYPE:-$SERVER_TYPE}
 REPLICAS=${REPLICAS:-0}
+DATABASE=${DATABASE:-1}
+SERVER=${SERVER:-1}
+QUOTA=${QUOTA:-16}                       # vCPU of on-demand standard instances that the account may run
 here=$(cd "$(dirname "$0")" && pwd)
 hosts=${BENCH_HOSTS:-$here/hosts.env}
 prices=${BENCH_PRICES:-$here/prices.tsv}
@@ -55,13 +77,45 @@ price() {
   return 1
 }
 
+# vcpus TYPE: the vCPU of an instance type.
+vcpus() {
+  case "$1" in
+    m8id.xlarge | i4i.xlarge | c7i.xlarge) echo 4 ;;
+    m8id.2xlarge | m6id.2xlarge | c6i.2xlarge) echo 8 ;;
+    c6i.4xlarge) echo 16 ;;
+    *) run_out 0 aws ec2 describe-instance-types --instance-types "$1" --query 'InstanceTypes[0].VCpuInfo.DefaultVCpus' --output text ;;
+  esac
+}
+
+# The roles of the machines, and the type of each.
+roles() {
+  [ "$SERVER" = 0 ] || echo server
+  echo load
+  [ "$DATABASE" = 0 ] || echo database
+  [ "$SERVER" = 0 ] || for n in $(seq 1 "$REPLICAS"); do echo "replica$n"; done
+}
+type_of() {
+  case "$1" in
+    load) echo "$LOAD_TYPE" ;;
+    database) echo "$DATABASE_TYPE" ;;
+    *) echo "$SERVER_TYPE" ;;
+  esac
+}
+
 tags() { echo "ResourceType=$1,Tags=[{Key=refhir-bench,Value=$NAME},{Key=Name,Value=$NAME-$2}]"; }
 
 up() {
   [ -e "$hosts" ] && { echo "$hosts exists: run '$0 down' first" >&2; exit 1; }
-  local me vpc subnet group image ids bucket='' profile=() server_price load_price
-  server_price=$(price "$SERVER_TYPE") || exit 1
-  load_price=$(price "$LOAD_TYPE") || exit 1
+  local me vpc subnet group image ids bucket='' profile=() total=0 role type
+  for role in $(roles); do
+    type=$(type_of "$role")
+    total=$((total + $(vcpus "$type")))
+    price "$type" > "$work/price-$role" || exit 1
+  done
+  if [ "$total" -gt "$QUOTA" ]; then
+    echo "aws.sh: these machines have $total vCPU, and the quota is $QUOTA (QUOTA)" >&2
+    exit 1
+  fi
   me=$(run_out 203.0.113.10 curl --fail --silent --show-error https://checkip.amazonaws.com)
   subnet=$(run_out subnet-0example aws ec2 describe-subnets --filters "Name=availability-zone,Values=$ZONE" Name=default-for-az,Values=true --query 'Subnets[0].SubnetId' --output text)
   vpc=$(run_out vpc-0example aws ec2 describe-subnets --subnet-ids "$subnet" --query 'Subnets[0].VpcId' --output text)
@@ -86,12 +140,14 @@ up() {
     echo "BENCH_ZONE=$ZONE"
     echo "BENCH_REPLICAS=$REPLICAS"
     echo "BENCH_BUCKET=$bucket"
+    echo "BENCH_BUCKET_REGION=${BUCKET_REGION:-us-east-1}"
+    echo "BENCH_SETUP=$SETUP"
+    echo "BENCH_VCPU=$total"
   } > "$hosts"
-  local roles=(server database load) role type disk cost
-  for n in $(seq 1 "$REPLICAS"); do roles+=("replica$n"); done
-  for role in "${roles[@]}"; do
-    type=$SERVER_TYPE disk=100 cost=$server_price
-    [ "$role" = load ] && type=$LOAD_TYPE disk=$LOAD_DISK cost=$load_price
+  local disk cost
+  for role in $(roles); do
+    type=$(type_of "$role") disk=100 cost=$(cat "$work/price-$role")
+    [ "$role" = load ] && disk=$LOAD_DISK
     ids=$(run_out "i-0$role" aws ec2 run-instances --image-id "$image" --instance-type "$type" --key-name "$NAME" --security-group-ids "$group" \
       --subnet-id "$subnet" --associate-public-ip-address --metadata-options HttpTokens=required ${profile[@]+"${profile[@]}"} \
       --block-device-mappings "DeviceName=/dev/sda1,Ebs={VolumeSize=$disk,VolumeType=gp3}" \
@@ -130,5 +186,5 @@ down() {
 case "${1:-}" in
   up) up ;;
   down) down ;;
-  *) sed -n '2,13p' "$0" | cut -c3- >&2; exit 2 ;;
+  *) sed -n '2,18p' "$0" | cut -c3- >&2; exit 2 ;;
 esac
