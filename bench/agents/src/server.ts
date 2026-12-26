@@ -51,8 +51,9 @@ export class Servers {
     this.dir = dir;
     this.#template = template;
     this.#bundle = bundle !== undefined;
-    this.#args = bundle ? ['--package-bundle', resolve(bundle)] : ['--package', fixture];
-    this.#env = bundle ? {} : { REFHIR_SKIP_DEFAULT_PACKAGES: '1' };
+    // ReFHIR has no flag for the bundle: it reads REFHIR_PACKAGE_BUNDLE.
+    this.#args = bundle ? [] : ['--package', fixture];
+    this.#env = bundle ? { REFHIR_PACKAGE_BUNDLE: resolve(bundle) } : { REFHIR_SKIP_DEFAULT_PACKAGES: '1' };
   }
 
   /**

@@ -17,6 +17,10 @@ impl ReadSet {
         self.indexed.entry(index).or_default().push(interval);
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.indexed.is_empty()
+    }
+
     pub fn overlaps(&self, index: &IndexId, key: &[u8]) -> bool {
         match self.indexed.get(index) {
             Some(intervals) => intervals.iter().any(|interval| interval.contains(key)),
@@ -34,6 +38,10 @@ impl ReadSet {
         None
     }
 
+    pub fn interval_count(&self) -> usize {
+        self.indexed.values().map(Vec::len).sum()
+    }
+
     /// The indexes it reads.
     pub fn indexes(&self) -> impl Iterator<Item = &IndexId> {
         self.indexed.keys()
@@ -49,7 +57,7 @@ impl ReadSet {
     /// Short summary for reactive-engine tracing.
     pub fn summary(&self) -> String {
         let indexes = self.indexed.len();
-        let intervals = self.indexed.values().map(|v| v.len()).sum::<usize>();
+        let intervals = self.interval_count();
         format!("{indexes} index(es), {intervals} interval(s)")
     }
 }

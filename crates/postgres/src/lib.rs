@@ -22,6 +22,7 @@ mod disk;
 mod lease;
 mod listen;
 mod migrate;
+mod overlay;
 mod scope;
 mod shared;
 mod tenant;

@@ -45,6 +45,11 @@ func Load(ctx context.Context, c *fhir.Client, dir string, threads int, each fun
 	if err != nil {
 		return nil, err
 	}
+	return LoadFiles(ctx, c, shared, patients, threads, each)
+}
+
+// LoadFiles is Load for a list of Bundles, such as the shards of one tenant.
+func LoadFiles(ctx context.Context, c *fhir.Client, shared, patients []string, threads int, each func(time.Duration, error)) (*Loaded, error) {
 	out := &Loaded{Method: "api", Threads: threads, Bundles: len(shared) + len(patients), Refusals: []Refusal{}}
 	var resources, bytes atomic.Int64
 	var mu sync.Mutex

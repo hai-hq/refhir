@@ -6,6 +6,7 @@
 use std::collections::BTreeMap;
 use std::ops::Bound;
 
+use refhir_persistence::work;
 use refhir_types::{IndexId, Timestamp};
 
 use crate::reads::ReadSet;
@@ -52,9 +53,24 @@ impl WriteLog {
     }
 
     pub fn is_stale(&self, reads: &ReadSet, from: Timestamp, to: Timestamp) -> Option<OccConflict> {
+        let mut visited = 0u64;
+        let found = self.first_stale(reads, from, to, &mut visited);
+        work::add(|work| work.keys_checked += visited);
+        found
+    }
+
+    fn first_stale(
+        &self,
+        reads: &ReadSet,
+        from: Timestamp,
+        to: Timestamp,
+        visited: &mut u64,
+    ) -> Option<OccConflict> {
         for (index, by_ts) in &self.by_index {
+            *visited += 1;
             for (ts, keys) in by_ts.range((Bound::Excluded(from), Bound::Included(to))) {
                 for key in keys {
+                    *visited += 1;
                     if reads.overlaps(index, key) {
                         return Some(OccConflict {
                             index_id: index.clone(),
@@ -96,6 +112,8 @@ impl PendingWrites {
     }
 
     pub fn is_stale(&self, reads: &ReadSet) -> Option<OccConflict> {
+        let visited = self.by_ts.values().map(Vec::len).sum::<usize>() as u64;
+        work::add(|work| work.keys_checked += visited);
         for (ts, keys) in &self.by_ts {
             if let Some((index_id, key)) = reads.first_overlap(keys) {
                 return Some(OccConflict {

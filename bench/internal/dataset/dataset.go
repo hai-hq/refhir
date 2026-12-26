@@ -27,6 +27,8 @@ type Settings struct {
 	Patients      int    `json:"patients_asked"`
 	ReferenceDate string `json:"reference_date"`
 	Location      string `json:"location"`
+	// YearsOfHistory is Synthea's exporter.years_of_history when the scale sets one (M1).
+	YearsOfHistory int `json:"years_of_history,omitempty"`
 }
 
 // Manifest describes a data set.
@@ -115,6 +117,7 @@ type object = map[string]any
 type bundle struct {
 	byType map[string][]object
 	id     string // the patient's Synthea identifier
+	texts  map[string][][2][]string
 }
 
 func readBundle(path string) (*bundle, []object, int64, error) {

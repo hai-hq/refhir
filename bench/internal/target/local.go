@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -30,7 +31,18 @@ type Variant struct {
 	SMART bool
 	// Empty starts from an empty database even when a prepared one was given.
 	Empty bool
+	// Env is more environment of the server, such as the access keys of an object store.
+	Env map[string]string
+	// Secrets are environment variables of the server that the harness fills with a new random
+	// value for each start.
+	Secrets []string
 }
+
+// DataPlaceholder in a config is the folder that holds the server's own files.
+const DataPlaceholder = "{data}"
+
+// tenantsConfig lets the benchmark's Postgres role, a superuser, serve every tenant.
+const tenantsConfig = "[tenants]\nallow_row_security_bypass = true\n"
 
 // Default is the configuration every suite runs unless it says otherwise.
 var Default = Variant{}
@@ -70,6 +82,9 @@ type localServer struct {
 	names     []string // the role of each process
 	container string
 	bin       string
+	env       []string
+	args      [][]string // the arguments of each process, to start it again
+	exits     []chan struct{}
 	fixture   string
 	// readyAfter is how long the primary took from its start to /readyz.
 	readyAfter time.Duration
@@ -98,7 +113,25 @@ func startLocal(ctx context.Context, o *Options, variant Variant) (*Target, erro
 
 	config := BaseConfig
 	if variant.Config != "" {
-		config += "\n" + variant.Config
+		config += "\n" + strings.ReplaceAll(variant.Config, DataPlaceholder, dir)
+	}
+	if len(o.Tenants) > 0 {
+		if o.Backend == SQLite {
+			return nil, fmt.Errorf("tenants need a Postgres backend")
+		}
+		config += "\n" + tenantsConfig
+		l.env = append(l.env, "REFHIR_ADMIN_TOKEN="+randomHex())
+		t.AdminToken = strings.TrimPrefix(l.env[len(l.env)-1], "REFHIR_ADMIN_TOKEN=")
+		t.Tenants = o.Tenants
+	}
+	for key, value := range variant.Env {
+		l.env = append(l.env, key+"="+value)
+	}
+	for _, name := range variant.Secrets {
+		l.env = append(l.env, name+"="+randomHex())
+		if name == "REFHIR_CLUSTER_SECRET" {
+			t.ClusterSecret = strings.TrimPrefix(l.env[len(l.env)-1], name+"=")
+		}
 	}
 	if o.Bundle != "" {
 		bundle, err := filepath.Abs(o.Bundle)
@@ -163,6 +196,9 @@ func startLocal(ctx context.Context, o *Options, variant Variant) (*Target, erro
 		}
 	}
 	flags := database
+	if len(o.Tenants) > 0 {
+		flags = append(slices.Clone(flags), "--all-tenants")
+	}
 	if variant.SMART {
 		t.DCRToken = randomHex()
 		flags = append(flags, "--smart", "--smart-demo-login", "--smart-dcr-token", t.DCRToken, "--smart-confidential-secret", randomHex())
@@ -179,7 +215,11 @@ func startLocal(ctx context.Context, o *Options, variant Variant) (*Target, erro
 			t.Replicas = append(t.Replicas, base)
 		}
 	}
+	t.IgnoredSections = ignoredSections(tail(filepath.Join(dir, "server.log")))
 	if err := t.signIn(ctx); err != nil {
+		return nil, err
+	}
+	if err := t.EnsureTenants(ctx); err != nil {
 		return nil, err
 	}
 	ok = true
@@ -203,23 +243,18 @@ func (l *localServer) start(ctx context.Context, name string, flags []string) (s
 		return "", err
 	}
 	defer log.Close()
-	cmd := exec.Command(l.bin, args...)
-	cmd.Dir, cmd.Stdout, cmd.Stderr = l.dir, log, log
-	cmd.Env = os.Environ()
-	if l.fixture != "" {
-		cmd.Env = append(cmd.Env, "REFHIR_SKIP_DEFAULT_PACKAGES=1")
-	}
-	started := time.Now()
-	if err := cmd.Start(); err != nil {
+	cmd, exited, err := l.run(args, log)
+	if err != nil {
 		return "", err
 	}
-	l.procs, l.names = append(l.procs, cmd), append(l.names, name)
+	started := time.Now()
+	l.procs, l.exits, l.names, l.args = append(l.procs, cmd), append(l.exits, exited), append(l.names, name), append(l.args, args)
 	if name == "server" {
 		l.flags = host.RedactFlags(args)
 	}
 	base := "http://" + address
-	if err := WaitReady(ctx, base, 3*time.Minute); err != nil {
-		return "", fmt.Errorf("%w\n%s", err, tail(log.Name()))
+	if err := waitStarted(ctx, base, exited, 3*time.Minute); err != nil {
+		return "", startError(err, tail(log.Name()))
 	}
 	if name == "server" {
 		l.readyAfter = time.Since(started)
@@ -251,7 +286,7 @@ func (l *localServer) runImport(ctx context.Context, database, dirs []string) (*
 	var out bytes.Buffer
 	cmd := exec.CommandContext(ctx, l.bin, args...)
 	cmd.Dir, cmd.Stdout, cmd.Stderr = l.dir, io.MultiWriter(&out, os.Stdout), io.MultiWriter(log, os.Stderr)
-	cmd.Env = os.Environ()
+	cmd.Env = append(os.Environ(), l.env...)
 	if l.fixture != "" {
 		cmd.Env = append(cmd.Env, "REFHIR_SKIP_DEFAULT_PACKAGES=1")
 	}
@@ -268,6 +303,44 @@ func (l *localServer) runImport(ctx context.Context, database, dirs []string) (*
 		return nil, err
 	}
 	return &Imported{Resources: resources, Seconds: time.Since(started).Seconds()}, nil
+}
+
+// run starts one ReFHIR process. The channel closes when it ends.
+func (l *localServer) run(args []string, log *os.File) (*exec.Cmd, chan struct{}, error) {
+	cmd := exec.Command(l.bin, args...)
+	cmd.Dir, cmd.Stdout, cmd.Stderr = l.dir, log, log
+	cmd.Env = append(os.Environ(), l.env...)
+	if l.fixture != "" {
+		cmd.Env = append(cmd.Env, "REFHIR_SKIP_DEFAULT_PACKAGES=1")
+	}
+	if err := cmd.Start(); err != nil {
+		return nil, nil, err
+	}
+	exited := make(chan struct{})
+	go func() { _ = cmd.Wait(); close(exited) }()
+	return cmd, exited, nil
+}
+
+// restart stops the primary, with SIGKILL when hard, and starts it again on the same database.
+func (l *localServer) restart(ctx context.Context, base string, hard bool) error {
+	cmd := l.procs[0]
+	if hard {
+		_ = cmd.Process.Kill()
+	} else {
+		_ = cmd.Process.Signal(syscall.SIGTERM)
+	}
+	<-l.exits[0]
+	log, err := os.OpenFile(filepath.Join(l.dir, "server.log"), os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	defer log.Close()
+	next, exited, err := l.run(l.args[0], log)
+	if err != nil {
+		return err
+	}
+	l.procs[0], l.exits[0] = next, exited
+	return waitStarted(ctx, base, exited, 3*time.Minute)
 }
 
 // startPostgres runs Postgres in a container with the settings a published run needs.
@@ -308,13 +381,11 @@ func (l *localServer) stop() {
 	for i := len(l.procs) - 1; i >= 0; i-- {
 		cmd := l.procs[i]
 		_ = cmd.Process.Signal(syscall.SIGTERM)
-		done := make(chan struct{})
-		go func() { _ = cmd.Wait(); close(done) }()
 		select {
-		case <-done:
+		case <-l.exits[i]:
 		case <-time.After(20 * time.Second):
 			_ = cmd.Process.Kill()
-			<-done
+			<-l.exits[i]
 		}
 	}
 	l.procs = nil
@@ -370,11 +441,11 @@ func (t *Target) Snapshot(ctx context.Context, path string) error {
 		cmd.Stdout, cmd.Stderr = out, os.Stderr
 		return cmd.Run()
 	}
-	for _, cmd := range l.procs {
+	for i, cmd := range l.procs {
 		_ = cmd.Process.Signal(syscall.SIGTERM)
-		_ = cmd.Wait()
+		<-l.exits[i]
 	}
-	l.procs = nil
+	l.procs, l.exits = nil, nil
 	// The last connection writes the log back when it closes. A copy without it would lose writes.
 	if info, err := os.Stat(l.sqlite + "-wal"); err == nil && info.Size() > 0 {
 		return fmt.Errorf("%s-wal still holds %d bytes: the server did not stop cleanly", l.sqlite, info.Size())

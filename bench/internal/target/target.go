@@ -5,12 +5,14 @@ package target
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"time"
 
@@ -43,9 +45,20 @@ type Target struct {
 	DCRToken string `json:"dcr_token,omitempty"`
 	// Imported is what `refhir import` loaded before the server started, when Options.Import was set.
 	Imported *Imported `json:"-"`
+	// Setup names the machines of a Suite D setup, such as medium-two (bench/infra/aws.sh).
+	Setup string `json:"setup,omitempty"`
+	// Tenants are the tenants the server serves from one Postgres database (--all-tenants), and
+	// AdminToken creates them.
+	Tenants    []string `json:"tenants,omitempty"`
+	AdminToken string   `json:"admin_token,omitempty"`
+	// ClusterSecret is the secret of the commit stream, when an arm turns it on.
+	ClusterSecret string `json:"cluster_secret,omitempty"`
+	// IgnoredSections are the config sections the server said it does not read.
+	IgnoredSections []string `json:"ignored_sections,omitempty"`
 
-	local *localServer
-	token *tokenSource
+	local   *localServer
+	token   *tokenSource
+	restart string
 }
 
 // Local reports whether the harness started the server on this machine.
@@ -74,7 +87,12 @@ type Options struct {
 	// BENCH_STATE (empty or prepared), BENCH_VARIANT and BENCH_CONFIG, and rewrites the targets file.
 	Reset string
 	// Import lists folders that `refhir import` loads before a local server starts (bench/data).
-	Import  []string
+	Import []string
+	// Restart is a command that stops the remote primary and starts it again on the same database.
+	// It gets BENCH_RESTART (soft or hard).
+	Restart string
+	// Tenants makes a local server serve these tenants from one Postgres database.
+	Tenants []string
 	Repeats int
 	Warmup  time.Duration
 	Window  time.Duration
@@ -86,6 +104,11 @@ func Flags(fs *flag.FlagSet) *Options {
 	fs.BoolVar(&o.Local, "local", false, "start ReFHIR on this machine; the results are marked local and are never published")
 	fs.StringVar(&o.Targets, "targets", "", "file that describes the machines under test (see bench/infra)")
 	fs.StringVar(&o.Reset, "reset", "", "with --targets: a command that restarts the server with another state or variant (bench/infra/reset.sh)")
+	fs.StringVar(&o.Restart, "restart", "", "with --targets: a command that restarts the primary on the same database (bench/infra/restart.sh)")
+	fs.Func("tenants", "with --local: serve these tenants from one Postgres database, such as t1,t2,t3", func(s string) error {
+		o.Tenants = strings.FieldsFunc(s, func(r rune) bool { return r == ',' })
+		return nil
+	})
 	fs.StringVar(&o.Bin, "refhir-bin", "../target/release/refhir", "with --local: the ReFHIR binary")
 	fs.StringVar(&o.Bundle, "package-bundle", "", "with --local: the file made by `refhir package-bundle`; without one the R4 fixture is installed")
 	fs.StringVar(&o.Backend, "backend", SQLite, "with --local: sqlite, postgres or postgres-replicas")
@@ -128,12 +151,16 @@ func Open(ctx context.Context, o *Options, variant Variant) (*Target, error) {
 	if env := os.Getenv("BENCH_POSTGRES_URL"); env != "" {
 		t.PostgresURL = env
 	}
+	t.restart = o.Restart
 	for _, base := range append([]string{t.Primary}, t.Replicas...) {
 		if err := WaitReady(ctx, base, time.Minute); err != nil {
 			return nil, err
 		}
 	}
-	return t, t.signIn(ctx)
+	if err := t.signIn(ctx); err != nil {
+		return nil, err
+	}
+	return t, t.EnsureTenants(ctx)
 }
 
 func reset(ctx context.Context, o *Options, variant Variant) error {
@@ -145,10 +172,22 @@ func reset(ctx context.Context, o *Options, variant Variant) error {
 	if variant.SMART {
 		smart = "1"
 	}
+	var env []string
+	for key, value := range variant.Env {
+		env = append(env, key+"="+value)
+	}
+	slices.Sort(env)
+	var stderr strings.Builder
 	cmd := exec.CommandContext(ctx, "sh", "-c", o.Reset)
-	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
-	cmd.Env = append(os.Environ(), "BENCH_STATE="+state, "BENCH_VARIANT="+variant.Name, "BENCH_CONFIG="+BaseConfig+"\n"+variant.Config, "BENCH_SMART="+smart, "BENCH_TARGETS="+o.Targets)
-	if err := cmd.Run(); err != nil {
+	cmd.Stdout, cmd.Stderr = os.Stdout, io.MultiWriter(os.Stderr, &stderr)
+	cmd.Env = append(os.Environ(), "BENCH_STATE="+state, "BENCH_VARIANT="+variant.Name, "BENCH_CONFIG="+BaseConfig+"\n"+variant.Config, "BENCH_SMART="+smart, "BENCH_TARGETS="+o.Targets,
+		"BENCH_SERVER_ENV="+strings.Join(env, "\n"), "BENCH_SECRETS="+strings.Join(variant.Secrets, ","), "BENCH_TENANT_NAMES="+strings.Join(o.Tenants, ","))
+	err := cmd.Run()
+	var exit *exec.ExitError
+	if errors.As(err, &exit) && exit.ExitCode() == refusedExit {
+		return &RefusedError{Log: stderr.String()}
+	}
+	if err != nil {
 		return fmt.Errorf("--reset: %w", err)
 	}
 	return nil

@@ -1,6 +1,7 @@
 // data describes, loads and prepares the benchmark data sets that build.sh generates.
 //
-//	go run ./data manifest --dir sets/S           write manifest.json
+//	go run ./data manifest --dir sets/S           write manifest.json, manifest-d.json, and tenants/
+//	go run ./data manifest-d --dir sets/S         write manifest-d.json and the tenants' manifests
 //	go run ./data load --dir sets/S --url http://…   load a running server, and list what it refuses
 //	go run ./data prepare --dir sets/S            make the database files the suites start from
 //	go run ./data prepare --dir sets/M --import on  the same, loaded with `refhir import`
@@ -32,7 +33,7 @@ func main() {
 
 func run(ctx context.Context, args []string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("say what to do: manifest, load or prepare")
+		return fmt.Errorf("say what to do: manifest, manifest-d, load or prepare")
 	}
 	command := args[0]
 	fs := flag.NewFlagSet("data "+command, flag.ExitOnError)
@@ -61,7 +62,16 @@ func run(ctx context.Context, args []string) error {
 			return err
 		}
 		fmt.Printf("%d resources in %d files, %.1f MB, %d search cases\n", m.TotalResources, m.Files, float64(m.TotalBytes)/1e6, len(m.Cases))
-		return write(filepath.Join(*dir, "manifest.json"), m)
+		if err := write(filepath.Join(*dir, "manifest.json"), m); err != nil {
+			return err
+		}
+		return manifestD(*dir, settings, true)
+	case "manifest-d":
+		m, err := dataset.Read(*dir)
+		if err != nil {
+			return err
+		}
+		return manifestD(*dir, m.Settings, false)
 	case "load":
 		loaded, err := load(ctx, fhir.New(*url, []string{*url}, nil, *threads), *dir, *threads)
 		if err != nil {
@@ -75,6 +85,48 @@ func run(ctx context.Context, args []string) error {
 		return prepare(ctx, shared, *dir, *threads, *backends, *importMode)
 	}
 	return fmt.Errorf("no command %q", command)
+}
+
+// manifestD writes manifest-d.json, the search cases of Suite D. For a data set with tenants it
+// writes tenants/<name>/manifest.json and manifest-d.json too: each tenant's searches have answers of
+// their own. tenants says whether to write the tenants' manifest.json, which manifest-d keeps.
+func manifestD(dir string, settings dataset.Settings, tenants bool) error {
+	d, err := dataset.DescribeD(dir, nil)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("%d search cases of Suite D\n", len(d.Cases))
+	if err := write(filepath.Join(dir, "manifest-d.json"), d); err != nil {
+		return err
+	}
+	list, err := dataset.ReadTenants(dir)
+	if err != nil {
+		return err
+	}
+	for _, t := range list {
+		out := dataset.TenantDir(dir, t.Name)
+		if err := os.MkdirAll(out, 0o755); err != nil {
+			return err
+		}
+		if _, err := os.Stat(filepath.Join(out, "manifest.json")); tenants || err != nil {
+			m, err := dataset.DescribeTenant(dir, t, settings)
+			if err != nil {
+				return err
+			}
+			if err := write(filepath.Join(out, "manifest.json"), m); err != nil {
+				return err
+			}
+		}
+		td, err := dataset.DescribeD(dir, &t)
+		if err != nil {
+			return err
+		}
+		if err := write(filepath.Join(out, "manifest-d.json"), td); err != nil {
+			return err
+		}
+		fmt.Printf("tenant %s: %d shards, %d search cases of Suite D\n", t.Name, len(t.Shards), len(td.Cases))
+	}
+	return nil
 }
 
 func load(ctx context.Context, c *fhir.Client, dir string, threads int) (*dataset.Loaded, error) {
