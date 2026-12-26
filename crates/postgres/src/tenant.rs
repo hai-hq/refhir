@@ -339,37 +339,57 @@ fn mark_restored(
     read_tenant(client, name)
 }
 
-/// Replaces the settings of tenant `name`, or only marks it changed when `settings` is `None`, and
-/// announces the registry as changed so that every process that serves the tenant looks again. A
-/// deleted tenant is not changed. `None` when there is no such tenant.
+/// Marks tenant `name` changed, and announces the registry as changed so that every process that
+/// serves the tenant looks again. A deleted tenant is not changed. `None` when there is no such
+/// tenant.
 fn mark_changed(
     client: &mut impl GenericClient,
     name: &str,
-    settings: Option<&JsonValue>,
 ) -> Result<Option<Tenant>, PersistError> {
-    let changed = match settings {
-        Some(settings) => client.execute(
-            &format!(
-                "UPDATE {REGISTRY} SET settings = $2::text::jsonb, updated_at = now() \
-                 WHERE name = $1 AND id > 0 AND name <> '{WARM_TENANT}' AND deleted_at IS NULL"
-            ),
-            &[&name, &settings.to_string()],
-        ),
-        None => client.execute(
+    let changed = client
+        .execute(
             &format!(
                 "UPDATE {REGISTRY} SET updated_at = now() \
                  WHERE name = $1 AND id > 0 AND name <> '{WARM_TENANT}' AND deleted_at IS NULL"
             ),
             &[&name],
-        ),
-    }
-    .map_err(definite)?;
+        )
+        .map_err(definite)?;
     if changed > 0 {
-        client
-            .batch_execute(&format!("NOTIFY {REGISTRY_CHANNEL}"))
-            .map_err(definite)?;
+        announce_registry(client)?;
     }
     read_tenant(client, name)
+}
+
+/// Replaces the settings of `tenant` if it is still as it was read. Two of these at once are told
+/// apart by the row itself: the second waits for the first, and then no longer finds the row it
+/// read.
+fn replace_settings(
+    client: &mut impl GenericClient,
+    tenant: &Tenant,
+    settings: &JsonValue,
+) -> Result<Option<Tenant>, PersistError> {
+    let changed = client
+        .execute(
+            &format!(
+                "UPDATE {REGISTRY} SET settings = $2::text::jsonb, updated_at = now() \
+                 WHERE name = $1 AND id > 0 AND name <> '{WARM_TENANT}' AND deleted_at IS NULL \
+                 AND updated_at::text = $3"
+            ),
+            &[&tenant.name, &settings.to_string(), &tenant.updated_at],
+        )
+        .map_err(definite)?;
+    if changed == 0 {
+        return Ok(None);
+    }
+    announce_registry(client)?;
+    read_tenant(client, &tenant.name)
+}
+
+fn announce_registry(client: &mut impl GenericClient) -> Result<(), PersistError> {
+    client
+        .batch_execute(&format!("NOTIFY {REGISTRY_CHANNEL}"))
+        .map_err(definite)
 }
 
 /// The deleted tenants whose grace period is over.
@@ -434,21 +454,22 @@ impl SharedConnections {
         self.with_registry(|client| mark_restored(client, name))
     }
 
-    /// Replaces the settings of tenant `name` and announces the change, so every process that
-    /// serves it applies them. The tenant as it is now; `None` when there is no such tenant. A
-    /// deleted tenant keeps the settings it has.
+    /// Replaces the settings of `tenant`, as it was read, and announces the change, so every
+    /// process that serves it applies them. The tenant as it is now; `None`, with nothing written,
+    /// when it is no longer as it was read (changed, deleted or removed meanwhile): read it again,
+    /// and make the change to what it is then.
     pub fn update_tenant_settings(
         &self,
-        name: &str,
+        tenant: &Tenant,
         settings: &JsonValue,
     ) -> Result<Option<Tenant>, PersistError> {
-        self.with_registry(|client| mark_changed(client, name, Some(settings)))
+        self.with_registry(|client| replace_settings(client, tenant, settings))
     }
 
     /// Marks tenant `name` changed without changing its settings, and announces it: what a tenant
     /// keeps in its own rows (a key rotated, say) reaches every process that serves it.
     pub fn touch_tenant(&self, name: &str) -> Result<Option<Tenant>, PersistError> {
-        self.with_registry(|client| mark_changed(client, name, None))
+        self.with_registry(|client| mark_changed(client, name))
     }
 
     /// The deleted tenants whose grace period is over.

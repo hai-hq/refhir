@@ -1411,6 +1411,7 @@ async fn sync_ws(
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let session = session.map(|Extension(session)| session);
+    let storage = crate::tenancy::StorageLimit::current();
     // The upgrade is one request, but the connection that follows is many. It keeps the
     // scope of the request that opened it, so each message can be limited and attributed.
     let scope = crate::governance::current();
@@ -1460,6 +1461,7 @@ async fn sync_ws(
                         cards,
                         max_message: app.config.max_request_bytes,
                         max_assumptions: app.config.max_assumptions,
+                        storage,
                     },
                     session,
                     scope,

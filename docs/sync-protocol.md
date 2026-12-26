@@ -428,12 +428,12 @@ The first `QueryUpdated` of an `Add` that joins a running query is the result th
 | `baseVersion` does not match | `FatalError` | Dropped |
 | An `Add` fails: unknown or write operation, scope, bad arguments, not found, rate limit, query cap | `QueryFailed`, with a `code`, in the `Transition` that answers the `ModifyQuerySet` | Stays open. The query is not registered. |
 | A re-run fails after the query was registered | `QueryFailed`, with a `code`, in a pushed `Transition` | Stays open. See below. |
-| A mutation fails: scope, validation, conflict, rate limit, no primary | `MutationResponse` with `success: false` and an `OperationOutcome` in `result` | Stays open |
+| A mutation fails: scope, validation, conflict, rate limit, a full tenant, no primary | `MutationResponse` with `success: false` and an `OperationOutcome` in `result` | Stays open |
 | The upgrade is refused | HTTP 401 or 429 before any WebSocket exists | None |
 
 When the server ends a connection itself, as after a `FatalError`, it does not send a Close frame. It drops the socket, so a client usually sees an abnormal closure with no close code.
 
-`OperationOutcome` issue codes the server produces for mutations: `forbidden` (scope), `throttled`, `transient` (a replica that cannot reach the primary, or a write shed for write contention, which you can send again), `not-found`, `deleted`, `conflict`, `invalid`, `not-supported`, `exception`, or the issues of a validation outcome. Scope refusals are plain text in `diagnostics`, such as `scope does not allow Patient/create`.
+`OperationOutcome` issue codes the server produces for mutations: `forbidden` (scope), `throttled`, `too-costly` (the tenant stores more than its [`storage_bytes` limit](clustering.md#connections-and-limits-per-tenant) and the operation could store more, where REST answers `507`; reads and deletes go on), `transient` (a replica that cannot reach the primary, or a write shed for write contention, which you can send again), `not-found`, `deleted`, `conflict`, `invalid`, `not-supported`, `exception`, or the issues of a validation outcome. Scope refusals are plain text in `diagnostics`, such as `scope does not allow Patient/create`.
 
 `QueryFailed.error` strings written by the server itself include `{path} writes and cannot be subscribed`, `{path} signs a new card each time it runs and cannot be subscribed: send it as a Mutation`, `scope does not allow {path}`, `invalid value "{value}" for search parameter {name} on {type}: {what was expected}` (a search value that cannot be read as its type, such as a date that is not one: a live query is never lenient, so it fails now rather than staying empty, and `Prefer: handling=lenient` has no say in it), `token is limited to a different patient`, `too many live queries: a connection may hold {cap}`, and the rate and quota messages in the next section.
 

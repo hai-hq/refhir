@@ -1092,6 +1092,17 @@ fn issue_card(host: &Host, tenant: &str) -> String {
 
 /// The `MutationResponse` to `Patient/$health-cards-issue` for p1, sent over `tenant`'s `/sync`.
 fn issue_over_sync(host: &Host, tenant: &str) -> Value {
+    mutate_over_sync(
+        host,
+        tenant,
+        "Patient/$health-cards-issue",
+        json!({"id": "p1", "resource": {"resourceType": "Parameters",
+            "parameter": [{"name": "credentialType", "valueUri": "Immunization"}]}}),
+    )
+}
+
+/// The `MutationResponse` to one operation, on a socket of its own.
+fn mutate_over_sync(host: &Host, tenant: &str, path: &str, args: Value) -> Value {
     let url = format!(
         "{}/t/{tenant}/sync",
         host.base().replacen("http://", "ws://", 1)
@@ -1099,10 +1110,7 @@ fn issue_over_sync(host: &Host, tenant: &str) -> Value {
     let (mut socket, _) = tungstenite::connect(url).expect("open /sync");
     socket
         .send(tungstenite::Message::Text(
-            json!({"type": "Mutation", "requestId": 1, "udfPath": "Patient/$health-cards-issue",
-                "args": {"id": "p1", "resource": {"resourceType": "Parameters",
-                    "parameter": [{"name": "credentialType", "valueUri": "Immunization"}]}}})
-            .to_string(),
+            json!({"type": "Mutation", "requestId": 1, "udfPath": path, "args": args}).to_string(),
         ))
         .unwrap();
     loop {
@@ -1639,7 +1647,8 @@ fn a_tenant_given_its_own_address_names_it_and_can_be_moved_without_a_restart() 
         return;
     };
     let (_database, app) = database_of_an_ordinary_role(&admin, "hostaddress");
-    let mut host = Host::start_with_package("address", &app, &[], refhir_fhir::cards_dir());
+    let args = ["--smart-demo-login"];
+    let mut host = Host::start_with_package("address", &app, &args, refhir_fhir::cards_dir());
     host.wait_ready();
 
     // A proxy in front serves the tenant at an address no template makes: its server ID, with an
@@ -1661,15 +1670,22 @@ fn a_tenant_given_its_own_address_names_it_and_can_be_moved_without_a_restart() 
     let template = |name: &str| format!("{}/t/{name}", host.base());
     assert_eq!(plain["public_url"], template("plain"));
     assert!(plain["settings"].get("public_url").is_none(), "{plain}");
+    // One with SMART on, which has an authorization server for discovery to name.
+    let login = "fs-login";
+    let login_gateway = "http://localhost:3007/fhir/fs_login";
+    let mut body = create_body(login);
+    body["smart"] = json!(true);
+    body["public_url"] = json!(login_gateway);
+    let (status, body) = host.admin("POST", "/admin/tenants", Some(body));
+    assert_eq!(status, 201, "{body}");
 
     // SMART discovery and the cards name it; requests still find the tenant by its path.
+    let discovery = |name: &str| {
+        let url = format!("{}/t/{name}/.well-known/smart-configuration", host.base());
+        call("GET", &url, &[], None)
+    };
     let smart = |name: &str| {
-        let (status, document) = call(
-            "GET",
-            &format!("{}/t/{name}/.well-known/smart-configuration", host.base()),
-            &[],
-            None,
-        );
+        let (status, document) = discovery(name);
         assert_eq!(status, 200, "{name}: {document}");
         document
     };
@@ -1677,24 +1693,32 @@ fn a_tenant_given_its_own_address_names_it_and_can_be_moved_without_a_restart() 
         let card = issue_card(&host, name);
         verified_claims(&card, &key_set(&host, name)).unwrap()["iss"].clone()
     };
-    let document = smart(tenant);
-    assert_eq!(document["issuer"], gateway);
+    let document = smart(login);
+    assert_eq!(document["issuer"], login_gateway);
     for (member, path) in [
         ("authorization_endpoint", "/oauth/authorize"),
         ("token_endpoint", "/oauth/token"),
         ("jwks_uri", "/.well-known/jwks.json"),
     ] {
-        assert_eq!(document[member], format!("{gateway}{path}"), "{member}");
+        assert_eq!(
+            document[member],
+            format!("{login_gateway}{path}"),
+            "{member}"
+        );
     }
+    assert_eq!(discovery(tenant).0, 404, "SMART is off, so there is none");
     seed_card_material(&host, tenant);
     seed_card_material(&host, "plain");
     assert_eq!(iss(tenant), format!("{gateway}/health-cards"));
     // The tenant without one keeps the template's address.
-    assert_eq!(smart("plain")["issuer"], template("plain"));
     assert_eq!(iss("plain"), format!("{}/health-cards", template("plain")));
 
     // What is not an absolute http(s) address with no query or fragment is refused: no tenant is
     // made, and the one that exists keeps its address.
+    let patch = |name: &str, url: Value| {
+        let path = format!("/admin/tenants/{name}");
+        host.admin("PATCH", &path, Some(json!({"public_url": url})))
+    };
     for url in [
         "gw.example.org/fhir",
         "ftp://gw.example.org/fhir",
@@ -1707,40 +1731,37 @@ fn a_tenant_given_its_own_address_names_it_and_can_be_moved_without_a_restart() 
         body["public_url"] = json!(url);
         let (status, body) = host.admin("POST", "/admin/tenants", Some(body));
         assert_eq!(status, 400, "{url:?}: {body}");
-        let (status, body) = host.admin(
-            "PATCH",
-            &format!("/admin/tenants/{tenant}"),
-            Some(json!({"public_url": url})),
-        );
-        assert_eq!(status, 400, "{url:?}: {body}");
+        for name in [tenant, login] {
+            let (status, body) = patch(name, json!(url));
+            assert_eq!(status, 400, "{url:?}: {body}");
+        }
     }
     assert_eq!(host.admin("GET", "/admin/tenants/refused", None).0, 404);
-    assert_eq!(smart(tenant)["issuer"], gateway);
+    assert_eq!(iss(tenant), format!("{gateway}/health-cards"));
+    assert_eq!(smart(login)["issuer"], login_gateway);
 
     // Moved with PATCH, it names the new address from the next request, with no restart; `null`
     // gives it the template's again.
     let moved = "https://gw.example.org/fhir/fs_9f71220f06a50a94";
-    let (status, body) = host.admin(
-        "PATCH",
-        &format!("/admin/tenants/{tenant}"),
-        Some(json!({"public_url": moved})),
-    );
-    assert_eq!(status, 200, "{body}");
-    assert_eq!(body["public_url"], moved);
+    let login_moved = "https://gw.example.org/fhir/fs_login";
+    for (name, moved) in [(tenant, moved), (login, login_moved)] {
+        let (status, body) = patch(name, json!(moved));
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["public_url"], moved);
+    }
     assert_eq!(
-        smart(tenant)["token_endpoint"],
-        format!("{moved}/oauth/token")
+        smart(login)["token_endpoint"],
+        format!("{login_moved}/oauth/token")
     );
     assert_eq!(iss(tenant), format!("{moved}/health-cards"));
-    let (status, body) = host.admin(
-        "PATCH",
-        &format!("/admin/tenants/{tenant}"),
-        Some(json!({"public_url": null})),
-    );
-    assert_eq!(status, 200, "{body}");
-    assert_eq!(body["public_url"], template(tenant));
-    assert!(body["settings"].get("public_url").is_none(), "{body}");
-    assert_eq!(smart(tenant)["issuer"], template(tenant));
+    for name in [tenant, login] {
+        let (status, body) = patch(name, Value::Null);
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["public_url"], template(name));
+        assert!(body["settings"].get("public_url").is_none(), "{body}");
+    }
+    assert_eq!(smart(login)["issuer"], template(login));
+    assert_eq!(iss(tenant), format!("{}/health-cards", template(tenant)));
 }
 
 const TARIFF: &str = "https://example.org/fhir/CodeSystem/tariff";
@@ -1963,13 +1984,12 @@ fn a_tenant_trusts_an_authorization_server_set_and_taken_away_without_a_restart(
     host.wait_serving("gated");
 
     let base = format!("{}/t/gated", host.base());
+    let discover = || {
+        let url = format!("{base}/.well-known/smart-configuration");
+        call("GET", &url, &[], None)
+    };
     let discovery = || {
-        let (status, document) = call(
-            "GET",
-            &format!("{base}/.well-known/smart-configuration"),
-            &[],
-            None,
-        );
+        let (status, document) = discover();
         assert_eq!(status, 200, "{document}");
         document
     };
@@ -1988,8 +2008,8 @@ fn a_tenant_trusts_an_authorization_server_set_and_taken_away_without_a_restart(
     assert_eq!(patients(None), 200);
     assert_eq!(patients(Some("not-a-token")), 401);
 
-    // `null` takes it away from the next request: discovery names the tenant's own server, and
-    // SMART off ignores a token again.
+    // `null` takes it away from the next request: with SMART off the tenant has no authorization
+    // server left for discovery to name, and it ignores a token again.
     let (status, body) = host.admin(
         "PATCH",
         "/admin/tenants/gated",
@@ -1997,7 +2017,7 @@ fn a_tenant_trusts_an_authorization_server_set_and_taken_away_without_a_restart(
     );
     assert_eq!(status, 200, "{body}");
     assert!(body["settings"].get("smart_trust").is_none(), "{body}");
-    assert_eq!(discovery()["issuer"], base);
+    assert_eq!(discover().0, 404);
     assert_eq!(patients(Some("not-a-token")), 200);
 
     let (status, body) = host.admin(
@@ -2019,4 +2039,282 @@ fn a_tenant_trusts_an_authorization_server_set_and_taken_away_without_a_restart(
     );
     assert_eq!(status, 400, "{body}");
     assert_eq!(discovery()["jwks_uri"], trust["jwks_uri"]);
+}
+
+#[test]
+fn a_tenants_limits_change_while_it_is_served_on_every_process_and_after_a_restart() {
+    let Some(admin) = admin_url("tenants host: limits changed") else {
+        return;
+    };
+    let (_database, app) = database_of_an_ordinary_role(&admin, "hostlimits");
+    // Storage is measured by the background once, before there is a tenant, and then not for an
+    // hour: what a new limit does here, it does without that.
+    let settings = types_package("limits");
+    let config = settings.join("limits.toml");
+    std::fs::write(
+        &config,
+        "[tenants]\nstorage_check_interval = \"1h\"\nconnections_per_tenant = 3\n\
+         [tenants.limits]\nstorage_bytes = 500000000\n",
+    )
+    .unwrap();
+    let config = config.to_str().unwrap();
+    let mut host = Host::start("limits", &app, &["--config", config]);
+    host.wait_ready();
+    let mut replica = Host::start(
+        "limits-replica",
+        &app,
+        &[
+            "--config",
+            config,
+            "--role",
+            "replica",
+            "--primary-url",
+            &host.base(),
+        ],
+    );
+    replica.wait_ready();
+    let mut body = create_body("sandbox");
+    body["limits"] = json!({"storage_bytes": 100000000, "connections": 2});
+    let (status, body) = host.admin("POST", "/admin/tenants", Some(body));
+    assert_eq!(status, 201, "{body}");
+    assert_eq!(
+        host.admin("POST", "/admin/tenants", Some(create_body("other")))
+            .0,
+        201
+    );
+    assert_eq!(put_patient(&host, "sandbox", "p1", "Ann"), 201);
+    assert_eq!(put_patient(&host, "sandbox", "p2", "Bee"), 201);
+    replica.wait_serving("sandbox");
+
+    let patch = |through: &Host, limits: Value| {
+        through.admin(
+            "PATCH",
+            "/admin/tenants/sandbox",
+            Some(json!({"limits": limits})),
+        )
+    };
+    let share = |host: &Host| {
+        let (_, health) = host.admin("GET", "/healthz?verbose=1", None);
+        health["tenants"]["sandbox"]["pool"]["max"].clone()
+    };
+    assert_eq!(share(&host), 2);
+
+    // Lowered under what the tenant holds, it refuses the next write, and keeps what it has.
+    let (status, body) = patch(&host, json!({"storage_bytes": 1}));
+    assert_eq!(status, 200, "{body}");
+    let own = json!({"storage_bytes": 1, "connections": 2});
+    assert_eq!(body["settings"]["limits"], own, "{body}");
+    assert_eq!(body["served"]["limits"], own, "{body}");
+    assert!(body["served"]["storage_bytes"].as_u64().unwrap() > 1);
+    assert_eq!(put_patient(&host, "sandbox", "p3", "Cat"), 507);
+    // Over `/sync` as well, where a replica hands the write to the primary and its refusal back.
+    let sync = |host: &Host, id: &str| {
+        let resource = json!({"resourceType": "Patient", "id": id, "active": true});
+        let args = json!({"id": id, "resource": resource});
+        mutate_over_sync(host, "sandbox", "Patient/update", args)
+    };
+    for through in [&host, &replica] {
+        let refused = sync(through, "s1");
+        assert_eq!(refused["success"], false, "{refused}");
+        let code = &refused["result"]["issue"][0]["code"];
+        assert_eq!(code, "too-costly", "{refused}");
+    }
+    // Asked for the tenant, the replica measures it too. It does not go on refusing by that.
+    let (_, seen) = replica.admin("GET", "/admin/tenants/sandbox", None);
+    assert!(seen["served"]["storage_bytes"].as_u64().unwrap() > 1);
+    assert_eq!(family(&host, "sandbox", "p1"), (200, json!("Ann")));
+    let url = format!("{}/t/sandbox/Patient/p2", host.base());
+    assert!(matches!(call("DELETE", &url, &[], None).0, 200 | 204));
+    assert_eq!(put_patient(&host, "other", "p1", "Oti"), 201);
+
+    // What is not valid is refused and changes nothing, the valid member beside it included.
+    for (limits, refusal) in [
+        (json!({"storage_bytes": 900, "burst": 0}), 422),
+        (json!({"storage_bytes": -1}), 400),
+        (json!({"disk_bytes": 1}), 400),
+    ] {
+        let (status, body) = patch(&host, limits.clone());
+        assert_eq!(status, refusal, "{limits}: {body}");
+    }
+    let (_, body) = host.admin("GET", "/admin/tenants/sandbox", None);
+    assert_eq!(body["settings"]["limits"], own, "{body}");
+    assert_eq!(body["served"]["limits"], own, "{body}");
+
+    // Raised, the full tenant takes the next write. A change can be sent to the replica, too.
+    let (status, body) = patch(&replica, json!({"storage_bytes": 200000000}));
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(put_patient(&host, "sandbox", "p3", "Cat"), 201);
+    for (through, id) in [(&host, "s1"), (&replica, "s2")] {
+        let made = sync(through, id);
+        assert_eq!(made["success"], true, "{made}");
+    }
+    let own = json!({"storage_bytes": 200000000, "connections": 2});
+    assert_eq!(body["settings"]["limits"], own, "{body}");
+
+    // `null` takes the tenant's own value away: the host's default is in force again.
+    let (status, body) = patch(&host, json!({"storage_bytes": null, "connections": null}));
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["settings"]["limits"], json!({}), "{body}");
+    let default = json!({"storage_bytes": 500000000});
+    assert_eq!(body["served"]["limits"], default, "{body}");
+    assert_eq!(share(&host), 3);
+
+    // The rate, the burst and the share of the pool are changed on the other process as well.
+    let rate = json!({"requests_per_second": 0.001, "burst": 1, "connections": 1});
+    let (status, body) = patch(&host, rate.clone());
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(share(&host), 1);
+    let metadata = |host: &Host| {
+        let url = format!("{}/t/sandbox/metadata", host.base());
+        call("GET", &url, &[], None).0
+    };
+    assert_eq!((metadata(&host), metadata(&host)), (200, 429));
+    let mut in_force = rate.clone();
+    in_force["storage_bytes"] = json!(500000000);
+    wait_until("the change on the replica", &replica, || {
+        listed(&replica, "sandbox")["limits"] == in_force
+    });
+    assert_eq!(share(&replica), 1);
+    assert_eq!((metadata(&replica), metadata(&replica)), (200, 429));
+
+    // None of it opened the tenant again.
+    for host in [&host, &replica] {
+        let log = host.log();
+        assert_eq!(log.matches("serving tenant sandbox").count(), 1, "{log}");
+    }
+
+    // A restart serves it with the limits it was given last.
+    replica.kill();
+    host.kill();
+    let mut host = Host::start("limits-again", &app, &["--config", config]);
+    host.wait_ready();
+    wait_until("the tenant", &host, || {
+        listed(&host, "sandbox")["status"] == "ready"
+    });
+    assert_eq!(listed(&host, "sandbox")["limits"], in_force);
+    assert_eq!(share(&host), 1);
+    assert_eq!((metadata(&host), metadata(&host)), (200, 429));
+
+    // `null` in place of the object takes all of them away, and the change is in the audit trail.
+    let (status, body) = patch(&host, Value::Null);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["settings"]["limits"], json!({}), "{body}");
+    assert_eq!(body["served"]["limits"], default, "{body}");
+    assert_eq!(family(&host, "sandbox", "p1"), (200, json!("Ann")));
+    assert_eq!(family(&host, "sandbox", "p3"), (200, json!("Cat")));
+    let trail = format!("{}/t/sandbox/_audit?_count=100", host.base());
+    wait_until("the change in the audit trail", &host, || {
+        let trail = call("GET", &trail, &[], None).1.to_string();
+        trail.contains("\"code\":\"limits\"") && trail.contains("0.001")
+    });
+}
+
+#[test]
+fn changes_sent_to_one_tenant_at_the_same_moment_all_stand() {
+    let Some(admin) = admin_url("tenants host: changes at once") else {
+        return;
+    };
+    let (_database, app) = database_of_an_ordinary_role(&admin, "hostatonce");
+    let mut host = Host::start("at-once", &app, &[]);
+    host.wait_ready();
+    let (status, body) = host.admin("POST", "/admin/tenants", Some(create_body("busy")));
+    assert_eq!(status, 201, "{body}");
+
+    for round in 1..=10u64 {
+        let address = format!("https://gw.example.org/fhir/r{round}");
+        let changes = [
+            json!({"limits": {"storage_bytes": 1_000_000_000 + round}}),
+            json!({"limits": {"burst": 1000 + round}}),
+            json!({"limits": {"requests_per_second": 1000 + round}}),
+            json!({"limits": {"connections": 1 + round % 5}}),
+            json!({"public_url": address}),
+            json!({"health_cards": {"enabled": false}}),
+        ];
+        let together = std::sync::Barrier::new(changes.len());
+        std::thread::scope(|scope| {
+            for change in &changes {
+                let (host, together) = (&host, &together);
+                scope.spawn(move || {
+                    together.wait();
+                    let sent = Some(change.clone());
+                    let (status, body) = host.admin("PATCH", "/admin/tenants/busy", sent);
+                    assert_eq!(status, 200, "{change}: {body}");
+                });
+            }
+        });
+        let (_, body) = host.admin("GET", "/admin/tenants/busy", None);
+        let limits = json!({
+            "storage_bytes": 1_000_000_000 + round,
+            "burst": 1000 + round,
+            "requests_per_second": (1000 + round) as f64,
+            "connections": 1 + round % 5,
+        });
+        assert_eq!(body["settings"]["limits"], limits, "round {round}: {body}");
+        assert_eq!(body["served"]["limits"], limits, "round {round}: {body}");
+        assert_eq!(body["public_url"], address, "round {round}: {body}");
+    }
+}
+
+/// A process that lost the connection it hears announcements on looks at the registry only every
+/// few seconds. When it rotates a tenant's key before it has seen a change another process made, it
+/// serves that change too, and does not take its own rotation for all that was new.
+#[test]
+fn rotating_a_key_does_not_hide_a_change_made_just_before_it() {
+    let Some(admin) = admin_url("tenants host: a change before a rotation") else {
+        return;
+    };
+    let (database, app) = database_of_an_ordinary_role(&admin, "hostrotatechange");
+    let mut host = Host::start_with_package("rotate-change", &app, &[], refhir_fhir::cards_dir());
+    host.wait_ready();
+    let (status, body) = host.admin(
+        "POST",
+        "/admin/tenants",
+        Some(card_tenant("clinic", json!(true))),
+    );
+    assert_eq!(status, 201, "{body}");
+    host.wait_serving("clinic");
+    seed_card_material(&host, "clinic");
+
+    let mut registry = postgres::Client::connect(&database.url, postgres::NoTls).unwrap();
+    let mut server = postgres::Client::connect(&admin, postgres::NoTls).unwrap();
+    let mut accept_connections = |yes: bool| {
+        server
+            .batch_execute(&format!(
+                "ALTER DATABASE {} WITH ALLOW_CONNECTIONS {yes}",
+                refhir_postgres::test_support::database_name(&database.url)
+            ))
+            .unwrap();
+    };
+    accept_connections(false);
+    let ended = registry
+        .query(
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
+             WHERE datname = current_database() AND pid <> pg_backend_pid() \
+             AND query LIKE 'LISTEN %'",
+            &[],
+        )
+        .unwrap();
+    assert!(!ended.is_empty(), "nothing was listening");
+
+    let address = "https://gw.example.org/fhir/clinic";
+    let change = json!({"public_url": address, "limits": {"burst": 77}}).to_string();
+    let changed = registry
+        .execute(
+            "UPDATE refhir_tenants SET settings = settings || $1::text::jsonb, \
+             updated_at = now() WHERE name = 'clinic'",
+            &[&change],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+    let (status, rotated) = host.admin("POST", "/admin/tenants/clinic/health-cards/rotate", None);
+    assert_eq!(status, 200, "{rotated}");
+    let (_, body) = host.admin("GET", "/admin/tenants/clinic", None);
+    assert_eq!(body["settings"]["limits"]["burst"], 77, "{body}");
+    assert_eq!(body["served"]["limits"]["burst"], 77, "{body}");
+    accept_connections(true);
+
+    let card = issue_card(&host, "clinic");
+    assert_eq!(card_kid(&card), rotated["kid"].as_str().unwrap());
+    let claims = verified_claims(&card, &key_set(&host, "clinic")).unwrap();
+    assert_eq!(claims["iss"], format!("{address}/health-cards"));
 }

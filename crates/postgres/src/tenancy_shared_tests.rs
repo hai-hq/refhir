@@ -144,6 +144,59 @@ fn a_tenant_holds_no_more_than_its_share_of_the_pool() {
     assert!(stats.waits >= 1);
 }
 
+/// A tenant's share can be changed while it is open: a higher one lets go on whoever waits, and a
+/// lower one takes nothing away and holds once what is in use comes back.
+#[test]
+fn a_tenants_share_of_the_pool_changes_while_it_is_open() {
+    let Some(admin) = test_url("tenancy: pool share changed") else {
+        return;
+    };
+    let url = shared(&admin, "tshreshare", &["busy"]);
+    let shared = connections(&operator_url(&url), 3);
+    let busy = PostgresPersistence::open_tenant(&shared, "busy", 1).unwrap();
+    // Each holder says when it has a connection, and keeps it until told to let go.
+    let hold = || {
+        let (holding, held) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let busy = busy.clone();
+        let thread = std::thread::spawn(move || {
+            let guard = busy.inner.lock().unwrap();
+            holding.send(()).unwrap();
+            released.recv().unwrap();
+            drop(guard);
+        });
+        (held, release, thread)
+    };
+    let (soon, never) = (Duration::from_secs(30), Duration::from_millis(500));
+    let first = hold();
+    first.0.recv_timeout(soon).unwrap();
+    let (second, third) = (hold(), hold());
+    assert!(second.0.recv_timeout(never).is_err() && third.0.try_recv().is_err());
+    // Both that waited go on, without the first giving its connection back.
+    busy.set_connection_share(3);
+    second.0.recv_timeout(soon).expect("the second still waits");
+    third.0.recv_timeout(soon).expect("the third still waits");
+    assert_eq!(busy.pool_stats().unwrap().in_use, 3);
+
+    busy.set_connection_share(1);
+    let stats = busy.pool_stats().unwrap();
+    assert_eq!((stats.max, stats.in_use), (1, 3), "nothing is taken away");
+    let fourth = hold();
+    for (_, release, thread) in [first, second] {
+        release.send(()).unwrap();
+        thread.join().unwrap();
+    }
+    assert!(
+        fourth.0.recv_timeout(never).is_err(),
+        "one is in use, which is the whole share"
+    );
+    third.1.send(()).unwrap();
+    third.2.join().unwrap();
+    fourth.0.recv_timeout(soon).expect("the share is free");
+    fourth.1.send(()).unwrap();
+    fourth.2.join().unwrap();
+}
+
 /// Every tenant's lease is held on one session. Another process (another `SharedConnections`)
 /// finds each busy, takes one once it is given up, and a tenant served by a process of its own
 /// is never confused with them.
@@ -563,7 +616,7 @@ fn a_tenants_settings_are_changed_in_the_registry_and_announced() {
 
     let settings = json!({"health_cards": {"enabled": true, "issuer": "https://cards.example"}});
     let changed = shared
-        .update_tenant_settings("acme", &settings)
+        .update_tenant_settings(&before, &settings)
         .unwrap()
         .unwrap();
     assert_eq!(changed.settings, settings);
@@ -576,6 +629,11 @@ fn a_tenants_settings_are_changed_in_the_registry_and_announced() {
     );
     assert_eq!(shared.get_tenant("other").unwrap().unwrap(), other);
 
+    // A change made to the tenant as it was before is not made: it would undo that one.
+    let late = shared.update_tenant_settings(&before, &json!({"smart": true}));
+    assert!(late.unwrap().is_none());
+    assert_eq!(shared.get_tenant("acme").unwrap().unwrap(), changed);
+
     // A touch changes no setting and is announced all the same.
     std::thread::sleep(Duration::from_millis(20));
     let touched = shared.touch_tenant("acme").unwrap().unwrap();
@@ -587,18 +645,22 @@ fn a_tenants_settings_are_changed_in_the_registry_and_announced() {
     );
 
     // No such tenant, and a deleted one, are left as they are.
-    assert!(shared
-        .update_tenant_settings("nobody", &settings)
-        .unwrap()
-        .is_none());
+    let nobody = crate::Tenant {
+        name: "nobody".into(),
+        ..other.clone()
+    };
+    for gone in [&nobody, &other] {
+        if gone.name == "other" {
+            shared.delete_tenant("other", 3600).unwrap();
+        }
+        let updated = shared.update_tenant_settings(gone, &settings).unwrap();
+        assert!(updated.is_none(), "{}", gone.name);
+    }
     assert!(shared.touch_tenant("nobody").unwrap().is_none());
-    shared.delete_tenant("other", 3600).unwrap();
     let deleted = shared.get_tenant("other").unwrap().unwrap();
-    let again = shared
-        .update_tenant_settings("other", &settings)
-        .unwrap()
-        .unwrap();
-    assert_eq!(again, deleted);
+    let again = shared.update_tenant_settings(&deleted, &settings).unwrap();
+    assert!(again.is_none(), "deleted, whenever it was read");
+    assert_eq!(shared.get_tenant("other").unwrap().unwrap(), deleted);
     assert_eq!(shared.touch_tenant("other").unwrap().unwrap(), deleted);
 }
 

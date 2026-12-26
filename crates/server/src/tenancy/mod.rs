@@ -36,8 +36,8 @@ use tower::ServiceExt;
 use crate::governance::limiter::Limiter;
 use crate::http::TenantApp;
 pub use admin::{
-    AdminError, CreateTenant, DeleteTenant, HealthCardsChange, HealthCardsSettings, TenantAdmin,
-    TenantSettings, UpdateTenant,
+    AdminError, CreateTenant, DeleteTenant, HealthCardsChange, HealthCardsSettings, LimitsChange,
+    TenantAdmin, TenantSettings, UpdateTenant,
 };
 pub use metrics::TenantCounters;
 
@@ -447,6 +447,14 @@ impl TenantHost {
         Some(std::mem::replace(&mut slot.state, state))
     }
 
+    /// Changes only the limits of tenant `name`, which must be there, and returns what they were.
+    /// The next request is held to them.
+    pub fn set_limits(&self, name: &str, limits: TenantLimits) -> Option<TenantLimits> {
+        let mut slots = self.slots.write().expect("slots");
+        let slot = slots.get_mut(name)?;
+        Some(std::mem::replace(&mut slot.limits, limits))
+    }
+
     /// Stops routing to tenant `name` and forgets it, returning what it was.
     pub fn remove(&self, name: &str) -> Option<TenantState> {
         self.storage.write().expect("storage").remove(name);
@@ -512,6 +520,24 @@ impl TenantHost {
             .map(|(bytes, at)| (*bytes, at.elapsed()))
     }
 
+    /// Why tenant `name` may not store more now, when it stores more than its limit; counted as a
+    /// refusal. A replica leaves it to the primary, which writes: what a replica measured is not
+    /// kept up to date.
+    fn refuse_if_full(&self, name: &str) -> Option<String> {
+        let slots = self.slots.read().expect("slots");
+        let slot = slots.get(name)?;
+        let limit = slot.limits.storage_bytes?;
+        let (bytes, _) = self.storage(name)?;
+        if bytes <= limit || *self.role.read().expect("role") == "replica" {
+            return None;
+        }
+        slot.counters.refused_storage();
+        Some(format!(
+            "tenant `{name}` stores more than its limit of {limit} bytes: delete something, or ask \
+             for a higher limit"
+        ))
+    }
+
     /// Records what tenant `name` was measured to take on disk.
     pub fn set_disk(&self, name: &str, bytes: DiskBytes) {
         self.disk
@@ -538,6 +564,37 @@ impl TenantHost {
     /// Only the admin API and the probes, for a listener of their own.
     pub fn admin_router(self: &Arc<Self>) -> Router {
         own_routes(true).with_state(self.clone())
+    }
+}
+
+tokio::task_local! {
+    /// The storage limit of the tenant whose request the task is serving.
+    static STORAGE_LIMIT: StorageLimit;
+}
+
+/// The storage limit of a tenant, for what the host cannot tell from the request alone: whether an
+/// MCP call writes, and what is sent over a `/sync` socket once it is open. Whoever runs such an
+/// operation asks this first, and is told by the limit and the measurement of that moment.
+#[derive(Clone)]
+pub(crate) struct StorageLimit {
+    host: Arc<TenantHost>,
+    tenant: String,
+}
+
+impl StorageLimit {
+    /// The one that holds for the request being served; `None` on a process that serves one tenant.
+    pub(crate) fn current() -> Option<Self> {
+        STORAGE_LIMIT.try_with(Self::clone).ok()
+    }
+
+    /// Why operation `path` (`Patient/create`) may not run now: it can store more, and the tenant
+    /// is over its limit.
+    pub(crate) fn refuse(&self, path: &str) -> Option<String> {
+        if operation_stores_more(path) {
+            self.host.refuse_if_full(&self.tenant)
+        } else {
+            None
+        }
     }
 }
 
@@ -633,23 +690,12 @@ async fn dispatch(State(host): State<Arc<TenantHost>>, request: Request<Body>) -
             );
         }
     }
-    if let Some(limit) = limits.storage_bytes {
-        let seen_path = path
-            .as_ref()
-            .map_or_else(|| request.uri().path(), |uri| uri.path());
-        if stores_more(request.method(), seen_path)
-            && host.storage(&name).is_some_and(|(bytes, _)| bytes > limit)
-        {
-            counters.refused_storage();
-            return refusal(
-                StatusCode::INSUFFICIENT_STORAGE,
-                "too-costly",
-                &format!(
-                    "tenant `{name}` stores more than its limit of {limit} bytes: delete \
-                     something, or ask for a higher limit"
-                ),
-                None,
-            );
+    let seen_path = path
+        .as_ref()
+        .map_or_else(|| request.uri().path(), |uri| uri.path());
+    if stores_more(request.method(), seen_path) {
+        if let Some(why) = host.refuse_if_full(&name) {
+            return refusal(StatusCode::INSUFFICIENT_STORAGE, "too-costly", &why, None);
         }
     }
     let mut request = request;
@@ -657,7 +703,12 @@ async fn dispatch(State(host): State<Arc<TenantHost>>, request: Request<Body>) -
         *request.uri_mut() = path;
     }
     let _in_flight = counters.begin();
-    let response = match app.router.clone().oneshot(request).await {
+    let limit = StorageLimit {
+        host: host.clone(),
+        tenant: name.clone(),
+    };
+    let served = STORAGE_LIMIT.scope(limit, app.router.clone().oneshot(request));
+    let response = match served.await {
         Ok(response) => response,
         Err(never) => match never {},
     };
@@ -669,6 +720,7 @@ async fn dispatch(State(host): State<Arc<TenantHost>>, request: Request<Body>) -
 /// create or install something (a create, a batch or transaction, `$install`, `$extract`, `$apply`,
 /// `$submit`). Reads, deletes, searches by `POST`, the other operations and the SMART endpoints
 /// are not: a tenant over its limit must still be able to sign in and delete its way back under it.
+/// Nor is `/mcp`, where a read is a `POST` too: a tool that writes asks [`StorageLimit`].
 fn stores_more(method: &Method, path: &str) -> bool {
     match *method {
         Method::PUT | Method::PATCH => true,
@@ -676,12 +728,35 @@ fn stores_more(method: &Method, path: &str) -> bool {
             let parts: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
             match parts.as_slice() {
                 [] => true,
-                [first] => !first.starts_with('$') && !matches!(*first, "oauth" | "graphql"),
+                [first] => {
+                    !first.starts_with('$') && !matches!(*first, "oauth" | "graphql" | "mcp")
+                }
                 [.., last] => matches!(*last, "$install" | "$extract" | "$apply" | "$submit"),
             }
         }
         _ => false,
     }
+}
+
+/// [`stores_more`] for an operation as `/sync` names it: the same ones.
+fn operation_stores_more(path: &str) -> bool {
+    let operation = path
+        .split_once('/')
+        .map_or(path, |(_, operation)| operation);
+    matches!(
+        operation,
+        "create"
+            | "update"
+            | "patch"
+            | "conditional-create"
+            | "conditional-update"
+            | "transaction"
+            | "batch"
+            | "$install"
+            | "$extract"
+            | "$apply"
+            | "$submit"
+    )
 }
 
 fn refusal(

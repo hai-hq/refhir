@@ -332,12 +332,12 @@ the pool, since not every tenant is busy together. `GET /healthz?verbose=1` and 
 show each tenant's connections in use and how often it waited.
 
 A tenant can also be limited in what it asks of the process, in `[tenants.limits]` for all of them
-and in its own `limits` when it is created:
+and in its own `limits`, when it is created or [later](#a-tenants-limits):
 
 | Limit | Effect |
 |-------|--------|
 | `requests_per_second`, `burst` | Past it, a request is refused with `429` and `Retry-After`. Each process counts its own, so a deployment of several allows up to that many times the rate. A tenant's own [rate limits and quotas](operations.md) (`[rate_limit]`, `[quota]`) apply as well, on top |
-| `storage_bytes` | The rows of the tenant's document log and search index, measured every `storage_check_interval` (5 minutes). Past it, requests that could store more are refused with `507` until it is under again; reads and deletes are not |
+| `storage_bytes` | The rows of the tenant's document log and search index, measured every `storage_check_interval` (5 minutes). Past it, requests that could store more are refused with `507` until it is under again; reads and deletes are not. A `/sync` mutation that could store more is refused the same way, on a socket that is already open too, with a `too-costly` outcome. So is a create or an update by an [MCP](mcp.md#writes) tool |
 | `connections` | The tenant's share of the pool, above |
 
 Counters for each tenant (responses by class, throttled and refused requests, requests in flight,
@@ -362,7 +362,7 @@ or to a request with the admin token; anyone else gets only `status` and `role`.
 | `POST /admin/tenants` | Creates a tenant and opens it before it answers: `201` with the tenant. Idempotent: the same body again is `200` with the tenant that is there, and a different body for an existing name is `409`. A tenant that cannot be opened is not kept (`422`), so the request can be sent again once it is fixed |
 | `GET /admin/tenants` | Every tenant, with its status and how this process serves it |
 | `GET /admin/tenants/{name}` | One tenant: status, settings, its public URL, the packages and versions it holds, its size (documents and index rows, in rows and bytes), [the disk it takes](#what-a-tenant-takes-on-disk) (`served.disk_bytes`, `served.audit_bytes`), whether it holds the compiled catalog that tenants with the same definitions share (`served.shared_catalog`), and this process's counters for it |
-| `PATCH /admin/tenants/{name}` | Changes what the body names of a tenant that exists, and leaves the rest. Today that is `packages`, `health_cards`, `public_url` and `smart_trust` (below). The change is kept in the registry and every process that serves the tenant applies it within moments, with no restart; a request that is not valid is a `400` and changes nothing |
+| `PATCH /admin/tenants/{name}` | Changes what the body names of a tenant that exists, and leaves the rest. Today that is `packages`, `limits`, `health_cards`, `public_url` and `smart_trust` (below). The change is kept in the registry and every process that serves the tenant applies it within moments, with no restart. Requests that change different things at the same moment all stand. A request that is not valid is a `400` or `422` and changes nothing |
 | `POST /admin/tenants/{name}/health-cards/rotate` | Makes a new Health Cards signing key for the tenant, which signs from then on, and keeps the replaced key's public half in the tenant's key set: `200` with `{"tenant", "kid", "replaced_kid", "keys"}`. `409` for a tenant that does not issue cards or whose key was changed by a request at the same time (ask again), `404` for no such tenant |
 | `DELETE /admin/tenants/{name}` | Soft delete: the tenant is not served from then on, and its rows are removed once the grace period is over. `?grace=24h` (`30s`, `15m`, `24h`, `7d`; default `[tenants] delete_grace`, 7 days) and `?export=false` change that. `grace=0` removes it at once |
 | `POST /admin/tenants/{name}/restore` | Brings back a deleted tenant whose rows have not been removed |
@@ -498,6 +498,42 @@ when it hears of the change, which installs the list (a moment of `starting`).
 
 A directory a tenant lists is read again whenever the tenant is opened, so a newer version put in
 its place reaches the tenant at the process's next start without a request.
+
+#### A tenant's limits
+
+A tenant's `limits` can be changed after it is made, while it is served and with its data left as it
+is:
+
+```bash
+curl -X PATCH "$REFHIR/admin/tenants/acme" -H "authorization: Bearer $ADMIN_TOKEN" \
+  -H 'content-type: application/json' -d '{"limits": {"storage_bytes": 200000000}}'
+```
+
+A limit left out of the object stays as it is. `null` takes the tenant's own value away, so the
+host's default (`[tenants.limits]`, or `connections_per_tenant` for the connections) applies again,
+and `"limits": null` does that for all four. The values are checked as `POST /admin/tenants` checks
+them: a rate, a `burst` or `connections` that is not above zero is a `422`, and a value of another
+type or an unknown limit is a `400`. Either changes nothing.
+
+The process that has the tenant open applies the change before it answers, and the others when they
+hear of it, within moments. Nothing is restarted, and the tenant is not opened again:
+
+- **`storage_bytes`** is held against what the tenant stores at that time, which is measured for it,
+  not against the last figure of `storage_check_interval`. Raised, it lets a full tenant take its
+  next write. Lowered under what the tenant holds, it refuses new writes with `507` as for any full
+  tenant: nothing is deleted, and reads and deletes go on.
+- **`requests_per_second` and `burst`** hold from the next request.
+- **`connections`** raised lets the requests that wait for a connection go on. Lowered, it interrupts
+  nothing: requests that hold a connection keep it until they are done, and new ones wait until the
+  tenant is under its new share.
+
+The answer, and `GET /admin/tenants/{name}`, report the tenant's own limits as `settings.limits` and
+the ones in force, the host's defaults included, as `served.limits`. (The connections a tenant may
+hold by the default share are `refhir_tenant_connections_max` in `/admin/metrics`.) When the
+[audit trail](governance.md) is on, a change is recorded there with the subtype `limits`.
+
+`{"limits": {}}` changes nothing and is a `200`. A release that cannot change limits answers it with
+`400`, so a caller can use it to find out.
 
 #### A tenant's own address
 

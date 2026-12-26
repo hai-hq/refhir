@@ -98,6 +98,14 @@ impl Connections {
             Some(share) => share.stats(pool.open),
         }
     }
+
+    /// Changes how many connections of a shared pool this tenant may hold at once, from now on.
+    /// Does nothing to a pool of this persistence's own.
+    pub(crate) fn set_share(&self, limit: usize) {
+        if let Some(share) = &self.share {
+            share.set_limit(limit);
+        }
+    }
 }
 
 /// A checked-out connection. It dereferences to the pool's guard, and through that to the
@@ -123,7 +131,6 @@ impl std::ops::DerefMut for Checkout<'_> {
 
 /// How many connections of a shared pool one tenant may hold at once.
 struct Share {
-    limit: usize,
     state: Mutex<ShareState>,
     freed: Condvar,
     acquires: AtomicU64,
@@ -131,8 +138,10 @@ struct Share {
     wait_ns: AtomicU64,
 }
 
-#[derive(Default)]
 struct ShareState {
+    /// May be lowered below `in_use`: what is held is then given back as it is done with, and
+    /// nothing more is taken until the tenant is under it.
+    limit: usize,
     in_use: usize,
     peak: usize,
 }
@@ -150,8 +159,11 @@ impl Drop for Permit<'_> {
 impl Share {
     fn new(limit: usize) -> Self {
         Self {
-            limit: limit.max(1),
-            state: Mutex::new(ShareState::default()),
+            state: Mutex::new(ShareState {
+                limit: limit.max(1),
+                in_use: 0,
+                peak: 0,
+            }),
             freed: Condvar::new(),
             acquires: AtomicU64::new(0),
             waits: AtomicU64::new(0),
@@ -159,11 +171,18 @@ impl Share {
         }
     }
 
+    fn set_limit(&self, limit: usize) {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.limit = limit.max(1);
+        // A higher limit may let several of those that wait go on.
+        self.freed.notify_all();
+    }
+
     fn acquire(&self) -> Permit<'_> {
         let started = Instant::now();
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         let mut waited = false;
-        while state.in_use >= self.limit {
+        while state.in_use >= state.limit {
             waited = true;
             state = self.freed.wait(state).unwrap_or_else(|p| p.into_inner());
         }
@@ -181,7 +200,7 @@ impl Share {
     fn stats(&self, open: u64) -> PoolStats {
         let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         PoolStats {
-            max: self.limit as u64,
+            max: state.limit as u64,
             open,
             in_use: state.in_use as u64,
             peak_in_use: state.peak as u64,

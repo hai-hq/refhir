@@ -50,6 +50,13 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   `refhir import` stores large `Binary` content too. `backend = "local"` is the default and
   changes nothing. See
   [Object storage](docs/configuration.md#object-storage-objects).
+- **A tenant's limits can be changed after it is made.** `PATCH /admin/tenants/{name}` takes
+  `limits`: `requests_per_second`, `burst`, `storage_bytes`, and `connections`. A limit left out
+  stays as it is, and `null` goes back to the host's default. Every process applies the change with
+  no restart, and the tenant is not opened again. A full tenant with a higher `storage_bytes` takes
+  its next write. A lower one refuses new writes and deletes nothing. A value that is not valid
+  changes nothing. Before, a tenant's limits were set only when it was made. See
+  [A tenant's limits](docs/clustering.md#a-tenants-limits).
 - **What a tenant takes on disk.** `GET /admin/tenants/{name}` answers `served.disk_bytes`, the disk
   the tenant's records take: every version of every resource (deleted ones included), attachments,
   search rows, and the tenant's share of the Postgres indexes on them. `served.audit_bytes` is the
@@ -142,6 +149,26 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
 
 ### Fixed
 
+- **A full tenant refuses writes over `/sync` too.** A tenant over its `storage_bytes` limit refused
+  REST writes with `507`, but took every write a `/sync` socket sent. Now such a mutation fails with
+  a `too-costly` outcome, also on a socket that was open before. Reads and deletes go on. See
+  [Connections and limits per tenant](docs/clustering.md#connections-and-limits-per-tenant).
+- **A full tenant can still be read over MCP.** A tenant over its `storage_bytes` limit refused every
+  MCP request with `507`, also one that opened a session, read or searched. Now only the tools that
+  create or update a resource are refused, with a `too-costly` outcome. See
+  [Writes](docs/mcp.md#writes).
+- **Changes sent to one tenant at the same moment all stand.** Each `PATCH /admin/tenants/{name}`
+  wrote all of the tenant's settings, so of two at once the later one undid the other. Now a change
+  is made to the settings that the other one left. A `PATCH` for a tenant that is deleted meanwhile
+  is a `409`. Before, it was a `200` and changed nothing.
+- **Rotating a tenant's health card key does not hide a settings change.** A process that rotated
+  the key before it had heard of a change another process made to that tenant took the change for
+  applied. It served the old settings until the tenant's next change or a restart. Now it applies
+  the change with the rotation.
+- **A replica does not go on refusing writes for a tenant that has room again.** After
+  `GET /admin/tenants/{name}` on a replica, the replica compared the limit with the size it had
+  measured then, and never measured again. Now only the primary, which writes, holds a tenant to
+  its `storage_bytes`.
 - **A UCUM unit with a denominator or an exponent converts with the right factor.** The parser
   multiplied by each prefix and base, also in a denominator, and did not apply an exponent. So
   `mg/dL` converted as 0.0001 g/l, not 0.01 g/l, and `cm2` as 0.01 m2, not 0.0001 m2. FHIRPath

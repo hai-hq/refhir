@@ -43,6 +43,7 @@ use tokio::sync::Notify;
 use crate::auth::SyncSession;
 use crate::http::{execute, AppState};
 use crate::sync::Standing;
+use crate::tenancy::StorageLimit;
 use crate::view::{RequestView, REQUEST_VIEW};
 
 mod modern;
@@ -1247,6 +1248,9 @@ async fn run(
     provenance: Option<Value>,
 ) -> Result<RunResult, Value> {
     let mut args = prepare(app, session, auth, path, args, false)?;
+    if let Some(why) = StorageLimit::current().and_then(|limit| limit.refuse(path)) {
+        return Err(outcome("too-costly", &why));
+    }
     if let (Some(provenance), Some(object)) = (provenance, args.as_object_mut()) {
         object.insert(refhir_fhir::PROVENANCE.into(), provenance);
     }

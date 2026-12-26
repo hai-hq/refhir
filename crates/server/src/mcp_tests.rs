@@ -12,7 +12,7 @@ use http_body_util::BodyExt;
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
-use crate::deidentify_tests::{assert_nothing_identifying, seeded};
+use crate::deidentify_tests::{assert_nothing_identifying, r4, seeded};
 use crate::tests::send;
 
 /// A connection to `/mcp`, as a client holds it.
@@ -1269,4 +1269,107 @@ async fn streams_are_held_to_the_callers_scopes_and_limits() {
         .unwrap_or_default()
         .to_string();
     assert!(display.starts_with("MCP request "), "{bundle}");
+}
+
+#[tokio::test]
+async fn a_full_tenant_is_read_and_emptied_over_mcp_and_not_written() {
+    use crate::tenancy::{HostConfig, Routing, TenantHost, TenantLimits, TenantState};
+    let host = TenantHost::new(HostConfig {
+        routing: Routing {
+            domain: Some("fhir.example.com".into()),
+            ..Routing::default()
+        },
+        role: "primary".into(),
+        ..HostConfig::default()
+    });
+    let (db, catalog, store) = r4();
+    let tenant = crate::tenant_app(db, catalog, store, writes_on(&["Patient"]));
+    let limits = TenantLimits {
+        storage_bytes: Some(10),
+        ..TenantLimits::default()
+    };
+    host.set("a", TenantState::Ready(Arc::new(tenant)), limits);
+    host.set_ready();
+    let app = host.router().layer(axum::middleware::map_request(
+        |mut request: Request<Body>| async move {
+            let name = axum::http::HeaderValue::from_static("a.fhir.example.com");
+            request.headers_mut().insert("host", name);
+            request
+        },
+    ));
+    let patient = |id: &str| json!({"resourceType": "Patient", "id": id, "active": true});
+    for id in ["p1", "p2"] {
+        let uri = format!("/Patient/{id}");
+        let made = send(&app, "PUT", &uri, Some(patient(id)), None).await;
+        assert_eq!(made.status, StatusCode::CREATED, "{}", made.body);
+    }
+    let counted = || host.counters("a").unwrap().json()["refused_storage"].clone();
+    let code = |result: &Value| result["structuredContent"]["outcome"]["issue"][0]["code"].clone();
+
+    host.set_storage("a", 11);
+    let over_rest = send(&app, "PUT", "/Patient/p3", Some(patient("p3")), None).await;
+    assert_eq!(over_rest.status, StatusCode::INSUFFICIENT_STORAGE);
+    assert_eq!(counted(), 1);
+
+    // A session is opened, and it reads, searches and tries a write out.
+    let mut client = Client::new(&app, None);
+    let opened = client.initialize("").await;
+    assert_eq!(opened.status, StatusCode::OK, "{}", opened.body);
+    assert!(client.tool_names().await.contains(&"fhir_create".into()));
+    let read = client
+        .tool("fhir_read", json!({"resourceType": "Patient", "id": "p1"}))
+        .await;
+    assert_eq!(read["isError"], false, "{read}");
+    let basis = read["structuredContent"]["basis"].clone();
+    let found = client
+        .tool("fhir_search", json!({"resourceType": "Patient"}))
+        .await;
+    assert_eq!(found["structuredContent"]["result"]["total"], 2, "{found}");
+    let tried = client
+        .tool(
+            "fhir_create",
+            json!({"resource": patient("p3"), "dryRun": true}),
+        )
+        .await;
+    assert_eq!(tried["structuredContent"]["stored"], false, "{tried}");
+    assert_eq!(tried["isError"], false, "{tried}");
+    assert_eq!(counted(), 1);
+
+    // What would store more is refused, in both versions of the protocol.
+    let mut modern = Modern::new(&app, None);
+    for tool in ["fhir_create", "fhir_update"] {
+        let arguments = json!({"resource": patient("p1"), "basis": basis});
+        let refused = client.tool(tool, arguments.clone()).await;
+        assert_eq!(refused["isError"], true, "{tool}: {refused}");
+        assert_eq!(code(&refused), "too-costly", "{tool}: {refused}");
+        assert!(diagnostics(&refused).contains("10 bytes"), "{refused}");
+        let call = json!({"name": tool, "arguments": arguments});
+        let refused = modern.result("tools/call", call).await;
+        assert_eq!(code(&refused), "too-costly", "{tool}: {refused}");
+    }
+    assert_eq!(counted(), 5);
+    let stored = send(&app, "GET", "/Patient", None, None).await;
+    assert_eq!(stored.body["total"], 2, "{}", stored.body);
+
+    // It can delete its way back, and then the session that is open writes again.
+    let second = client
+        .tool("fhir_read", json!({"resourceType": "Patient", "id": "p2"}))
+        .await;
+    let deleted = client
+        .tool(
+            "fhir_delete",
+            json!({"resourceType": "Patient", "id": "p2",
+                   "basis": second["structuredContent"]["basis"]}),
+        )
+        .await;
+    assert_eq!(deleted["isError"], false, "{deleted}");
+    host.set_storage("a", 9);
+    let made = client
+        .tool(
+            "fhir_update",
+            json!({"resource": patient("p1"), "basis": basis}),
+        )
+        .await;
+    assert_eq!(made["isError"], false, "{made}");
+    assert_eq!(counted(), 5);
 }

@@ -421,6 +421,93 @@ async fn sync_on_one_tenant_hears_only_its_own_writes() {
 }
 
 #[tokio::test]
+async fn a_full_tenant_refuses_what_a_socket_writes_until_it_has_room() {
+    let host = two_tenants();
+    let router = host.router();
+    seed(&router).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    {
+        let router = router.clone();
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    }
+    // Opened while the tenant has no limit: what holds is what is so when a message arrives.
+    let (mut socket, _) = connect(&format!("ws://{addr}/t/a/sync")).await;
+    let (mut other, _) = connect(&format!("ws://{addr}/t/b/sync")).await;
+    async fn mutate(
+        socket: &mut (impl SinkExt<Message, Error = tokio_tungstenite::tungstenite::Error>
+                  + StreamExt<Item = Result<Message, tokio_tungstenite::tungstenite::Error>>
+                  + Unpin),
+        path: &str,
+        args: Value,
+    ) -> Value {
+        let message = json!({"type": "Mutation", "requestId": 7, "udfPath": path, "args": args});
+        socket
+            .send(Message::Text(message.to_string()))
+            .await
+            .unwrap();
+        let reply = tokio::time::timeout(Duration::from_secs(10), socket.next()).await;
+        let reply = reply.expect("no answer").unwrap().unwrap();
+        serde_json::from_str(reply.to_text().unwrap()).unwrap()
+    }
+    let patient = |id: &str| json!({"resourceType": "Patient", "id": id, "active": true});
+    let update = |id: &str| json!({"id": id, "resource": patient(id)});
+    let bundle =
+        |kind: &str| json!({"resource": {"resourceType": "Bundle", "type": kind, "entry": []}});
+    let limit = |bytes| TenantLimits {
+        storage_bytes: Some(bytes),
+        ..TenantLimits::default()
+    };
+    let made = mutate(&mut socket, "Patient/update", update("p2")).await;
+    assert_eq!(made["success"], true, "{made}");
+
+    host.set_storage("a", 11);
+    host.set_limits("a", limit(10));
+    for (path, args) in [
+        ("Patient/create", json!({"resource": patient("x")})),
+        ("Patient/update", update("p1")),
+        ("Bundle/transaction", bundle("transaction")),
+        ("Bundle/batch", bundle("batch")),
+    ] {
+        let refused = mutate(&mut socket, path, args).await;
+        assert_eq!(refused["type"], "MutationResponse", "{path}: {refused}");
+        assert_eq!(refused["requestId"], 7, "{path}: {refused}");
+        assert_eq!(refused["success"], false, "{path}: {refused}");
+        let issue = &refused["result"]["issue"][0];
+        assert_eq!(issue["code"], "too-costly", "{path}: {refused}");
+        assert!(issue["diagnostics"].as_str().unwrap().contains("10 bytes"));
+    }
+    let counted = || host.counters("a").unwrap().json()["refused_storage"].clone();
+    assert_eq!(counted(), 4);
+    // It can still read, and delete its way back; the other tenant has room of its own.
+    let read = mutate(&mut socket, "Patient/read", json!({"id": "p1"})).await;
+    assert_eq!(read["result"]["name"][0]["family"], "Ann", "{read}");
+    let deleted = mutate(&mut socket, "Patient/delete", json!({"id": "p2"})).await;
+    assert_eq!(deleted["success"], true, "{deleted}");
+    let made = mutate(&mut other, "Patient/update", update("p2")).await;
+    assert_eq!(made["success"], true, "{made}");
+
+    // A higher limit is felt by the socket that is open, and so is a lower measurement.
+    host.set_limits("a", limit(20));
+    let made = mutate(&mut socket, "Patient/update", update("p3")).await;
+    assert_eq!(made["success"], true, "{made}");
+    host.set_limits("a", limit(10));
+    let refused = mutate(&mut socket, "Patient/update", update("p4")).await;
+    assert_eq!(refused["success"], false, "{refused}");
+    host.set_storage("a", 9);
+    let made = mutate(&mut socket, "Patient/update", update("p4")).await;
+    assert_eq!(made["success"], true, "{made}");
+    assert_eq!(counted(), 5);
+
+    // A replica does not judge by what it once measured: its primary, which writes, does.
+    host.set_storage("a", 11);
+    host.set_role("replica");
+    assert!(host.refuse_if_full("a").is_none());
+    host.set_role("primary");
+    assert!(host.refuse_if_full("a").is_some());
+}
+
+#[tokio::test]
 async fn a_subscription_is_told_only_of_its_own_tenants_commits() {
     let host = two_tenants();
     let router = host.router();
@@ -755,6 +842,32 @@ async fn a_tenant_over_its_rate_or_storage_is_refused_and_counted() {
     let b = host.counters("b").unwrap().json();
     // The write that went over, and the batch.
     assert_eq!(b["refused_storage"], 2);
+
+    // Limits changed while the tenant is served hold from its next request, with the tenant's
+    // server, its counters and what was measured as they were.
+    let storage = |bytes| TenantLimits {
+        storage_bytes: bytes,
+        ..TenantLimits::default()
+    };
+    let patient = || json!({"resourceType": "Patient", "id": "more"});
+    let before = host.set_limits("b", storage(Some(8))).unwrap();
+    assert_eq!(before.storage_bytes, Some(10));
+    let full = put(&router, "b", patient()).await;
+    assert_eq!(full.status, StatusCode::INSUFFICIENT_STORAGE);
+    let read = call(&router, "GET", "/t/b/Patient/big", &[], None).await;
+    assert_eq!(read.status, StatusCode::OK, "{}", read.body);
+    let deleted = call(&router, "DELETE", "/t/b/Patient/big", &[], None).await;
+    assert!(deleted.status.is_success(), "{}", deleted.body);
+    host.set_limits("b", storage(Some(9)));
+    let write = put(&router, "b", patient()).await;
+    assert_eq!(write.status, StatusCode::CREATED, "{}", write.body);
+    assert_eq!(host.counters("b").unwrap().json()["refused_storage"], 3);
+    let metadata = || call(&router, "GET", "/t/a/metadata", &[], None);
+    assert_eq!(metadata().await.status, StatusCode::TOO_MANY_REQUESTS);
+    host.set_limits("a", TenantLimits::default());
+    assert_eq!(metadata().await.status, StatusCode::OK);
+    assert!(host.set_limits("nobody", TenantLimits::default()).is_none());
+    assert!(host.state("nobody").is_none());
 }
 
 /// What the admin API was asked, for a test to look at.
@@ -767,6 +880,8 @@ struct Recorder {
     /// The `smart_trust` each create and update was given: `"unchanged"` when an update left it
     /// out.
     trust: std::sync::Mutex<Vec<Value>>,
+    /// The limits each update was given.
+    limits: std::sync::Mutex<Vec<Option<Option<LimitsChange>>>>,
 }
 
 impl TenantAdmin for Recorder {
@@ -806,6 +921,7 @@ impl TenantAdmin for Recorder {
             None => json!("unchanged"),
             Some(trust) => serde_json::to_value(trust).unwrap(),
         });
+        self.limits.lock().unwrap().push(request.limits);
         let change = request.health_cards.unwrap_or_default();
         self.cards.lock().unwrap().push(json!({
             "enabled": change.enabled,
@@ -1290,10 +1406,35 @@ fn only_requests_that_can_store_resources_count_against_the_storage_limit() {
         (Method::POST, "/oauth/token", false),
         (Method::POST, "/oauth/revoke", false),
         (Method::POST, "/graphql", false),
+        (Method::POST, "/mcp", false),
         (Method::DELETE, "/Patient/p1", false),
         (Method::GET, "/Patient", false),
     ] {
         assert_eq!(stores_more(&method, path), stores, "{method} {path}");
+    }
+    // The same ones, as `/sync` names them.
+    for (operation, stores) in [
+        ("Patient/create", true),
+        ("Patient/update", true),
+        ("Patient/patch", true),
+        ("Patient/conditional-create", true),
+        ("Patient/conditional-update", true),
+        ("Bundle/transaction", true),
+        ("Bundle/batch", true),
+        ("ImplementationGuide/$install", true),
+        ("QuestionnaireResponse/$extract", true),
+        ("PlanDefinition/$apply", true),
+        ("Claim/$submit", true),
+        ("Patient/read", false),
+        ("Patient/search", false),
+        ("Patient/delete", false),
+        ("Patient/conditional-delete", false),
+        ("Patient/$match", false),
+        ("Patient/$validate", false),
+        ("Patient/$health-cards-issue", false),
+        ("ValueSet/$expand", false),
+    ] {
+        assert_eq!(operation_stores_more(operation), stores, "{operation}");
     }
 }
 
@@ -1559,4 +1700,96 @@ async fn the_admin_api_takes_a_trusted_issuer_and_null_takes_it_away() {
         assert_eq!(patched.status, StatusCode::BAD_REQUEST, "{given}");
     }
     assert_eq!(recorder.trust.lock().unwrap().len(), 4, "nothing was asked");
+}
+
+#[tokio::test]
+async fn the_admin_api_changes_limits_and_refuses_what_a_new_tenant_could_not_have() {
+    let host = two_tenants();
+    let recorder = Arc::new(Recorder::default());
+    host.set_admin(recorder.clone());
+    let router = host.router();
+    let bearer = format!("Bearer {ADMIN_TOKEN}");
+    let headers = [("authorization", bearer.as_str())];
+    let current = TenantLimits {
+        requests_per_second: Some(5.0),
+        burst: Some(7),
+        storage_bytes: Some(100),
+        connections: Some(2),
+    };
+    // What each body makes of `current`: a member left out stays, and `null` takes one away.
+    for (limits, expected) in [
+        (json!({}), current.clone()),
+        (
+            json!({"storage_bytes": 200}),
+            TenantLimits {
+                storage_bytes: Some(200),
+                ..current.clone()
+            },
+        ),
+        (
+            json!({"requests_per_second": 2.5, "burst": null, "connections": 3}),
+            TenantLimits {
+                requests_per_second: Some(2.5),
+                burst: None,
+                storage_bytes: Some(100),
+                connections: Some(3),
+            },
+        ),
+        (
+            json!({"requests_per_second": null, "burst": null, "storage_bytes": null, "connections": null}),
+            TenantLimits::default(),
+        ),
+    ] {
+        let body = json!({"limits": limits});
+        let patched = call(&router, "PATCH", "/admin/tenants/a", &headers, Some(body)).await;
+        assert_eq!(patched.status, StatusCode::OK, "{}", patched.body);
+        let asked = recorder.limits.lock().unwrap().pop().unwrap();
+        let resolved = asked.unwrap().unwrap().resolve(&current).unwrap();
+        assert_eq!(resolved, expected, "{limits}");
+    }
+    // `null` for all of them is told from a body that does not name them.
+    for (body, expected) in [
+        (json!({"limits": null}), Some(None)),
+        (json!({"public_url": null}), None),
+    ] {
+        let patched = call(&router, "PATCH", "/admin/tenants/a", &headers, Some(body)).await;
+        assert_eq!(patched.status, StatusCode::OK, "{}", patched.body);
+        assert_eq!(recorder.limits.lock().unwrap().pop().unwrap(), expected);
+    }
+
+    // Refused as `POST` refuses them, with nothing asked of the process.
+    for (limits, status) in [
+        (json!({"burst": 0}), StatusCode::UNPROCESSABLE_ENTITY),
+        (json!({"connections": 0}), StatusCode::UNPROCESSABLE_ENTITY),
+        (
+            json!({"storage_bytes": 5, "requests_per_second": 0}),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            json!({"requests_per_second": -1}),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (json!({"storage_bytes": -1}), StatusCode::BAD_REQUEST),
+        (json!({"storage_bytes": "100MB"}), StatusCode::BAD_REQUEST),
+        (json!({"storage": 5}), StatusCode::BAD_REQUEST),
+        (json!(5), StatusCode::BAD_REQUEST),
+    ] {
+        for (method, uri, body) in [
+            (
+                "POST",
+                "/admin/tenants",
+                json!({"name": "d", "limits": limits}),
+            ),
+            ("PATCH", "/admin/tenants/a", json!({"limits": limits})),
+        ] {
+            let refused = call(&router, method, uri, &headers, Some(body)).await;
+            assert_eq!(
+                refused.status, status,
+                "{method} {limits}: {}",
+                refused.body
+            );
+        }
+    }
+    assert!(recorder.limits.lock().unwrap().is_empty());
+    assert!(recorder.created.lock().unwrap().is_empty());
 }

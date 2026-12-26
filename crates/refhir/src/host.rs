@@ -82,6 +82,10 @@ fn check_secrets_pinned(
     Ok(())
 }
 
+/// How many times a change to a tenant's settings is tried when others change it at the same time.
+/// A try fails only when another request's change was made, so this many got in before it.
+const UPDATE_ATTEMPTS: usize = 50;
+
 /// How long to wait before the `attempts`th retry of a tenant that failed to open: the first wait,
 /// doubling, up to the longest.
 fn retry_delay(attempts: u32) -> Duration {
@@ -593,12 +597,21 @@ impl Manager {
         }
     }
 
-    /// Makes an open tenant serve what the registry now says of it: its address, the issuer its
-    /// cards name, the key another process rotated. A tenant that starts or stops issuing cards is
-    /// opened again, since what it is made of changes. Does nothing for a tenant it already acted
-    /// on.
+    /// Makes an open tenant serve what the registry now says of it: its limits, its address, the
+    /// issuer its cards name, the key another process rotated. A tenant that starts or stops
+    /// issuing cards is opened again, since what it is made of changes. Does nothing for a tenant
+    /// it already acted on.
     fn apply_changes(self: &Arc<Self>, name: &str, tenant: &Tenant) {
         let Some(opened) = self.opened(name) else {
+            // Whoever opens it reads its settings then; until then its limits are only reported.
+            let entries = self.entries.lock().expect("entries");
+            if entries
+                .get(name)
+                .is_some_and(|entry| entry.opened.is_none())
+            {
+                self.host
+                    .set_limits(name, self.limits_of(&Self::settings_of(tenant)));
+            }
             return;
         };
         // One pass at a time, from the registry as it is now: a pass that read the tenant before a
@@ -621,6 +634,8 @@ impl Manager {
             return;
         }
         let settings = Self::settings_of(&tenant);
+        // First, as nothing below can fail or put it off.
+        self.apply_limits(name, &opened, &settings);
         // A tenant given other packages is opened again, which installs them; what its primary
         // installs reaches a replica's catalog as any install does.
         let packages_changed = {
@@ -667,6 +682,25 @@ impl Manager {
         }
     }
 
+    /// Holds an open tenant to the limits `settings` gives it, from its next request.
+    fn apply_limits(&self, name: &str, opened: &Opened, settings: &TenantSettings) {
+        let limits = self.limits_of(settings);
+        opened
+            .persistence
+            .set_connection_share(self.share_of(&limits));
+        let storage = limits.storage_bytes;
+        let before = self.host.set_limits(name, limits);
+        // The limit is compared with the last measurement, which can be minutes old, or not made
+        // yet: a new limit is held against what the tenant stores now. Not on a replica, which
+        // sends writes on to the primary and would never measure again.
+        if self.cfg.role != Role::Replica
+            && storage.is_some()
+            && before.is_some_and(|before| before.storage_bytes != storage)
+        {
+            self.measure_tenant_storage(name, opened);
+        }
+    }
+
     /// Stops serving tenant `name` and opens it again, from a thread of its own.
     fn reopen(self: &Arc<Self>, name: &str) {
         let manager = self.clone();
@@ -694,6 +728,11 @@ impl Manager {
 
     fn limits_of(&self, settings: &TenantSettings) -> TenantLimits {
         settings.limits.or(&self.cfg.tenants.limits)
+    }
+
+    /// The connections of the pool a tenant with `limits` may hold at once.
+    fn share_of(&self, limits: &TenantLimits) -> usize {
+        limits.connections.unwrap_or(self.default_share)
     }
 
     /// The address tenant `name` is reached at: its own, or else the one the host's template
@@ -762,10 +801,15 @@ impl Manager {
             Ok(Some(opened)) => {
                 *opened.applied.lock().expect("applied") = tenant.updated_at.clone();
                 let opened = Arc::new(opened);
-                self.host
-                    .set(name, TenantState::Ready(opened.app.clone()), limits);
-                if let Some(entry) = self.entries.lock().expect("entries").get_mut(name) {
-                    entry.opened = Some(opened);
+                {
+                    // Together, so `apply_changes` does not take it for one that is not open and
+                    // give it limits that are older than these.
+                    let mut entries = self.entries.lock().expect("entries");
+                    self.host
+                        .set(name, TenantState::Ready(opened.app.clone()), limits);
+                    if let Some(entry) = entries.get_mut(name) {
+                        entry.opened = Some(opened);
+                    }
                 }
                 self.forget_failures(name);
                 tracing::info!("serving tenant {name}");
@@ -804,9 +848,9 @@ impl Manager {
         limits: &TenantLimits,
         cancelled: &AtomicBool,
     ) -> Result<Option<Opened>, String> {
-        let share = limits.connections.unwrap_or(self.default_share);
-        let persistence = PostgresPersistence::open_tenant(&self.shared, name, share)
-            .map_err(|err| err.to_string())?;
+        let persistence =
+            PostgresPersistence::open_tenant(&self.shared, name, self.share_of(limits))
+                .map_err(|err| err.to_string())?;
         let store: Arc<dyn ConformanceStore> = Arc::new(persistence.clone());
         let auth_store: Arc<dyn AuthStore> = Arc::new(persistence.clone());
         let as_persistence: Arc<dyn Persistence> = Arc::new(persistence.clone());
@@ -1258,10 +1302,14 @@ impl Manager {
 
     fn measure_storage(&self) {
         for (name, opened) in self.opened_tenants() {
-            match opened.persistence.storage_usage() {
-                Ok(usage) => self.host.set_storage(&name, usage.bytes()),
-                Err(err) => tracing::warn!("cannot measure what tenant `{name}` stores: {err}"),
-            }
+            self.measure_tenant_storage(&name, &opened);
+        }
+    }
+
+    fn measure_tenant_storage(&self, name: &str, opened: &Opened) {
+        match opened.persistence.storage_usage() {
+            Ok(usage) => self.host.set_storage(name, usage.bytes()),
+            Err(err) => tracing::warn!("cannot measure what tenant `{name}` stores: {err}"),
         }
     }
 
@@ -1694,31 +1742,46 @@ impl TenantAdmin for Manager {
         };
         // An install can take minutes: the change is made to the tenant as it is now, so what
         // another request changed meanwhile stays.
-        let tenant = match &request.packages {
+        let mut tenant = match &request.packages {
             Some(_) => self.live_tenant(name)?,
             None => tenant,
         };
-        let (raw, mut changes) = self.plan_update(name, &tenant, &request)?;
-        if !installed.is_empty() && !changes.iter().any(|(subtype, _)| *subtype == "packages") {
-            let packages = Self::settings_of(&tenant).packages;
-            changes.push((
-                "packages",
-                json!({"tenant": name, "packages": {"from": packages, "to": packages}}),
-            ));
-        }
-        for (subtype, detail) in &mut changes {
-            if *subtype == "packages" {
-                detail["installed"] = json!(installed);
+        let mut attempts = 0;
+        let (updated, changes) = loop {
+            let (raw, mut changes) = self.plan_update(name, &tenant, &request)?;
+            if !installed.is_empty() && !changes.iter().any(|(subtype, _)| *subtype == "packages") {
+                let packages = Self::settings_of(&tenant).packages;
+                changes.push((
+                    "packages",
+                    json!({"tenant": name, "packages": {"from": packages, "to": packages}}),
+                ));
             }
-        }
-        if changes.is_empty() {
-            return Ok(self.describe(&tenant));
-        }
-        let updated = self
-            .shared
-            .update_tenant_settings(name, &raw)
-            .map_err(Self::admin_error)?
-            .ok_or_else(|| AdminError::not_found(name))?;
+            for (subtype, detail) in &mut changes {
+                if *subtype == "packages" {
+                    detail["installed"] = json!(installed);
+                }
+            }
+            if changes.is_empty() {
+                return Ok(self.describe(&tenant));
+            }
+            if let Some(updated) = self
+                .shared
+                .update_tenant_settings(&tenant, &raw)
+                .map_err(Self::admin_error)?
+            {
+                break (updated, changes);
+            }
+            // Another request changed the tenant since it was read: the change is made to what
+            // that one left, so both stand.
+            attempts += 1;
+            if attempts == UPDATE_ATTEMPTS {
+                return Err(AdminError::new(
+                    StatusCode::CONFLICT,
+                    format!("tenant `{name}` is being changed by other requests: ask again"),
+                ));
+            }
+            tenant = self.live_tenant(name)?;
+        };
         if request.packages.is_some() {
             // A tenant that failed to open, perhaps for a package it no longer lists, is tried
             // again at once with the list it now has.
@@ -1796,18 +1859,12 @@ impl TenantAdmin for Manager {
                 None
             }
         };
-        match cards.refresh(opened.auth_store.as_ref()) {
-            Ok(_) => {
-                if let Some(touched) = touched {
-                    *opened.applied.lock().expect("applied") = touched.updated_at;
-                }
-            }
-            Err(err) => {
-                // This process signs with the replaced key, which is still published, until the
-                // next pass over the registry reads the new one.
-                tracing::warn!("tenant `{name}`: the new health card key is not read yet: {err}");
-                self.cards_retry.store(true, Ordering::SeqCst);
-            }
+        let read = cards.refresh(opened.auth_store.as_ref());
+        if let Err(err) = &read {
+            // This process signs with the replaced key, which is still published, until the
+            // next pass over the registry reads the new one.
+            tracing::warn!("tenant `{name}`: the new health card key is not read yet: {err}");
+            self.cards_retry.store(true, Ordering::SeqCst);
         }
         tracing::info!(
             "tenant `{name}` signs its health cards with key {} (replacing {})",
@@ -1825,6 +1882,12 @@ impl TenantAdmin for Manager {
             .unwrap_or_default();
         if keys.first() != Some(&json!(rotated.kid)) {
             keys.insert(0, json!(rotated.kid));
+        }
+        // The key is in use, but the registry may hold a change this process has not seen yet, so
+        // what it says now is applied as any change is. Last, as that can open the tenant again,
+        // which flushes its audit trail.
+        if let (Ok(_), Some(touched)) = (read, touched) {
+            self.arc().apply_changes(name, &touched);
         }
         Ok(json!({
             "tenant": name,
@@ -1930,6 +1993,24 @@ impl Manager {
                         }
                     }
                 }
+            }
+        }
+        if let Some(change) = &request.limits {
+            let limits = match change {
+                Some(change) => change
+                    .resolve(&current.limits)
+                    .map_err(AdminError::invalid)?,
+                None => TenantLimits::default(),
+            };
+            if limits != current.limits {
+                changes.push((
+                    "limits",
+                    json!({
+                        "tenant": name,
+                        "limits": {"from": current.limits, "to": limits},
+                    }),
+                ));
+                raw["limits"] = serde_json::to_value(&limits).expect("settings json");
             }
         }
         if let Some(packages) = &request.packages {
