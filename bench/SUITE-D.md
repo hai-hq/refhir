@@ -1,6 +1,7 @@
 # Suite D: what each deployment size needs
 
-Status: plan for review. The harness for this suite is not built.
+Status: plan for review. The harness is built. No sub-suite has run. See
+[Run each sub-suite](#run-each-sub-suite) and [Arms that wait for an option](#arms-that-wait-for-an-option).
 
 Suite D answers two questions for the options in the
 [design](../docs/design/pluggable-backends.md):
@@ -163,7 +164,9 @@ the ReFHIR binary.
   - Suite A `search` and `complex`.
   - New cases:
     - A search with three broad clauses.
-    - `_text` on `Condition` and `Observation`, and `:contains` on `Patient.name`.
+    - `_text` on `CarePlan`, `_content` on `Condition` and `Observation`, and `:contains` on
+      `Patient.name`. Synthea writes a narrative only on `Patient` and `CarePlan`, so `_text` uses
+      `CarePlan`.
     - `_sort=-date` on a broad `Observation` search.
     - `_total=accurate` on a code with more than 10,000 matches (medium only).
   - Quantity cases on body weight (LOINC 29463-7), each with its count in the manifest:
@@ -298,17 +301,146 @@ quota.
 Publish the small and the medium tier together, in one report. If the budget runs out, publish the
 small tier and the sub-suites that finished at the medium tier.
 
-## Harness work that Suite D needs
+## Run each sub-suite
 
-- `infra/aws.sh`: the four setups above, and a role for the M1 build.
-- `data`: the M1 build with `years_of_history = 1`, the tenant split, and `refhir import`.
-- `rest`: the new search cases, searches during writes with index lag, the tenant cell, and the
-  restart cells.
-- `sync`: the many-tenant cell.
-- A feed consumer for D-4 that reads the change feed endpoint and checks it against the writes.
-- `report`: the headroom of each tier, the comparison of each option with plain ReFHIR, and a
-  table of each decision rule with its result.
-- `run.json`: the tier, the setup, and the options that each arm turns on.
+Run each command on the load machine, in the folder that `setup.sh` fills. `setup.sh` ends with the
+values for `targets.json`, `--reset`, and `--restart`. Each program writes one `run.json` for each
+arm. To make the report, give every result folder to `report`:
+
+```bash
+go run ./report --prices infra/prices.tsv --out report-out results/*/
+```
+
+The search cases of Suite D are in `manifest-d.json`, beside `manifest.json`. `s3.sh` makes the file
+when a data set in the bucket does not have it. The research bucket is in `us-east-1`, and the
+machines are in `eu-north-1`. AWS charges for data that moves between regions, so count it in the
+cost of each setup.
+
+### Build M1
+
+1. Make the build machine: `SETUP=m1-build bench/infra/aws.sh up`.
+2. Build and upload M1: `bench/infra/setup.sh --refhir ./refhir --refhir-commit <commit> --packages
+   refhir-packages.bundle --build-dataset M1 --backend postgres`.
+3. Remove the machine: `bench/infra/aws.sh down`.
+
+The build writes `tenants.json` and the manifests of each tenant. Until `refhir import` is merged,
+the prepared databases load through the API.
+
+### D-0
+
+1. To measure the small tier, use `SETUP=small-sqlite` or `SETUP=small-postgres`, and the data set S.
+2. To measure the medium tier, use `SETUP=medium-one` or `SETUP=medium-two`, and the data set M1.
+3. Run Suite A at the expected peak of the tier (50 or 500):
+
+   ```bash
+   ./rest --targets targets.json --reset ./reset.sh --dataset dataset --tier medium \
+       --workloads search,complex,mixed,saturation --rate 500
+   ```
+
+4. Run `ingest` as in Suite A, without `--tier`.
+5. Run the tenant cell at the medium tier. It writes into empty tenants, so it needs no data in them:
+
+   ```bash
+   ./rest --targets targets.json --reset ./reset.sh --dataset dataset --tier medium \
+       --tenants t1,t2,t3 --tenant t1 --workloads tenants
+   ```
+
+6. Run Suite B: `./sync --targets targets.json --reset ./reset.sh --tier medium --scenarios
+   2,3,4,11`. On `medium-two`, add the scenarios `8.2,8.3,8.4`.
+
+### D-1
+
+Run the arms one after the other on the same setup. `--rate` is the expected peak of the tier:
+
+```bash
+./rest --targets targets.json --reset ./reset.sh --dataset dataset --tier medium --rate 500 \
+    --arms database,text-rows,tantivy \
+    --workloads search,complex,search-d,search-knee,parity,search-writes,paging,restart
+```
+
+- `search-d` sends the new cases. `search-knee` raises their rate until p99 passes 500 ms.
+- `parity` writes `parity.json`: the ids of every case with 10,000 matches or fewer. The report
+  compares each arm with the database path. Both arms start from one prepared database.
+- `search-writes` sends the searches with 300 writes/s (`--write-rate`). It measures the index lag
+  and the share of searches that fall back to the database.
+- `paging` pages through the largest code while writes go on, and keeps a `next` link for 10
+  minutes (`--paging-hold`).
+- `restart` stops the server with SIGTERM, then with SIGKILL, during writes. It measures the time
+  until the server, and then the index, are ready. It checks that every confirmed write is there.
+
+### D-2
+
+Run on `medium-two`, first with the database arm, then with the commit stream:
+
+```bash
+./sync --targets targets.json --reset ./reset.sh --tier medium --server-arm database \
+    --tenants t1,t2,t3,s1,s2,s3,s4,s5 --scenarios 2,3,4,9,11,12
+./sync --targets targets.json --reset ./reset.sh --tier medium --server-arm commit-stream \
+    --tenants t1,t2,t3,s1,s2,s3,s4,s5 --scenarios 2,3,4,9,11,12
+```
+
+Scenario 12 runs one cell in each tenant at the same time: 10 commits/s and 50 live queries each.
+
+### D-4
+
+Run on `medium-one` with S. The consumers run on the load machine:
+
+```bash
+./feed --targets targets.json --reset ./reset.sh --restart ./restart.sh --tier medium --server-arm none
+./feed --targets targets.json --reset ./reset.sh --restart ./restart.sh --tier medium --server-arm feed
+./feed --targets targets.json --reset ./reset.sh --restart ./restart.sh --tier medium --server-arm sub-hook \
+    --hook-listen 0.0.0.0:9090 --hook-url <load private address>:9090
+```
+
+`none` measures the commit p99 with no consumer. Each cell checks every change that a consumer
+reads against the writes that the server confirmed. The failure cell kills the server with SIGKILL
+in the middle of its window.
+
+### D-5
+
+1. Make the objects bucket one time: `bench/infra/bucket.sh objects`. Its objects expire after 7
+   days.
+2. Run the local and the S3 arms on `medium-one` with M1:
+
+   ```bash
+   ./rest --targets targets.json --reset ./reset.sh --dataset dataset --tier medium \
+       --arms local,s3 --objects-bucket <bucket> --workloads export,export-group,binary,objects-compat
+   ```
+
+3. Start Garage on the load machine: `./garage.sh up`. It writes `garage.env`.
+4. Run the compatibility cell: `./rest ... --arms garage --workloads objects-compat,export,binary`.
+5. Stop Garage: `./garage.sh down`.
+
+## Arms that wait for an option
+
+An arm turns an option on with the config keys of the
+[design](../docs/design/pluggable-backends.md). If the server does not start with the config, says
+that it ignores the section, or answers 404 at the option's endpoint, the arm does not run. Its
+`run.json` then has `"status": "not run"` and the reason, and the report lists it.
+
+| Option | Config | Arms | Sub-suite |
+| --- | --- | --- | --- |
+| Text and trigram rows | `[search] text_rows = true` | `text-rows` | D-1 |
+| The Tantivy search index | `[search] backend = "tantivy"`, `[search.tantivy]` | `tantivy` | D-1 |
+| The commit stream from the primary | `[cluster] commit_bus = "primary"` | `commit-stream` | D-2 |
+| The change feed endpoint | `[events] feed_endpoint = true` | `feed` | D-4 |
+| S3-compatible object storage | `[objects] backend = "s3"` | `s3`, `garage` | D-5 |
+| `refhir import` | none | the M1 build | Build of M1 |
+
+The arms `database`, `none`, `notify`, `sub-hook`, and `local` use the default config, so they run
+now.
+
+The harness does not measure these parts of the plan yet:
+
+- A live query on `_text` and on `:contains` (D-1, text rows).
+- The share of Postgres CPU in `load_index_writes` (D-0 and D-2), and the CPU that the primary
+  spends on the stream (D-2).
+- The cost of S3 requests and storage (D-5).
+
+The Tantivy arm reads the state of the index from the `search` part of `/healthz?verbose=1`:
+`ready`, `lag_ms`, `index_searches`, `fallbacks`, `check_failures`, `index_bytes`, and
+`build_seconds`. Without them, the harness measures the lag itself, and the size from the index
+folder.
 
 ## Later: the large tier
 

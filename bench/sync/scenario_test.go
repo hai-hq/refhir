@@ -136,3 +136,18 @@ func TestRenamesKeepEveryList(t *testing.T) {
 		}
 	}
 }
+
+func TestManyTenantsScenario(t *testing.T) {
+	specs, err := grid{arms: []string{"live", "sub-ws"}}.specs("12")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(specs) != 2 {
+		t.Fatalf("one cell for each arm, got %d", len(specs))
+	}
+	for _, s := range specs {
+		if !s.tenants || s.clients != 50 || s.params["commits_per_s"] != 10.0 || s.name != "s12-"+s.arm+"-c50-r10" {
+			t.Fatalf("got %+v", s)
+		}
+	}
+}
