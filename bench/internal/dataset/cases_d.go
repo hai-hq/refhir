@@ -30,7 +30,8 @@ type ManifestD struct {
 var (
 	// DKinds run in the search workloads of Suite D.
 	DKinds = []string{"broad", "text", "content", "contains", "sort-date", "total-large",
-		"weight-gt", "weight-gt-ucum", "weight-ap", "weight-composite", "bp-composite"}
+		"weight-gt", "weight-gt-ucum", "weight-ap", "weight-composite", "bp-composite",
+		"subject", "subject-include", "subject-revinclude"}
 	// PagingKind is the search the paging cell pages through.
 	PagingKind = "paging"
 )
@@ -428,6 +429,26 @@ func quantileDay(days []string, counts map[string]int, p float64) string {
 		}
 	}
 	return days[len(days)-1]
+}
+
+// subjectKinds maps a Suite A case of one patient to the Suite D kind that searches by subject.
+var subjectKinds = map[string]string{"reference": "subject", "include": "subject-include", "revinclude": "subject-revinclude"}
+
+// SubjectCases makes Suite D cases from Suite A cases of one patient whose paths already hold the
+// server's id. Each searches by subject, not patient: patient reads the resource it names, so a
+// search index cannot answer it. In Synthea data both name the same patient, so Expect stays.
+func SubjectCases(resolved []Case) []Case {
+	var out []Case
+	for _, c := range resolved {
+		kind, ok := subjectKinds[c.Name]
+		if !ok || strings.Contains(c.Path, "{patient}") {
+			continue
+		}
+		c.Name = kind
+		c.Path = strings.Replace(c.Path, "?patient=Patient/", "?subject=Patient/", 1)
+		out = append(out, c)
+	}
+	return out
 }
 
 // DescribeD makes manifest-d.json for the Bundles of a data set, or of one tenant.

@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -83,5 +85,30 @@ func TestTenantsSplitTheShards(t *testing.T) {
 	}
 	if _, _, err := FilesOf(dir, Tenant{Name: "t2", Shards: []string{"shard-0009"}}); err == nil {
 		t.Fatal("a tenant with no shard on disk must be an error")
+	}
+}
+
+func TestSubjectCasesSearchBySubject(t *testing.T) {
+	resolved := []Case{
+		{Name: "reference", Type: "Observation", Path: "/Observation?subject=Patient/p1&_count=20", Patient: "s1", Expect: 7},
+		{Name: "include", Type: "MedicationRequest", Path: "/MedicationRequest?patient=Patient/p1&_include=MedicationRequest:encounter&_count=20", Patient: "s1", Expect: 3, Check: "includes:encounter"},
+		{Name: "revinclude", Type: "Encounter", Path: "/Encounter?patient=Patient/p1&_revinclude=Condition:encounter&_count=20", Patient: "s1", Expect: 5, Check: "revincludes:encounter"},
+		{Name: "include-iterate", Type: "MedicationRequest", Path: "/MedicationRequest?patient=Patient/p1&_include=MedicationRequest:encounter&_count=20", Patient: "s1", Expect: 3},
+		{Name: "include", Type: "MedicationRequest", Path: "/MedicationRequest?patient=Patient/{patient}&_count=20", Patient: "s2", Expect: 1},
+		{Name: "token", Type: "Observation", Path: "/Observation?code=x&_count=20", Expect: 9},
+	}
+	got := SubjectCases(resolved)
+	want := []Case{
+		{Name: "subject", Type: "Observation", Path: "/Observation?subject=Patient/p1&_count=20", Patient: "s1", Expect: 7},
+		{Name: "subject-include", Type: "MedicationRequest", Path: "/MedicationRequest?subject=Patient/p1&_include=MedicationRequest:encounter&_count=20", Patient: "s1", Expect: 3, Check: "includes:encounter"},
+		{Name: "subject-revinclude", Type: "Encounter", Path: "/Encounter?subject=Patient/p1&_revinclude=Condition:encounter&_count=20", Patient: "s1", Expect: 5, Check: "revincludes:encounter"},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("SubjectCases:\n got %+v\nwant %+v", got, want)
+	}
+	for _, kind := range []string{"subject", "subject-include", "subject-revinclude"} {
+		if !slices.Contains(DKinds, kind) {
+			t.Errorf("DKinds has no %s", kind)
+		}
 	}
 }
