@@ -108,6 +108,7 @@ impl SyncMessage {
                 bytes_in: self.bytes_in,
                 bytes_out,
                 elapsed: self.started.elapsed(),
+                search_path: None,
             },
         );
     }

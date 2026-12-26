@@ -280,6 +280,8 @@ pub struct Pending {
     facts: Facts,
     /// The searches and reads the operation's assumptions run, each with its own facts.
     assumed: Vec<Facts>,
+    /// Which path answered a search, when the server has a search index.
+    search_path: Option<&'static str>,
 }
 
 /// Start auditing an operation, if there is a request to attribute it to and the audit is on.
@@ -312,10 +314,16 @@ pub fn begin(path: &str, args: &Value) -> Option<Pending> {
         scope,
         facts,
         assumed,
+        search_path: None,
     })
 }
 
 impl Pending {
+    /// Records which path answered the search.
+    pub fn search_path(&mut self, path: &'static str) {
+        self.search_path = Some(path);
+    }
+
     pub fn finish(self, outcome: &Result<RunResult, RunError>) {
         // A replica that cannot commit sends the operation to the primary, which records it.
         // Nothing was done here, and what was refused, if it is not sent on, is recorded at the
@@ -328,7 +336,12 @@ impl Pending {
         }
         let config = &self.scope.governance().config.audit;
         let now = super::now_ms();
-        let rows = rows_for(&self.scope, &self.facts, outcome, now);
+        let mut rows = rows_for(&self.scope, &self.facts, outcome, now);
+        if let Some(path) = self.search_path {
+            for row in rows.iter_mut().filter(|row| row.detail.is_none()) {
+                row.detail = Some(format!("search path: {path}"));
+            }
+        }
         // Whatever is recorded, this request has been accounted for.
         self.scope.note_audited(1);
         let failed = outcome.is_err();
@@ -342,7 +355,6 @@ impl Pending {
         if !config.reads && read_only && !failed {
             return;
         }
-        let mut rows = rows;
         rows.extend(assumed);
         self.scope.governance().push_audit(rows);
     }

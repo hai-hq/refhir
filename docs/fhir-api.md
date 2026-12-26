@@ -333,6 +333,21 @@ resource gets its time the next time it is written.
   client described), nor to a `batch` or `transaction` entry, GraphQL or a live query. A
   `_handling` in the query string does nothing.
 
+### Searches from the search index
+
+With `[search] backend = "tantivy"`, a plain search `GET` can come from a Tantivy index that each
+ReFHIR process keeps. The index returns the same resources, in the same order, with the same
+`total` as the database path. It can be up to `[search] max_lag` behind the database (2 seconds by
+default).
+
+- To read your own write, send `X-Refhir-Min-Ts` with the `X-Refhir-Commit-Ts` of the write. The
+  search then uses the index only when the index holds that commit.
+- `X-Refhir-Commit-Ts` on a search from the index is the index watermark, which is the snapshot of
+  the page.
+- Live queries, conditional writes, and the entries of a Bundle always search the database.
+
+See [Search index](configuration.md#search-index-search) for what the index answers.
+
 ### Searching by a date or a time
 
 A `date` parameter finds a resource by the moment it names, not by the text it was written as. That
