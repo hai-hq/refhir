@@ -16,6 +16,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 )
@@ -148,7 +149,7 @@ func TestMutationOutcome(t *testing.T) {
 	}
 }
 
-func TestWatchResubscribesAfterDisconnect(t *testing.T) {
+func TestWatchResumesAfterDisconnect(t *testing.T) {
 	base := startServer(t)
 	ctx := context.Background()
 	client, err := Dial(ctx, base)
@@ -166,14 +167,29 @@ func TestWatchResubscribesAfterDisconnect(t *testing.T) {
 	t.Cleanup(func() { watch.Close() })
 
 	client.sever()
-	nextCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	waitCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	next, err := watch.Next(nextCtx)
+	// Waits for the resume to be answered: a write is refused until the socket is back.
+	for {
+		_, err := client.Create(waitCtx, "Patient", patientJSON("p2", "Bo"))
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, ErrNotSent) && !errors.Is(err, ErrDisconnected) {
+			t.Fatal(err)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	next, err := watch.Next(waitCtx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if family(t, next) != "Ann" {
-		t.Fatalf("resubscribe: %s", next)
+	if !strings.Contains(string(next), `"Bo"`) || !strings.Contains(string(next), `"Ann"`) {
+		t.Fatalf("after resume: %s", next)
+	}
+	// The resume sent nothing for the query, which had not changed: only the write's push came.
+	if got := watch.Updates(); got != 2 {
+		t.Fatalf("updates = %d, want 2", got)
 	}
 }
 

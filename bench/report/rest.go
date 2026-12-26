@@ -57,10 +57,19 @@ func (r *report) rest(runs []*run.Run) {
 				g.metric("throughput_per_s").text(1), g.of(percentile(50)).text(2), g.of(percentile(95)).text(2), g.of(percentile(99)).text(2), g.of(percentile(99.9)).text(2),
 				scale(g.metric("error_share"), 100).text(2), g.metric("server_cpu_cores").text(2), g.metric("database_cpu_cores").text(2), scale(g.metric("server_rss_max_bytes"), 1e-6).text(0), perMillion(g).text(2))
 		}
+		r.line("\nThe cost uses the on-demand Linux price of these machines:\n")
+		for _, each := range runs {
+			for _, m := range each.Machines {
+				if m.Role != "load" {
+					r.line("- `%s`, %s, %s in %s: %s", each.ID, m.Role, dash(m.Type), dash(m.Region), priceNote(m))
+				}
+			}
+		}
+		r.line("")
 		r.cellChart(loaded)
 		r.line("### Each kind of request\n")
-		r.line("| Server | Cell | Request | Answers in each repeat | p50 ms | p95 ms | p99 ms | p99.9 ms | Errors | Wrong content |")
-		r.line("| --- | --- | --- | --: | --: | --: | --: | --: | --: | --: |")
+		r.line("| Server | Cell | Request | Answers in each repeat | p50 ms | p95 ms | p99 ms | p99.9 ms | Errors | Shed (503) | Wrong content |")
+		r.line("| --- | --- | --- | --: | --: | --: | --: | --: | --: | --: | --: |")
 		for _, g := range loaded {
 			var ops []string
 			for _, c := range g.cells {
@@ -88,8 +97,8 @@ func (r *report) rest(runs []*run.Run) {
 					}
 					return n
 				}
-				r.line("| %s | %s | %s | %d | %s | %s | %s | %s | %d | %d |", config(g.run), g.name, name, sum(func(o *run.Op) int64 { return o.Count })/int64(len(g.cells)),
-					at(50), at(95), at(99), at(99.9), sum(func(o *run.Op) int64 { return o.Errors }), sum(func(o *run.Op) int64 { return o.Wrong }))
+				r.line("| %s | %s | %s | %d | %s | %s | %s | %s | %d | %d | %d |", config(g.run), g.name, name, sum(func(o *run.Op) int64 { return o.Count })/int64(len(g.cells)),
+					at(50), at(95), at(99), at(99.9), sum(func(o *run.Op) int64 { return o.Errors }), sum(func(o *run.Op) int64 { return o.Shed }), sum(func(o *run.Op) int64 { return o.Wrong }))
 			}
 		}
 		r.line("")

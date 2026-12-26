@@ -10,6 +10,103 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
 
 ## [Unreleased]
 
+### Added
+
+- **What a tenant takes on disk.** `GET /admin/tenants/{name}` answers `served.disk_bytes`, the disk
+  the tenant's records take: every version of every resource (deleted ones included), attachments,
+  search rows, and the tenant's share of the Postgres indexes on them. `served.audit_bytes` is the
+  same for its audit trail, and is not part of `disk_bytes`. Installed packages are in neither. Both
+  are estimates, since tenants share tables, and `served.disk_measured_seconds_ago` is their age.
+  They are measured when that tenant is asked for. The list of tenants and `GET /admin/metrics`
+  (`refhir_tenant_disk_bytes`, `refhir_tenant_audit_bytes`, `refhir_tenant_disk_measured_seconds_ago`)
+  show the last figures and measure nothing. The new `[tenants] disk_check_interval`, off by default,
+  also measures every tenant in the background that often.
+  `storage_bytes` and the limit on it do not change. See
+  [What a tenant takes on disk](docs/clustering.md#what-a-tenant-takes-on-disk).
+- **A client that dials again resumes its connection.** Before, a client added every live query
+  again after a dropped socket, and the server sent every result in full. Now a client asks for a
+  `session` id with `"resumable": true`. After a drop, it sends `Resume` with that id and the last
+  version it saw. The server sends only the results that changed. When the server cannot resume,
+  it sends `ResumeFailed`, and the client does the full start. The Go and TypeScript clients do
+  this on their own. A client that does not ask gets the same protocol as before
+  ([Resume](docs/sync-protocol.md#resume)).
+
+### Changed
+
+- **A live sorted search changes only the entries that a commit wrote.** Before, each write that
+  touched a live query ran the whole search again. Now the server keeps the last result of a plain
+  sorted search whose page holds every match. It searches only the resources that the commits
+  changed, and puts them in place. The client gets the same `Transition` as before. Other searches
+  run in full, as before ([Updates without a full run](docs/sync-protocol.md#updates-without-a-full-run)).
+- **Connections that watch the same live query share one run.** Before, each connection ran its
+  own copy of each query after each commit. Now the server runs a query once for every connection
+  with the same arguments and the same access, and sends each connection its own `Transition`.
+  Callers with different scopes or a different patient never share a result
+  ([Shared runs](docs/sync-protocol.md#shared-runs)).
+- **A write that loses every OCC retry is a `503`, not a `409`.** The server sheds it with
+  `503 Service Unavailable`, `Retry-After: 1`, and an `OperationOutcome` whose code is `transient`.
+  Before, it was a `409` with the code `conflict`, so clients and load balancers could not tell it
+  from a real version conflict. A stale `If-Match` is still a `412`, and a stale `meta.versionId` is
+  still a `409`. In a `batch` Bundle the entry gets `503 Service Unavailable`. A `transaction`
+  Bundle gets `503` as a whole and writes nothing. GraphQL answers `503` with `Retry-After`. MCP
+  tools and `/sync` mutations carry the code `transient`. To retry these writes, honor
+  `Retry-After` ([Interactions](docs/fhir-api.md)).
+- **The REST benchmark report counts shed requests.** The table for each kind of request has a
+  **Shed (503)** column, apart from **Wrong content**.
+
+### Changed
+
+- **An empty tenant takes about 0.07 MB of the database, not 13 MB.** On a host that serves many
+  tenants (`--all-tenants`), every tenant had its own copy of the search parameters and value set
+  expansions of the packages that tenants share. Now a tenant reads them in place, and holds a row only
+  where it differs: a parameter still to be indexed, or an expansion that its own packages or
+  code systems change. Answers do not change, and neither do `served.disk_bytes` and
+  `served.storage_bytes`, which never counted these rows. **Schema migration 10 of the shared tenant
+  layout does this for the tenants that exist, and gives the space back to the disk.** It takes about
+  0.6 seconds for each tenant, as the server starts and before it answers requests. The migration is
+  forward-only. After the upgrade, a 0.2.1 binary refuses to start on the database. Back up the
+  database first ([Schema migrations](docs/migrations.md)). Databases that hold one tenant do not
+  change.
+
+### Fixed
+
+- **A composite search of a code and a value reads the index rows that can match.** A search such as
+  `Observation?code-value-quantity=http://loinc.org|72514-3$gt5.005` read every Observation with the
+  code, and then compared the value of each one. On 1,000 patients it read 24,378 Observations for
+  1,848 matches. Now it reads 1,848 index rows. The matches do not change. Without `_sort`, they now
+  come in the order of the value. A composite index now holds a pair key for each code and value,
+  when the first component is a token and the second is a number, a quantity, or a date. **Schema
+  migration 5 (6 on Postgres, 9 in the shared tenant layout) makes the first start after an upgrade
+  rebuild each composite index.** On 1,000 patients, this grew the database from 8.35 GB to 8.95 GB.
+  The server runs these backfills as it starts, before it answers requests. The migration is
+  forward-only. After the upgrade, a 0.2.1 binary refuses to start on the database. Back up the
+  database first, as for any migration ([Schema migrations](docs/migrations.md)).
+- **A backfill writes only the keys that change.** A backfill wrote every key of each changed
+  resource again, and each one became a second row. It also read each stored key with its whole
+  document. Now it reads the keys alone, keeps the rows of the keys that do not change, and writes
+  the new keys. On 1,000 patients, the old way grew the database to 11.05 GB in place of 8.95 GB,
+  and used more than 4 GB of memory before it wrote the first resource. On the XS data set, the
+  first start after this upgrade grows the database from 168 MB to 178 MB, in place of 212 MB.
+- **A compartment search reads the resources of its compartment.** `GET /Patient/{id}/Condition`
+  read every Condition and kept those of the patient. Now it reads the Conditions that the index of
+  each compartment parameter lists for the patient. A search by a token that is limited to one
+  patient is read in the same way. On the S benchmark data set (1,000 patients, 951,444 resources),
+  the search for a patient's 14 Conditions read all 38,846 Conditions. Now it reads 14. The search
+  for a patient's 1,631 Observations read all 546,157 Observations. Now it reads 1,631. A live query
+  of a compartment now runs again only for a write to the resources of that patient.
+- **`_has` searches the other type first when that type holds less.**
+  `Patient?_has:Condition:patient:code=http://hl7.org/fhir/sid/icd-10|C00.0` read all 1,123
+  Patients, and then the Conditions that refer to each one. On the S data set, that is all
+  38,846 Conditions. Now it finds the one Condition with that code, and then reads its Patient.
+- **A chain reads the resources that refer to what it found.**
+  `Observation?subject:Patient.family=Abbott774&code=http://loinc.org|72514-3` decoded all 24,378
+  Observations with the code. Now it reads the 167 Observations of the one patient that the chain
+  finds, and keeps the 10 with the code. When the patients have many Observations, it reads the ids
+  of the Observations with the code, and decodes only the matches. For `family=Ullrich385`
+  (8 patients, 7,224 Observations), it decodes 476 of the 24,378.
+- **A chain compares the type of a reference, not only its id.** A chain that found `Patient/1` also
+  matched a reference to `Group/1`. Now it matches `Patient/1` only.
+
 ## [0.2.1] - 2026-12-23
 
 ### Fixed
@@ -781,7 +878,6 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   shape of the terminology operations over `/sync` (flat names) and of instance-level operations such
   as `ChargeItemDefinition/$apply` (`{id, resource}`).
 
-
 ## [0.0.4] - 2026-10-27
 
 ### Added
@@ -1097,7 +1193,6 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   `--references fhir` stays lenient. A resource that already holds a dangling reference of this
   kind is not changed, but a later update that keeps it is refused. See
   [FHIR API](docs/fhir-api.md#reference-checking).
-
 
 ## [0.0.2] - 2026-10-19
 

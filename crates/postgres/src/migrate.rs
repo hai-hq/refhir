@@ -37,6 +37,11 @@ pub(crate) static MIGRATIONS: &[Migration] = &[
         name: "date_spans",
         sql: include_str!("../migrations/0005_date_spans.sql"),
     },
+    Migration {
+        version: 6,
+        name: "composite_pairs",
+        sql: include_str!("../migrations/0006_composite_pairs.sql"),
+    },
 ];
 
 /// The same steps for a database in the shared tenant layout. A database has one stream or the
@@ -81,6 +86,16 @@ pub(crate) static SHARED_MIGRATIONS: &[Migration] = &[
         version: 8,
         name: "date_spans",
         sql: include_str!("../migrations-shared/0008_date_spans.sql"),
+    },
+    Migration {
+        version: 9,
+        name: "composite_pairs",
+        sql: include_str!("../migrations-shared/0009_composite_pairs.sql"),
+    },
+    Migration {
+        version: 10,
+        name: "shared_rows_in_place",
+        sql: include_str!("../migrations-shared/0010_shared_rows_in_place.sql"),
     },
 ];
 
@@ -412,7 +427,7 @@ mod tests {
         assert!(!exists(&mut client, "audit_log"));
 
         PostgresPersistence::connect(&url).unwrap();
-        assert_eq!(versions(&mut client), [1, 2, 3, 4, 5]);
+        assert_eq!(versions(&mut client), [1, 2, 3, 4, 5, 6]);
         for table in [
             "usage_daily",
             "request_log",
@@ -440,7 +455,7 @@ mod tests {
         PostgresPersistence::connect(&url).unwrap();
         let mut client = connect(&url);
         let applied = read_applied(&mut client).unwrap();
-        assert_eq!(applied.len(), 5);
+        assert_eq!(applied.len(), 6);
         assert_eq!(applied[0].version, 1);
         assert_eq!(applied[0].checksum, MIGRATIONS[0].checksum());
         assert!(
@@ -454,7 +469,7 @@ mod tests {
         assert!(index_is_valid(&mut client));
         // Connecting again changes nothing.
         PostgresPersistence::connect(&url).unwrap();
-        assert_eq!(versions(&mut client), [1, 2, 3, 4, 5]);
+        assert_eq!(versions(&mut client), [1, 2, 3, 4, 5, 6]);
     }
 
     #[test]
@@ -498,7 +513,7 @@ mod tests {
             .unwrap();
         client.batch_execute("COMMIT").unwrap();
 
-        assert_eq!(versions(&mut client), [1, 2, 3, 4, 5]);
+        assert_eq!(versions(&mut client), [1, 2, 3, 4, 5, 6]);
         assert_eq!(
             read_applied(&mut client).unwrap()[0].checksum,
             MIGRATIONS[0].checksum()
@@ -537,7 +552,7 @@ mod tests {
             .unwrap();
         assert_eq!(migration_report(&url).unwrap().existing, Existing::Partial);
         PostgresPersistence::connect(&url).unwrap();
-        assert_eq!(versions(&mut client), [1, 2, 3, 4, 5]);
+        assert_eq!(versions(&mut client), [1, 2, 3, 4, 5, 6]);
         assert_eq!(existing(&mut client).unwrap(), Existing::Complete);
         let cursor: String = client
             .query_one("SELECT cursor_id FROM index_backfills", &[])
@@ -570,7 +585,7 @@ mod tests {
         assert_eq!(existing(&mut client).unwrap(), Existing::Partial);
         PostgresPersistence::connect(&url).unwrap();
         assert!(index_is_valid(&mut client));
-        assert_eq!(versions(&mut client), [1, 2, 3, 4, 5]);
+        assert_eq!(versions(&mut client), [1, 2, 3, 4, 5, 6]);
     }
 
     #[test]
@@ -583,7 +598,7 @@ mod tests {
         let mut client = connect(&url);
         client
             .execute(
-                "INSERT INTO schema_migrations (version, checksum) VALUES (6, 'from-the-future')",
+                "INSERT INTO schema_migrations (version, checksum) VALUES (7, 'from-the-future')",
                 &[],
             )
             .unwrap();
@@ -592,7 +607,7 @@ mod tests {
             Ok(_) => panic!("a database from a newer version was opened"),
             Err(err) => err.to_string(),
         };
-        assert!(err.contains("schema version 6"), "{err}");
+        assert!(err.contains("schema version 7"), "{err}");
         assert!(err.contains("newer ReFHIR"), "{err}");
 
         // A replica refuses at once too, instead of waiting for a primary that cannot help.
@@ -608,7 +623,7 @@ mod tests {
         assert!(!migration_report(&url).unwrap().can_start());
         assert_eq!(
             versions(&mut client),
-            [1, 2, 3, 4, 5, 6],
+            [1, 2, 3, 4, 5, 6, 7],
             "nothing was written"
         );
     }
@@ -630,7 +645,7 @@ mod tests {
         assert!(err.contains("checksum"), "{err}");
     }
 
-    static FAILING: [Migration; 6] = [
+    static FAILING: [Migration; 7] = [
         Migration {
             version: 1,
             name: "baseline",
@@ -658,6 +673,11 @@ mod tests {
         },
         Migration {
             version: 6,
+            name: "composite_pairs",
+            sql: include_str!("../migrations/0006_composite_pairs.sql"),
+        },
+        Migration {
+            version: 7,
             name: "half_done",
             // The table is created, then the second statement fails.
             sql: "CREATE TABLE half_done (x INTEGER); INSERT INTO no_such_table VALUES (1);",
@@ -674,7 +694,7 @@ mod tests {
         let url = fresh_database(&admin, "mfail");
         let mut client = connect(&url);
         let err = run(&mut client, &FAILING).unwrap_err().to_string();
-        assert!(err.contains("migration 6 (half_done) failed"), "{err}");
+        assert!(err.contains("migration 7 (half_done) failed"), "{err}");
         assert!(err.contains("no_such_table"), "{err}");
         assert!(!exists(&mut client, "half_done"));
         assert!(!exists(&mut client, "documents"));
@@ -683,14 +703,14 @@ mod tests {
         // On a database already at version 1 the earlier work is kept and the failed one is not.
         run(&mut client, MIGRATIONS).unwrap();
         assert!(run(&mut client, &FAILING).is_err());
-        assert_eq!(versions(&mut client), [1, 2, 3, 4, 5]);
+        assert_eq!(versions(&mut client), [1, 2, 3, 4, 5, 6]);
         assert!(!exists(&mut client, "half_done"));
         assert!(exists(&mut client, "documents"));
         // And the connection is usable afterwards: the failed transaction did not wedge it.
-        assert_eq!(versions(&mut client), [1, 2, 3, 4, 5]);
+        assert_eq!(versions(&mut client), [1, 2, 3, 4, 5, 6]);
     }
 
-    static WITH_SECOND: [Migration; 6] = [
+    static WITH_SECOND: [Migration; 7] = [
         Migration {
             version: 1,
             name: "baseline",
@@ -718,6 +738,11 @@ mod tests {
         },
         Migration {
             version: 6,
+            name: "composite_pairs",
+            sql: include_str!("../migrations/0006_composite_pairs.sql"),
+        },
+        Migration {
+            version: 7,
             name: "probe",
             // Not idempotent: a second run is an error.
             sql: "CREATE TABLE probe (n INTEGER); INSERT INTO probe VALUES (1);",
@@ -751,7 +776,7 @@ mod tests {
             result.expect("every process gets through");
         }
         let mut client = connect(&url);
-        assert_eq!(versions(&mut client), [1, 2, 3, 4, 5, 6]);
+        assert_eq!(versions(&mut client), [1, 2, 3, 4, 5, 6, 7]);
         let rows: i64 = client
             .query_one("SELECT COUNT(*) FROM probe", &[])
             .unwrap()
@@ -771,7 +796,7 @@ mod tests {
         for result in run_together(&url, 8) {
             result.expect("every process gets through");
         }
-        assert_eq!(versions(&mut client), [1, 2, 3, 4, 5, 6]);
+        assert_eq!(versions(&mut client), [1, 2, 3, 4, 5, 6, 7]);
         let rows: i64 = client
             .query_one("SELECT COUNT(*) FROM probe", &[])
             .unwrap()
@@ -805,7 +830,7 @@ mod tests {
         );
         holder.batch_execute("COMMIT").unwrap();
         waiter.join().unwrap().unwrap();
-        assert_eq!(versions(&mut holder), [1, 2, 3, 4, 5]);
+        assert_eq!(versions(&mut holder), [1, 2, 3, 4, 5, 6]);
     }
 
     #[test]
@@ -980,7 +1005,7 @@ mod tests {
                 "job 3 package 2 Location watermark 12 cursor - done 0 epoch - urls u/near",
             ]
         );
-        assert_eq!(versions(&mut client), [1, 2, 3, 4, 5]);
+        assert_eq!(versions(&mut client), [1, 2, 3, 4, 5, 6]);
     }
 
     #[test]
@@ -1100,6 +1125,261 @@ mod tests {
             .flat_map(|tenant| DATE_JOBS.iter().map(move |line| (*tenant, *line)))
             .enumerate()
             .map(|(at, (tenant, line))| format!("{tenant} job {} {line}", at + 1))
+            .collect();
+        assert_eq!(jobs, wanted);
+        let left: String = app
+            .query_one(
+                "SELECT COALESCE(current_setting('refhir.tenant', true), '')",
+                &[],
+            )
+            .unwrap()
+            .get(0);
+        assert_eq!(left, "");
+    }
+
+    /// Two tenants as version 9 left them, each with a copy of a shared package's rows, and one
+    /// with a package of its own. Version 9 has just queued their composite parameter again. The migration keeps what differs from the shared copy, says what
+    /// a tenant lacks, and leaves nothing of what is the same.
+    #[test]
+    fn the_shared_rows_migration_keeps_only_what_a_tenant_has_of_its_own() {
+        let Some(admin) = test_url("postgres migrations: shared rows in place") else {
+            return;
+        };
+        crate::test_support::ensure_ordinary_role(&admin);
+        let url = fresh_database(&admin, "msharedrows");
+        let mut operator = connect(&url);
+        operator
+            .batch_execute(&format!(
+                "ALTER DATABASE {} OWNER TO {}",
+                crate::test_support::database_name(&url),
+                crate::test_support::ORDINARY_ROLE
+            ))
+            .unwrap();
+        let mut app = connect(&crate::test_support::as_ordinary_role(&url));
+        run(&mut app, &SHARED_MIGRATIONS[..8]).unwrap();
+        // Package 1 is shared: `twice` is defined two times in it. Package 2 is tenant b's own.
+        operator
+            .batch_execute(
+                "SET refhir.shared_writer = 'on'; \
+                 INSERT INTO refhir_tenants (name) VALUES ('a'), ('b'); \
+                 INSERT INTO packages (instance_id, name, version, fhir_version, digest) VALUES \
+                     (0, 'shared', '1', '4.0.1', 'd'), (2, 'own', '1', '4.0.1', NULL); \
+                 INSERT INTO tenant_packages (instance_id, package_id, owner) VALUES \
+                     (1, 1, 0), (2, 1, 0), (2, 2, 2); \
+                 INSERT INTO base_search_parameters \
+                     (package_id, ord, url, base, code, param_type, expression, status, json) \
+                 VALUES (1, 0, 'u/same', 'Patient', 'same', 'token', 'x', 'pending', '{}'), \
+                        (1, 1, 'u/waits', 'Patient', 'waits', 'token', NULL, 'pending', '{}'), \
+                        (1, 2, 'u/lost', 'Patient', 'lost', 'token', NULL, 'pending', '{}'), \
+                        (1, 3, 'u/twice', 'Patient', 'twice', 'token', NULL, 'pending', '1'), \
+                        (1, 4, 'u/twice', 'Patient', 'twice', 'token', NULL, 'pending', '2'), \
+                        (1, 5, 'u/pair', 'Observation', 'pair', 'composite', NULL, 'pending', '{}'); \
+                 INSERT INTO base_expansions (package_id, url, json) VALUES \
+                     (1, 'v/same', '1'), (1, 'v/other', '1'), (1, 'v/lost', '1'); \
+                 INSERT INTO search_parameters (instance_id, package_id, url, base, code, \
+                     param_type, expression, status, json) \
+                 VALUES (1, 1, 'u/same', 'Patient', 'same', 'token', 'x', 'ready', '{}'), \
+                        (1, 1, 'u/waits', 'Patient', 'waits', 'token', NULL, 'pending', '{}'), \
+                        (1, 1, 'u/twice', 'Patient', 'twice', 'token', NULL, 'ready', '2'), \
+                        (1, 1, 'u/pair', 'Observation', 'pair', 'composite', NULL, 'ready', '{}'), \
+                        (2, 1, 'u/pair', 'Observation', 'pair', 'composite', NULL, 'ready', '{}'), \
+                        (2, 1, 'u/same', 'Patient', 'same', 'token', 'x', 'ready', '{}'), \
+                        (2, 1, 'u/waits', 'Patient', 'waits', 'token', NULL, 'ready', '{}'), \
+                        (2, 1, 'u/lost', 'Patient', 'lost', 'token', NULL, 'ready', '{}'), \
+                        (2, 1, 'u/twice', 'Patient', 'twice', 'token', NULL, 'ready', '1'), \
+                        (2, 2, 'u/same', 'Patient', 'own', 'token', NULL, 'ready', '{}'); \
+                 INSERT INTO value_set_expansion (instance_id, package_id, url, json) VALUES \
+                     (1, 1, 'v/same', '1'), (1, 1, 'v/other', '2'), \
+                     (2, 1, 'v/same', '1'), (2, 1, 'v/other', '1'), (2, 1, 'v/lost', '1'), \
+                     (2, 2, 'v/same', '1'); \
+                 INSERT INTO index_backfills \
+                     (instance_id, package_id, watermark_ts, tablet, done) VALUES \
+                     (1, 1, 5, 'Patient', 0), (2, 1, 5, 'Patient', 1); \
+                 INSERT INTO backfill_parameter (instance_id, backfill_id, url) VALUES \
+                     (1, 1, 'u/waits'), (2, 2, 'u/waits'); \
+                 RESET refhir.shared_writer",
+            )
+            .unwrap();
+        run(&mut app, &SHARED_MIGRATIONS[..9]).unwrap();
+        // What each tenant has: the plain rows before, and what the store reads after.
+        let has = |client: &mut Client, from: &dyn Fn(i32) -> (String, String)| -> Vec<String> {
+            let mut lines = Vec::new();
+            for tenant in [1, 2] {
+                let (parameters, expansions) = from(tenant);
+                for sql in [
+                    format!(
+                        "SELECT concat_ws(' ', {tenant}, package_id, url, base, code, param_type, \
+                             expression, status, json) FROM {parameters} ORDER BY 1"
+                    ),
+                    format!(
+                        "SELECT concat_ws(' ', {tenant}, package_id, url, json) \
+                         FROM {expansions} ORDER BY 1"
+                    ),
+                ] {
+                    let rows = client.query(&sql, &[]).unwrap();
+                    lines.extend(rows.iter().map(|row| row.get::<_, String>(0)));
+                }
+            }
+            lines
+        };
+        let before = has(&mut operator, &|tenant| {
+            (
+                format!("search_parameters WHERE instance_id = {tenant}"),
+                format!("value_set_expansion WHERE instance_id = {tenant}"),
+            )
+        });
+        assert_eq!(before.len(), 16);
+
+        run(&mut app, SHARED_MIGRATIONS).unwrap();
+
+        let after = has(&mut operator, &|tenant| {
+            let scope = crate::Scope::Tenant(tenant);
+            (
+                crate::overlay::parameters(scope, "p"),
+                crate::overlay::expansions(scope, "e"),
+            )
+        });
+        assert_eq!(after, before);
+        let stored = |client: &mut Client, sql: &str| -> Vec<String> {
+            let rows = client.query(sql, &[]).unwrap();
+            rows.iter().map(|row| row.get(0)).collect()
+        };
+        assert_eq!(
+            stored(
+                &mut operator,
+                "SELECT concat_ws(' ', instance_id, package_id, url, status, removed) \
+                 FROM search_parameters ORDER BY 1"
+            ),
+            [
+                "1 1 u/lost ready t",
+                "1 1 u/pair pending f",
+                "1 1 u/twice ready f",
+                "1 1 u/waits pending f",
+                "2 1 u/pair pending f",
+                "2 1 u/twice ready f",
+                "2 2 u/same ready f",
+            ]
+        );
+        assert_eq!(
+            stored(
+                &mut operator,
+                "SELECT concat_ws(' ', instance_id, package_id, url, removed) \
+                 FROM value_set_expansion ORDER BY 1"
+            ),
+            ["1 1 v/lost t", "1 1 v/other f", "2 2 v/same f"]
+        );
+        // The jobs that are not finished still list what they index.
+        assert_eq!(
+            stored(
+                &mut operator,
+                "SELECT concat_ws(' ', instance_id, backfill_id, url) \
+                 FROM backfill_parameter ORDER BY 1"
+            ),
+            ["1 1 u/waits", "1 3 u/pair", "2 4 u/pair"]
+        );
+
+        // Once its job is done, a tenant has the shared parameter again, and no row for it.
+        let mut tx = operator.transaction().unwrap();
+        crate::overlay::finish_jobs(&mut tx, 1, &[(3, 1, "Observation")]).unwrap();
+        tx.commit().unwrap();
+        for tenant in [1, 2] {
+            let pair = format!(
+                "SELECT status || ' ' || shared FROM {} WHERE url = 'u/pair'",
+                crate::overlay::parameters(crate::Scope::Tenant(tenant), "p")
+            );
+            let wanted = ["ready true", "pending false"][tenant as usize - 1];
+            assert_eq!(stored(&mut operator, &pair), [wanted]);
+        }
+    }
+
+    /// The composite-pair tests' rows: two composites that are ready for one type, one that is
+    /// pending, a parameter of another type, and a document. For the instance `tenant` when there
+    /// is one.
+    fn composite_fixtures(tenant: Option<i32>) -> String {
+        let (column, value) = match tenant {
+            Some(id) => ("instance_id, ".to_string(), format!("{id}, ")),
+            None => (String::new(), String::new()),
+        };
+        format!(
+            "INSERT INTO search_parameters ({column}package_id, url, base, code, param_type, \
+                 expression, status, json) VALUES \
+                 ({value}1, 'u/cvq', 'Observation', 'code-value-quantity', 'composite', NULL, 'ready', '{{}}'), \
+                 ({value}1, 'u/cvc', 'Observation', 'code-value-concept', 'composite', NULL, 'ready', '{{}}'), \
+                 ({value}1, 'u/ctq', 'Questionnaire', 'context-type-quantity', 'composite', NULL, 'pending', '{{}}'), \
+                 ({value}1, 'u/date', 'Observation', 'date', 'date', NULL, 'ready', '{{}}'); \
+             INSERT INTO documents ({column}id, ts, table_id, json_value, deleted, prev_ts) VALUES \
+                 ({value}'\\x6f31', 7, '\\x4f', '{{}}', 0, NULL);"
+        )
+    }
+
+    const COMPOSITE_PARAMETERS: [&str; 4] = [
+        "1 u/ctq pending",
+        "1 u/cvc pending",
+        "1 u/cvq pending",
+        "1 u/date ready",
+    ];
+
+    const COMPOSITE_JOBS: [&str; 1] =
+        ["package 1 Observation watermark 7 cursor - done 0 epoch - urls u/cvc,u/cvq"];
+
+    #[test]
+    fn a_ready_composite_parameter_goes_back_to_pending_with_a_backfill_for_its_type() {
+        let Some(admin) = test_url("postgres migrations: composite pairs") else {
+            return;
+        };
+        let url = fresh_database(&admin, "mcomposite");
+        let mut client = connect(&url);
+        run(&mut client, &MIGRATIONS[..5]).unwrap();
+        client.batch_execute(&composite_fixtures(None)).unwrap();
+        run(&mut client, MIGRATIONS).unwrap();
+        let (parameters, jobs) = near_dump(&mut client, false);
+        assert_eq!(parameters, COMPOSITE_PARAMETERS);
+        assert_eq!(jobs, [format!("job 1 {}", COMPOSITE_JOBS[0])]);
+    }
+
+    #[test]
+    fn the_composite_pair_migration_works_on_each_tenant_under_row_security() {
+        let Some(admin) = test_url("postgres migrations: composite pairs per tenant") else {
+            return;
+        };
+        crate::test_support::ensure_ordinary_role(&admin);
+        let url = fresh_database(&admin, "mcompositeshared");
+        let mut operator = connect(&url);
+        operator
+            .batch_execute(&format!(
+                "ALTER DATABASE {} OWNER TO {}",
+                crate::test_support::database_name(&url),
+                crate::test_support::ORDINARY_ROLE
+            ))
+            .unwrap();
+        let mut app = connect(&crate::test_support::as_ordinary_role(&url));
+        run(&mut app, &SHARED_MIGRATIONS[..8]).unwrap();
+        operator
+            .batch_execute("INSERT INTO refhir_tenants (name) VALUES ('a'), ('b')")
+            .unwrap();
+        for tenant in [1, 2] {
+            operator
+                .batch_execute(&composite_fixtures(Some(tenant)))
+                .unwrap();
+        }
+
+        run(&mut app, SHARED_MIGRATIONS).unwrap();
+
+        let (parameters, jobs) = near_dump(&mut operator, true);
+        let mut wanted: Vec<String> = [1, 2]
+            .iter()
+            .flat_map(|tenant| {
+                COMPOSITE_PARAMETERS
+                    .iter()
+                    .map(move |line| format!("{tenant} {line}"))
+            })
+            .collect();
+        wanted.sort();
+        assert_eq!(parameters, wanted);
+        let wanted: Vec<String> = [1, 2]
+            .iter()
+            .enumerate()
+            .map(|(at, tenant)| format!("{tenant} job {} {}", at + 1, COMPOSITE_JOBS[0]))
             .collect();
         assert_eq!(jobs, wanted);
         let left: String = app

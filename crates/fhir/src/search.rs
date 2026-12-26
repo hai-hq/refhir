@@ -370,6 +370,8 @@ pub(crate) fn search_counted(
     controls.near = near;
     let chain_ids = chain_sets(tx, catalog, model, &clauses)?;
     let scan = choose_index(tx, model, &clauses, true)?;
+    let (scan, has_first) =
+        narrow_by_reference(tx, catalog, model, &clauses, &controls, &chain_ids, scan)?;
     // Three costs used to grow with the number of matches, whatever `_count` asked for: reading and
     // decoding every document in the index range, checking the parameter against each one again,
     // and building and sorting the whole result before cutting it to the page. When the range
@@ -394,8 +396,15 @@ pub(crate) fn search_counted(
             has_ids: &[],
             without_has: true,
         };
-        let (has_ids, has_work, decoded) =
-            has_sets(tx, catalog, model, &checks, &controls, &rows, true)?;
+        let (has_ids, has_work, decoded) = has_sets(
+            tx,
+            catalog,
+            model,
+            &checks,
+            &controls,
+            (&rows, &has_first),
+            true,
+        )?;
         checks.has_ids = &has_ids;
         checks.without_has = false;
         let (page, total, mut work) = page_by_checking(
@@ -722,6 +731,12 @@ pub(crate) fn search_reference_reading(
     let mut controls = controls_from(params)?;
     controls.near = near_of(model, &clauses);
     let chain_ids = chain_sets(tx, catalog, model, &clauses)?;
+    let scan = choose_index(tx, model, &clauses, measured)?;
+    let (scan, has_first) = if measured {
+        narrow_by_reference(tx, catalog, model, &clauses, &controls, &chain_ids, scan)?
+    } else {
+        (scan, Vec::new())
+    };
     // Every clause the first way, the search for each type over all of it: what a search that asks
     // its own places is held to.
     let (has_ids, _, _) = has_sets(
@@ -736,10 +751,9 @@ pub(crate) fn search_reference_reading(
             without_has: true,
         },
         &controls,
-        &[],
+        (&[], &has_first),
         false,
     )?;
-    let scan = choose_index(tx, model, &clauses, measured)?;
     let mut rows = Vec::new();
     for interval in &scan.intervals {
         rows.extend(tx.index_range(&scan.index, interval.clone())?);
@@ -1466,12 +1480,17 @@ struct Scan {
     proven: Option<usize>,
     /// The order the matches are returned in when the search names no `_sort`.
     order: RowOrder,
+    /// The order of the matches when they are read by id in place of these ranges.
+    by_id_order: RowOrder,
+    /// The ranges are ids, each read in the order given, not in key order.
+    listed: bool,
 }
 
 /// The order of the matches of a search with no `_sort`: the order of the index that `first_choice`
 /// picks from the parameters alone. The index that is read may be another one, picked by how much
 /// each holds, which changes as resources are written. If the order followed it, a page could
 /// repeat or skip a match because a resource was written between two pages.
+#[derive(Clone)]
 enum RowOrder {
     /// The rows are read in that order.
     AsRead,
@@ -1555,7 +1574,12 @@ impl Scan {
     /// matches are returned in, except when that is `ByKey`: working out those keys needs the
     /// documents, so `page_by_checking` does it for the ones that match.
     fn text(&self, tx: &mut Transaction) -> Result<Vec<ScannedText>, FhirError> {
-        let mut rows = in_key_order(tx.index_ranges_text(&self.index, &self.intervals)?);
+        let lists = tx.index_ranges_text(&self.index, &self.intervals)?;
+        let mut rows = if self.listed {
+            lists.into_iter().flatten().collect()
+        } else {
+            in_key_order(lists)
+        };
         if matches!(self.order, RowOrder::ById) {
             rows.sort_by(|left, right| left.id.id.cmp(&right.id.id));
         }
@@ -1592,6 +1616,8 @@ fn probe_ranges(probe: Probe<'_>) -> Option<(u8, Vec<Interval>)> {
             TOKEN_RANK,
             tokens.iter().map(|text| token_interval(text)).collect(),
         ),
+        // A part of the range of one token.
+        Probe::Pairs(intervals) => (TOKEN_RANK, intervals),
         Probe::Prefix(text) => (2, vec![string_interval(text)]),
         Probe::Dates(intervals) => (DATE_RANK, intervals),
         Probe::Range(interval) => (3, vec![interval]),
@@ -1635,11 +1661,14 @@ struct Candidate {
 impl Candidate {
     /// Read as the first choice: its own index, whose order is the order of the matches.
     fn first(self, model: &ResourceModel) -> Scan {
+        let by_id_order = self.order();
         Scan {
             index: model.search_index(&self.name),
             intervals: self.intervals,
             proven: self.proven.then_some(self.position),
             order: RowOrder::AsRead,
+            by_id_order,
+            listed: false,
         }
     }
 
@@ -1650,7 +1679,9 @@ impl Candidate {
             index: model.search_index(self.complete.as_ref().unwrap_or(&self.name)),
             intervals: self.intervals,
             proven: (self.proven && own).then_some(self.position),
+            by_id_order: order.clone(),
             order,
+            listed: false,
         }
     }
 
@@ -1715,10 +1746,16 @@ fn candidates(model: &ResourceModel, clauses: &[Clause]) -> Vec<Candidate> {
         let Some(param) = model.ready_param(name) else {
             continue;
         };
-        // Every alternative needs a range, or the clause cannot narrow the read at all.
-        let Some(ranges) = values
+        let probes: Vec<Probe<'_>> = values
             .iter()
-            .map(|value| probe_ranges(param.extractor.probe(value)))
+            .map(|value| param.extractor.probe(value))
+            .collect();
+        // The keys of a pair range differ in the value too, not in the id only.
+        let pairs = probes.iter().any(|probe| matches!(probe, Probe::Pairs(_)));
+        // Every alternative needs a range, or the clause cannot narrow the read at all.
+        let Some(ranges) = probes
+            .into_iter()
+            .map(probe_ranges)
             .collect::<Option<Vec<_>>>()
         else {
             continue;
@@ -1746,7 +1783,7 @@ fn candidates(model: &ResourceModel, clauses: &[Clause]) -> Vec<Candidate> {
                     .all(|value| param.extractor.index_proves(value)),
             complete: complete_index(model, param, values),
             reference: param.extractor.kind() == SearchKind::Reference,
-            one_token: widest == TOKEN_RANK && intervals.len() == 1,
+            one_token: widest == TOKEN_RANK && intervals.len() == 1 && !pairs,
             intervals,
         });
     }
@@ -1936,24 +1973,14 @@ fn choose_index(
 ) -> Result<Scan, FhirError> {
     for clause in clauses {
         if let Clause::Id(ids) = clause {
-            return Ok(Scan {
-                index: model.by_id(),
-                intervals: ids
-                    .iter()
-                    .map(|id| Interval::point(exact_key(id)))
-                    .collect(),
-                proven: None,
-                order: RowOrder::AsRead,
-            });
+            return Ok(Scan::by_id(model, ids.clone(), RowOrder::AsRead, false));
         }
     }
     let mut candidates = candidates(model, clauses);
     let Some(first) = first_choice(&candidates) else {
         return Ok(Scan {
-            index: model.by_id(),
             intervals: vec![Interval::all()],
-            proven: None,
-            order: RowOrder::AsRead,
+            ..Scan::by_id(model, Vec::new(), RowOrder::AsRead, false)
         });
     };
     let read = if measured {
@@ -1966,6 +1993,312 @@ fn choose_index(
     }
     let order = candidates[first].order();
     Ok(candidates.swap_remove(read).instead(model, order))
+}
+
+impl Scan {
+    /// Reads `ids` of `model` by id. The matches come in `order`; `listed` keeps the order of
+    /// `ids`, and otherwise they are read in key order.
+    fn by_id(model: &ResourceModel, ids: Vec<String>, order: RowOrder, listed: bool) -> Scan {
+        Scan {
+            index: model.by_id(),
+            intervals: ids
+                .iter()
+                .map(|id| Interval::point(exact_key(id)))
+                .collect(),
+            proven: None,
+            by_id_order: order.clone(),
+            order,
+            listed,
+        }
+    }
+
+    fn reads_whole_type(&self, model: &ResourceModel) -> bool {
+        self.index == model.by_id() && self.intervals == [Interval::all()]
+    }
+
+    /// How many index rows the ranges hold, counted no further than `limit`.
+    fn rows_up_to(&self, tx: &Transaction, limit: usize) -> Result<usize, FhirError> {
+        let ranges: Vec<(IndexId, Interval)> = self
+            .intervals
+            .iter()
+            .map(|interval| (self.index.clone(), interval.clone()))
+            .collect();
+        let sizes = tx.index_sizes(&ranges, limit)?;
+        Ok(sizes.into_iter().sum::<usize>().min(limit))
+    }
+}
+
+/// How many index entries are worth reading to save decoding one document.
+const ENTRIES_PER_DOCUMENT: usize = 32;
+
+/// What `narrow_by_reference` returns.
+type NarrowedScan = (Scan, Vec<Option<BTreeSet<String>>>);
+
+/// `scan`, narrowed to the resources that the references of a search name, and the ids that each
+/// `_has` clause lets through when its other type was searched first (`None` for the others).
+///
+/// A compartment (`Patient/p1/Condition`), a chain, and a `_has` each name the resources a match
+/// refers to or is referred to by. Without this the search reads the range of another parameter,
+/// or the whole type, and checks each row. Here they are found first, by id: the rows of each
+/// reference index that name the compartment or the chained resources, and the search of the
+/// other type of a `_has` when it reads fewer rows than asking each place would. The search then
+/// reads those ids, or the rows of `scan` that are among them when `scan` holds few enough. Each
+/// row is still checked against every clause, so the ids only have to hold every match.
+///
+/// A reference stored as a URL is not in the index under `Type/id`, so the indexes are read only
+/// on a server that stores none (`ReferencePolicy::Strict`). The search of a `_has` reads the
+/// references of what it finds, and works on any server.
+fn narrow_by_reference(
+    tx: &mut Transaction,
+    catalog: &Catalog,
+    model: &ResourceModel,
+    clauses: &[Clause],
+    controls: &Controls,
+    chain_ids: &[BTreeSet<String>],
+    scan: Scan,
+) -> Result<NarrowedScan, FhirError> {
+    let mut has_first = vec![None; clauses.len()];
+    let names_others = clauses
+        .iter()
+        .any(|clause| matches!(clause, Clause::Chain { .. } | Clause::Has { .. }));
+    if controls.compartments.is_empty() && !names_others {
+        return Ok((scan, has_first));
+    }
+    let whole = scan.reads_whole_type(model);
+    // Ids, or a range already as narrow as the ids could be.
+    if !whole && (scan.index == model.by_id() || scan.rows_up_to(tx, SIZE_LIMIT)? < SIZE_LIMIT) {
+        return Ok((scan, has_first));
+    }
+    let mut known: Option<BTreeSet<String>> = None;
+    if catalog.reference_policy() == ReferencePolicy::Strict {
+        for within in &controls.compartments {
+            if let Some(ids) = compartment_ids(tx, catalog, model, within)? {
+                keep(ids, &mut known);
+            }
+        }
+        for (clause, ids) in clauses.iter().zip(chain_ids) {
+            if let Clause::Chain { param, .. } = clause {
+                if let Some(ids) = referring_ids(tx, model, param, ids)? {
+                    keep(ids, &mut known);
+                }
+            }
+        }
+    }
+    let mut outer_rows = None;
+    for (position, clause) in clauses.iter().enumerate() {
+        let Clause::Has {
+            type_name,
+            ref_param,
+            search_param,
+            modifier,
+            value,
+        } = clause
+        else {
+            continue;
+        };
+        let Ok(other) = catalog.get(type_name) else {
+            continue;
+        };
+        // What asking the places costs: each place, and what refers to each. Every reference to
+        // the type is one when every resource of it is a place.
+        let cost = match &known {
+            Some(ids) => ids.len(),
+            None => {
+                let places = match outer_rows {
+                    Some(rows) => rows,
+                    None => *outer_rows.insert(scan.rows_up_to(tx, MAX_ROWS_NARROWED)?),
+                };
+                let references = match other.ready_param(ref_param) {
+                    Some(refers) if whole => Scan {
+                        index: other.search_index(&refers.name),
+                        intervals: vec![Interval::all()],
+                        ..Scan::by_id(other, Vec::new(), RowOrder::AsRead, false)
+                    }
+                    .rows_up_to(tx, MAX_ROWS_NARROWED)?,
+                    _ => 0,
+                };
+                places + references
+            }
+        };
+        if !holds_fewer(
+            tx,
+            catalog,
+            other,
+            search_param,
+            modifier.as_deref(),
+            value,
+            cost,
+        )? {
+            continue;
+        }
+        let ids = has_set_by_search(
+            tx,
+            catalog,
+            model,
+            other,
+            (ref_param, search_param, modifier.as_deref(), value),
+        )?;
+        has_first[position] = Some(ids.clone());
+        keep(ids, &mut known);
+    }
+    let Some(ids) = known else {
+        return Ok((scan, has_first));
+    };
+    if whole {
+        return Ok((
+            Scan::by_id(model, ids.into_iter().collect(), RowOrder::AsRead, false),
+            has_first,
+        ));
+    }
+    // The rows of `scan` that are among the ids, when reading them costs less than decoding the
+    // documents that are not.
+    let limit = ids
+        .len()
+        .saturating_mul(ENTRIES_PER_DOCUMENT)
+        .max(SIZE_LIMIT);
+    if scan.rows_up_to(tx, limit)? < limit {
+        let kept: Vec<String> = scan
+            .entries(tx)?
+            .iter()
+            .filter_map(|row| row.id.id_str())
+            .filter(|id| ids.contains(*id))
+            .map(str::to_string)
+            .collect();
+        let narrowed = Scan {
+            proven: scan.proven,
+            ..Scan::by_id(model, kept, scan.order, true)
+        };
+        return Ok((narrowed, has_first));
+    }
+    Ok((
+        Scan::by_id(model, ids.into_iter().collect(), scan.by_id_order, false),
+        has_first,
+    ))
+}
+
+/// Keeps in `known` only what is also in `ids`.
+fn keep(ids: BTreeSet<String>, known: &mut Option<BTreeSet<String>>) {
+    *known = Some(match known.take() {
+        Some(held) => held.intersection(&ids).cloned().collect(),
+        None => ids,
+    });
+}
+
+/// The ids of the resources of `model` in the compartment, read from the index of each parameter
+/// that puts a resource in it. `None` when a parameter's index can miss one.
+fn compartment_ids(
+    tx: &mut Transaction,
+    catalog: &Catalog,
+    model: &ResourceModel,
+    within: &Within,
+) -> Result<Option<BTreeSet<String>>, FhirError> {
+    if model.name == within.type_name {
+        return Ok(Some(BTreeSet::from([within.id.clone()])));
+    }
+    let token = format!("{}/{}", within.type_name, within.id);
+    let params = catalog
+        .compartment(&within.type_name)
+        .and_then(|compartment| compartment.params_for(&model.name))
+        .unwrap_or_default();
+    // Two parameters can share an index: `patient` is read through `subject`.
+    let mut indexes = BTreeSet::new();
+    for name in params {
+        // `in_compartment` reads only the parameters that are ready.
+        let Some(param) = model.ready_param(name) else {
+            continue;
+        };
+        if param.kind != SearchKind::Reference {
+            return Ok(None);
+        }
+        let Some(index) = complete_index(model, param, std::slice::from_ref(&token)) else {
+            return Ok(None);
+        };
+        indexes.insert(index);
+    }
+    let mut ids = BTreeSet::new();
+    for index in indexes {
+        for row in tx.index_range_entries(&model.search_index(&index), token_interval(&token))? {
+            ids.extend(row.id.id_str().map(str::to_string));
+        }
+    }
+    Ok(Some(ids))
+}
+
+/// The ids of the resources of `model` whose `param` refers to one of `targets` (`Type/id`), read
+/// from the index of `param`. `None` when its index can miss one, or there are too many to read.
+fn referring_ids(
+    tx: &mut Transaction,
+    model: &ResourceModel,
+    param: &str,
+    targets: &BTreeSet<String>,
+) -> Result<Option<BTreeSet<String>>, FhirError> {
+    // The chain check finds nothing when the parameter is not ready.
+    let Some(param) = model.ready_param(param) else {
+        return Ok(Some(BTreeSet::new()));
+    };
+    if param.kind != SearchKind::Reference || targets.len() > 2 * tx.ranges_per_statement() {
+        return Ok(None);
+    }
+    let targets: Vec<String> = targets.iter().cloned().collect();
+    let Some(index) = complete_index(model, param, &targets) else {
+        return Ok(None);
+    };
+    let index = model.search_index(&index);
+    let ranges: Vec<(IndexId, Interval)> = targets
+        .iter()
+        .map(|target| (index.clone(), token_interval(target)))
+        .collect();
+    let rows: usize = tx
+        .index_sizes(&ranges, MAX_ROWS_NARROWED)?
+        .into_iter()
+        .sum();
+    if rows >= MAX_ROWS_NARROWED {
+        return Ok(None);
+    }
+    let mut ids = BTreeSet::new();
+    for (index, interval) in ranges {
+        for row in tx.index_range_entries(&index, interval)? {
+            ids.extend(row.id.id_str().map(str::to_string));
+        }
+    }
+    Ok(Some(ids))
+}
+
+/// Whether the search of `other` for `search_param=value` reads fewer than `cost` index rows.
+/// `false` for a search that cannot be read, which the search of the clause then refuses.
+fn holds_fewer(
+    tx: &Transaction,
+    catalog: &Catalog,
+    other: &ResourceModel,
+    search_param: &str,
+    modifier: Option<&str>,
+    value: &str,
+    cost: usize,
+) -> Result<bool, FhirError> {
+    let key = match modifier {
+        Some(modifier) => format!("{search_param}:{modifier}"),
+        None => search_param.to_string(),
+    };
+    let params = BTreeMap::from([(key, value.to_string())]);
+    let Ok((clauses, _)) = clauses_from(catalog, other, &params, Handling::Strict) else {
+        return Ok(false);
+    };
+    if clauses
+        .iter()
+        .any(|clause| matches!(clause, Clause::Chain { .. } | Clause::Has { .. }))
+    {
+        return Ok(false);
+    }
+    let scan = choose_index(tx, other, &clauses, true)?;
+    Ok(scan.rows_up_to(tx, cost)? < cost)
+}
+
+/// The `Type/id` a reference ends with: all of a relative one, the end of an absolute one.
+fn typed_tail(reference: &str) -> &str {
+    match reference.rsplitn(3, '/').nth(2) {
+        Some(base) => &reference[base.len() + 1..],
+        None => reference,
+    }
 }
 
 fn chain_sets(
@@ -2008,7 +2341,6 @@ fn chain_sets(
             {
                 if let Some(id) = entry.pointer("/resource/id").and_then(|item| item.as_str()) {
                     ids.insert(format!("{type_name}/{id}"));
-                    ids.insert(id.to_string());
                 }
             }
         }
@@ -2040,7 +2372,7 @@ fn has_sets(
     model: &ResourceModel,
     checks: &Checks<'_>,
     controls: &Controls,
-    rows: &[ScannedText],
+    (rows, found): (&[ScannedText], &[Option<BTreeSet<String>>]),
     probing: bool,
 ) -> Result<HasSets, FhirError> {
     let mut sets = Vec::new();
@@ -2050,7 +2382,12 @@ fn has_sets(
     // A reference stored as a URL is found by the first way and not by looking one up, and only a
     // server that takes such references can have them.
     let exact = probing && catalog.reference_policy() == ReferencePolicy::Strict;
-    for clause in checks.clauses {
+    for (position, clause) in checks.clauses.iter().enumerate() {
+        if let Some(Some(ids)) = found.get(position) {
+            work.searched += 1;
+            sets.push(ids.clone());
+            continue;
+        }
         let Clause::Has {
             type_name,
             ref_param,
@@ -2454,12 +2791,7 @@ fn row_matches(
                         .extractor
                         .indexed(resource, catalog.path_model(), host)
                         .iter()
-                        .any(|reference| {
-                            ids.contains(reference)
-                                || reference
-                                    .rsplit_once('/')
-                                    .is_some_and(|(_, id)| ids.contains(id))
-                        })
+                        .any(|reference| ids.contains(typed_tail(reference)))
                 }
                 Clause::Has { .. } => {
                     without_has
@@ -2719,17 +3051,95 @@ struct Ranked {
 }
 
 impl Ranked {
-    /// The order the keys give, each ascending or descending, and the id for a tie.
     fn compare(&self, other: &Self, descending: &[bool]) -> std::cmp::Ordering {
-        for (desc, (left, right)) in descending.iter().zip(self.keys.iter().zip(&other.keys)) {
-            let ordering = left.cmp(right);
-            let ordering = if *desc { ordering.reverse() } else { ordering };
-            if ordering != std::cmp::Ordering::Equal {
-                return ordering;
-            }
-        }
-        self.id.cmp(&other.id)
+        compare_ranked((&self.keys, &self.id), (&other.keys, &other.id), descending)
     }
+}
+
+/// The order the keys give, each ascending or descending, and the id for a tie.
+fn compare_ranked(
+    (left_keys, left_id): (&[Vec<u8>], &str),
+    (right_keys, right_id): (&[Vec<u8>], &str),
+    descending: &[bool],
+) -> std::cmp::Ordering {
+    for (desc, (left, right)) in descending.iter().zip(left_keys.iter().zip(right_keys)) {
+        let ordering = left.cmp(right);
+        let ordering = if *desc { ordering.reverse() } else { ordering };
+        if ordering != std::cmp::Ordering::Equal {
+            return ordering;
+        }
+    }
+    left_id.cmp(right_id)
+}
+
+/// The order a search with `_sort` gives its matches, for a live query that keeps its result and
+/// puts each resource a commit changed in its place.
+pub struct SortOrder {
+    terms: Vec<(String, bool)>,
+    descending: Vec<bool>,
+}
+
+impl SortOrder {
+    /// The order `_sort` asks for. `None` for an empty one, and for one that sorts by `near`, whose
+    /// key is not the resource's alone.
+    pub fn parse(catalog: &Catalog, type_name: &str, text: &str) -> Option<Self> {
+        let terms = controls_from(&BTreeMap::from([("_sort".to_string(), text.to_string())]))
+            .ok()?
+            .sort;
+        if terms.is_empty() {
+            return None;
+        }
+        let model = catalog.get(type_name).ok()?;
+        let near = terms.iter().any(|(name, _)| {
+            model
+                .ready_param(name)
+                .is_some_and(|param| param.extractor.is_near())
+        });
+        if near {
+            return None;
+        }
+        let descending = terms.iter().map(|(_, desc)| *desc).collect();
+        Some(Self { terms, descending })
+    }
+
+    /// The keys `resource` sorts by, as the search works them out.
+    pub fn keys(
+        &self,
+        catalog: &Catalog,
+        type_name: &str,
+        resource: &Value,
+    ) -> Option<Vec<Vec<u8>>> {
+        let model = catalog.get(type_name).ok()?;
+        Some(sort_keys(catalog, model, resource, &self.terms, None))
+    }
+
+    /// The order of two matches, each given as its keys and its id.
+    pub fn compare(
+        &self,
+        left: (&[Vec<u8>], &str),
+        right: (&[Vec<u8>], &str),
+    ) -> std::cmp::Ordering {
+        compare_ranked(left, right, &self.descending)
+    }
+}
+
+/// What a search of `type_name` with the parameters `names` reads from the definitions: it is the
+/// same text as long as none of them changes.
+pub fn definitions_stamp(catalog: &Catalog, type_name: &str, names: &[&str]) -> String {
+    let mut stamp = format!("{:?}", catalog.reference_policy());
+    let Ok(model) = catalog.get(type_name) else {
+        return stamp;
+    };
+    for name in names {
+        let (name, _) = split_modifier(name);
+        for param in model.params.iter().filter(|param| param.name == name) {
+            stamp.push_str(&format!(
+                "|{}:{:?}:{:?}:{:?}",
+                param.name, param.kind, param.status, param.extractor
+            ));
+        }
+    }
+    stamp
 }
 
 /// Drop what cannot be on the page: all but the `wanted` that sort first, once twice that many are

@@ -817,8 +817,11 @@ fn batch_failure(err: &crate::run::RunError) -> Value {
             operation_outcome(outcome_code(fhir), &fhir.to_string()),
         ),
         crate::run::RunError::Commit(refhir_database::CommitError::Occ(_)) => (
-            "409 Conflict",
-            operation_outcome("conflict", "OCC retries exhausted"),
+            "503 Service Unavailable",
+            operation_outcome(
+                "transient",
+                "OCC retries exhausted under write contention. Retry the request.",
+            ),
         ),
         crate::run::RunError::Commit(other) => (
             "500 Internal Server Error",

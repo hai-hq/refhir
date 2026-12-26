@@ -333,6 +333,15 @@ pub struct HostConfig {
     pub admin_separate: bool,
 }
 
+/// The disk a tenant takes, indexes included: an estimate, since tenants share tables.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DiskBytes {
+    /// Its records: every version of every resource, attachments, and search rows.
+    pub records: u64,
+    /// Its audit trail, which is no part of `records`.
+    pub audit: u64,
+}
+
 /// The tenants a process serves, and how a request finds its tenant. See the module docs.
 pub struct TenantHost {
     config: HostConfig,
@@ -340,6 +349,8 @@ pub struct TenantHost {
     limiter: Limiter,
     /// What the process measured each tenant to store, in bytes, and when.
     storage: RwLock<HashMap<String, (u64, Instant)>>,
+    /// What the process measured each tenant to take on disk, and when.
+    disk: RwLock<HashMap<String, (DiskBytes, Instant)>>,
     /// Whether the process has loaded the registry and opened what it serves.
     ready: std::sync::atomic::AtomicBool,
     admin: RwLock<Option<Arc<dyn TenantAdmin>>>,
@@ -363,6 +374,7 @@ impl TenantHost {
             slots: RwLock::new(HashMap::new()),
             limiter: Limiter::new(100_000),
             storage: RwLock::new(HashMap::new()),
+            disk: RwLock::new(HashMap::new()),
             ready: std::sync::atomic::AtomicBool::new(false),
             admin: RwLock::new(None),
             admin_failures: std::sync::Mutex::new(Vec::new()),
@@ -428,6 +440,7 @@ impl TenantHost {
     /// Stops routing to tenant `name` and forgets it, returning what it was.
     pub fn remove(&self, name: &str) -> Option<TenantState> {
         self.storage.write().expect("storage").remove(name);
+        self.disk.write().expect("disk").remove(name);
         self.slots
             .write()
             .expect("slots")
@@ -485,6 +498,23 @@ impl TenantHost {
         self.storage
             .read()
             .expect("storage")
+            .get(name)
+            .map(|(bytes, at)| (*bytes, at.elapsed()))
+    }
+
+    /// Records what tenant `name` was measured to take on disk.
+    pub fn set_disk(&self, name: &str, bytes: DiskBytes) {
+        self.disk
+            .write()
+            .expect("disk")
+            .insert(name.to_string(), (bytes, Instant::now()));
+    }
+
+    /// What tenant `name` was last measured to take on disk, and how long ago.
+    pub fn disk(&self, name: &str) -> Option<(DiskBytes, Duration)> {
+        self.disk
+            .read()
+            .expect("disk")
             .get(name)
             .map(|(bytes, at)| (*bytes, at.elapsed()))
     }

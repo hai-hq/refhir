@@ -1312,7 +1312,7 @@ fn run_outcome(err: &RunError) -> Value {
             value.clone()
         }
         RunError::Fhir(fhir) => outcome(refhir_fhir::outcome_code(fhir), &fhir.to_string()),
-        RunError::Commit(commit) => outcome("exception", &commit.to_string()),
+        RunError::Commit(_) => crate::http::outcome_value(err),
     }
 }
 

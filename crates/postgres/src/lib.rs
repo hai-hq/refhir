@@ -18,9 +18,11 @@ use refhir_persistence::{
 use refhir_types::{DocumentId, IndexId, Interval, Order, TabletId, Timestamp};
 
 mod announce;
+mod disk;
 mod lease;
 mod listen;
 mod migrate;
+mod overlay;
 mod scope;
 mod shared;
 mod tenant;
@@ -28,6 +30,7 @@ mod tenant;
 pub mod test_support;
 mod tls;
 
+pub use disk::DiskUsage;
 pub use listen::Subscription;
 pub use migrate::{apply_migrations, migration_report};
 use scope::Scope;

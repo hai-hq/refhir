@@ -23,9 +23,16 @@ Every resource type gets the same set:
 Every resource is versioned, and the server sets `meta.versionId` to the commit timestamp of the
 write, and `meta.lastUpdated` to the time it received it (see [When a resource was
 written](#when-a-resource-was-written)). An `If-Match` that no longer matches, on a `PUT`, `PATCH`
-or `DELETE` or as a Bundle entry's `request.ifMatch`, is a `412`; a write that keeps conflicting
-with others is a `409` once the server has retried it. A `transaction` Bundle is one atomic commit,
-which is what lets [live queries](sync-protocol.md) move from one consistent snapshot to the next.
+or `DELETE` or as a Bundle entry's `request.ifMatch`, is a `412`. A stale `meta.versionId` in the
+body is a `409`. A `transaction` Bundle is one atomic commit, which is what lets
+[live queries](sync-protocol.md) move from one consistent snapshot to the next.
+
+A write that conflicts with writes from other clients runs again, up to 4 times. When it loses
+each time, the server sheds it with `503 Service Unavailable`, `Retry-After: 1`, and an
+`OperationOutcome` whose code is `transient`. The server wrote nothing, so you can send the same
+request again after the wait. In a `batch` Bundle, only that entry gets `503 Service Unavailable`,
+and the other entries commit. A `transaction` Bundle fails as a whole with `503`, and no entry is
+written. A `409` or `412` is always about the versions that the client sent.
 
 `PUT` does not create a resource under an id the client chooses unless you opt in; see
 [Resource ids](#resource-ids).
@@ -82,8 +89,8 @@ When the write commits:
 - If every fingerprint matches, the write goes ahead, and there is no gap between the check and
   the commit. A commit by someone else into what the queries read, landing in between, makes the
   server run the whole write again, checks included. It is then refused if a result changed and
-  committed if none did. A write that keeps losing this way ends as a `409`, like any write that
-  keeps conflicting.
+  committed if none did. A write that keeps losing this way ends as a `503` with `Retry-After`,
+  like any write that keeps conflicting.
 - Each query runs as the caller: with the token's scopes and, for a patient token, only inside its
   patient's compartment. A query the token may not run is refused with `403`, whatever the
   fingerprint, so an assumption cannot tell a caller anything its own search could not.
@@ -188,6 +195,16 @@ resource gets its time the next time it is written.
   leaves a great many resources (a few thousand or more) asks the type once for everything that
   matches instead, and so does a server that takes references as URLs (`--references fhir`); the
   answer is the same either way.
+- **`_has` searches the other type first when that type holds fewer index rows than the search
+  would read.** `Patient?_has:Condition:patient:code=http://hl7.org/fhir/sid/icd-10|C00.0` finds
+  the Conditions with that code, and then reads only the Patients they refer to.
+- **A compartment search and a chain read the resources that refer to what they name.**
+  `GET /Patient/123/Condition` reads the Conditions whose compartment parameters refer to
+  `Patient/123`, not every Condition. A token that is limited to one patient narrows each search in
+  the same way. `Observation?subject:Patient.family=Abbott&code=…` reads the Observations of the
+  patients that the chain finds. When another parameter of the search holds few rows, the search
+  reads only the rows that are in both. A server that takes references as URLs
+  (`--references fhir`) reads these searches as before, and the answer is the same either way.
 - A reference parameter takes `Type/id` or just the id: `Observation?patient=Patient/123` and
   `Observation?patient=123` return the same resources. A bare id is looked up as a reference to
   each type the parameter can point at in that resource: the types its `SearchParameter` lists as
@@ -231,6 +248,12 @@ resource gets its time the next time it is written.
   leave to be read, so a parameter whose index decides the match (`status`, `schedule`) keeps a
   search small, and one that has to be checked against each document (a date range) costs a little
   for every Slot it is checked against.
+- **A composite search of a code and a value reads the values that can match.**
+  `Observation?code-value-quantity=http://loinc.org|72514-3$gt5` reads the index rows of that code
+  whose value is above 5. It does not read every Observation with the code. This applies when the
+  first component is a token and the second is a number, a quantity, or a date. The index holds a
+  quantity by its value. When the search names a unit, the match checks the unit. Without `_sort`,
+  the matches come in the order of the value.
 - **`near` finds places by distance** (`Location?near=6.45|3.40|10|km`: latitude, longitude, then
   the distance and its units). The units are kilometres when they are left out (`mi` is miles),
   and a search that names no distance reaches 10. A place is found when it is no farther from the

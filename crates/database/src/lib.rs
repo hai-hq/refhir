@@ -5,6 +5,7 @@
 //! (`publish_commit`). Read-only transactions skip persistence.
 //! An uncertain persist exits the process: it cannot tell whether the transaction reached disk.
 
+mod change_log;
 mod reads;
 mod snapshot_manager;
 mod subscription;
@@ -12,7 +13,7 @@ mod transaction;
 mod write_log;
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
@@ -21,7 +22,7 @@ use refhir_persistence::{
     ConflictStrategy, PersistError, Persistence, PersistenceGlobalKey, PersistenceReader,
     PoolStats, TimestampRange,
 };
-use refhir_types::{IndexId, Timestamp};
+use refhir_types::{IndexId, TabletId, Timestamp};
 use tokio::sync::mpsc::UnboundedSender;
 
 const ENGINE: &str = "refhir_engine";
@@ -152,6 +153,7 @@ fn fenced_persist(message: String) -> ! {
 struct Committer {
     snapshot: snapshot_manager::SnapshotManager,
     log: write_log::WriteLog,
+    changes: change_log::ChangeLog,
     pending: write_log::PendingWrites,
     last_assigned_ts: Timestamp,
     subscriptions: subscription::SubscriptionManager,
@@ -163,6 +165,7 @@ impl Committer {
         Self {
             snapshot: snapshot_manager::SnapshotManager::new(latest),
             log: write_log::WriteLog::new(latest),
+            changes: change_log::ChangeLog::new(latest),
             pending: write_log::PendingWrites::default(),
             last_assigned_ts: latest,
             subscriptions: subscription::SubscriptionManager::new(),
@@ -445,6 +448,22 @@ impl Database {
         self.state.lock().expect("committer").snapshot.latest_ts()
     }
 
+    /// The ids of `tablet` whose documents the commits in `(from, to]` created, updated, or
+    /// deleted. `None` when that cannot be told: `to` is not published yet, the range reaches back
+    /// past what is kept, a commit came from another process, or one wrote index rows alone.
+    pub fn changed_ids(
+        &self,
+        tablet: &TabletId,
+        from: Timestamp,
+        to: Timestamp,
+    ) -> Option<BTreeSet<String>> {
+        let state = self.state.lock().expect("committer");
+        if to > state.snapshot.latest_ts() {
+            return None;
+        }
+        state.changes.changed(tablet, from, to)
+    }
+
     pub fn reader(&self) -> Arc<dyn PersistenceReader> {
         self.reader.clone()
     }
@@ -538,13 +557,14 @@ impl Database {
             "commit validated, persisting"
         );
         tx.stamp_new_json(commit_ts, &mut stamp);
+        let written = tx.written_documents();
         let (documents, indexes) = tx.log_entries(commit_ts);
         let persisting = Instant::now();
-        let written = self
+        let persisted = self
             .persistence
             .write(&documents, &indexes, ConflictStrategy::Error);
         add_ns(&self.counters.persist_ns, persisting);
-        match written {
+        match persisted {
             Ok(()) => {}
             // The guard removes the pending entry and wakes the publishers.
             Err(PersistError::Definite(message)) => return Err(CommitError::Persist(message)),
@@ -560,14 +580,19 @@ impl Database {
         );
         // `publish_commit` takes over the pending entry.
         pending.armed = false;
-        self.publish_commit(commit_ts, keys);
+        self.publish_commit(commit_ts, keys, written);
         self.counters.commits.fetch_add(1, Ordering::Relaxed);
         Ok(commit_ts)
     }
 
     /// Append the write log, push the snapshot and wake subscribers.
     /// Waits until this timestamp is the oldest pending commit so publishes stay ordered.
-    fn publish_commit(&self, ts: Timestamp, keys: Vec<(IndexId, Vec<u8>)>) {
+    fn publish_commit(
+        &self,
+        ts: Timestamp,
+        keys: Vec<(IndexId, Vec<u8>)>,
+        written: Vec<change_log::Written>,
+    ) {
         let waiting = Instant::now();
         let mut state = self.state.lock().expect("committer");
         while state.pending.front_ts() != Some(ts) {
@@ -576,6 +601,7 @@ impl Database {
         add_ns(&self.counters.publish_wait_ns, waiting);
         state.pending.pop_front();
         state.log.append(ts, &keys);
+        state.changes.known(ts, written);
         state.snapshot.push(ts);
         state.subscriptions.invalidate(&keys, ts);
         tracing::debug!(
@@ -734,6 +760,7 @@ impl Database {
                 return false;
             }
             state.log.append(ts, keys);
+            state.changes.unknown(ts);
             state.snapshot.push(ts);
             state.subscriptions.invalidate(keys, ts);
         }
@@ -823,6 +850,16 @@ impl Database {
             return Err(SubscribeError::Stale);
         }
         Ok(state.subscriptions.insert(query_id, reads, ts, tx))
+    }
+
+    /// Whether a result that read `reads` at `ts` is still what a run now would read: no commit
+    /// since `ts`, published or on its way, wrote what it read.
+    pub fn is_current(&self, reads: &ReadSet, ts: Timestamp) -> bool {
+        !self
+            .state
+            .lock()
+            .expect("committer")
+            .reads_are_stale(reads, ts)
     }
 
     pub fn refresh_subscription(

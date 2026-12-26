@@ -903,7 +903,7 @@ async fn put_to_a_new_id_creates_it_when_the_deployment_allows() {
 }
 
 #[tokio::test]
-async fn occ_retries_then_conflict() {
+async fn occ_exhaustion_is_503_and_a_stale_version_is_still_a_conflict() {
     let (db, catalog, store) = memory();
     let app = app(db.clone(), catalog, store);
     let created = put(&app, patient("p1")).await;
@@ -912,11 +912,109 @@ async fn occ_retries_then_conflict() {
     db.testing_fail_next_commits(1);
     let retried = send(&app, "PUT", "/Patient/p1", Some(patient("p1")), None).await;
     assert_eq!(retried.status, StatusCode::OK);
+    let current = retried.body["meta"]["versionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
     db.testing_fail_next_commits(MAX_OCC_FAILURES + 1);
-    let exhausted = send(&app, "PUT", "/Patient/p1", Some(patient("p1")), None).await;
-    assert_eq!(exhausted.status, StatusCode::CONFLICT);
-    assert_eq!(exhausted.body["issue"][0]["code"], "conflict");
+    let request = Request::builder()
+        .method("PUT")
+        .uri("/Patient/p1")
+        .header("content-type", "application/fhir+json")
+        .body(Body::from(patient("p1").to_string()))
+        .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(response.headers()["retry-after"], "1");
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["resourceType"], "OperationOutcome");
+    assert_eq!(body["issue"][0]["code"], "transient");
+    let unchanged = send(&app, "GET", "/Patient/p1", None, None).await;
+    assert_eq!(unchanged.body["meta"]["versionId"], current.as_str());
+
+    db.testing_fail_next_commits(MAX_OCC_FAILURES + 1);
+    let request = Request::builder()
+        .method("POST")
+        .uri("/graphql")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({"query": "mutation { PatientCreate(resource: '{\"resourceType\":\"Patient\",\"active\":true}') { id } }"})
+                .to_string(),
+        ))
+        .unwrap();
+    let graphql = app.clone().oneshot(request).await.unwrap();
+    assert_eq!(graphql.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(graphql.headers()["retry-after"], "1");
+
+    // A client's own stale version is not contention: 412 for If-Match, 409 for meta.versionId.
+    let stale_tag = send(
+        &app,
+        "PUT",
+        "/Patient/p1",
+        Some(patient("p1")),
+        Some("W/\"1\""),
+    )
+    .await;
+    assert_eq!(stale_tag.status, StatusCode::PRECONDITION_FAILED);
+    let mut stale_body = patient("p1");
+    stale_body["meta"] = json!({"versionId": "1"});
+    let stale_meta = send(&app, "PUT", "/Patient/p1", Some(stale_body), None).await;
+    assert_eq!(stale_meta.status, StatusCode::CONFLICT);
+    assert_eq!(stale_meta.body["issue"][0]["code"], "conflict");
+}
+
+#[tokio::test]
+async fn occ_exhaustion_fails_one_batch_entry_and_a_whole_transaction() {
+    let (db, catalog, store) = memory();
+    let app = app(db.clone(), catalog, store);
+    put(&app, patient("p1")).await;
+    let entries = json!([
+        {"request": {"method": "PUT", "url": "Patient/p1"}, "resource": patient("p1")},
+        {"request": {"method": "PUT", "url": "Patient/p2"}, "resource": patient("p2")}
+    ]);
+
+    db.testing_fail_next_commits(MAX_OCC_FAILURES + 1);
+    let batch = send(
+        &app,
+        "POST",
+        "/",
+        Some(json!({"resourceType": "Bundle", "type": "batch", "entry": entries})),
+        None,
+    )
+    .await;
+    assert_eq!(batch.status, StatusCode::OK);
+    let first = &batch.body["entry"][0]["response"];
+    assert_eq!(first["status"], "503 Service Unavailable");
+    assert_eq!(first["outcome"]["issue"][0]["code"], "transient");
+    assert!(batch.body["entry"][1]["response"]["status"]
+        .as_str()
+        .unwrap()
+        .starts_with("201"));
+
+    db.testing_fail_next_commits(MAX_OCC_FAILURES + 1);
+    let mut p3 = patient("p3");
+    p3["active"] = json!(false);
+    let transaction = send(
+        &app,
+        "POST",
+        "/",
+        Some(
+            json!({"resourceType": "Bundle", "type": "transaction", "entry": [
+                {"request": {"method": "PUT", "url": "Patient/p3"}, "resource": p3},
+                {"request": {"method": "DELETE", "url": "Patient/p1"}}
+            ]}),
+        ),
+        None,
+    )
+    .await;
+    assert_eq!(transaction.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(transaction.body["issue"][0]["code"], "transient");
+    let p3 = send(&app, "GET", "/Patient/p3", None, None).await;
+    assert_eq!(p3.status, StatusCode::NOT_FOUND);
+    let p1 = send(&app, "GET", "/Patient/p1", None, None).await;
+    assert_eq!(p1.status, StatusCode::OK);
 }
 
 #[tokio::test]

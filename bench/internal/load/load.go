@@ -74,6 +74,9 @@ func (r *Recorder) Add(res Result, latency time.Duration) {
 		if res.Wrong {
 			op.Wrong++
 		}
+		if res.Status == 503 {
+			op.Shed++
+		}
 		if len(op.ErrorSamples) < maxErrorSamples {
 			op.ErrorSamples = append(op.ErrorSamples, res.Err)
 		}

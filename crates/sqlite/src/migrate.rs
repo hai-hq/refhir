@@ -35,6 +35,11 @@ pub(crate) static MIGRATIONS: &[Migration] = &[
         name: "date_spans",
         sql: include_str!("../migrations/0004_date_spans.sql"),
     },
+    Migration {
+        version: 5,
+        name: "composite_pairs",
+        sql: include_str!("../migrations/0005_composite_pairs.sql"),
+    },
 ];
 
 const CREATE_TABLE: &str = "CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -296,7 +301,7 @@ mod tests {
         }
         SqlitePersistence::open(&path).unwrap();
         let connection = Connection::open(&path).unwrap();
-        assert_eq!(versions(&connection), [1, 2, 3, 4]);
+        assert_eq!(versions(&connection), [1, 2, 3, 4, 5]);
         for table in [
             "usage_daily",
             "request_log",
@@ -324,7 +329,7 @@ mod tests {
         }
         let connection = Connection::open(&path).unwrap();
         let applied = read_applied(&connection).unwrap();
-        assert_eq!(applied.len(), 4);
+        assert_eq!(applied.len(), 5);
         assert_eq!(applied[0].version, 1);
         assert_eq!(applied[0].checksum, MIGRATIONS[0].checksum());
         assert_eq!(applied[1].checksum, MIGRATIONS[1].checksum());
@@ -338,7 +343,7 @@ mod tests {
         // Opening again is a read and changes nothing.
         let before = schema_version(&connection);
         SqlitePersistence::open(&path).unwrap();
-        assert_eq!(versions(&connection), [1, 2, 3, 4]);
+        assert_eq!(versions(&connection), [1, 2, 3, 4, 5]);
         assert_eq!(schema_version(&connection), before);
         remove_db(&path);
     }
@@ -370,7 +375,7 @@ mod tests {
         SqlitePersistence::open(&path).unwrap();
 
         let connection = Connection::open(&path).unwrap();
-        assert_eq!(versions(&connection), [1, 2, 3, 4]);
+        assert_eq!(versions(&connection), [1, 2, 3, 4, 5]);
         assert_eq!(
             read_applied(&connection).unwrap()[0].checksum,
             MIGRATIONS[0].checksum()
@@ -421,7 +426,7 @@ mod tests {
         assert_eq!(migration_report(&path).unwrap().existing, Existing::Partial);
         SqlitePersistence::open(&path).unwrap();
         let connection = Connection::open(&path).unwrap();
-        assert_eq!(versions(&connection), [1, 2, 3, 4]);
+        assert_eq!(versions(&connection), [1, 2, 3, 4, 5]);
         assert_eq!(existing(&connection).unwrap(), Existing::Complete);
         let kept: (String, i64) = connection
             .query_row(
@@ -443,7 +448,7 @@ mod tests {
             let connection = Connection::open(&path).unwrap();
             connection
                 .execute(
-                    "INSERT INTO schema_migrations (version, checksum) VALUES (5, 'from-the-future')",
+                    "INSERT INTO schema_migrations (version, checksum) VALUES (6, 'from-the-future')",
                     [],
                 )
                 .unwrap();
@@ -452,13 +457,13 @@ mod tests {
             Ok(_) => panic!("a database from a newer version was opened"),
             Err(err) => err.to_string(),
         };
-        assert!(err.contains("schema version 5"), "{err}");
+        assert!(err.contains("schema version 6"), "{err}");
         assert!(err.contains("newer ReFHIR"), "{err}");
         let report = migration_report(&path).unwrap();
         assert!(!report.can_start());
         // Nothing was written to it.
         let connection = Connection::open(&path).unwrap();
-        assert_eq!(versions(&connection), [1, 2, 3, 4, 5]);
+        assert_eq!(versions(&connection), [1, 2, 3, 4, 5, 6]);
         remove_db(&path);
     }
 
@@ -480,7 +485,7 @@ mod tests {
         remove_db(&path);
     }
 
-    static FAILING: [Migration; 5] = [
+    static FAILING: [Migration; 6] = [
         Migration {
             version: 1,
             name: "baseline",
@@ -503,6 +508,11 @@ mod tests {
         },
         Migration {
             version: 5,
+            name: "composite_pairs",
+            sql: include_str!("../migrations/0005_composite_pairs.sql"),
+        },
+        Migration {
+            version: 6,
             name: "half_done",
             // The table is created, then the second statement fails.
             sql: "CREATE TABLE half_done (x INTEGER); INSERT INTO no_such_table VALUES (1);",
@@ -515,7 +525,7 @@ mod tests {
         // transaction, so there is no state in between.
         let mut fresh = Connection::open_in_memory().unwrap();
         let err = run(&mut fresh, &FAILING).unwrap_err().to_string();
-        assert!(err.contains("migration 5 (half_done) failed"), "{err}");
+        assert!(err.contains("migration 6 (half_done) failed"), "{err}");
         assert!(err.contains("no_such_table"), "{err}");
         assert!(!table_exists(&fresh, "half_done"));
         assert!(!table_exists(&fresh, "documents"));
@@ -526,12 +536,12 @@ mod tests {
         let mut at_one = Connection::open_in_memory().unwrap();
         run(&mut at_one, MIGRATIONS).unwrap();
         assert!(run(&mut at_one, &FAILING).is_err());
-        assert_eq!(versions(&at_one), [1, 2, 3, 4]);
+        assert_eq!(versions(&at_one), [1, 2, 3, 4, 5]);
         assert!(!table_exists(&at_one, "half_done"));
         assert!(table_exists(&at_one, "documents"));
     }
 
-    static WITH_SECOND: [Migration; 5] = [
+    static WITH_SECOND: [Migration; 6] = [
         Migration {
             version: 1,
             name: "baseline",
@@ -554,6 +564,11 @@ mod tests {
         },
         Migration {
             version: 5,
+            name: "composite_pairs",
+            sql: include_str!("../migrations/0005_composite_pairs.sql"),
+        },
+        Migration {
+            version: 6,
             name: "probe",
             // Not idempotent: a second run is an error.
             sql: "CREATE TABLE probe (n INTEGER); INSERT INTO probe VALUES (1);",
@@ -583,7 +598,7 @@ mod tests {
             handle.join().unwrap().expect("every opener gets through");
         }
         let connection = Connection::open(&path).unwrap();
-        assert_eq!(versions(&connection), [1, 2, 3, 4, 5]);
+        assert_eq!(versions(&connection), [1, 2, 3, 4, 5, 6]);
         let rows: i64 = connection
             .query_row("SELECT COUNT(*) FROM probe", [], |row| row.get(0))
             .unwrap();
@@ -596,7 +611,7 @@ mod tests {
         let mut connection = Connection::open_in_memory().unwrap();
         run(&mut connection, MIGRATIONS).unwrap();
         run(&mut connection, &WITH_SECOND).unwrap();
-        assert_eq!(versions(&connection), [1, 2, 3, 4, 5]);
+        assert_eq!(versions(&connection), [1, 2, 3, 4, 5, 6]);
         assert!(table_exists(&connection, "probe"));
     }
 
@@ -836,6 +851,50 @@ mod tests {
                     vec!["u/date".into()]
                 ),
             ]
+        );
+    }
+
+    #[test]
+    fn a_ready_composite_parameter_goes_back_to_pending_with_a_backfill_for_its_type() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        run(&mut connection, &MIGRATIONS[..4]).unwrap();
+        connection
+            .execute_batch(
+                "INSERT INTO search_parameters \
+                 (package_id, url, base, code, param_type, expression, status, json) VALUES \
+                 (1, 'u/cvq', 'Observation', 'code-value-quantity', 'composite', NULL, 'ready', '{}'), \
+                 (1, 'u/cvc', 'Observation', 'code-value-concept', 'composite', NULL, 'ready', '{}'), \
+                 (1, 'u/ctq', 'Questionnaire', 'context-type-quantity', 'composite', NULL, 'pending', '{}'), \
+                 (1, 'u/date', 'Observation', 'date', 'date', NULL, 'ready', '{}'); \
+                 INSERT INTO documents (id, ts, table_id, json_value, deleted, prev_ts) \
+                 VALUES (x'6f31', 7, x'4f', '{}', 0, NULL);",
+            )
+            .unwrap();
+
+        run(&mut connection, MIGRATIONS).unwrap();
+
+        let status = |status: &str, url: &str| (status.to_string(), url.to_string());
+        assert_eq!(
+            statuses(&connection),
+            [
+                status("pending", "1 u/ctq"),
+                status("pending", "1 u/cvc"),
+                status("pending", "1 u/cvq"),
+                status("ready", "1 u/date"),
+            ]
+        );
+        assert_eq!(
+            backfills(&connection),
+            [(
+                1,
+                1,
+                7,
+                "Observation".into(),
+                None,
+                0,
+                None,
+                vec!["u/cvc".into(), "u/cvq".into()]
+            )]
         );
     }
 

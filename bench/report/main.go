@@ -3,7 +3,8 @@
 //	go run ./report --out report-out results/2027-01-10-rest-abc1234 results/2027-01-10-sync-abc1234
 //
 // It refuses a run that broke a shared rule: a local run, too few repeats, a database that is not
-// durable. --draft writes such a run anyway, with the reasons at the top of the page.
+// durable, a machine without a price. --draft writes such a run anyway, with the reasons at the top
+// of the page. --prices infra/prices.tsv fills the prices a run did not record, and the page says so.
 package main
 
 import (
@@ -22,8 +23,9 @@ import (
 func main() {
 	out := flag.String("out", "report-out", "folder for report.md and its charts")
 	draft := flag.Bool("draft", false, "also accept runs that must not be published, and mark the page as a draft")
+	table := flag.String("prices", "", "price table for the machines a run has no price for, such as infra/prices.tsv")
 	flag.Parse()
-	if err := write(*out, *draft, flag.Args()); err != nil {
+	if err := write(*out, *draft, *table, flag.Args()); err != nil {
 		fmt.Fprintln(os.Stderr, "report:", err)
 		os.Exit(1)
 	}
@@ -44,9 +46,16 @@ func (r *report) chart(name, alt, svg string) {
 	r.line("\n![%s](%s.svg)\n", alt, name)
 }
 
-func write(out string, draft bool, folders []string) error {
+func write(out string, draft bool, table string, folders []string) error {
 	if len(folders) == 0 {
 		return fmt.Errorf("name at least one result folder")
+	}
+	var added map[[2]string]price
+	if table != "" {
+		var err error
+		if added, err = prices(table); err != nil {
+			return err
+		}
 	}
 	var runs []*run.Run
 	var reasons []string
@@ -55,6 +64,7 @@ func write(out string, draft bool, folders []string) error {
 		if err != nil {
 			return err
 		}
+		addPrices(r, added)
 		// The rules are checked again here, from the data: the list in the file is for the reader.
 		for _, problem := range r.Check() {
 			reasons = append(reasons, r.ID+": "+problem)

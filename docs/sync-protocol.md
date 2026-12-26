@@ -14,11 +14,13 @@ All frames are WebSocket text frames holding one JSON object with a `type` field
 |-----------|--------|---------|
 | client to server | `ModifyQuerySet` | Add or remove live queries |
 | client to server | `Mutation` | Run one operation, normally a write |
+| client to server | `Resume` | Continue an earlier connection from the last version the client saw |
 | server to client | `Transition` | Carries `QueryUpdated`, `QueryFailed` and `QueryRemoved` items |
 | server to client | `MutationResponse` | The answer to one `Mutation` |
+| server to client | `ResumeFailed` | The server cannot resume the connection |
 | server to client | `FatalError` | The server is about to drop the connection |
 
-These are all the message types. There is no hello or connect message, no authenticate message (authentication happens on the HTTP upgrade, and a token is renewed by dialling again: see [Renewing a token](#renewing-a-token)), no application-level ping, no acknowledgement other than the `Transition` that answers a `ModifyQuerySet`, and no resume message. The server ignores binary frames, answers a Ping with a Pong, and treats a Close frame as the end of the session. It never sends pings of its own.
+These are all the message types. There is no hello or connect message, no authenticate message (authentication happens on the HTTP upgrade, and a token is renewed by dialling again: see [Renewing a token](#renewing-a-token)), no application-level ping, and no acknowledgement other than the `Transition` that answers a `ModifyQuerySet` or a `Resume`. A client that does not send `Resume` gets the same protocol as before `Resume` existed. The server ignores binary frames, answers a Ping with a Pong, and treats a Close frame as the end of the session. It never sends pings of its own.
 
 The server reads fields with default JSON rules: unknown extra fields are ignored, and every field listed below as required must be present.
 
@@ -61,7 +63,7 @@ Opening a new socket with the same token is refused with HTTP 401. A token canno
 
 #### Renewing a token
 
-There is no message that replaces the token of an open socket. Renewal is by redial, and it is cheap, because the server keeps nothing between sockets and a result is never a diff: the client dials with the new token and sends one `ModifyQuerySet` that adds every live query again under the same ids, and the first `QueryUpdated` of each is its current result (see [Reconnect and recovery](#reconnect-and-recovery)).
+There is no message that replaces the token of an open socket. Renewal is by redial, and it is cheap, because a result is never a diff: the client dials with the new token and sends one `ModifyQuerySet` that adds every live query again under the same ids, and the first `QueryUpdated` of each is its current result (see [Reconnect and recovery](#reconnect-and-recovery)). A client that resumes sends `Resume` instead. A new token with the same scopes and the same patient resumes the connection. A token with other scopes gets `ResumeFailed`, and the client then does the full start.
 
 Both shipped clients do this when they are given a token source, a function that is asked for a token each time one is needed (`WithTokenSource` in Go, a function as the `token` option in TypeScript; a plain token is a source that always gives the same one). The source is asked for the first upgrade and for every redial, and the client's session outlives any one token:
 
@@ -83,6 +85,7 @@ Adds and removes live queries in one batch.
 | `baseVersion` | unsigned integer | Must equal the connection's current version (see [Versions](#versions-timestamps-and-ordering)). |
 | `newVersion` | unsigned integer | The version the connection moves to. The shipped clients always send `baseVersion + 1`. |
 | `modifications` | array | Zero or more `Add` or `Remove` items, all fields required. |
+| `resumable` | boolean | Optional, `false` by default. When `true`, the answer carries a `session` id that a later connection can resume. See [Resume](#resume). |
 
 An `Add` item has `type: "Add"`, `queryId` (unsigned integer chosen by the client), `udfPath` (string) and `args` (any JSON value; the field is required, and the shipped clients send `{}` when there are no arguments). A `Remove` item has `type: "Remove"` and `queryId`.
 
@@ -105,7 +108,7 @@ An `Add` item has `type: "Add"`, `queryId` (unsigned integer chosen by the clien
 Rules:
 
 - The server processes the items in order and answers with one `Transition` that holds exactly one item per modification, in the same order. An `Add` yields `QueryUpdated` or `QueryFailed`. A `Remove` yields `QueryRemoved`, even for a `queryId` the server does not hold.
-- `queryId` is scoped to the connection and has no meaning to the server beyond matching. The server does not deduplicate identical queries: two `Add` items with the same `udfPath` and `args` and different ids are two live queries.
+- `queryId` is scoped to the connection and has no meaning to the server beyond matching. Two `Add` items with the same `udfPath` and `args` and different ids are two live queries: each gets its own items. The server runs the search once for both (see [Shared runs](#shared-runs)).
 - An `Add` with a `queryId` that is already live replaces it. The old query is dropped only once the new one has been accepted by the limits, so a refused replacement leaves the old query running. If the replacement is accepted but then fails scope checks or execution, the old query is already gone.
 - A failed `Add` registers nothing.
 - The server runs the `Add` operation once, immediately, and its result is the first `QueryUpdated`. The result is the state after some commit, no older than the last one when the server took the `Add`. If a write lands while the query runs, the result does not hold it, and a pushed `QueryUpdated` follows (see [Bursts of writes](#bursts-of-writes)).
@@ -242,6 +245,50 @@ A mutation can carry `_basis`: the `Type/id@versionId` of each resource it was d
 write is refused if any of them has changed since, with the `conflict` code and a message that
 names what changed; see [Stale-safe writes](fhir-api.md#stale-safe-writes).
 
+### Resume
+
+Continues an earlier connection. The server sends only the results that changed since the version the client last saw.
+
+| Field | Type | Meaning |
+|-------|------|---------|
+| `type` | string | `"Resume"` |
+| `session` | string | The last `session` id the server sent on the earlier connection. |
+| `version` | unsigned integer | The `endVersion` of the last `Transition` the client applied. |
+| `queries` | array | Every live query the client watches now. Each item has `queryId`, `udfPath`, and `args`, as in an `Add`. |
+
+```json
+{
+  "type": "Resume",
+  "session": "7e1e01882…",
+  "version": 4,
+  "queries": [{"queryId": 1, "udfPath": "Patient/search", "args": {"active": "true"}}]
+}
+```
+
+Rules:
+
+- To get a `session` id, send `"resumable": true` on a `ModifyQuerySet`. The answer carries the id. Each `Resume` answer carries a new id, and the old id stops working.
+- `Resume` must be the first message on the connection. Otherwise the server sends a `FatalError` and closes the connection.
+- The server keeps the state of a closed resumable connection for 120 seconds. It keeps at most 10,000 such states, and drops the oldest first. A state can be resumed once.
+- The caller must be the same. Without SMART, every caller is the same. With SMART, the token must have the same scopes and the same patient.
+- The server remembers the last 32 results of each query. A `version` older than that gets `ResumeFailed` with `too-old`.
+- The state is in the memory of one server process. A client that dials another process, or a server that restarted, gets `ResumeFailed` with `unknown`.
+
+The answer is a `Transition` with `startVersion` equal to `version`, `endVersion` equal to `version + 1`, `"resumed": true`, and a new `session`. It holds a `QueryUpdated` or `QueryFailed` item for each query whose result is not the one the client has at `version`. A query whose result is the same gets no item. A query that the earlier connection did not have gets its full result. The server drops the queries of the earlier connection that `queries` does not name.
+
+```json
+{
+  "type": "Transition",
+  "startVersion": 4,
+  "endVersion": 5,
+  "resumed": true,
+  "session": "1b9c2f6d0…",
+  "modifications": []
+}
+```
+
+After the answer, the connection works as usual. Pushes and `ModifyQuerySet` continue from `endVersion`.
+
 ## Server-to-client messages
 
 ### Transition
@@ -257,7 +304,7 @@ names what changed; see [Stale-safe writes](fhir-api.md#stale-safe-writes).
 }
 ```
 
-That is the answer to a `ModifyQuerySet` that added one `Patient/read` query as query 2. `startVersion`, `endVersion` and `modifications` are always present. A `Transition` answers a `ModifyQuerySet`, or is pushed because a write changed a live query. Each item in `modifications` is one of:
+That is the answer to a `ModifyQuerySet` that added one `Patient/read` query as query 2. `startVersion`, `endVersion` and `modifications` are always present. A `Transition` answers a `ModifyQuerySet` or a `Resume`, or is pushed because a write changed a live query. The answer to a `ModifyQuerySet` with `"resumable": true` also has a `session` id. The answer to a `Resume` also has `session` and `"resumed": true`. Each item in `modifications` is one of:
 
 | `type` | Fields | Meaning |
 |--------|--------|---------|
@@ -283,6 +330,14 @@ A pushed `Transition` can hold several items: every query invalidated since the 
 ```
 
 `ts` is a string because it is a 64-bit integer, which a JavaScript number cannot hold exactly. The shipped clients also tolerate a bare number.
+
+### ResumeFailed
+
+The answer to a `Resume` that the server cannot do. `reason` is `unknown` (no state for that session, for that caller, or at that version) or `too-old` (the server no longer remembers the results at that version). The connection stays open at version 0 with no queries. Send a `ModifyQuerySet` that adds every live query, as after a new dial.
+
+```json
+{"type": "ResumeFailed", "reason": "too-old"}
+```
 
 ### FatalError
 
@@ -334,6 +389,31 @@ A commit can land on what a live query reads while the server is running that qu
 
 A server up to version 0.1.2 gave up after 8 runs instead, and ended the query with `QueryFailed`, code `transient` and the text `query stayed stale`.
 
+### Updates without a full run
+
+For some searches, the server keeps the last result and changes only the entries that a commit wrote. The client gets the same `Transition` that a full run gives: the same `value`, at the same moments. The protocol does not change.
+
+The server keeps the result of a search when all of these are true:
+
+- The operation is `{type}/search`, with `_sort`.
+- The other arguments are search parameters of that type, `_count`, or `_id`, `_lastUpdated`, `_tag`, `_profile`, `_security`, and `_source`. A modifier is `:exact`, `:contains`, `:missing`, `:not`, or none.
+- The page holds every match: it has fewer entries than `_count`, or there is no `_count`.
+- The search reads only the indexes of its own type, and the search parameter definitions do not change.
+
+The server runs the search in full in every other case. Examples are `_include`, `_revinclude`, a chain, `_has`, `_compartment`, a patient-scoped token, `_total`, `_elements`, `_summary`, a page past the first, a full page, a de-identified view, and a scope that a search limits. The server also runs it in full when more than 64 resources of the type changed since the last result, on a replica, and after a commit that wrote index rows alone.
+
+### Shared runs
+
+When several connections watch the same query, the server runs it once and sends the result to each of them. Each connection still gets its own `Transition`, with its own versions. A query is the same when all of these are equal:
+
+- The server, or the tenant.
+- `udfPath`, and `args` as the server reads them after it checks the token. These include the token's scopes in the order that the token lists them, and the patient that a patient-scoped token is limited to.
+- The token's scopes and patient.
+
+So two callers with different access never share a result. A query with a de-identified view is never shared, because each watch has its own pseudonyms.
+
+The first `QueryUpdated` of an `Add` that joins a running query is the result that the query has, when no commit since then changes it. Otherwise the server runs the query for that `Add`. The rule in [ModifyQuerySet](#modifyqueryset) does not change: the answer is no older than the last commit when the server took the `Add`.
+
 ### Transactions
 
 `Bundle/transaction` runs as one database transaction. It commits at one timestamp or, if any entry fails, not at all, and the error comes back as a failed `MutationResponse`. Live queries are told about the commit once, with all the keys it wrote, and each affected query is re-run once afterwards. A subscriber therefore sees all of a transaction's effects on a query result, or none of them. The transaction shows up as one `QueryUpdated` per affected query, normally in one `Transition`. The resources it wrote all carry the same `meta.versionId`, equal to the response's `ts`.
@@ -353,7 +433,7 @@ A server up to version 0.1.2 gave up after 8 runs instead, and ended the query w
 
 When the server ends a connection itself, as after a `FatalError`, it does not send a Close frame. It drops the socket, so a client usually sees an abnormal closure with no close code.
 
-`OperationOutcome` issue codes the server produces for mutations: `forbidden` (scope), `throttled`, `transient` (a replica that cannot reach the primary), `not-found`, `deleted`, `conflict`, `invalid`, `not-supported`, `exception`, or the issues of a validation outcome. Scope refusals are plain text in `diagnostics`, such as `scope does not allow Patient/create`.
+`OperationOutcome` issue codes the server produces for mutations: `forbidden` (scope), `throttled`, `transient` (a replica that cannot reach the primary, or a write shed for write contention, which you can send again), `not-found`, `deleted`, `conflict`, `invalid`, `not-supported`, `exception`, or the issues of a validation outcome. Scope refusals are plain text in `diagnostics`, such as `scope does not allow Patient/create`.
 
 `QueryFailed.error` strings written by the server itself include `{path} writes and cannot be subscribed`, `{path} signs a new card each time it runs and cannot be subscribed: send it as a Mutation`, `scope does not allow {path}`, `invalid value "{value}" for search parameter {name} on {type}: {what was expected}` (a search value that cannot be read as its type, such as a date that is not one: a live query is never lenient, so it fails now rather than staying empty, and `Prefer: handling=lenient` has no say in it), `token is limited to a different patient`, `too many live queries: a connection may hold {cap}`, and the rate and quota messages in the next section.
 
@@ -398,9 +478,11 @@ The shipped clients do not retry a refused mutation, so `retryAfterSeconds` is f
 
 ## Reconnect and recovery
 
-The server remembers nothing about a connection once it closes. The version counter and the list of live queries live only in the connection's handler. When the socket ends for any reason, the server drops every query that connection held. There is no session id, no resume token and no replay buffer. A new connection starts at version 0 with no queries, and writes committed while the client was away are not replayed.
+When the socket ends for any reason, the server drops every query that connection held. A new connection starts at version 0 with no queries, and writes committed while the client was away are not replayed.
 
 This works without replay because results are never diffs. After resubscribing, the first `QueryUpdated` for each query is the current full result.
+
+A connection that sent `"resumable": true` can be resumed. The server keeps its version and a fingerprint of each result it sent. A new connection sends `Resume`, and the server sends only the results that changed. See [Resume](#resume).
 
 Both shipped clients do the following, and a custom client has to do the same:
 
@@ -408,8 +490,9 @@ Both shipped clients do the following, and a custom client has to do the same:
 2. Fail every mutation in flight. Neither client retries them. The outcome of such a mutation is unknown: it may have committed before the drop. `create` assigns a new id each time, so retrying one blindly can create a duplicate. The clients fail these with a disconnected error (`ErrDisconnected` in Go, `DisconnectedError` in TypeScript), which means "in doubt".
 3. Throw away any unsent or in-flight `ModifyQuerySet`.
 4. Dial again with backoff until it works or the client is closed. TypeScript starts at 50 ms, doubles to 1 s, and adds jitter. Go waits 50, 100, 200, 400, 800, then 1600 ms between attempts and repeats the last, with no jitter, and each dial attempt times out after 10 s. A network error is retried for as long as it lasts. Each dial asks for the bearer token first: a client given a [token source](#renewing-a-token) calls it every time, and one given a plain token sends the same one. A refused upgrade is read by its status. HTTP 401 with a token source is asked once more: the client calls the source again and dials with what it returns, unless that is the very token just refused. HTTP 401 that stands after that, or with a plain token, and HTTP 403, are final, because the token will not work if asked again: the session ends and every watch and mutation fails with the refusal (`UpgradeError` in TypeScript, `*UpgradeError` in Go). An error from the source itself is retried with the backoff. Any other refusal is retried after the longer of the backoff and its `Retry-After` header, at most a minute. A browser cannot see why a handshake failed, so the TypeScript client there retries every failure.
-5. Reset the version to 0, then send one `ModifyQuerySet` with `baseVersion: 0`, `newVersion: 1` and an `Add` for every live query, in ascending `queryId`, reusing the same ids, paths and arguments.
-6. Keep each query's last value until the new `QueryUpdated` arrives. The shipped clients do not tell a watcher that a gap happened.
+5. If the client has a `session` id and a version above 0, send `Resume` with that id, that version, and every live query in ascending `queryId`. Send no `ModifyQuerySet` until the answer. When the answer is a `Transition` with `"resumed": true`, apply it and continue. When the answer is `ResumeFailed`, or the socket drops before the answer, forget the `session` id and do step 6.
+6. Reset the version to 0, then send one `ModifyQuerySet` with `baseVersion: 0`, `newVersion: 1` and an `Add` for every live query, in ascending `queryId`, reusing the same ids, paths and arguments. The shipped clients set `"resumable": true` on every `ModifyQuerySet`.
+7. Keep each query's last value until the new `QueryUpdated` arrives. After a resume, a query that did not change gets no new value. The shipped clients do not tell a watcher that a gap happened.
 
 **Calls made while the client dials again.** A mutation is never held until the socket is back and sent then: it was not written, and the caller has to be able to tell that from a write that may have been applied.
 
