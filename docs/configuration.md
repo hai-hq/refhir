@@ -353,6 +353,17 @@ keys first.
   commit that failed. The primary deletes orphans older than `sweep_grace`. It reads every `Binary`
   version in the database to find the references, so keep `sweep_interval` long on a large
   database.
+- **Sizes.** The database records the size of each `Binary` object after its upload and before the
+  commit, and removes the record when the sweep deletes the object. Each sweep also compares the
+  records with the store, so an object that you add or remove yourself is counted right after the next
+  one. With the sweep off, an object that you delete yourself goes on counting. These sizes are
+  part of [what a tenant stores](clustering.md#files-in-the-object-store).
+- **A deleted tenant.** Its objects, `Binary` content and export files, are deleted when its rows are
+  removed: at the end of the grace period, or at once with `grace=0`. They go first. If the store does
+  not answer, the rows stay too, and the primary tries again a minute later. `refhir tenant purge`
+  and `refhir tenant delete --grace 0` do the same, so give them the server's configuration file and
+  the keys of the store. The objects stay in the bucket if `prefix` has no `{tenant}`, because
+  other tenants may use them, or if the command has no `[objects]` settings. Both are reported.
 - **Import.** `refhir import` uses the same `[objects]` settings. It stores large `Binary` content
   before each commit, as the server does.
 

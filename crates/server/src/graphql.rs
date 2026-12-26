@@ -8,10 +8,13 @@ use refhir_fhir::{FhirError, RunError};
 use serde_json::{json, Map, Value};
 
 use crate::http::{execute, fhir_json_public, AppState};
+use crate::tenancy::StorageLimit;
 
 enum GqlErr {
     Bad(String),
     Forbidden(String),
+    /// The tenant stores as much as it may.
+    Full(String),
     Overloaded,
 }
 
@@ -42,6 +45,10 @@ pub async fn handle(app: &AppState, headers: &HeaderMap, body: &[u8]) -> Respons
         Ok(data) => fhir_json_public(StatusCode::OK, json!({"data": data})),
         Err(GqlErr::Forbidden(message)) => fhir_json_public(
             StatusCode::FORBIDDEN,
+            json!({"errors": [{"message": message}]}),
+        ),
+        Err(GqlErr::Full(message)) => fhir_json_public(
+            StatusCode::INSUFFICIENT_STORAGE,
             json!({"errors": [{"message": message}]}),
         ),
         Err(GqlErr::Overloaded) => {
@@ -157,6 +164,9 @@ async fn mutate(
             json!({"resource": parse_resource(field.args.get("resource"))?}),
         ),
     };
+    if let Some(why) = StorageLimit::current().and_then(|limit| limit.refuse(&path)) {
+        return Err(GqlErr::Full(why));
+    }
     crate::http::stamp_sdc(app, headers, &mut args);
     let result = execute(&app.db, &app.catalog, &app.store, &path, args)
         .await

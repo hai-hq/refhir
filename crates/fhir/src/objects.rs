@@ -11,10 +11,16 @@
 //! - The persistence wrapper from [`Objects::wrap`] puts the content back on every read, so
 //!   everything above it sees the `Binary` as it was written.
 //! - [`Objects::sweep`] deletes the objects that no version of a `Binary` refers to.
+//! - The table `binary_objects` has the size of each object in the store, so that what a tenant
+//!   keeps there is known without a listing. Its row is written after the upload and before the
+//!   commit, and removed when the sweep deletes the object. The sweep also puts the table right
+//!   with what it listed, and [`Objects::record_existing`] does so once for the objects that were
+//!   there before the table.
 
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -79,6 +85,8 @@ pub struct Listed {
     pub key: String,
     /// Unix seconds.
     pub modified: u64,
+    /// The size, if the store gave it.
+    pub bytes: Option<u64>,
 }
 
 pub trait BlobStore: Send + Sync {
@@ -199,7 +207,11 @@ impl BlobStore for LocalBlobStore {
                     .ok()
                     .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
                     .map_or(0, |elapsed| elapsed.as_secs());
-                listed.push(Listed { key, modified });
+                listed.push(Listed {
+                    key,
+                    modified,
+                    bytes: Some(meta.len()),
+                });
             }
         }
         listed.sort_by(|a, b| a.key.cmp(&b.key));
@@ -306,6 +318,14 @@ struct Gate {
     seen: Option<HashSet<String>>,
 }
 
+impl Gate {
+    /// Whether a write put `key` since the listing began, or is putting it.
+    fn busy(&self, key: &str) -> bool {
+        self.in_flight.contains_key(key)
+            || self.seen.as_ref().is_some_and(|seen| seen.contains(key))
+    }
+}
+
 /// How a tenant uses its store (`[objects]`).
 #[derive(Debug, Clone)]
 pub struct ObjectsOptions {
@@ -340,9 +360,11 @@ pub struct Objects {
     redirect: bool,
     sweep: Option<(Duration, Duration)>,
     gate: Mutex<Gate>,
-    /// The reader of the persistence under the wrapper: what the sweep reads, with no content
-    /// put back.
-    raw: OnceLock<Arc<dyn PersistenceReader>>,
+    /// Held by whoever goes through a listing, since `Gate::seen` is for one at a time.
+    listing: Mutex<()>,
+    /// The persistence under the wrapper: what the sweep reads, with no content put back, and
+    /// what holds `binary_objects`.
+    raw: OnceLock<Arc<dyn Persistence>>,
 }
 
 impl std::fmt::Debug for Objects {
@@ -353,6 +375,9 @@ impl std::fmt::Debug for Objects {
             .finish()
     }
 }
+
+/// How many objects of a removed tenant are deleted at the same time.
+const REMOVALS_AT_ONCE: usize = 16;
 
 /// What a sweep found and did.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -375,6 +400,7 @@ impl Objects {
             redirect: options.redirect,
             sweep: options.sweep,
             gate: Mutex::new(Gate::default()),
+            listing: Mutex::new(()),
             raw: OnceLock::new(),
         }
     }
@@ -407,7 +433,7 @@ impl Objects {
 
     /// Wraps `inner` so that every read of a `Binary` gets its content back from the store.
     pub fn wrap(self: &Arc<Self>, inner: Arc<dyn Persistence>) -> Arc<dyn Persistence> {
-        let _ = self.raw.set(inner.reader());
+        let _ = self.raw.set(inner.clone());
         let direct = ObjectsReader {
             inner: inner.clone(),
             objects: self.clone(),
@@ -437,6 +463,32 @@ impl Objects {
             }
         }
         Ok(removed)
+    }
+
+    /// Deletes every object of the tenant, `Binary` content and export files, and returns how many
+    /// there were. For a tenant that is being removed: nothing may be writing to it.
+    pub fn remove_all(&self) -> Result<usize, BlobError> {
+        let mut keys = Vec::new();
+        for kind in ["binary/", "export/"] {
+            keys.extend(self.store.list(&format!("{}{kind}", self.prefix))?);
+        }
+        // A request for each, several at a time: a tenant can have a great many.
+        let next = AtomicUsize::new(0);
+        let work = || {
+            while let Some(object) = keys.get(next.fetch_add(1, Ordering::Relaxed)) {
+                self.store.delete(&BlobKey(object.key.clone()))?;
+            }
+            Ok(())
+        };
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..REMOVALS_AT_ONCE.min(keys.len()))
+                .map(|_| scope.spawn(work))
+                .collect();
+            workers
+                .into_iter()
+                .try_for_each(|worker| worker.join().expect("removing objects"))
+        })?;
+        Ok(keys.len())
     }
 
     /// Moves the content of each `Binary` that `tx` writes and that is larger than the inline
@@ -481,6 +533,13 @@ impl Objects {
                         "{UNAVAILABLE}: the Binary content could not be stored: {err}"
                     ))
                 })?;
+            // Before the commit, so that no version refers to an object that is not counted. If
+            // the commit fails, the object is still there, and counted, until the sweep.
+            self.database()
+                .and_then(|raw| {
+                    raw.write_binary_objects(&[(sha256.clone(), content.len() as u64)], &[])
+                })
+                .map_err(|err| CommitError::Persist(err.to_string()))?;
             set_reference(&mut value, &sha256);
             *json = to_text(&value)?;
         }
@@ -534,50 +593,115 @@ impl Objects {
         Ok(())
     }
 
+    fn database(&self) -> Result<&Arc<dyn Persistence>, PersistError> {
+        self.raw
+            .get()
+            .ok_or_else(|| PersistError::Definite("objects are not attached to a database".into()))
+    }
+
     /// Deletes each `Binary` object older than `grace` that no version of any `Binary` refers
-    /// to. Run it on the primary only.
+    /// to, and makes `binary_objects` hold what is left. Run it on the primary only.
     pub fn sweep(&self, grace: Duration) -> Result<Swept, FhirError> {
-        let Some(reader) = self.raw.get() else {
-            return Err(FhirError::Storage(
-                "objects are not attached to a database".into(),
-            ));
-        };
+        self.with_listing(|raw, listed| self.sweep_listed(raw, listed, grace))
+    }
+
+    /// Makes `binary_objects` hold every object that is in the store, unless that was done
+    /// before: for content that was stored before the table was. Deletes nothing. Run it on the
+    /// primary only.
+    pub fn record_existing(&self) -> Result<(), FhirError> {
+        let done = self
+            .database()?
+            .get_persistence_global(PersistenceGlobalKey::ObjectsRecorded)?;
+        if done.is_some() {
+            return Ok(());
+        }
+        self.with_listing(|raw, listed| self.record_listed(raw, &listed))
+    }
+
+    /// Runs `body` with the `Binary` objects in the store. While it runs, the gate notes each
+    /// object that a write puts, since the listing may lack it.
+    fn with_listing<T>(
+        &self,
+        body: impl FnOnce(&dyn Persistence, Vec<Listed>) -> Result<T, FhirError>,
+    ) -> Result<T, FhirError> {
+        let raw = self.database()?;
+        let _one = self
+            .listing
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         {
             let mut gate = self.gate.lock().expect("objects gate");
             let seen = gate.in_flight.keys().cloned().collect();
             gate.seen = Some(seen);
         }
-        let result = self.sweep_listed(reader.as_ref(), grace);
+        let result = self
+            .store
+            .list(&format!("{}binary/", self.prefix))
+            .map_err(store_error)
+            .and_then(|listed| body(raw.as_ref(), listed));
         self.gate.lock().expect("objects gate").seen = None;
         result
     }
 
+    /// Makes `binary_objects` hold `listed`, the objects in the store, and no others.
+    fn record_listed(&self, raw: &dyn Persistence, listed: &[Listed]) -> Result<(), FhirError> {
+        let prefix = self.binary_key("");
+        let kept: HashMap<&str, Option<u64>> = listed
+            .iter()
+            .filter_map(|object| {
+                let sha256 = object.key.strip_prefix(prefix.as_str())?;
+                is_sha256(sha256).then_some((sha256, object.bytes))
+            })
+            .collect();
+        let recorded: HashMap<String, u64> = raw.load_binary_objects()?.into_iter().collect();
+        let missing: Vec<(String, u64)> = kept
+            .iter()
+            .filter_map(|(sha256, bytes)| {
+                let bytes = (*bytes)?;
+                (recorded.get(*sha256) != Some(&bytes)).then(|| (sha256.to_string(), bytes))
+            })
+            .collect();
+        raw.write_binary_objects(&missing, &[])?;
+        let gone: Vec<String> = recorded
+            .into_keys()
+            .filter(|sha256| !kept.contains_key(sha256.as_str()))
+            .collect();
+        if !gone.is_empty() {
+            // Under the gate, so no write can put one of these between the check and the removal.
+            let gate = self.gate.lock().expect("objects gate");
+            let gone: Vec<String> = gone
+                .into_iter()
+                .filter(|sha256| !gate.busy(self.binary_key(sha256).as_str()))
+                .collect();
+            raw.write_binary_objects(&[], &gone)?;
+        }
+        let key = PersistenceGlobalKey::ObjectsRecorded;
+        if raw.get_persistence_global(key)?.is_none() {
+            raw.write_persistence_global(key, &json!(true))?;
+        }
+        Ok(())
+    }
+
     fn sweep_listed(
         &self,
-        reader: &dyn PersistenceReader,
+        raw: &dyn Persistence,
+        mut listed: Vec<Listed>,
         grace: Duration,
     ) -> Result<Swept, FhirError> {
-        let store_error = |err: BlobError| FhirError::Storage(format!("{UNAVAILABLE}: {err}"));
-        let listed = self
-            .store
-            .list(&format!("{}binary/", self.prefix))
-            .map_err(store_error)?;
         let cutoff = unix_now().saturating_sub(grace.as_secs());
-        let old: Vec<&Listed> = listed
-            .iter()
-            .filter(|object| object.modified < cutoff)
-            .collect();
         let mut swept = Swept {
             listed: listed.len(),
             ..Swept::default()
         };
-        if old.is_empty() {
+        if !listed.iter().any(|object| object.modified < cutoff) {
+            self.record_listed(raw, &listed)?;
             return Ok(swept);
         }
         // Read after the listing: an object listed as old that a commit refers to by now is kept.
-        let referenced = self.referenced(reader)?;
+        let referenced = self.referenced(raw)?;
         swept.referenced = referenced.len();
-        for object in old {
+        let mut deleted = HashSet::new();
+        for object in listed.iter().filter(|object| object.modified < cutoff) {
             let Some(sha256) = object.key.rsplit('/').next() else {
                 continue;
             };
@@ -586,25 +710,24 @@ impl Objects {
             }
             // Under the gate, so no write can put this key between the check and the delete.
             let gate = self.gate.lock().expect("objects gate");
-            let busy = gate.in_flight.contains_key(&object.key)
-                || gate
-                    .seen
-                    .as_ref()
-                    .is_some_and(|seen| seen.contains(&object.key));
-            if busy {
+            if gate.busy(&object.key) {
                 continue;
             }
             self.store
                 .delete(&BlobKey(object.key.clone()))
                 .map_err(store_error)?;
+            raw.write_binary_objects(&[], &[sha256.to_string()])?;
             drop(gate);
-            swept.deleted += 1;
+            deleted.insert(object.key.clone());
         }
+        swept.deleted = deleted.len();
+        listed.retain(|object| !deleted.contains(&object.key));
+        self.record_listed(raw, &listed)?;
         Ok(swept)
     }
 
     /// The hash of every object any version of any `Binary` refers to.
-    fn referenced(&self, reader: &dyn PersistenceReader) -> Result<HashSet<String>, FhirError> {
+    fn referenced(&self, reader: &dyn Persistence) -> Result<HashSet<String>, FhirError> {
         let end = reader
             .max_ts()?
             .unwrap_or(Timestamp::ZERO)
@@ -691,6 +814,14 @@ impl BeforeCommit for OffloadBinaries {
     }
 }
 
+fn store_error(err: BlobError) -> FhirError {
+    FhirError::Storage(format!("{UNAVAILABLE}: {err}"))
+}
+
+fn is_sha256(text: &str) -> bool {
+    text.len() == 64 && text.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
 fn unix_now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -759,7 +890,7 @@ fn take_reference(value: &mut Value) -> Option<String> {
     removed
         .get("valueString")
         .and_then(Value::as_str)
-        .filter(|hash| hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .filter(|hash| is_sha256(hash))
         .map(str::to_string)
 }
 
@@ -1188,6 +1319,18 @@ impl Persistence for ObjectsPersistence {
     ) -> Result<(), PersistError> {
         self.inner.write_feed_checkpoints(set, remove)
     }
+
+    fn load_binary_objects(&self) -> Result<Vec<(String, u64)>, PersistError> {
+        self.inner.load_binary_objects()
+    }
+
+    fn write_binary_objects(
+        &self,
+        set: &[(String, u64)],
+        remove: &[String],
+    ) -> Result<(), PersistError> {
+        self.inner.write_binary_objects(set, remove)
+    }
 }
 
 #[cfg(test)]
@@ -1217,6 +1360,7 @@ mod tests {
         assert_eq!(store.signed_url(&key, BINARY_URL_TTL), None);
         let listed = store.list("t/binary/").unwrap();
         assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].bytes, Some(5));
         assert_eq!(listed[0].key, "t/binary/abc");
         assert!(store.list("u/").unwrap().is_empty());
         store.delete(&key).unwrap();
@@ -1225,6 +1369,28 @@ mod tests {
         assert!(store.put(&BlobKey::new("../x"), &mut &b""[..], "").is_err());
         assert!(store.get(&BlobKey::new("t//x")).is_err());
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_removed_tenants_objects_all_go_and_no_others() {
+        let fake = FakeS3::start();
+        fake.set_page_size(7);
+        for at in 0..40 {
+            fake.insert(&format!("acme/binary/{at}"), b"x");
+        }
+        fake.insert("acme/export/job.ndjson", b"x");
+        let kept = ["acme-2/binary/1", "acme/notes.txt", "other/binary/1"];
+        for key in kept {
+            fake.insert(key, b"x");
+        }
+        let store = Arc::new(fake.store());
+        let objects = Objects::new(store, &ObjectsOptions::default(), "acme");
+        fake.set_down(true);
+        assert!(objects.remove_all().is_err());
+        fake.set_down(false);
+        assert_eq!(objects.remove_all(), Ok(41));
+        assert_eq!(fake.keys(), kept);
+        assert_eq!(objects.remove_all(), Ok(0));
     }
 
     #[test]
@@ -1243,12 +1409,9 @@ mod tests {
         for name in ["a", "b", "c", "d", "e"] {
             fake.insert(&format!("t/export/{name}"), name.as_bytes());
         }
-        let listed: Vec<String> = store
-            .list("t/export/")
-            .unwrap()
-            .into_iter()
-            .map(|object| object.key)
-            .collect();
+        let listed = store.list("t/export/").unwrap();
+        assert!(listed.iter().all(|object| object.bytes == Some(1)));
+        let listed: Vec<String> = listed.into_iter().map(|object| object.key).collect();
         assert_eq!(
             listed,
             [
@@ -1491,6 +1654,31 @@ mod tests {
         let swept = objects.sweep(grace).unwrap();
         assert_eq!((swept.listed, swept.deleted), (1, 1));
         assert!(fake.keys().is_empty());
+    }
+
+    #[test]
+    fn a_write_during_a_sweep_keeps_its_row() {
+        let fake = FakeS3::start();
+        let objects = Arc::new(objects(&fake, 4));
+        let raw = Arc::new(refhir_sqlite::SqlitePersistence::open_in_memory().unwrap());
+        let _wrapped = objects.wrap(raw.clone());
+        let (arriving, gone) = ("d".repeat(64), "e".repeat(64));
+        raw.write_binary_objects(&[(arriving.clone(), 5), (gone, 6)], &[])
+            .unwrap();
+        // The listing has neither: one was put after it, the other is not in the store.
+        objects
+            .with_listing(|raw, listed| {
+                assert!(listed.is_empty());
+                let mut flight = InFlight {
+                    objects: &objects,
+                    keys: Vec::new(),
+                };
+                flight.enter(&objects.binary_key(&arriving));
+                drop(flight);
+                objects.record_listed(raw, &listed)
+            })
+            .unwrap();
+        assert_eq!(raw.load_binary_objects().unwrap(), [(arriving, 5)]);
     }
 
     #[test]

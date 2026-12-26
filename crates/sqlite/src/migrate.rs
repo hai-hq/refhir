@@ -50,6 +50,11 @@ pub(crate) static MIGRATIONS: &[Migration] = &[
         name: "feed_checkpoints",
         sql: include_str!("../migrations/0007_feed_checkpoints.sql"),
     },
+    Migration {
+        version: 8,
+        name: "binary_objects",
+        sql: include_str!("../migrations/0008_binary_objects.sql"),
+    },
 ];
 
 const CREATE_TABLE: &str = "CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -311,7 +316,7 @@ mod tests {
         }
         SqlitePersistence::open(&path).unwrap();
         let connection = Connection::open(&path).unwrap();
-        assert_eq!(versions(&connection), [1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(versions(&connection), [1, 2, 3, 4, 5, 6, 7, 8]);
         for table in [
             "usage_daily",
             "request_log",
@@ -339,7 +344,7 @@ mod tests {
         }
         let connection = Connection::open(&path).unwrap();
         let applied = read_applied(&connection).unwrap();
-        assert_eq!(applied.len(), 7);
+        assert_eq!(applied.len(), 8);
         assert_eq!(applied[0].version, 1);
         assert_eq!(applied[0].checksum, MIGRATIONS[0].checksum());
         assert_eq!(applied[1].checksum, MIGRATIONS[1].checksum());
@@ -353,7 +358,7 @@ mod tests {
         // Opening again is a read and changes nothing.
         let before = schema_version(&connection);
         SqlitePersistence::open(&path).unwrap();
-        assert_eq!(versions(&connection), [1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(versions(&connection), [1, 2, 3, 4, 5, 6, 7, 8]);
         assert_eq!(schema_version(&connection), before);
         remove_db(&path);
     }
@@ -385,19 +390,20 @@ mod tests {
         SqlitePersistence::open(&path).unwrap();
 
         let connection = Connection::open(&path).unwrap();
-        assert_eq!(versions(&connection), [1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(versions(&connection), [1, 2, 3, 4, 5, 6, 7, 8]);
         assert_eq!(
             read_applied(&connection).unwrap()[0].checksum,
             MIGRATIONS[0].checksum()
         );
         // The baseline is not re-run: the only schema changes are the new `schema_migrations`
-        // table and what the governance and `feed_checkpoints` migrations create.
+        // table and what the governance, `feed_checkpoints` and `binary_objects` migrations create.
         assert_eq!(
             schema_version(&connection),
             before
                 + 1
                 + schema_changes_made_by(MIGRATIONS[1].sql)
                 + schema_changes_made_by(MIGRATIONS[6].sql)
+                + schema_changes_made_by(MIGRATIONS[7].sql)
         );
         let kept: String = connection
             .query_row(
@@ -439,7 +445,7 @@ mod tests {
         assert_eq!(migration_report(&path).unwrap().existing, Existing::Partial);
         SqlitePersistence::open(&path).unwrap();
         let connection = Connection::open(&path).unwrap();
-        assert_eq!(versions(&connection), [1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(versions(&connection), [1, 2, 3, 4, 5, 6, 7, 8]);
         assert_eq!(existing(&connection).unwrap(), Existing::Complete);
         let kept: (String, i64) = connection
             .query_row(
@@ -461,7 +467,7 @@ mod tests {
             let connection = Connection::open(&path).unwrap();
             connection
                 .execute(
-                    "INSERT INTO schema_migrations (version, checksum) VALUES (8, 'from-the-future')",
+                    "INSERT INTO schema_migrations (version, checksum) VALUES (9, 'from-the-future')",
                     [],
                 )
                 .unwrap();
@@ -470,13 +476,13 @@ mod tests {
             Ok(_) => panic!("a database from a newer version was opened"),
             Err(err) => err.to_string(),
         };
-        assert!(err.contains("schema version 8"), "{err}");
+        assert!(err.contains("schema version 9"), "{err}");
         assert!(err.contains("newer ReFHIR"), "{err}");
         let report = migration_report(&path).unwrap();
         assert!(!report.can_start());
         // Nothing was written to it.
         let connection = Connection::open(&path).unwrap();
-        assert_eq!(versions(&connection), [1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(versions(&connection), [1, 2, 3, 4, 5, 6, 7, 8, 9]);
         remove_db(&path);
     }
 
@@ -498,7 +504,7 @@ mod tests {
         remove_db(&path);
     }
 
-    static FAILING: [Migration; 8] = [
+    static FAILING: [Migration; 9] = [
         Migration {
             version: 1,
             name: "baseline",
@@ -536,6 +542,11 @@ mod tests {
         },
         Migration {
             version: 8,
+            name: "binary_objects",
+            sql: include_str!("../migrations/0008_binary_objects.sql"),
+        },
+        Migration {
+            version: 9,
             name: "half_done",
             // The table is created, then the second statement fails.
             sql: "CREATE TABLE half_done (x INTEGER); INSERT INTO no_such_table VALUES (1);",
@@ -548,7 +559,7 @@ mod tests {
         // transaction, so there is no state in between.
         let mut fresh = Connection::open_in_memory().unwrap();
         let err = run(&mut fresh, &FAILING).unwrap_err().to_string();
-        assert!(err.contains("migration 8 (half_done) failed"), "{err}");
+        assert!(err.contains("migration 9 (half_done) failed"), "{err}");
         assert!(err.contains("no_such_table"), "{err}");
         assert!(!table_exists(&fresh, "half_done"));
         assert!(!table_exists(&fresh, "documents"));
@@ -559,12 +570,12 @@ mod tests {
         let mut at_one = Connection::open_in_memory().unwrap();
         run(&mut at_one, MIGRATIONS).unwrap();
         assert!(run(&mut at_one, &FAILING).is_err());
-        assert_eq!(versions(&at_one), [1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(versions(&at_one), [1, 2, 3, 4, 5, 6, 7, 8]);
         assert!(!table_exists(&at_one, "half_done"));
         assert!(table_exists(&at_one, "documents"));
     }
 
-    static WITH_SECOND: [Migration; 8] = [
+    static WITH_SECOND: [Migration; 9] = [
         Migration {
             version: 1,
             name: "baseline",
@@ -602,6 +613,11 @@ mod tests {
         },
         Migration {
             version: 8,
+            name: "binary_objects",
+            sql: include_str!("../migrations/0008_binary_objects.sql"),
+        },
+        Migration {
+            version: 9,
             name: "probe",
             // Not idempotent: a second run is an error.
             sql: "CREATE TABLE probe (n INTEGER); INSERT INTO probe VALUES (1);",
@@ -631,7 +647,7 @@ mod tests {
             handle.join().unwrap().expect("every opener gets through");
         }
         let connection = Connection::open(&path).unwrap();
-        assert_eq!(versions(&connection), [1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(versions(&connection), [1, 2, 3, 4, 5, 6, 7, 8, 9]);
         let rows: i64 = connection
             .query_row("SELECT COUNT(*) FROM probe", [], |row| row.get(0))
             .unwrap();
@@ -644,7 +660,7 @@ mod tests {
         let mut connection = Connection::open_in_memory().unwrap();
         run(&mut connection, MIGRATIONS).unwrap();
         run(&mut connection, &WITH_SECOND).unwrap();
-        assert_eq!(versions(&connection), [1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(versions(&connection), [1, 2, 3, 4, 5, 6, 7, 8, 9]);
         assert!(table_exists(&connection, "probe"));
     }
 

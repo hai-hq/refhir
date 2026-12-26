@@ -910,6 +910,65 @@ impl Persistence for SqlitePersistence {
         }
         tx.commit().map_err(definite)
     }
+
+    fn load_binary_objects(&self) -> Result<Vec<(String, u64)>, PersistError> {
+        let guard = self.inner.lock()?;
+        let mut stmt = guard
+            .connection
+            .prepare_cached("SELECT sha256, bytes FROM binary_objects")
+            .map_err(definite)?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get::<_, i64>(1)?)))
+            .map_err(definite)?;
+        rows.map(|row| {
+            row.map(|(sha256, bytes)| (sha256, bytes.max(0) as u64))
+                .map_err(definite)
+        })
+        .collect()
+    }
+
+    fn write_binary_objects(
+        &self,
+        set: &[(String, u64)],
+        remove: &[String],
+    ) -> Result<(), PersistError> {
+        if set.is_empty() && remove.is_empty() {
+            return Ok(());
+        }
+        let mut guard = self.inner.lock()?;
+        let epoch = self.lease.epoch();
+        let behavior = if epoch.is_some() {
+            TransactionBehavior::Immediate
+        } else {
+            TransactionBehavior::Deferred
+        };
+        let tx = guard
+            .connection
+            .transaction_with_behavior(behavior)
+            .map_err(definite)?;
+        if let Some(epoch) = epoch {
+            lease::check_epoch(&tx, epoch)?;
+        }
+        {
+            let mut upsert = tx
+                .prepare_cached(
+                    "INSERT OR REPLACE INTO binary_objects (sha256, bytes) VALUES (?1, ?2)",
+                )
+                .map_err(definite)?;
+            for (sha256, bytes) in set {
+                upsert
+                    .execute(params![sha256, *bytes as i64])
+                    .map_err(definite)?;
+            }
+            let mut delete = tx
+                .prepare_cached("DELETE FROM binary_objects WHERE sha256 = ?1")
+                .map_err(definite)?;
+            for sha256 in remove {
+                delete.execute(params![sha256]).map_err(definite)?;
+            }
+        }
+        tx.commit().map_err(definite)
+    }
 }
 
 fn ts_from_i64(ts: i64) -> Result<Timestamp, PersistError> {

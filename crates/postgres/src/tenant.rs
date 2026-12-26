@@ -45,6 +45,7 @@ pub(crate) const TENANT_TABLES: &[&str] = &[
     "governance_members",
     "audit_log",
     "feed_checkpoints",
+    "binary_objects",
 ];
 
 /// What a database holds, judged by its tables.
@@ -318,7 +319,8 @@ fn mark_deleted(
 }
 
 /// Undoes [`mark_deleted`] while the tenant's rows are still there. `None` when there is no such
-/// tenant (it may have been removed already).
+/// tenant (it may have been removed already). One whose grace period is over is refused while its
+/// lease is held: whoever removes it holds that, and part of what it had may be gone.
 fn mark_restored(
     client: &mut impl GenericClient,
     name: &str,
@@ -326,9 +328,13 @@ fn mark_restored(
     let changed = client
         .execute(
             &format!(
-                "UPDATE {REGISTRY} SET deleted_at = NULL, purge_after = NULL, updated_at = now()                  WHERE name = $1 AND id > 0 AND name <> '{WARM_TENANT}' AND deleted_at IS NOT NULL"
+                "UPDATE {REGISTRY} SET deleted_at = NULL, purge_after = NULL, updated_at = now() \
+                 WHERE name = $1 AND id > 0 AND name <> '{WARM_TENANT}' \
+                 AND deleted_at IS NOT NULL \
+                 AND CASE WHEN purge_after > now() THEN true \
+                     ELSE pg_try_advisory_xact_lock($2, id) END"
             ),
-            &[&name],
+            &[&name, &crate::lease::LEASE_NAMESPACE],
         )
         .map_err(definite)?;
     if changed > 0 {
@@ -336,7 +342,14 @@ fn mark_restored(
             .batch_execute(&format!("NOTIFY {REGISTRY_CHANNEL}"))
             .map_err(definite)?;
     }
-    read_tenant(client, name)
+    let tenant = read_tenant(client, name)?;
+    if tenant.as_ref().is_some_and(Tenant::is_deleted) {
+        return Err(definite(format!(
+            "tenant `{name}` is past its grace period, and is being removed or still has a \
+             primary running"
+        )));
+    }
+    Ok(tenant)
 }
 
 /// Marks tenant `name` changed, and announces the registry as changed so that every process that
@@ -478,9 +491,10 @@ impl SharedConnections {
     }
 
     /// Removes the rows of tenant `name`, which must be deleted and past its grace period, and
-    /// whose lease no process holds. Returns how many rows went.
-    pub fn purge_tenant(&self, name: &str) -> Result<u64, PersistError> {
-        purge(&self.url, name, true)
+    /// whose lease no process holds, after `files` removed what it keeps outside the database.
+    /// Returns how many rows went.
+    pub fn purge_tenant(&self, name: &str, files: RemoveFiles<'_>) -> Result<u64, PersistError> {
+        purge(&self.url, name, true, files)
     }
 
     /// Makes the [`WARM_TENANT`], with the default settings, after removing one that an earlier
@@ -501,7 +515,7 @@ impl SharedConnections {
         let there = self.with_registry(|client| any_tenant_id(client, WARM_TENANT))?;
         match there {
             // What it was given stays for the tenants made after it.
-            Some(_) => purge_rows(&self.url, WARM_TENANT, false, false),
+            Some(_) => purge_rows(&self.url, WARM_TENANT, false, false, &no_files),
             None => Ok(0),
         }
     }
@@ -577,22 +591,35 @@ pub fn restore_tenant(url: &str, name: &str) -> Result<Option<Tenant>, PersistEr
     })
 }
 
-/// Removes every deleted tenant whose grace period is over and that no process serves, and
-/// returns each one removed with how many rows went. One that a process still holds is left for
-/// the next time, and said so in the log.
-pub fn purge_due_tenants(url: &str) -> Result<Vec<(String, u64)>, PersistError> {
+/// Removes what a tenant that is being removed keeps outside the database. It is given the
+/// tenant's name and how many files the database has recorded in the object store. If it fails,
+/// the tenant's rows stay, so that removing the tenant again finds the files too.
+pub type RemoveFiles<'a> = &'a (dyn Fn(&str, u64) -> Result<(), PersistError> + Sync);
+
+/// The [`RemoveFiles`] of a tenant that keeps everything in the database.
+fn no_files(_name: &str, _recorded: u64) -> Result<(), PersistError> {
+    Ok(())
+}
+
+/// Removes every deleted tenant whose grace period is over and that no process serves, each after
+/// `files` removed what it keeps outside the database. Returns each one with how many rows went,
+/// or why it is left for the next time.
+#[allow(clippy::type_complexity)]
+pub fn purge_due_tenants(
+    url: &str,
+    files: RemoveFiles<'_>,
+) -> Result<Vec<(String, Result<u64, PersistError>)>, PersistError> {
     let names = off_runtime(|| {
         let mut client = shared_client(url)?;
         due(&mut client)
     })?;
-    let mut removed = Vec::new();
-    for name in names {
-        match purge(url, &name, true) {
-            Ok(rows) => removed.push((name, rows)),
-            Err(err) => tracing::warn!(target: "refhir", "tenant `{name}` not removed yet: {err}"),
-        }
-    }
-    Ok(removed)
+    Ok(names
+        .into_iter()
+        .map(|name| {
+            let removed = purge(url, &name, true, files);
+            (name, removed)
+        })
+        .collect())
 }
 
 /// A connection to a database that must have the shared layout.
@@ -638,14 +665,28 @@ const DELETE_BATCH: i64 = 10_000;
 /// the tables for the length of its deletion. Rows other tenants hold, and the shared catalog,
 /// are not touched. There is no undo: take a backup first.
 pub fn delete_tenant(url: &str, name: &str) -> Result<u64, PersistError> {
-    purge(url, name, false)
+    delete_tenant_with(url, name, &no_files)
+}
+
+/// [`delete_tenant`], after `files` removed what the tenant keeps outside the database.
+pub fn delete_tenant_with(
+    url: &str,
+    name: &str,
+    files: RemoveFiles<'_>,
+) -> Result<u64, PersistError> {
+    purge(url, name, false, files)
 }
 
 /// The rows of tenant `name` and its registry row, removed; with `only_deleted`, only a tenant
 /// that is deleted and past its grace period.
-fn purge(url: &str, name: &str, only_deleted: bool) -> Result<u64, PersistError> {
+fn purge(
+    url: &str,
+    name: &str,
+    only_deleted: bool,
+    files: RemoveFiles<'_>,
+) -> Result<u64, PersistError> {
     validate_tenant_name(name)?;
-    purge_rows(url, name, only_deleted, true)
+    purge_rows(url, name, only_deleted, true, files)
 }
 
 /// [`purge`] for a name that has been checked, or is not one a person chose. With `drop_shared`,
@@ -655,6 +696,7 @@ fn purge_rows(
     name: &str,
     only_deleted: bool,
     drop_shared: bool,
+    files: RemoveFiles<'_>,
 ) -> Result<u64, PersistError> {
     off_runtime(|| {
         let mut client = connect_client(url)?;
@@ -673,22 +715,6 @@ fn purge_rows(
         }
         let id = any_tenant_id(&mut client, name)?
             .ok_or_else(|| definite(format!("no tenant `{name}` in this database")))?;
-        if only_deleted {
-            let due: bool = client
-                .query_one(
-                    &format!(
-                        "SELECT EXISTS (SELECT 1 FROM {REGISTRY} WHERE id = $1                          AND deleted_at IS NOT NULL AND purge_after <= now())"
-                    ),
-                    &[&id],
-                )
-                .map_err(definite)?
-                .get(0);
-            if !due {
-                return Err(definite(format!(
-                    "tenant `{name}` is not deleted, or its grace period is not over"
-                )));
-            }
-        }
         // Row-level security shows a connection only the rows of the tenant it serves, and these
         // are the rows to remove.
         crate::set_tenant(&mut client, crate::Scope::Tenant(id))?;
@@ -704,6 +730,34 @@ fn purge_rows(
                 "tenant `{name}` has a primary running. Stop the tenant's processes first"
             )));
         }
+        // Asked under the lease, which a restore of a tenant that is due takes too: from here on it
+        // is not brought back. One that was removed meanwhile has no row, and its name, by which
+        // its files are found, may be another tenant's by now.
+        let due: bool = client
+            .query_opt(
+                &format!(
+                    "SELECT deleted_at IS NOT NULL AND COALESCE(purge_after <= now(), false) \
+                     FROM {REGISTRY} WHERE id = $1"
+                ),
+                &[&id],
+            )
+            .map_err(definite)?
+            .ok_or_else(|| definite(format!("no tenant `{name}` in this database")))?
+            .get(0);
+        if only_deleted && !due {
+            return Err(definite(format!(
+                "tenant `{name}` is not deleted, or its grace period is not over"
+            )));
+        }
+        // Before the rows: the files are found by the tenant's name, which is gone with them.
+        let recorded: i64 = client
+            .query_one(
+                "SELECT count(*) FROM binary_objects WHERE instance_id = $1",
+                &[&id],
+            )
+            .map_err(definite)?
+            .get(0);
+        files(name, recorded.unsigned_abs())?;
         let shared: Vec<i64> = client
             .query(
                 "SELECT package_id FROM tenant_packages WHERE instance_id = $1 AND owner = 0",

@@ -516,8 +516,16 @@ impl S3Client {
                     .into_iter()
                     .next()
                     .and_then(|text| iso_seconds(&text));
+                let bytes = xml_values(&contents, "Size")
+                    .into_iter()
+                    .next()
+                    .and_then(|text| text.parse().ok());
                 if let (Some(key), Some(modified)) = (key, modified) {
-                    listed.push(Listed { key, modified });
+                    listed.push(Listed {
+                        key,
+                        modified,
+                        bytes,
+                    });
                 }
             }
             let truncated =

@@ -219,11 +219,13 @@ impl FakeS3 {
                     .filter(|(key, _)| key.starts_with(&prefix) && key.as_str() > after.as_str())
                     .collect();
                 let mut xml = String::from("<ListBucketResult>");
-                for (key, (_, modified)) in matching.iter().take(page) {
+                for (key, (bytes, modified)) in matching.iter().take(page) {
                     xml.push_str(&format!(
-                        "<Contents><Key>{}</Key><LastModified>{}</LastModified></Contents>",
+                        "<Contents><Key>{}</Key><LastModified>{}</LastModified><Size>{}</Size>\
+                         </Contents>",
                         key.replace('&', "&amp;"),
-                        iso(*modified)
+                        iso(*modified),
+                        bytes.len()
                     ));
                 }
                 let truncated = matching.len() > page;

@@ -63,6 +63,9 @@ pub enum PersistenceGlobalKey {
     /// `{"version": n, "built": bool}`. A writer started with text rows off sets `built` to false,
     /// since it stops keeping them.
     TextRows,
+    /// Set once `binary_objects` holds a row for every object that was in the store before the
+    /// table was, or before this database first used the store.
+    ObjectsRecorded,
 }
 
 impl PersistenceGlobalKey {
@@ -76,6 +79,7 @@ impl PersistenceGlobalKey {
             PersistenceGlobalKey::TerminologyVersion => "terminology_version",
             PersistenceGlobalKey::ImportInProgress => "import_in_progress",
             PersistenceGlobalKey::TextRows => "text_rows",
+            PersistenceGlobalKey::ObjectsRecorded => "objects_recorded",
         }
     }
 }
@@ -605,6 +609,23 @@ pub trait Persistence: PersistenceReader {
     fn write_feed_checkpoints(
         &self,
         _set: &[(String, Timestamp)],
+        _remove: &[String],
+    ) -> Result<(), PersistError> {
+        Ok(())
+    }
+
+    /// The `binary_objects` rows: the SHA-256 (hex) of each object the store holds for this
+    /// database's `Binary` resources, and its size in bytes. A backend that keeps none (an
+    /// in-memory test double) has none.
+    fn load_binary_objects(&self) -> Result<Vec<(String, u64)>, PersistError> {
+        Ok(Vec::new())
+    }
+
+    /// Sets the rows in `set` (no hash twice) and removes the hashes in `remove`, in one
+    /// transaction. Fenced like `write`.
+    fn write_binary_objects(
+        &self,
+        _set: &[(String, u64)],
         _remove: &[String],
     ) -> Result<(), PersistError> {
         Ok(())
@@ -4262,6 +4283,31 @@ pub mod conformance {
 
         assert_eq!(p.max_ts().unwrap(), Some(ts2));
         assert!(!p.is_fresh());
+        exercise_binary_objects(p);
+    }
+
+    /// An object has one row however often it is recorded, and a write that sets some and removes
+    /// others leaves the rest.
+    fn exercise_binary_objects(p: &dyn Persistence) {
+        let named = |rows: &[(&str, u64)]| -> Vec<(String, u64)> {
+            rows.iter()
+                .map(|(name, bytes)| (name.to_string(), *bytes))
+                .collect()
+        };
+        let held = || {
+            let mut rows = p.load_binary_objects().unwrap();
+            rows.sort();
+            rows
+        };
+        assert!(held().is_empty());
+        p.write_binary_objects(&[], &[]).unwrap();
+        p.write_binary_objects(&named(&[("a", 10), ("b", 1 << 40)]), &[])
+            .unwrap();
+        p.write_binary_objects(&named(&[("a", 10)]), &[]).unwrap();
+        assert_eq!(held(), named(&[("a", 10), ("b", 1 << 40)]));
+        p.write_binary_objects(&named(&[("a", 11), ("c", 0)]), &["b".into(), "none".into()])
+            .unwrap();
+        assert_eq!(held(), named(&[("a", 11), ("c", 0)]));
     }
 
     /// `index_scan_ids` lists exactly the rows `index_scan` does (as keys and document ids), in the

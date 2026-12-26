@@ -1340,11 +1340,7 @@ pub(crate) async fn read_body(
     body: Body,
     limit: usize,
 ) -> Result<Bytes, Response> {
-    let declared = headers
-        .get(header::CONTENT_LENGTH)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.trim().parse::<u64>().ok());
-    if declared.is_some_and(|length| length > limit as u64) {
+    if declared_length(headers).is_some_and(|length| length > limit as u64) {
         return Err(too_large(limit));
     }
     axum::body::to_bytes(body, limit).await.map_err(|err| {
@@ -1361,6 +1357,36 @@ pub(crate) async fn read_body(
             &format!("could not read the request body: {err}"),
         )
     })
+}
+
+/// Reads the body of a request that is refused, and keeps none of it. An answer sent while the
+/// client is still sending closes the connection under it, and many clients then report a broken
+/// connection instead of the answer. A body over `limit` is not read to its end, nor is one that
+/// the client holds back until it hears that it may send it (`Expect: 100-continue`).
+pub(crate) async fn discard_body(request: Request<Body>, limit: usize) {
+    use http_body_util::BodyExt as _;
+    let headers = request.headers();
+    let waits = headers
+        .get(header::EXPECT)
+        .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"100-continue"));
+    if waits || declared_length(headers).is_some_and(|length| length > limit as u64) {
+        return;
+    }
+    let mut body = request.into_body();
+    let mut read = 0;
+    while let Some(Ok(frame)) = body.frame().await {
+        read += frame.data_ref().map_or(0, Bytes::len);
+        if read > limit {
+            return;
+        }
+    }
+}
+
+fn declared_length(headers: &HeaderMap) -> Option<u64> {
+    headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse().ok())
 }
 
 /// The answer to a request larger than [`ServerConfig::max_request_bytes`].

@@ -16,7 +16,7 @@ use refhir_fhir::{
     install_package_dir, r4_dir, Catalog, Objects, ObjectsOptions, OffloadBinaries,
     OBJECT_EXTENSION,
 };
-use refhir_persistence::{PersistenceReader, TimestampRange};
+use refhir_persistence::{Persistence, PersistenceReader, TimestampRange};
 use refhir_sqlite::SqlitePersistence;
 use refhir_types::{Order, Timestamp};
 use serde_json::{json, Value};
@@ -297,7 +297,13 @@ async fn a_small_binary_stays_in_the_database() {
     let id = create_file(&served.app, &file).await;
     assert!(served.fake.keys().is_empty());
     assert_eq!(stored(&served.raw, &id)[0]["data"], base64(&file));
-    assert!(served.fake.log().is_empty(), "{:?}", served.fake.log());
+    // The server lists what the store held before it started, and sends nothing else.
+    let log = served.fake.log();
+    assert!(
+        log.iter().all(|line| line.contains("?list-type=")),
+        "{log:?}"
+    );
+    assert!(recorded(&served.raw).is_empty());
     // Its file is served as it always was.
     let raw = request(
         &served.app,
@@ -481,6 +487,138 @@ async fn the_sweep_deletes_only_objects_no_version_refers_to() {
         .await
         .json();
     assert_eq!(version["data"], base64(&first));
+}
+
+/// The objects the database counts: the hash and the size of each, by hash.
+fn recorded(raw: &SqlitePersistence) -> Vec<(String, u64)> {
+    let mut rows = raw.load_binary_objects().unwrap();
+    rows.sort();
+    rows
+}
+
+fn rows(contents: &[&[u8]]) -> Vec<(String, u64)> {
+    let mut rows: Vec<(String, u64)> = contents
+        .iter()
+        .map(|bytes| (sha256(bytes), bytes.len() as u64))
+        .collect();
+    rows.sort();
+    rows
+}
+
+async fn sweep(served: &Served) -> refhir_fhir::Swept {
+    let objects = served.objects.clone();
+    tokio::task::spawn_blocking(move || objects.sweep(std::time::Duration::from_secs(3_600)))
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn an_object_is_counted_once_from_its_upload_until_the_sweep_deletes_it() {
+    let served = default_served();
+    let (first, second) = (content(300, 7), content(500, 8));
+    let id = create_file(&served.app, &first).await;
+    create_file(&served.app, &first).await;
+    create_file(&served.app, &content(LIMIT, 9)).await;
+    assert_eq!(recorded(&served.raw), rows(&[&first]), "shared, and inline");
+    let updated = request(
+        &served.app,
+        "PUT",
+        &format!("/Binary/{id}"),
+        &[("content-type", "application/pdf")],
+        second.clone(),
+    )
+    .await;
+    assert!(updated.status.is_success());
+
+    // A write whose commit does not happen leaves its object in the store.
+    let lost = content(700, 10);
+    let mut tx = served.db.begin();
+    tx.stage_put(refhir_database::Put {
+        tablet: refhir_types::TabletId::new("Binary"),
+        id: "lost".into(),
+        json: json!({"resourceType": "Binary", "id": "lost", "contentType": "text/plain",
+            "data": base64(&lost)}),
+        new_keys: Vec::new(),
+        old_keys: Vec::new(),
+        prev_ts: None,
+    })
+    .unwrap();
+    let hook = OffloadBinaries(served.objects.clone());
+    drop(refhir_database::BeforeCommit::before_commit(&hook, &mut tx).unwrap());
+    drop(tx);
+    assert_eq!(recorded(&served.raw), rows(&[&first, &second, &lost]));
+
+    // While it is young it stays, and so does its size.
+    assert_eq!(sweep(&served).await.deleted, 0);
+    assert_eq!(recorded(&served.raw), rows(&[&first, &second, &lost]));
+    for key in served.fake.keys() {
+        served.fake.age(&key, 7_200);
+    }
+    assert_eq!(sweep(&served).await.deleted, 1);
+    // The first version of the updated Binary, and the deleted one, keep theirs.
+    let deleted = request(
+        &served.app,
+        "DELETE",
+        &format!("/Binary/{id}"),
+        &[],
+        Vec::new(),
+    )
+    .await;
+    assert!(deleted.status.is_success());
+    assert_eq!(sweep(&served).await.deleted, 0);
+    assert_eq!(recorded(&served.raw), rows(&[&first, &second]));
+}
+
+#[tokio::test]
+async fn an_upload_that_fails_is_not_counted() {
+    let served = default_served();
+    served.fake.set_down(true);
+    let refused = request(
+        &served.app,
+        "POST",
+        "/Binary",
+        &[("content-type", "application/pdf")],
+        content(300, 7),
+    )
+    .await;
+    assert_eq!(refused.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(recorded(&served.raw).is_empty());
+}
+
+#[tokio::test]
+async fn objects_stored_before_sizes_were_recorded_are_counted_from_the_start() {
+    let fake = FakeS3::start();
+    fake.set_page_size(1);
+    let (old, older) = (content(300, 7), content(400, 8));
+    for bytes in [&old, &older] {
+        fake.insert(&format!("acme/binary/{}", sha256(bytes)), bytes);
+    }
+    fake.insert(&format!("other/binary/{}", sha256(b"other")), b"other");
+    fake.insert("acme/export/job.ndjson", b"an export file");
+    let open = || {
+        let raw = Arc::new(SqlitePersistence::open_in_memory().unwrap());
+        let objects = Arc::new(Objects::new(Arc::new(fake.store()), &options(), "acme"));
+        objects.wrap(raw.clone());
+        (raw, objects)
+    };
+    let (raw, objects) = open();
+    fake.set_down(true);
+    let asked = objects.clone();
+    let failed = tokio::task::spawn_blocking(move || asked.record_existing())
+        .await
+        .unwrap();
+    assert!(failed.is_err());
+    fake.set_down(false);
+    let asked = objects.clone();
+    tokio::task::spawn_blocking(move || asked.record_existing().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(recorded(&raw), rows(&[&old, &older]));
+    // Once: the next start does not list the store again.
+    let listings = fake.log().len();
+    objects.record_existing().unwrap();
+    assert_eq!(fake.log().len(), listings);
 }
 
 #[tokio::test]

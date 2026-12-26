@@ -495,6 +495,44 @@ impl ObjectsConfig {
     }
 }
 
+/// What became of the files of a tenant that is being removed.
+pub enum RemovedFiles {
+    Removed(usize),
+    /// They are still in the store, for this reason.
+    Kept(String),
+}
+
+/// Deletes what tenant `name` keeps in the object store, for whoever is about to remove its rows.
+/// `recorded` is how many files the database says it has there. An error means that some may be
+/// left, so the rows must stay: they are how the next attempt knows of the tenant.
+pub fn remove_tenant_files(
+    objects: Option<&ObjectsConfig>,
+    name: &str,
+    recorded: u64,
+) -> Result<RemovedFiles, String> {
+    let Some(objects) = objects else {
+        return Ok(match recorded {
+            0 => RemovedFiles::Removed(0),
+            _ => RemovedFiles::Kept(format!(
+                "{recorded} files of tenant `{name}` stay in the object store: [objects] is not \
+                 set here"
+            )),
+        });
+    };
+    // Without the name in them, the keys do not say which tenant an object is of.
+    if !objects.options.prefix.contains("{tenant}") {
+        return Ok(RemovedFiles::Kept(format!(
+            "the files of tenant `{name}` stay in the object store: objects.prefix has no \
+             {{tenant}}, so other tenants may use them"
+        )));
+    }
+    objects
+        .for_tenant(Some(name))?
+        .remove_all()
+        .map(RemovedFiles::Removed)
+        .map_err(|err| format!("its files in the object store were not all deleted: {err}"))
+}
+
 fn resolve_objects(section: &ObjectsSection) -> Result<Option<ObjectsConfig>, String> {
     let backend = section.backend.as_deref().unwrap_or("local");
     match backend {
@@ -2353,6 +2391,24 @@ mod tests {
             ..FileConfig::default()
         };
         assert!(package_plan_from_file(&file.fhir, &file.conformance).is_err());
+    }
+
+    #[test]
+    fn a_tenants_files_are_kept_when_they_cannot_be_told_from_others() {
+        let kept = |objects: Option<&ObjectsConfig>, recorded| match remove_tenant_files(
+            objects, "acme", recorded,
+        )
+        .unwrap()
+        {
+            RemovedFiles::Kept(why) => why,
+            RemovedFiles::Removed(files) => format!("removed {files}"),
+        };
+        let shared = objects_of("[objects]\nbackend = \"s3\"\nbucket = \"b\"\nprefix = \"x\"\n");
+        let why = kept(shared.unwrap().as_ref(), 3);
+        assert!(why.contains("other tenants may use them"), "{why}");
+        // No store is set, and the database says there are files in one.
+        assert!(kept(None, 3).contains("3 files of tenant `acme` stay"));
+        assert_eq!(kept(None, 0), "removed 0");
     }
 
     fn objects_of(text: &str) -> Result<Option<ObjectsConfig>, String> {
