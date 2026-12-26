@@ -264,6 +264,8 @@ keys first.
   commit that failed. The primary deletes orphans older than `sweep_grace`. It reads every `Binary`
   version in the database to find the references, so keep `sweep_interval` long on a large
   database.
+- **Import.** `refhir import` uses the same `[objects]` settings. It stores large `Binary` content
+  before each commit, as the server does.
 
 ### Replicas
 

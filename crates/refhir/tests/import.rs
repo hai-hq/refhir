@@ -659,3 +659,103 @@ fn an_interrupted_import_is_removed_and_loaded_again() {
         BTreeMap::from([("Observation".into(), 5), ("Patient".into(), 3)])
     );
 }
+
+/// With `[objects] backend = "s3"`, an import moves large `Binary` content to the store, under
+/// its hash, and keeps small content in the database.
+#[test]
+fn an_import_puts_large_binary_content_in_the_object_store() {
+    use base64::Engine as _;
+    let fake = refhir_fhir::fake_s3::FakeS3::start();
+    let dir = Scratch::new("import-objects");
+    let package = dir.join("package");
+    std::fs::create_dir_all(&package).unwrap();
+    for entry in std::fs::read_dir(MINI_R4).unwrap() {
+        let path = entry.unwrap().path();
+        std::fs::copy(&path, package.join(path.file_name().unwrap())).unwrap();
+    }
+    std::fs::copy(
+        Path::new(R4).join("StructureDefinition-Binary.json"),
+        package.join("StructureDefinition-Binary.json"),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("refhir.toml"),
+        format!(
+            "[objects]\nbackend = \"s3\"\nendpoint = \"{}\"\nregion = \"eu-west-1\"\n\
+             bucket = \"{}\"\nbinary_inline_limit = 1024\n",
+            fake.endpoint, fake.bucket
+        ),
+    )
+    .unwrap();
+    let large: Vec<u8> = (0..4096u32).map(|n| (n * 31 % 251) as u8).collect();
+    let encode = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+    let data = dir.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(
+        data.join("Binary.ndjson"),
+        format!(
+            "{}\n{}\n",
+            json!({"resourceType": "Binary", "id": "large", "contentType": "application/pdf",
+                "data": encode(&large)}),
+            json!({"resourceType": "Binary", "id": "small", "contentType": "text/plain",
+                "data": encode(b"small")}),
+        ),
+    )
+    .unwrap();
+    let db = dir.join("refhir.sqlite");
+    let mut child = start(
+        &dir,
+        &[
+            "import",
+            "--sqlite",
+            db.to_str().unwrap(),
+            "--package",
+            package.to_str().unwrap(),
+            data.to_str().unwrap(),
+        ],
+        &[
+            ("REFHIR_S3_ACCESS_KEY_ID", "TESTKEY"),
+            ("REFHIR_S3_SECRET_ACCESS_KEY", "testsecret"),
+        ],
+        Stdio::piped(),
+        Stdio::piped(),
+    );
+    let deadline = Instant::now() + STARTUP;
+    while child.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < deadline, "refhir import was still running");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let output = child.wait_with_output().unwrap();
+    let report = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.status.success(), "refhir import failed:\n{report}");
+    assert!(report.contains("imported 2 resources"), "{report}");
+
+    let keys = fake.keys();
+    assert_eq!(keys.len(), 1, "{keys:?}");
+    let hash = keys[0]
+        .strip_prefix("default/binary/")
+        .expect("a tenant key");
+    assert_eq!(fake.object(&keys[0]).unwrap(), large);
+
+    let connection = rusqlite::Connection::open(&db).unwrap();
+    let stored: HashMap<String, Value> = connection
+        .prepare("SELECT json_value FROM documents WHERE CAST(table_id AS TEXT) = 'Binary'")
+        .unwrap()
+        .query_map([], |row| row.get::<_, String>(0))
+        .unwrap()
+        .map(|text| {
+            let value: Value = serde_json::from_str(&text.unwrap()).unwrap();
+            (value["id"].as_str().unwrap().to_string(), value)
+        })
+        .collect();
+    assert!(stored["large"].get("data").is_none());
+    assert_eq!(
+        stored["large"]["_data"]["extension"][0]["valueString"],
+        hash
+    );
+    assert_eq!(stored["small"]["data"], encode(b"small"));
+}

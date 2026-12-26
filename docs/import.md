@@ -52,6 +52,10 @@ number of resources and the rate to standard output.
 - Readers and replicas see nothing of the import until it ends. Then they see all of it at the
   same time.
 - The import writes no audit, usage, or request log rows. It is not a client request.
+- With `[objects] backend = "s3"`, the import sends `Binary` content larger than
+  `binary_inline_limit` to the object store before each commit. Give the import the same
+  `[objects]` settings and keys as the server. See
+  [Object storage](configuration.md#object-storage-objects).
 
 ## Validation and ids
 
@@ -107,6 +111,8 @@ An import that stops before its end cannot continue from where it stopped. To lo
 2. Run the same `refhir import` command again.
 
 The new run removes every row that the stopped import wrote. Then it loads all the files again.
+Objects that the stopped import sent to the store stay there. The sweep deletes them after
+`sweep_grace`.
 While an unfinished import is in the database, the server does not start. It shows this message:
 `an import into this database did not finish`.
 

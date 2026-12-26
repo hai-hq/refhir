@@ -36,7 +36,8 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   reads put the content back in `data`. A raw file read can redirect to a signed URL after the
   usual scope and `securityContext` checks. Export files go to the store, and the job status lists
   signed URLs. When the store is down, a write that needs it answers `503` and commits nothing.
-  `backend = "local"` is the default and changes nothing. See
+  `refhir import` stores large `Binary` content too. `backend = "local"` is the default and
+  changes nothing. See
   [Object storage](docs/configuration.md#object-storage-objects).
 - **What a tenant takes on disk.** `GET /admin/tenants/{name}` answers `served.disk_bytes`, the disk
   the tenant's records take: every version of every resource (deleted ones included), attachments,

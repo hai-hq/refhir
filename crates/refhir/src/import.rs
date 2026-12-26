@@ -10,6 +10,9 @@
 //! While it runs, the global `ImportInProgress` holds the watermark it started from, and a
 //! primary refuses to open the database. Run again after an interruption, the import removes
 //! every row above that watermark and starts from the first file.
+//!
+//! With `[objects] backend = "s3"`, large `Binary` content goes to the store before each commit,
+//! as it does for the server.
 
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -246,6 +249,14 @@ fn import(options: Options) -> Result<(), Box<dyn std::error::Error>> {
     let cfg = &options.cfg;
     crate::ensure_package_cache_env(cfg);
     let (persistence, store, _, _, _) = crate::open_stores(cfg, options.jobs + 2, true)?;
+    let objects = match &cfg.objects {
+        Some(objects) => Some(objects.for_tenant(cfg.tenant.as_deref())?),
+        None => None,
+    };
+    let persistence = match &objects {
+        Some(objects) => objects.wrap(persistence),
+        None => persistence,
+    };
     match persistence.try_acquire_writer_lease()? {
         Lease::Held { .. } => {}
         Lease::Busy => {
@@ -284,6 +295,9 @@ fn import(options: Options) -> Result<(), Box<dyn std::error::Error>> {
     persistence.begin_bulk_load()?;
     let bulk = Arc::new(BulkLoad::new(persistence.clone()));
     let db = Database::open(bulk.clone())?;
+    if let Some(objects) = objects {
+        db.set_before_commit(Arc::new(refhir_fhir::OffloadBinaries(objects)));
+    }
     let started = Instant::now();
     load(&db, store.as_ref(), &catalog, &files, &options, &bulk)?;
     persistence.end_bulk_load()?;
