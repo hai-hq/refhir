@@ -1,0 +1,121 @@
+//! A quantity index holds each UCUM value in the canonical unit of its dimension. A database made
+//! before that holds each value in its own unit, and the migration rebuilds the index.
+
+use super::*;
+
+const WEIGHTS: [(&str, f64, &str); 3] = [
+    ("obs-kg", 81.0, "kg"),
+    ("obs-g", 85000.0, "g"),
+    ("obs-lb", 150.0, "[lb_av]"),
+];
+
+fn weight(id: &str, value: f64, code: &str) -> Value {
+    json!({"resourceType": "Observation", "id": id, "status": "final",
+        "code": {"coding": [{"system": "http://loinc.org", "code": "29463-7"}]},
+        "valueQuantity": {"value": value, "system": "http://unitsofmeasure.org", "code": code}})
+}
+
+/// The live keys of the quantity index: the newest row of each key, when it is not a tombstone.
+fn live_keys(connection: &rusqlite::Connection) -> i64 {
+    connection
+        .query_row(
+            "SELECT count(*) FROM indexes i WHERE index_id = ?1 AND deleted = 0 \
+             AND ts = (SELECT max(ts) FROM indexes j WHERE j.index_id = i.index_id AND j.key = i.key)",
+            [b"Observation/value-quantity".as_slice()],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+#[test]
+fn a_database_made_before_canonical_units_has_its_quantity_index_rebuilt_when_the_new_release_starts(
+) {
+    use crate::catalog::CatalogClock;
+
+    let path = std::env::temp_dir().join(format!(
+        "refhir-quantity-units-{}-{:?}.sqlite",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let remove = || {
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    };
+    remove();
+    let search = |harness: &Harness| {
+        let bundle = apply(
+            harness,
+            "Observation/search",
+            json!({"value-quantity": "gt80|http://unitsofmeasure.org|kg"}),
+        );
+        let mut ids = matched_ids(&bundle);
+        ids.sort();
+        ids
+    };
+    {
+        let persistence = SqlitePersistence::open(&path).unwrap();
+        let db = Database::open(Arc::new(persistence.clone())).unwrap();
+        let harness = Harness {
+            store: persistence,
+            db,
+            catalog: std::sync::RwLock::new(Catalog::empty()),
+        };
+        install_package_dir(&harness.store, &harness.db, &harness.catalog, r4_dir()).unwrap();
+        for (id, value, code) in WEIGHTS {
+            apply(
+                &harness,
+                "Observation/create",
+                json!({"resource": weight(id, value, code)}),
+            );
+        }
+        assert_eq!(search(&harness), ["obs-g", "obs-kg"]);
+    }
+    // What the release before left: each value in its own unit, schema version 5, nothing owed.
+    {
+        let connection = rusqlite::Connection::open(&path).unwrap();
+        for (id, value, code) in WEIGHTS {
+            let updated = connection
+                .execute(
+                    "UPDATE indexes SET key = ?1 WHERE index_id = ?2 AND document_id = ?3",
+                    rusqlite::params![
+                        refhir_types::quantity_key(code, value, id),
+                        b"Observation/value-quantity".as_slice(),
+                        id.as_bytes(),
+                    ],
+                )
+                .unwrap();
+            assert_eq!(updated, 1, "{id} had one quantity key");
+        }
+        connection
+            .execute_batch(
+                "DELETE FROM schema_migrations WHERE version >= 6; \
+                 DELETE FROM index_backfills; DELETE FROM backfill_parameter;",
+            )
+            .unwrap();
+    }
+
+    let persistence = SqlitePersistence::open(&path).unwrap();
+    let db = Database::open(Arc::new(persistence.clone())).unwrap();
+    let (loaded, _) = Catalog::open_consistent(&persistence, CatalogClock::Latest).unwrap();
+    let harness = Harness {
+        store: persistence,
+        db,
+        catalog: std::sync::RwLock::new(loaded),
+    };
+    {
+        let catalog = harness.catalog.read().unwrap();
+        let model = catalog.get("Observation").unwrap();
+        assert!(model.ready_param("value-quantity").is_none());
+        assert!(model
+            .pending_params()
+            .any(|param| param.name == "value-quantity"));
+    }
+    run_backfills(&harness.store, &harness.db, &harness.catalog).unwrap();
+    assert!(!harness.catalog.read().unwrap().has_pending_parameters());
+    assert_eq!(search(&harness), ["obs-g", "obs-kg"]);
+    let connection = rusqlite::Connection::open(&path).unwrap();
+    assert_eq!(live_keys(&connection), 3, "an old key was left");
+    drop(harness);
+    remove();
+}

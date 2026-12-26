@@ -401,20 +401,23 @@ prefix, and an optional unit: `[prefix]number|system|code`.
 
 - **A search with no unit compares the numbers only.** `value-quantity=gt80` finds 81 kg, 85000 g,
   and 190 [lb_av].
-- **A search with a unit finds only the values stored in that unit.**
-  `value-quantity=gt80|http://unitsofmeasure.org|kg` finds 81 kg. It does not find 85000 g or
-  190 [lb_av], although each is more than 80 kg. The server does not convert between units. R4
-  lets a server convert to canonical units, and does not require it.
-- **To find the values in another unit, give that unit.** Use a comma for OR:
-  `value-quantity=gt80|http://unitsofmeasure.org|kg,gt80000|http://unitsofmeasure.org|g`.
+- **A search in a UCUM unit converts the UCUM values of the same dimension.**
+  `value-quantity=gt80|http://unitsofmeasure.org|kg` finds 81 kg, 85000 g, and 190 [lb_av],
+  because each is more than 80 kg. It does not find 180 cm, which is a length. A value converts
+  only when its system is `http://unitsofmeasure.org`.
+- **Some UCUM units do not convert.** A unit with an offset, such as `Cel`, does not convert, and
+  neither does a unit whose size varies, such as `mo` or `a`. A unit that the server does not know,
+  such as `mm[Hg]` or `mmol/L`, does not convert either. A search in one of these units finds only
+  the values stored in that unit.
 - **A code with no system, `gt80||kg`, matches the code or the unit text of the value.** It finds
-  a value of `{"value": 85, "unit": "kg"}` that has no system and no code.
+  a value of `{"value": 85, "unit": "kg"}` that has no system and no code. It does not convert.
 - **`ap` finds the values within 10% of the number.** `ap80|http://unitsofmeasure.org|kg` finds
-  the values from 72 kg to 88 kg, both included. When the number has few decimals, the range is at
-  least the precision of the number.
+  the values from 72 kg to 88 kg, both included, in any unit of mass. When the number has few
+  decimals, the range is at least the precision of the number.
 - **A composite parameter compares the parts of one item.**
   `code-value-quantity=http://loinc.org|29463-7$gt80|http://unitsofmeasure.org|kg` finds the body
-  weights above 80 kg. `component-code-value-quantity=http://loinc.org|8480-6$gt140` finds a
+  weights above 80 kg. A composite parameter does not convert: this search does not find
+  85000 g. `component-code-value-quantity=http://loinc.org|8480-6$gt140` finds a
   systolic pressure above 140. It does not find a blood pressure whose diastolic is above 140 and
   whose systolic is not. Two separate parameters, `component-code` and
   `component-value-quantity`, find that blood pressure too, because each can match a different

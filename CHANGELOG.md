@@ -37,6 +37,17 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
 
 ### Changed
 
+- **A search in a UCUM unit finds the values stored in other units of the same dimension.**
+  `Observation?value-quantity=gt80|http://unitsofmeasure.org|kg` now finds 85000 g and 190 [lb_av],
+  and not only the values stored in kg. A value converts when its system is UCUM and the server
+  knows its unit. A composite search, and a unit with no system, do not convert
+  ([Searching by a quantity](docs/fhir-api.md#searching-by-a-quantity)). A quantity index now holds
+  each value whose code is a known UCUM unit in the canonical unit of its dimension, in place of
+  its own unit, so a write makes the same number of index rows as before. **Schema migration 6 (7 on Postgres, 10 in the
+  shared tenant layout) makes the first start after an upgrade rebuild each quantity index.** The
+  server runs these backfills as it starts, before it answers requests. The migration is
+  forward-only. Back up the database first, as for any migration
+  ([Schema migrations](docs/migrations.md)).
 - **A live sorted search changes only the entries that a commit wrote.** Before, each write that
   touched a live query ran the whole search again. Now the server keeps the last result of a plain
   sorted search whose page holds every match. It searches only the resources that the commits

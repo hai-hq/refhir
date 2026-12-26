@@ -15,7 +15,7 @@ use refhir_types::{
 };
 use serde_json::Value;
 
-use crate::spatial::{self, Near};
+use crate::spatial::{self, Near, UCUM};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SearchKind {
@@ -486,12 +486,7 @@ impl Extractor {
             return quantity_values(self, resource, path_model, host)
                 .into_iter()
                 .filter(|span| span.exact.is_finite())
-                .map(|span| {
-                    (
-                        index.clone(),
-                        quantity_key(span.code.as_deref().unwrap_or(""), span.exact, id),
-                    )
-                })
+                .map(|span| (index.clone(), indexed_quantity_key(&span, id)))
                 .collect();
         }
         if matches!(self.source, Source::Near) {
@@ -1393,7 +1388,39 @@ fn quantity_probe(query: &str) -> Probe<'_> {
     let Some(code) = code else {
         return Probe::Range(Interval::all());
     };
-    bound_probe(op, &span, &code)
+    match canonical_unit(&code) {
+        Some((unit, factor)) => bound_probe(op, &scaled(&span, factor), &unit),
+        None => bound_probe(op, &span, &code),
+    }
+}
+
+/// A value whose code is a UCUM unit is indexed in the canonical unit of its dimension, so that a
+/// search in another unit of that dimension reads it. Any other value is indexed in its own unit.
+fn indexed_quantity_key(span: &Span, id: &str) -> Vec<u8> {
+    let code = span.code.as_deref().unwrap_or("");
+    match canonical_unit(code) {
+        Some((unit, factor)) => quantity_key(&unit, span.exact * factor, id),
+        None => quantity_key(code, span.exact, id),
+    }
+}
+
+/// Starts the code of a canonical unit in the index, apart from the codes of other units.
+const CANONICAL_MARK: char = '\u{1}';
+
+/// The index code of the canonical unit of `code`, and the factor to it.
+fn canonical_unit(code: &str) -> Option<(String, f64)> {
+    let (unit, factor) = refhir_fhirpath::ucum_canonical(code)?;
+    Some((format!("{CANONICAL_MARK}{unit}"), factor))
+}
+
+fn scaled(span: &Span, factor: f64) -> Span {
+    Span {
+        start: span.start * factor,
+        end: span.end * factor,
+        exact: span.exact * factor,
+        system: None,
+        code: None,
+    }
 }
 
 fn bound_probe(op: &str, span: &Span, code: &str) -> Probe<'static> {
@@ -1619,6 +1646,10 @@ fn composite_match(
         .into_iter()
         .any(|node| {
             parts.iter().zip(pieces.iter()).all(|(part, piece)| {
+                if part.kind == SearchKind::Quantity {
+                    let items = eval_items(&part.expr, &node, path_model, host);
+                    return quantity_match_in_unit(&quantities_of(&items), piece);
+                }
                 path_match(
                     part.kind,
                     &part.expr,
@@ -1827,8 +1858,41 @@ fn number_match(op: &str, values: &[f64], expected: &str) -> bool {
         .any(|value| compare_number(prefix, *value, &span))
 }
 
+/// A search in a UCUM unit compares a stored UCUM value of the same dimension in canonical units.
+/// Any other search compares the values in the unit of the search, as the index holds them.
 fn quantity_match(op: &str, values: &[Span], expected: &str) -> bool {
     let (prefix, rest) = prefixed(op, expected);
+    let Some((span, system, code)) = quantity_query(rest) else {
+        return false;
+    };
+    let Some((unit, factor)) = code.as_deref().and_then(canonical_unit) else {
+        return values.iter().any(|value| {
+            unit_ok(value, system.as_deref(), code.as_deref()) && compare_span(prefix, value, &span)
+        });
+    };
+    let ucum = system.as_deref() == Some(UCUM);
+    let query = scaled(&span, factor);
+    values.iter().any(|value| {
+        if system.is_some() && value.system != system {
+            return false;
+        }
+        let stored_factor = if value.code == code {
+            factor
+        } else if ucum {
+            match value.code.as_deref().and_then(canonical_unit) {
+                Some((stored, stored_factor)) if stored == unit => stored_factor,
+                _ => return false,
+            }
+        } else {
+            return false;
+        };
+        compare_span(prefix, &scaled(value, stored_factor), &query)
+    })
+}
+
+/// Compares in the unit of the search only: a composite index holds each value in its own unit.
+fn quantity_match_in_unit(values: &[Span], expected: &str) -> bool {
+    let (prefix, rest) = prefixed("eq", expected);
     let Some((span, system, code)) = quantity_query(rest) else {
         return false;
     };
@@ -2998,6 +3062,101 @@ mod tests {
 
     const PAIR_OPS: [&str; 9] = ["", "eq", "gt", "lt", "ge", "le", "sa", "eb", "ap"];
     const PAIR_TOKENS: [&str; 2] = ["http://loinc.org|72514-3", "72514-3"];
+
+    #[test]
+    fn a_quantity_probe_reads_every_value_that_matches_in_any_unit() {
+        let host = EmptyHost;
+        let model = Model::new();
+        let extractor = compile_parameter(
+            &json!({"code": "value-quantity", "type": "quantity", "expression": "Observation.valueQuantity"}),
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        let index = IndexId::new("Observation/value-quantity");
+        let ucum = |value: f64, code: &str| json!({"value": value, "system": crate::spatial::UCUM, "code": code});
+        let mut stored = Vec::new();
+        for value in [
+            0.0, 0.08, 72.0, 79.999, 80.0, 80.001, 88.0, 176.37, 80000.0, 85000.0,
+        ] {
+            for code in ["kg", "g", "mg", "[lb_av]", "mm[Hg]", "{score}"] {
+                stored.push(ucum(value, code));
+            }
+            stored.push(json!({"value": value, "unit": "kg"}));
+            stored.push(json!({"value": value, "system": "http://example.org", "code": "kg"}));
+        }
+        let mut queries = Vec::new();
+        for op in ["", "eq", "gt", "lt", "ge", "le", "sa", "eb", "ap"] {
+            for value in ["80", "80.0", "80000", "176.37"] {
+                for unit in [
+                    "",
+                    "|http://unitsofmeasure.org|kg",
+                    "|http://unitsofmeasure.org|g",
+                    "|http://unitsofmeasure.org|[lb_av]",
+                    "|http://unitsofmeasure.org|mm[Hg]",
+                    "||kg",
+                    "||g",
+                    "|http://example.org|kg",
+                ] {
+                    queries.push(format!("{op}{value}{unit}"));
+                }
+            }
+        }
+        let mut matched = 0;
+        for amount in &stored {
+            let resource = json!({"resourceType": "Observation", "valueQuantity": amount});
+            let keys = extractor.keys(&resource, "o1", &index, &model, &host);
+            assert_eq!(keys.len(), 1, "{amount}");
+            for query in &queries {
+                let Probe::Range(range) = extractor.probe(query) else {
+                    panic!("{query} is not a range");
+                };
+                if extractor.matches(&resource, query, &model, &host) {
+                    matched += 1;
+                    assert!(
+                        range.contains(&keys[0].1),
+                        "{query} matches {amount} but does not read it"
+                    );
+                }
+            }
+        }
+        assert!(
+            matched > queries.len(),
+            "too few matches to test: {matched}"
+        );
+    }
+
+    #[test]
+    fn a_search_in_a_ucum_unit_compares_ucum_values_in_canonical_units() {
+        let host = EmptyHost;
+        let model = Model::new();
+        let extractor = compile_parameter(
+            &json!({"code": "value-quantity", "type": "quantity", "expression": "Observation.valueQuantity"}),
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        const UCUM: &str = crate::spatial::UCUM;
+        let weight =
+            |amount: Value| json!({"resourceType": "Observation", "valueQuantity": amount});
+        let grams = weight(json!({"value": 85000, "system": UCUM, "code": "g"}));
+        let pounds = weight(json!({"value": 190, "system": UCUM, "code": "[lb_av]"}));
+        let text = weight(json!({"value": 85000, "unit": "g"}));
+        let pressure = weight(json!({"value": 90, "system": UCUM, "code": "mm[Hg]"}));
+        let kg = "|http://unitsofmeasure.org|kg";
+        assert!(extractor.matches(&grams, &format!("gt80{kg}"), &model, &host));
+        assert!(extractor.matches(&pounds, &format!("gt80{kg}"), &model, &host));
+        assert!(!extractor.matches(&pounds, &format!("gt90{kg}"), &model, &host));
+        assert!(extractor.matches(&grams, &format!("ap80{kg}"), &model, &host));
+        assert!(extractor.matches(&grams, &format!("85{kg}"), &model, &host));
+        assert!(!extractor.matches(&text, &format!("gt80{kg}"), &model, &host));
+        assert!(!extractor.matches(&grams, "gt80||kg", &model, &host));
+        assert!(!extractor.matches(&pressure, &format!("gt80{kg}"), &model, &host));
+        assert!(extractor.matches(
+            &pressure,
+            "gt80|http://unitsofmeasure.org|mm[Hg]",
+            &model,
+            &host
+        ));
+    }
 
     #[test]
     fn a_quantity_pair_probe_reads_every_value_that_matches() {
