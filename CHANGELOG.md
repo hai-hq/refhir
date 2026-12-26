@@ -34,6 +34,14 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   it sends `ResumeFailed`, and the client does the full start. The Go and TypeScript clients do
   this on their own. A client that does not ask gets the same protocol as before
   ([Resume](docs/sync-protocol.md#resume)).
+- **Text search can read index rows.** With `[search] text_rows = true`, ReFHIR writes a row for
+  each word of the narrative, and a row for each three-character part of each string parameter.
+  `_text` and `:contains` then read those rows, and not every resource of the type. `_text`,
+  `_content`, and `:contains` ignore case and accents. Each word of a `_text` or `_content` value
+  must start a word of the resource. On the XS data set, the rows add 16% to the index log. The
+  switch is off by default, and with it off nothing changes. When it is turned on, the server
+  builds the rows at start
+  ([Searching text](docs/fhir-api.md#searching-text)).
 
 ### Changed
 
@@ -68,9 +76,6 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   `Retry-After` ([Interactions](docs/fhir-api.md)).
 - **The REST benchmark report counts shed requests.** The table for each kind of request has a
   **Shed (503)** column, apart from **Wrong content**.
-
-### Changed
-
 - **An empty tenant takes about 0.07 MB of the database, not 13 MB.** On a host that serves many
   tenants (`--all-tenants`), every tenant had its own copy of the search parameters and value set
   expansions of the packages that tenants share. Now a tenant reads them in place, and holds a row only
@@ -94,6 +99,12 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   resources, so a page repeated or skipped one. The `next` link now also holds the time of the
   first page, and each page reads the resources as they were at that time. A `next` link made
   before this change still works, and reads the latest data.
+- **Observation and other profiled types keep the common search parameters.** A package can have
+  profiles of a type, such as `vitalsigns` for Observation. When the server read a profile before
+  the type itself, the type lost `_lastUpdated`, `_tag`, `_profile`, `_security`, `_source`,
+  `_text`, and `_content`. The order depended on the file system. Now a profile does not change the
+  parameters of its type. To get the missing parameters on an existing database, install the
+  package again.
 - **A composite search of a code and a value reads the index rows that can match.** A search such as
   `Observation?code-value-quantity=http://loinc.org|72514-3$gt5.005` read every Observation with the
   code, and then compared the value of each one. On 1,000 patients it read 24,378 Observations for

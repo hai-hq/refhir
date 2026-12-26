@@ -40,6 +40,8 @@ pub struct FileConfig {
     #[serde(default)]
     pub mcp: McpSection,
     #[serde(default)]
+    pub search: SearchSection,
+    #[serde(default)]
     pub events: EventsSection,
     /// Sections nothing here reads. A misspelt `[rate_limt]` would otherwise leave the server
     /// without the limit its operator thinks it has, so they are named at start-up.
@@ -292,6 +294,14 @@ pub struct FhirSection {
     pub version: Option<String>,
 }
 
+/// How search reads the index.
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct SearchSection {
+    /// Write word and trigram rows, and read them for `_text`, `_content`, and `:contains`.
+    pub text_rows: Option<bool>,
+}
+
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct ConformanceSection {
     /// Optional implementation guides for `[fhir].version`, installed after release defaults.
@@ -537,6 +547,8 @@ pub struct ResolvedConfig {
     pub bind: String,
     pub references: String,
     pub update_as_create: bool,
+    /// `[search] text_rows`.
+    pub text_rows: bool,
     pub auth: bool,
     pub public_url: Option<String>,
     pub smart_patient: Option<String>,
@@ -596,6 +608,7 @@ impl ResolvedConfig {
             bind: "127.0.0.1:8080".to_string(),
             references: "strict".to_string(),
             update_as_create: false,
+            text_rows: false,
             auth: false,
             public_url: None,
             smart_patient: None,
@@ -717,6 +730,9 @@ impl ResolvedConfig {
         }
         if let Some(v) = file.conformance.update_as_create {
             self.update_as_create = v;
+        }
+        if let Some(v) = file.search.text_rows {
+            self.text_rows = v;
         }
         // The environment wins over the file (file < env < CLI), so only fill gaps.
         if let Some(v) = &file.conformance.package_registry {

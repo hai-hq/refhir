@@ -886,8 +886,10 @@ pub(crate) fn publish(
     store: &dyn ConformanceStore,
     catalog: &RwLock<Catalog>,
 ) -> Result<(), FhirError> {
+    let text_rows;
     let (policy, archiver, update_create, in_place, detach_deferred, warmth, deidentify) = {
         let current = catalog.read().expect("catalog");
+        text_rows = current.text_rows();
         (
             current.reference_policy(),
             current.sdc_archiver(),
@@ -912,6 +914,7 @@ pub(crate) fn publish(
     loaded.set_deidentify_policy(deidentify);
     let stable = !loaded.has_pending_parameters();
     loaded.set_update_create(update_create);
+    loaded.set_text_rows(text_rows);
     // The requests that are being answered used definitions and terminology beyond what every
     // catalog holds. The new catalog reads them before it takes the old one's place.
     if let Some(warmth) = &warmth {
@@ -1005,6 +1008,7 @@ pub fn reload_catalog(
         fresh.set_sdc_archiver(current.sdc_archiver());
         fresh.set_deidentify_policy(current.deidentify_policy_shared());
         fresh.set_update_create(current.update_create());
+        fresh.set_text_rows(current.text_rows());
         fresh.set_rebuild_in_place(current.rebuild_in_place());
         // What the requests being answered use beyond what every catalog holds is read now, while
         // the old catalog is still answering them, and not by the first request after the swap.
@@ -1172,21 +1176,26 @@ fn index_keys_for_pending(
     };
     let mut map: HashMap<String, Vec<(IndexId, Vec<u8>)>> = HashMap::new();
     for param in model.pending_params() {
-        let index = model.search_index(&param.name);
-        let rows = db.reader().index_scan_ids(
-            &index,
-            db.latest_ts(),
-            &Interval::all(),
-            Order::Asc,
-            None,
-        )?;
-        for row in rows {
-            let Some(id) = row.id.id_str() else {
-                continue;
-            };
-            map.entry(id.to_string())
-                .or_default()
-                .push((index.clone(), row.key));
+        let mut indexes = vec![model.search_index(&param.name)];
+        if guard.text_rows().on {
+            indexes.extend(crate::text::text_index(model, param));
+        }
+        for index in indexes {
+            let rows = db.reader().index_scan_ids(
+                &index,
+                db.latest_ts(),
+                &Interval::all(),
+                Order::Asc,
+                None,
+            )?;
+            for row in rows {
+                let Some(id) = row.id.id_str() else {
+                    continue;
+                };
+                map.entry(id.to_string())
+                    .or_default()
+                    .push((index.clone(), row.key));
+            }
         }
     }
     Ok(map)
@@ -1218,7 +1227,19 @@ fn backfill_batch(
         };
         let keys = {
             let host = crate::resolve::TxHost::new(&mut tx, &guard);
-            pending_index_keys(guard.path_model(), model, &stored.json, &host).unwrap_or_default()
+            let mut keys = pending_index_keys(guard.path_model(), model, &stored.json, &host)
+                .unwrap_or_default();
+            if guard.text_rows().on {
+                keys.extend(crate::text::text_keys(
+                    model,
+                    model.pending_params(),
+                    &stored.json,
+                    id,
+                    guard.path_model(),
+                    &host,
+                ));
+            }
+            keys
         };
         let old_keys = old_by_id.get(id).cloned().unwrap_or_default();
         if ts > watermark && old_keys.is_empty() {
@@ -1679,10 +1700,16 @@ impl SearchScope {
         else {
             return;
         };
+        let constraint = definition
+            .get("derivation")
+            .and_then(|value| value.as_str())
+            == Some("constraint");
+        // A profile has the type of the resource it constrains, so it must not set that type's parent.
         if let Some(parent) = definition
             .get("baseDefinition")
             .and_then(|value| value.as_str())
             .and_then(|url| url.rsplit('/').next())
+            .filter(|_| !constraint)
         {
             if parent != name {
                 self.parents
@@ -1694,10 +1721,6 @@ impl SearchScope {
             .get("abstract")
             .and_then(|value| value.as_bool())
             .unwrap_or(false);
-        let constraint = definition
-            .get("derivation")
-            .and_then(|value| value.as_str())
-            == Some("constraint");
         if abstract_type || constraint {
             return;
         }
@@ -1919,5 +1942,22 @@ mod tests {
         renamed[1].0 = "CodeSystem-c.json";
         assert_ne!(digest_of("renamed", &renamed), first);
         let _ = std::fs::remove_dir_all(scratch);
+    }
+
+    #[test]
+    fn a_profile_read_before_its_type_does_not_change_the_type_bases() {
+        use serde_json::json;
+        let mut scope = super::SearchScope::default();
+        for definition in [
+            json!({"kind": "resource", "type": "Observation", "derivation": "constraint",
+                "baseDefinition": "http://hl7.org/fhir/StructureDefinition/vitalsigns"}),
+            json!({"kind": "resource", "type": "Observation", "derivation": "specialization",
+                "baseDefinition": "http://hl7.org/fhir/StructureDefinition/DomainResource"}),
+            json!({"kind": "resource", "type": "DomainResource", "abstract": true,
+                "baseDefinition": "http://hl7.org/fhir/StructureDefinition/Resource"}),
+        ] {
+            scope.note_definition(&definition);
+        }
+        assert_eq!(scope.bases("Resource"), vec!["Observation".to_string()]);
     }
 }
