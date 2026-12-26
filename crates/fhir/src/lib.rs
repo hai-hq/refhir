@@ -36,6 +36,7 @@ mod spatial;
 mod submit;
 mod summary;
 mod terms;
+mod text;
 
 #[cfg(test)]
 mod tests;
@@ -82,3 +83,4 @@ pub use search::{
 };
 pub use submit::submission_writes;
 pub use terms::INSTANCE;
+pub use text::{fold, start_text_rows, TextRows, MAX_TERMS, TEXT_ROWS_VERSION};

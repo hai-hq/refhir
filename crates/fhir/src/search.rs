@@ -16,6 +16,7 @@ use crate::resolve::TxHost;
 use crate::spatial::Near;
 
 mod criteria;
+mod text_scan;
 pub use criteria::Criteria;
 
 /// The extension FHIR defines for the distance between a place found by `near` and the point
@@ -369,7 +370,11 @@ pub(crate) fn search_counted(
     let mut controls = controls_from(&ran)?;
     controls.near = near;
     let chain_ids = chain_sets(tx, catalog, model, &clauses)?;
-    let scan = choose_index(tx, model, &clauses, true)?;
+    let scan = if catalog.text_rows().ready {
+        text_scan::choose_with_text(tx, model, &clauses)?
+    } else {
+        choose_index(tx, model, &clauses, true)?
+    };
     let (scan, has_first) =
         narrow_by_reference(tx, catalog, model, &clauses, &controls, &chain_ids, scan)?;
     // Three costs used to grow with the number of matches, whatever `_count` asked for: reading and
@@ -2820,6 +2825,11 @@ fn param_matches(
     let Some(param) = model.ready_param(name) else {
         return false;
     };
+    if catalog.text_rows().on {
+        if let Some(matched) = text_matches(catalog, param, resource, modifier, values, host) {
+            return matched;
+        }
+    }
     match modifier {
         None => param
             .extractor
@@ -2846,6 +2856,36 @@ fn param_matches(
             host,
         ),
     }
+}
+
+/// `param_matches` with text rows on, for the clauses whose rows match folded text: `_text` and
+/// `_content` (and their `:not`), and `:contains` on a string parameter. `None` for the others.
+fn text_matches(
+    catalog: &Catalog,
+    param: &crate::catalog::SearchParam,
+    resource: &Value,
+    modifier: Option<&str>,
+    values: &[String],
+    host: &TxHost<'_>,
+) -> Option<bool> {
+    use crate::text::TextSource;
+    let source = param.extractor.text_source()?;
+    Some(match (source, modifier) {
+        (TextSource::Narrative | TextSource::Content, None) => {
+            crate::text::text_match(source, resource, values)
+        }
+        (TextSource::Narrative | TextSource::Content, Some("not")) => {
+            !crate::text::text_match(source, resource, values)
+        }
+        (TextSource::Trigrams, Some("contains")) => crate::text::contains_match(
+            &param.extractor,
+            resource,
+            values,
+            catalog.path_model(),
+            host,
+        ),
+        _ => return None,
+    })
 }
 
 fn hierarchy_match(catalog: &Catalog, tokens: &[String], modifier: &str, expected: &str) -> bool {

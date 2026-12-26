@@ -138,6 +138,18 @@ impl Extractor {
         matches!(self.source, Source::Near)
     }
 
+    /// What text rows this parameter writes, if any (see `crate::text`).
+    pub(crate) fn text_source(&self) -> Option<crate::text::TextSource> {
+        match &self.source {
+            Source::Narrative => Some(crate::text::TextSource::Narrative),
+            Source::Content => Some(crate::text::TextSource::Content),
+            Source::Path(_) if self.kind == SearchKind::String => {
+                Some(crate::text::TextSource::Trigrams)
+            }
+            _ => None,
+        }
+    }
+
     /// The resource types a reference parameter can point at, as its `SearchParameter` lists them.
     pub(crate) fn targets(&self) -> &[String] {
         &self.targets
@@ -1723,7 +1735,7 @@ fn collect_strings(value: &Value, found: &mut Vec<String>) {
     }
 }
 
-fn narrative_text(resource: &Value) -> String {
+pub(crate) fn narrative_text(resource: &Value) -> String {
     resource
         .get("text")
         .and_then(|text| text.get("div"))
@@ -1732,7 +1744,7 @@ fn narrative_text(resource: &Value) -> String {
         .unwrap_or_default()
 }
 
-fn strip_tags(html: &str) -> String {
+pub(crate) fn strip_tags(html: &str) -> String {
     let mut out = String::new();
     let mut inside = false;
     for ch in html.chars() {
