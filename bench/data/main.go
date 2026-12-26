@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 
 	"github.com/hai-hq/refhir/bench/internal/dataset"
 	"github.com/hai-hq/refhir/bench/internal/fhir"
@@ -39,7 +40,7 @@ func run(ctx context.Context, args []string) error {
 	threads := fs.Int("threads", 8, "connections to load with")
 	url := fs.String("url", "http://127.0.0.1:8080", "load: the server")
 	backends := fs.String("backends", "sqlite,postgres", "prepare: which databases to make")
-	importMode := fs.String("import", "auto", "prepare: on loads with `refhir import`, off through the API, auto with import from scale M up")
+	importMode := fs.String("import", "auto", "prepare: on loads with `refhir import`, off through the API, auto with import for scales that start with M or L")
 	shared := target.Flags(fs)
 	_ = fs.Parse(args[1:])
 	if *dir == "" {
@@ -119,7 +120,7 @@ func importFor(mode, scale string) (bool, error) {
 	case "off":
 		return false, nil
 	case "auto":
-		return scale == "M" || scale == "L", nil
+		return strings.HasPrefix(scale, "M") || strings.HasPrefix(scale, "L"), nil
 	}
 	return false, fmt.Errorf("--import is on, off or auto, not %q", mode)
 }
