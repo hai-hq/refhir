@@ -81,6 +81,7 @@ mod cached_rows;
 mod criteria;
 mod date_search;
 mod driving_index;
+mod ingest_work;
 mod page_reads;
 
 fn patient(id: &str, active: bool, family: &str) -> Value {
