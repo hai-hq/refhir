@@ -17,6 +17,8 @@ between deployments, so they stay out of the config file.
 | `REFHIR_PUBLIC_URL` | The server's public URL, used as the SMART issuer. Overrides `[server].public_url`. Required for SMART on a non-loopback bind. |
 | `REFHIR_ROLE` | `primary`, `standby` or `replica`. The same as `--role`. See [Several processes](/docs/operate/clustering/). |
 | `REFHIR_PRIMARY_URL` | Where a replica sends writes. The same as `--primary-url`. |
+| `REFHIR_COMMIT_BUS` | How a replica hears of the primary's commits: `database` (the default) or `primary`, a stream from the primary. Postgres only. Set the same value on every process. Overrides `[cluster].commit_bus`. There is no flag. See [The commit stream](/docs/operate/clustering/#the-commit-stream). |
+| `REFHIR_CLUSTER_SECRET` | The secret that the processes use on the commit stream: 16 characters or more, the same on every process. Make one with `openssl rand -hex 32`. Required with `REFHIR_COMMIT_BUS=primary`. Treat it as a database password, and keep it out of the config file. |
 | `REFHIR_DB_POOL` | A positive number: the most Postgres connections (default 8), or on SQLite the read connections next to the one writer (default 4). The same as `--db-pool`. |
 | `REFHIR_TENANT` | The tenant this process serves, in a Postgres database that many tenants share. The same as `--tenant`, and `[database].tenant`. Create tenants with `refhir tenant create`. See [Tenants](/docs/operate/clustering/#tenants-on-one-database). |
 | `REFHIR_ALL_TENANTS` | `1` serves every tenant of a shared Postgres database from this process. The same as `--all-tenants`, and `[tenants].serve_all`. Not with `REFHIR_TENANT`. See [Many tenants in one process](/docs/operate/clustering/#many-tenants-in-one-process). |
@@ -28,6 +30,7 @@ between deployments, so they stay out of the config file.
 | `REFHIR_MAX_REQUEST_BYTES` | The largest request the server takes, in bytes: a REST request's body or one `/sync` message. The default is 33554432 (32 MiB), room for a 10 MB file as a `Binary` in JSON; a larger request is refused with `413` (`too-costly`). Overrides `[server].max_request_bytes`. There is no flag. |
 | `REFHIR_ALLOW_UNAUTHENTICATED` | `1` lets the server start without SMART on a bind other than loopback, where anyone who reaches it may read, change and delete every resource. Set it only when a gateway in front decides who gets through, or when the port is published on this machine only (`docker run -p 127.0.0.1:8080:8080`). Without it such a server refuses to start. The same as `[server].allow_unauthenticated`. There is no flag. |
 | `REFHIR_UPDATE_AS_CREATE` | Set to `true` to let `PUT [type]/[id]` create a resource under the id the client names. The same as `--update-as-create`. |
+| `REFHIR_SEARCH_WORK_HEADER` | `1` adds the `x-refhir-search-work` header to each search response, with the index rows and documents the search read. For profiling only: the counts include rows outside the caller's access. |
 
 ## Packages
 
@@ -76,3 +79,9 @@ generated value changes on every restart, and those roles refuse to start withou
 | Variable | What it does |
 |---|---|
 | `REFHIR_AUDIT_KEY` | The key for the audit trail's hash chain: at least 16 bytes, for example `openssl rand -hex 32`, the same on every server and kept outside the database. Without it the chain catches mistakes but proves nothing against someone who can write the database. `GET /_audit/verify` checks it. |
+
+## Events
+
+| Variable | What it does |
+|---|---|
+| `REFHIR_EVENTS_PSEUDONYM_KEY` | The key for the pseudonyms of the de-identified change feed. With it, a pseudonym stays the same after a restart. Without it, each start makes a new key. See [Change feed](/docs/guides/fhir-api/#change-feed). |

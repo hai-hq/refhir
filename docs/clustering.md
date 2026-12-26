@@ -31,7 +31,8 @@ refhir --postgres $URL --role replica --primary-url http://primary:8080 # reads
   when a primary starts or a standby takes over.
 - **Load balancers.** `GET /healthz` is 200 when a process can take traffic and 503 when it
   cannot: a standby, a process still starting, or a replica that has stopped following the
-  primary. `?verbose=1` adds connection pool and commit timing counters.
+  primary. `?verbose=1` adds connection pool and commit timing counters, and the state of the
+  [commit stream](#the-commit-stream).
 - **Reading your own writes.** Write responses carry `X-Refhir-Commit-Ts` (reads carry the
   snapshot they ran at). Send the largest value you have seen as `X-Refhir-Min-Ts` and a replica
   waits briefly for its snapshot to reach it, then asks the primary. A replica that has no
@@ -40,12 +41,74 @@ refhir --postgres $URL --role replica --primary-url http://primary:8080 # reads
 - **`/sync`** works on a replica: queries are answered and invalidated locally; mutations go to
   the primary on a connection of their own. `$websocket` subscriptions, Subscription delivery and
   `$export` live on the primary.
+- **Subscription delivery** stores its checkpoint in the database. A standby that takes over
+  continues from that checkpoint, so it sends the notifications that the old primary did not
+  send. See [Subscriptions](fhir-api.md#subscriptions).
 - **SMART.** Tokens, clients and the signing key are in the database, so any process accepts a
   token another issued. Every process must be given the same `--smart-dcr-token` and
   `--smart-confidential-secret`; standbys and replicas refuse to start without them.
 
 Running it: [deploy/cluster](../deploy/cluster/README.md) (Docker Compose with HAProxy) and the Helm
 chart's `cluster.enabled`.
+
+### The commit stream
+
+A replica must learn of each commit to update its `/sync` live queries. By default
+(`commit_bus = "database"`), the primary sends a Postgres `NOTIFY`, and each replica then reads the
+commit's index rows from the database. With many replicas, the database answers one read for each
+replica and each commit. Each `NOTIFY` also waits for a lock that the whole Postgres cluster shares.
+
+With `commit_bus = "primary"`, the primary sends a note for each commit to its replicas:
+
+1. Set the same secret in `REFHIR_CLUSTER_SECRET` on every process.
+2. Set `commit_bus = "primary"` under `[cluster]` on every process, or `REFHIR_COMMIT_BUS=primary`.
+3. Start each replica with `--primary-url`, as before.
+
+```toml
+[cluster]
+commit_bus = "primary"            # default "database"
+```
+
+Each replica opens one WebSocket to `/cluster/commits` on its `--primary-url`. A process with
+`--all-tenants` gets the notes of every tenant on that one connection. The primary accepts only a
+connection that sends the cluster secret, and refuses any other with `401`. A note holds the commit
+timestamp, the timestamp of the commit before it, and the index keys that the commit wrote. A note
+never holds a resource.
+
+The stream changes how fast a replica sees a commit. It never changes what the replica shows:
+
+- A replica uses a note only to know which live queries to run again. It reads the results from the
+  database at the commit's snapshot, as before.
+- A replica applies a note only if the note follows the last commit that it applied. If a note is
+  missing or out of order, the replica reads the log from the database instead. If a note is for a
+  commit that the replica already has, the replica ignores it.
+- A replica also reads the published watermark on a timer. If a note is lost, the replica reads
+  the log within two timer ticks (one second).
+- The primary sends a note only after it records the published watermark that covers the commit.
+  So a replica never shows a commit that is not published.
+
+While every replica it knows of a tenant is connected, the primary sends no `NOTIFY` for that
+tenant. A replica that loses the connection waits on `NOTIFY` and its timer again, and connects
+again after 100 ms, then after a longer wait each time, up to 5 seconds. The primary sends `NOTIFY`
+again while that replica is away. A replica that stays away for more than 5 minutes is forgotten.
+The primary then stops `NOTIFY` again if its other replicas are connected.
+
+To see the state of the stream, open `GET /healthz?verbose=1`:
+
+| Field | Process | Meaning |
+|-------|---------|---------|
+| `commit_stream.followers` | Primary | Replicas that are connected now |
+| `commit_stream.notes_sent` | Primary | Notes sent since start |
+| `commit_stream.announcing` | Primary | Whether the primary sends `NOTIFY` now |
+| `commit_stream.notes_applied` | Replica | Notes applied since start |
+| `commit_stream.notes_refused` | Replica | Notes that did not follow the last commit, so the replica read the log |
+| `commit_stream.notes_skipped` | Replica | Notes for commits the replica already read from the log, for example during the catch-up after it connects |
+| `commit_stream.source.state` | Replica | `streaming`, or `fallback` while the replica uses `NOTIFY` and its timer |
+| `commit_stream.source.lag_ms` | Replica | Time from when the primary sent the last note to when the replica got it. It includes the difference between the two clocks. |
+| `log_reads` | Replica | Reads of the commit log from the database since start |
+
+On a process with `--all-tenants`, each tenant's `/healthz?verbose=1` shows that tenant's state.
+The process's `/healthz?verbose=1`, with the admin token, shows the state of the connection.
 
 ## Tenants on one database
 
@@ -94,10 +157,10 @@ refhir --postgres $URL --tenant acme --role replica --primary-url http://acme:80
   `--public-url`. The tenant's processes share `--smart-dcr-token` and
   `--smart-confidential-secret`, as above.
 - **Packages.** The FHIR packages that ship with ReFHIR (the core definitions, terminology and
-  what they depend on) are stored once for all tenants. A new tenant is linked to them and is
-  given its own copy of their search parameters and value set expansions (about 20 MB of rows for
-  R4), which it keeps its index state and any change in; it does not read the prepared packages
-  file or compile anything, so it takes seconds (see
+  what they depend on) are stored once for all tenants. A new tenant is linked to them and reads
+  them in place, their search parameters and value set expansions included. It holds rows of its own
+  only for its index state and for what it changes, so an empty tenant takes about 0.1 MB. It does
+  not read the prepared packages file or compile anything, so it takes seconds (see
   [How long a new tenant takes](#how-long-a-new-tenant-takes)), and its start-up does not grow
   with the number of tenants. What a tenant writes (its own definitions, code systems and search
   parameters) and every package installed from a registry or a directory stay its own.
@@ -242,8 +305,8 @@ made then does it. A tenant made before it is done waits for what is left of it,
 What a tenant costs to make after that depends on its packages:
 
 - **The release's packages only** (`"packages": []`), the first tenant or the thousandth: it is
-  linked to the stored packages and given its own rows of their search parameters and value set
-  expansions (a few dozen small transactions and about 20 MB of rows), and it holds the catalog the
+  linked to the stored packages, whose search parameters and value set expansions it reads in place
+  (a few dozen small transactions and about 0.1 MB of rows), and it holds the catalog the
   warm-up compiled. **A few seconds**, most of it the database committing; the process uses well
   under a second of CPU. It does not grow with the number of tenants.
 - **Packages of its own** (`"packages": ["name@version", …]`, a directory or a `.tgz`): the first
@@ -376,8 +439,8 @@ Each process keeps its own figures, and starts without any. A replica measures n
 - **search rows**, and the Postgres indexes on them and on the document log.
 
 It does not count **installed packages** (those of the release, of `packages`, or of `$install`), nor
-the tenant's own copies of their search parameters and value set expansions: a new tenant with packages
-and no records reports 0. A conformance resource written through the FHIR API is a record like any
+the rows a tenant keeps where its search parameters and value set expansions differ from theirs: a new
+tenant with packages and no records reports 0. A conformance resource written through the FHIR API is a record like any
 other, and is counted. The request log, usage counters, jobs and sign-in state are in neither
 figure.
 

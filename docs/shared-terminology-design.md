@@ -20,8 +20,8 @@ In the shared Postgres layout, a package can be stored once under `instance_id =
 |------|-------|----------------------|
 | StructureDefinitions | `structure_definitions`, instance 0 | Shared |
 | CodeSystems, ValueSets, ConceptMaps, Questionnaires | `terminology`, instance 0 | Shared |
-| Search parameters | `base_search_parameters`, copied to each tenant's `search_parameters` | Per tenant (backfills change their status) |
-| Value set expansions | `base_expansions`, copied to each tenant's `value_set_expansion` | Per tenant |
+| Search parameters | `base_search_parameters`, instance 0 | Shared, with a tenant's differences in its `search_parameters` |
+| Value set expansions | `base_expansions`, instance 0 | Shared, with a tenant's differences in its `value_set_expansion` |
 | The link | `tenant_packages` (`owner = 0`) | Per tenant |
 
 Row-level security lets every tenant read instance 0. Only the transaction that builds a shared
@@ -30,8 +30,8 @@ package can write it (`refhir.shared_writer`).
 A package goes this way only when the installer gives the store a **content digest**. The first
 tenant builds the shared copy under an advisory lock (`build_shared` in
 `crates/postgres/src/conformance_store.rs`). Each later tenant gets it from `give_shared_package` →
-`activate_shared`, which writes the link and the per-tenant copies, and reads nothing of the
-package. Then `finish_staging` in `crates/fhir/src/package.rs` logs `installed …@… from the catalog
+`activate_shared`, which writes the link and what the tenant has that differs, and reads nothing of
+the package. Then `finish_staging` in `crates/fhir/src/package.rs` logs `installed …@… from the catalog
 the tenants share, without reading it; linked 8–290ms`.
 
 Two installers give a digest today:
@@ -50,6 +50,28 @@ compiles one `Core` for each key and hands the same `Arc` to every tenant with t
 holds the types, the schema, and the terminology index, and its loader caches.
 
 A tenant that fails the test compiles and holds a `Core` of its own.
+
+### What a tenant keeps of its own
+
+Up to 0.2.1 each tenant had a copy of the search parameters and expansions of every package: 13 MB for
+the packages of R4, for a tenant with no records. Two things were behind it. A search parameter's
+status follows the tenant's own indexing (`pending` until its records are indexed), and an expansion
+can change for one tenant when it adds a code system or another package. Almost no row did differ. From
+version 10 of the shared layout, a tenant reads the shared rows in place and stores only the
+differences (`crates/postgres/src/overlay.rs`):
+
+- A row of the tenant's in `search_parameters` or `value_set_expansion` takes the place of the shared
+  row with the same key. One marked `removed` says that the tenant does not have the shared row.
+- `tenant_packages.waiting` lists the resource types whose shared search parameters the tenant has
+  still to index. Status was the one column that differed as a rule, and it changes for a whole type at
+  a time, so it is kept for each type and not for each parameter.
+- `index_backfills.covers_shared` says that a job indexes the shared parameters of its type.
+  `backfill_parameter` then lists only the tenant's own.
+- A row that comes to equal the shared one is dropped again.
+- A key that a package defines twice is always a row of the tenant's own, which says which definition
+  the tenant has.
+
+Measured on Postgres 17 with the packages of R4, an empty tenant took 13.0 MB before and 0.07 MB after.
 
 ## Why a directory package does not use it
 
@@ -214,7 +236,7 @@ change. This is part of A, not a substitute for it.
 
 | | Today, with ICD | With option A |
 |---|---|---|
-| Rows for each tenant | The package (about 0.8 MB compressed for ICD), search parameters, expansions | Link, search parameters, expansions |
+| Rows for each tenant | The package (about 0.8 MB compressed for ICD), search parameters, expansions | Link, and the search parameters and expansions that differ |
 | Memory for each tenant | A private catalog, about 50 MB | About 12 MB |
 | Memory for each process | One core for each tenant with packages | One core for each distinct package set |
 | ICD index and cache | One for each tenant | One for each package set |

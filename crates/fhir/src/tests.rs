@@ -82,8 +82,11 @@ mod composite_search;
 mod criteria;
 mod date_search;
 mod driving_index;
+mod ingest_work;
 mod page_reads;
+mod quantity_units;
 mod reference_reads;
+mod total_count;
 
 fn patient(id: &str, active: bool, family: &str) -> Value {
     json!({
@@ -6912,7 +6915,11 @@ mod search_paging {
         let (bundle, work) = work(&harness, &[("family", "Smith"), ("_count", "10")]);
         assert_eq!(bundle["total"], 300, "the total still counts every match");
         assert_eq!(bundle["entry"].as_array().unwrap().len(), 10);
-        assert_eq!(work.rows, 300, "the range lists every match");
+        assert_eq!(
+            (work.rows, work.counted),
+            (11, 300),
+            "the page and one row more are listed, and storage counts the rest"
+        );
         assert_eq!(work.fetched, 10, "but only the page's documents are read");
         assert_eq!(work.decoded, 10);
         assert_eq!(work.checked, 0, "and the index already decided the match");
@@ -13853,7 +13860,8 @@ mod near_search {
             connection
                 .execute_batch(
                     "DELETE FROM schema_migrations WHERE version >= 3; \
-                     DELETE FROM index_backfills; DELETE FROM backfill_parameter;",
+                     DELETE FROM index_backfills; DELETE FROM backfill_parameter; \
+                     DROP TABLE feed_checkpoints;",
                 )
                 .unwrap();
             let ready: i64 = connection

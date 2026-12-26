@@ -167,7 +167,7 @@ fn a_composite_search_reads_the_rows_of_the_values_that_match() {
                         .chain(page)
                         .copied()
                         .collect();
-                    let (bundle, work) = search(&harness, &query);
+                    let (mut bundle, work) = search(&harness, &query);
                     assert_eq!(bundle["total"], wanted.len(), "{query:?}");
                     if page.is_empty() {
                         assert_eq!(ids(&bundle), *wanted, "{query:?}");
@@ -177,6 +177,8 @@ fn a_composite_search_reads_the_rows_of_the_values_that_match() {
                         assert_eq!(work.rows, wanted.len(), "{query:?}: {work:?}");
                     }
                     assert_eq!(bundle, reference(&harness, &query), "{query:?}");
+                    // A `next` link holds the snapshot, which the writes below move.
+                    bundle.as_object_mut().unwrap().remove("link");
                     (bundle, work)
                 })
             })

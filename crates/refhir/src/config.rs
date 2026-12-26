@@ -30,6 +30,8 @@ pub struct FileConfig {
     pub terminology: TerminologySection,
     #[serde(default)]
     pub features: FeaturesSection,
+    #[serde(default)]
+    pub subscriptions: SubscriptionsSection,
     /// Present means on: a section with numbers in it that is not switched on would leave an
     /// operator believing they are protected.
     pub rate_limit: Option<RateLimitSection>,
@@ -41,6 +43,10 @@ pub struct FileConfig {
     pub deidentify: Option<refhir_fhir::PolicyOverride>,
     #[serde(default)]
     pub mcp: McpSection,
+    #[serde(default)]
+    pub search: SearchSection,
+    #[serde(default)]
+    pub events: EventsSection,
     /// Sections nothing here reads. A misspelt `[rate_limt]` would otherwise leave the server
     /// without the limit its operator thinks it has, so they are named at start-up.
     #[serde(flatten)]
@@ -217,6 +223,30 @@ pub struct ClusterSection {
     /// Most Postgres connections to open (default 8). On SQLite, the read connections opened
     /// next to the one writer (default 4).
     pub db_pool: Option<usize>,
+    /// How replicas hear of commits: `database` (default) or `primary`.
+    pub commit_bus: Option<String>,
+}
+
+/// How a replica hears of the primary's commits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CommitBusKind {
+    /// Postgres `NOTIFY`, then a read of the log.
+    #[default]
+    Database,
+    /// A note for each commit from the primary over one WebSocket.
+    Primary,
+}
+
+impl CommitBusKind {
+    pub fn parse(text: &str) -> Result<Self, String> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "database" => Ok(Self::Database),
+            "primary" => Ok(Self::Primary),
+            other => Err(format!(
+                "unknown commit_bus `{other}`: use database or primary"
+            )),
+        }
+    }
 }
 
 /// What this process does in a deployment with more than one process.
@@ -290,6 +320,14 @@ pub struct DatabaseSection {
 pub struct FhirSection {
     /// Bundled core for this release (`r4` today). Future: `r5`.
     pub version: Option<String>,
+}
+
+/// How search reads the index.
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct SearchSection {
+    /// Write word and trigram rows, and read them for `_text`, `_content`, and `:contains`.
+    pub text_rows: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -556,12 +594,30 @@ pub struct McpSection {
     pub session_idle_seconds: Option<u64>,
 }
 
+/// What other systems can follow. See `refhir_server::EventsConfig`.
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct EventsSection {
+    pub feed_endpoint: Option<bool>,
+    pub sink: Option<String>,
+    pub view: Option<String>,
+}
+
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct FeaturesSection {
     pub trace_engine: Option<bool>,
     pub sdc_archiver: Option<bool>,
     /// `[features] subscription_private_endpoints` in `refhir.toml.example`.
     pub subscription_private_endpoints: Option<bool>,
+}
+
+/// `[subscriptions]`: how a failed rest-hook notification is tried again.
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct SubscriptionsSection {
+    pub retry_attempts: Option<u8>,
+    pub retry_backoff_ms: Option<u64>,
+    pub retry_max_backoff_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -689,6 +745,8 @@ pub struct ResolvedConfig {
     pub bind: String,
     pub references: String,
     pub update_as_create: bool,
+    /// `[search] text_rows`.
+    pub text_rows: bool,
     pub auth: bool,
     pub public_url: Option<String>,
     pub smart_patient: Option<String>,
@@ -712,6 +770,8 @@ pub struct ResolvedConfig {
     pub sdc_archiver: bool,
     /// Whether a Subscription's rest-hook may send to a loopback or private address.
     pub subscription_private_endpoints: bool,
+    /// How a failed rest-hook notification is tried again.
+    pub subscription_retry: refhir_server::HookRetry,
     /// Matches on the page of a search that names no `_count`; 0 is every match.
     pub default_page_size: usize,
     /// The largest request body, or `/sync` message, in bytes; above it the answer is a 413.
@@ -728,6 +788,9 @@ pub struct ResolvedConfig {
     pub primary_url: Option<String>,
     /// Database connections to open at most; `None` means the default.
     pub db_pool: Option<usize>,
+    pub commit_bus: CommitBusKind,
+    /// What every process of the cluster presents to join the commit stream.
+    pub cluster_secret: Option<String>,
     /// The tenant this process serves, in a Postgres database that many tenants share; `None` is a
     /// database that holds one deployment.
     pub tenant: Option<String>,
@@ -736,6 +799,8 @@ pub struct ResolvedConfig {
     /// What the de-identified view hides; `None` is the built-in policy.
     pub deidentify: Option<std::sync::Arc<refhir_fhir::DeidentifyPolicy>>,
     pub mcp: refhir_server::McpConfig,
+    /// The change feed at `GET /$changes`.
+    pub events: refhir_server::EventsConfig,
 }
 
 impl ResolvedConfig {
@@ -748,6 +813,7 @@ impl ResolvedConfig {
             bind: "127.0.0.1:8080".to_string(),
             references: "strict".to_string(),
             update_as_create: false,
+            text_rows: false,
             auth: false,
             public_url: None,
             smart_patient: None,
@@ -766,6 +832,7 @@ impl ResolvedConfig {
             trace_engine: false,
             sdc_archiver: false,
             subscription_private_endpoints: false,
+            subscription_retry: refhir_server::HookRetry::default(),
             default_page_size: refhir_server::DEFAULT_PAGE_SIZE,
             max_request_bytes: refhir_server::DEFAULT_MAX_REQUEST_BYTES,
             max_assumptions: refhir_server::DEFAULT_MAX_ASSUMPTIONS,
@@ -774,10 +841,13 @@ impl ResolvedConfig {
             role: Role::Primary,
             primary_url: None,
             db_pool: None,
+            commit_bus: CommitBusKind::Database,
+            cluster_secret: None,
             tenant: None,
             tenants: TenantsConfig::default(),
             deidentify: None,
             mcp: refhir_server::McpConfig::default(),
+            events: refhir_server::EventsConfig::default(),
         }
     }
 
@@ -793,6 +863,9 @@ impl ResolvedConfig {
                 return Err("cluster.db_pool must be a positive number".into());
             }
             self.db_pool = Some(size);
+        }
+        if let Some(bus) = &file.cluster.commit_bus {
+            self.commit_bus = CommitBusKind::parse(bus)?;
         }
         if let Some(v) = &file.server.bind {
             self.bind = v.clone();
@@ -869,6 +942,9 @@ impl ResolvedConfig {
         }
         if let Some(v) = file.conformance.update_as_create {
             self.update_as_create = v;
+        }
+        if let Some(v) = file.search.text_rows {
+            self.text_rows = v;
         }
         // The environment wins over the file (file < env < CLI), so only fill gaps.
         if let Some(v) = &file.conformance.package_registry {
@@ -983,6 +1059,19 @@ impl ResolvedConfig {
         if let Some(v) = file.features.subscription_private_endpoints {
             self.subscription_private_endpoints = v;
         }
+        let retry = &file.subscriptions;
+        if let Some(attempts) = retry.retry_attempts {
+            if attempts == 0 {
+                return Err("[subscriptions] retry_attempts must be 1 or more".into());
+            }
+            self.subscription_retry.attempts = attempts;
+        }
+        if let Some(ms) = retry.retry_backoff_ms {
+            self.subscription_retry.backoff = std::time::Duration::from_millis(ms);
+        }
+        if let Some(ms) = retry.retry_max_backoff_ms {
+            self.subscription_retry.max_backoff = std::time::Duration::from_millis(ms);
+        }
         if let Some(change) = &file.deidentify {
             let policy = refhir_fhir::DeidentifyPolicy::builtin()
                 .with_override(change.clone())
@@ -990,7 +1079,25 @@ impl ResolvedConfig {
             self.deidentify = Some(std::sync::Arc::new(policy));
         }
         self.apply_mcp(&file.mcp)?;
+        self.apply_events(&file.events)?;
         self.apply_governance(file)
+    }
+
+    fn apply_events(&mut self, section: &EventsSection) -> Result<(), String> {
+        if let Some(v) = section.feed_endpoint {
+            self.events.feed_endpoint = v;
+        }
+        if let Some(view) = &section.view {
+            self.events.view =
+                refhir_server::EventView::parse(view).map_err(|err| format!("[events] {err}"))?;
+        }
+        match section.sink.as_deref() {
+            None | Some("none") => Ok(()),
+            Some(other) => Err(format!(
+                "[events] sink = \"{other}\": this build has no event sinks. Use \"none\", and read \
+                 the change feed at GET /$changes"
+            )),
+        }
     }
 
     fn apply_mcp(&mut self, section: &McpSection) -> Result<(), String> {
@@ -1324,6 +1431,12 @@ pub fn apply_env(cfg: &mut ResolvedConfig) -> Result<(), String> {
     if let Some(url) = env_value("REFHIR_PRIMARY_URL") {
         cfg.primary_url = Some(url);
     }
+    if let Some(bus) = env_value("REFHIR_COMMIT_BUS") {
+        cfg.commit_bus = CommitBusKind::parse(&bus)?;
+    }
+    if let Some(secret) = env_value("REFHIR_CLUSTER_SECRET") {
+        cfg.cluster_secret = Some(secret);
+    }
     if let Some(tenant) = env_value("REFHIR_TENANT") {
         cfg.tenant = Some(tenant);
     }
@@ -1393,6 +1506,9 @@ pub fn apply_env(cfg: &mut ResolvedConfig) -> Result<(), String> {
     }
     if let Some(secret) = env_value("REFHIR_SMART_CONFIDENTIAL_SECRET") {
         cfg.smart_confidential_secret = Some(secret);
+    }
+    if let Some(key) = env_value("REFHIR_EVENTS_PSEUDONYM_KEY") {
+        cfg.events.pseudonym_key = Some(key);
     }
     if let Some(path) = env_value("REFHIR_HEALTH_CARDS_KEY_FILE") {
         cfg.health_cards_key_file = Some(path);
@@ -2018,6 +2134,40 @@ mod tests {
         assert!(line.contains("quotas off"), "{line}");
         cfg.governance.audit.enabled = false;
         assert!(cfg.describe_governance().contains("audit OFF"));
+    }
+
+    #[test]
+    fn the_change_feed_is_off_until_events_turns_it_on() {
+        let cfg = resolved("");
+        assert!(!cfg.events.feed_endpoint);
+        assert_eq!(cfg.events.view, refhir_server::EventView::Full);
+        let cfg =
+            resolved("[events]\nfeed_endpoint = true\nsink = \"none\"\nview = \"deidentified\"\n");
+        assert!(cfg.events.feed_endpoint);
+        assert_eq!(cfg.events.view, refhir_server::EventView::Deidentified);
+        for (text, refused) in [
+            ("[events]\nview = \"masked\"\n", "view"),
+            ("[events]\nsink = \"kafka\"\n", "no event sinks"),
+        ] {
+            let file: FileConfig = toml::from_str(text).unwrap();
+            let err = ResolvedConfig::defaults().apply_file(&file).unwrap_err();
+            assert!(err.contains(refused), "{err}");
+        }
+        assert!(toml::from_str::<FileConfig>("[events]\nfeed = true\n").is_err());
+    }
+
+    #[test]
+    fn the_pseudonym_key_of_the_feed_comes_from_the_environment_and_is_never_printed() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cfg = ResolvedConfig::defaults();
+        std::env::set_var("REFHIR_EVENTS_PSEUDONYM_KEY", "feed-key-0123456789");
+        apply_env(&mut cfg).unwrap();
+        std::env::remove_var("REFHIR_EVENTS_PSEUDONYM_KEY");
+        assert_eq!(
+            cfg.events.pseudonym_key.as_deref(),
+            Some("feed-key-0123456789")
+        );
+        assert!(!format!("{cfg:?}").contains("feed-key-0123456789"));
     }
 
     #[test]

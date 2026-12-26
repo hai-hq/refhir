@@ -1796,7 +1796,9 @@ dependencies = [
 name = "refhir-database"
 version = "0.2.1"
 dependencies = [
+ "postgres",
  "refhir-persistence",
+ "refhir-postgres",
  "refhir-sqlite",
  "refhir-types",
  "serde_json",
@@ -1914,10 +1916,12 @@ dependencies = [
  "http-body-util",
  "jsonwebtoken",
  "pkcs8",
+ "postgres",
  "rand 0.8.8",
  "refhir-database",
  "refhir-fhir",
  "refhir-persistence",
+ "refhir-postgres",
  "refhir-sqlite",
  "refhir-types",
  "ring",

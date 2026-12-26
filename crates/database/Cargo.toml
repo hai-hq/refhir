@@ -20,3 +20,5 @@ test-util = []
 
 [dev-dependencies]
 refhir-sqlite = { path = "../sqlite" }
+refhir-postgres = { path = "../postgres" }
+postgres = { workspace = true }

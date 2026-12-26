@@ -156,11 +156,16 @@ fn a_worklist_reads_its_own_patients_however_many_are_active() {
     let measure = || {
         pages.map(|page| {
             let query: Vec<(&str, &str)> = WORKLIST.iter().chain(page).copied().collect();
-            let (bundle, work, reads, _) = search(&harness, "Patient", &query);
+            let (mut bundle, work, reads, _) = search(&harness, "Patient", &query);
+            // A `next` link holds the snapshot, which the writes below move.
+            bundle.as_object_mut().unwrap().remove("link");
             assert_eq!(bundle["total"], 5, "{page:?}");
             // The five who match and the one who is not active.
             assert_eq!(work.rows, 6, "{page:?}");
             assert_eq!(reads.summary(), "1 index(es), 1 interval(s)");
+            // Sizing counts the wide range no further than the first limit.
+            assert!(work.sized <= 6 + 64, "{page:?}: sized {}", work.sized);
+            let work = Work { sized: 0, ..work };
             (bundle, work, reads)
         })
     };

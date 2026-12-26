@@ -174,11 +174,13 @@ tombstone row, and each search parameter value is a row in the index log. A read
 `_history` free.
 
 Work that should follow a commit but is not part of it runs after `publish_commit`: Subscription
-delivery, bulk export and remote terminology. Only `$export` is a durable job, a row in the `jobs`
+delivery, bulk export and remote terminology. `$export` is a durable job, a row in the `jobs`
 table that survives a restart (see [Operations](operations.md#export-jobs)). Subscription delivery
-is a loop in the primary process, and a notification waits in memory to be sent or tried again, so
-a restart drops it; what delivery learned about a Subscription (`status` and `error`)
-is written to the Subscription, which is stored. See [Subscriptions](fhir-api.md#subscriptions).
+follows the change log from a checkpoint in the `feed_checkpoints` table. The log has no gaps
+below the published watermark, so it works as the outbox. A restart or a failover sends again
+what the old process did not finish, at least once and in commit order for each Subscription.
+What delivery learns about a Subscription (`status` and `error`) is written to the Subscription.
+See [Subscriptions](fhir-api.md#subscriptions).
 
 ## Client SDKs
 

@@ -274,6 +274,10 @@ func Describe(dir string, settings Settings) (*Manifest, error) {
 	if err != nil {
 		return nil, err
 	}
+	return describe(shared, patients, settings)
+}
+
+func describe(shared, patients []string, settings Settings) (*Manifest, error) {
 	m := &Manifest{Version: ManifestVersion, Settings: settings, Resources: map[string]int{}, Files: len(shared) + len(patients)}
 	once := map[string]bool{}
 	for _, path := range shared {
@@ -299,7 +303,7 @@ func Describe(dir string, settings Settings) (*Manifest, error) {
 		n  int
 	}
 	var sizes []size
-	err = each(patients, count, func(b *bundle, bytes int64, t *tally) {
+	err := each(patients, count, func(b *bundle, bytes int64, t *tally) {
 		all.add(t)
 		n := 0
 		for resource, items := range b.byType {

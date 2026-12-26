@@ -161,6 +161,13 @@ connection serves from `refhir.tenant`, which every connection that touches tena
 connects (`connect_client_for`). A migration that reads or rewrites tenant rows therefore runs
 with no tenant and sees none: it sets `refhir.tenant` for each tenant in turn.
 
+A tenant's `search_parameters` and `value_set_expansion` hold only what differs from the packages it
+shares (`overlay.rs`). A statement that reads them takes its rows from `overlay::parameters` or
+`overlay::expansions`, not from the table. A migration that has search parameters indexed again, as
+`date_spans` and `composite_pairs` did, cannot do it with an `UPDATE` of `search_parameters` alone: for a tenant that shares
+the package it matches nothing. It must also insert a `pending` row for each shared parameter it means
+(from `base_search_parameters`, for the packages in the tenant's `tenant_packages`).
+
 ## Regenerating fixtures
 
 The server binary carries no FHIR packages (a release adds them as a prepared file, made with `refhir package-bundle`), so the test suites use a copy of `hl7.fhir.r4.core` under

@@ -101,6 +101,8 @@ To go back, restore the backup taken in step 1.
 | 3 | `near_index` | Changes no table. The `near` search parameter now has an index of its own (see [FHIR API](fhir-api.md#search)), and a place stored by an earlier release has no key in it, so the migration puts `near` back to pending and queues a backfill for the type that holds it. The server runs the backfill as it starts, before it answers requests (`/readyz` says starting): it takes seconds for tens of thousands of places on SQLite and minutes on Postgres, and a replica answers `near` with `400` (unsupported search parameter) until it is done. A database with no places has nothing to index. |
 | 4 (SQLite), 5 (Postgres) | `date_spans` | Changes no table. A date index now holds a span key for each resource whose dates are two or more days apart, and a search with a lower and an upper bound reads these keys (see [FHIR API](fhir-api.md#searching-by-a-date-or-a-time)). The migration puts each `date` search parameter back to pending and queues a backfill for each type that has one. The server runs the backfills as it starts, before it answers requests. A resource that needs no span key is not written again. |
 | 5 (SQLite), 6 (Postgres) | `composite_pairs` | Changes no table. A composite index now holds a pair key for each code and value, when the first component is a token and the second is a number, a quantity, or a date. A composite search reads these keys (see [FHIR API](fhir-api.md#search)). The migration puts each `composite` search parameter back to pending and queues a backfill for each type that has one. The server runs the backfills as it starts, before it answers requests. A resource whose keys are already complete is not written again. |
+| 6 (SQLite), 7 (Postgres) | `quantity_canonical` | Changes no table. A quantity index now holds each value whose code is a known UCUM unit in the canonical unit of its dimension, in place of its own unit. A search in a UCUM unit then reads the values stored in other units of that dimension (see [FHIR API](fhir-api.md#searching-by-a-quantity)). The migration puts each `quantity` search parameter back to pending and queues a backfill for each type that has one. The server runs the backfills as it starts, before it answers requests. The backfill removes the old key of each resource and writes the new one. |
+| 7 (SQLite), 8 (Postgres) | `feed_checkpoints` | Adds the `feed_checkpoints` table. It holds where each follower of the change log got to. R4 Subscription delivery stores its checkpoint there, so a restart or a failover sends the notifications that the old process did not send. Purely additive. |
 
 A replica on a database that a previous release's primary still owns waits for the primary to
 apply the migrations this build knows, as it would for any later one: it never runs DDL itself.
@@ -108,3 +110,14 @@ A database that holds [tenants](clustering.md) in one shared layout is numbered 
 security is its version 3), and its version 4 is `near_index`, which does for each tenant what
 version 3 does above. Its version 8 is `date_spans`, and its version 9 is `composite_pairs`. Each
 does the same for each tenant.
+Its version 10 is `shared_rows_in_place`. A tenant no longer holds a copy of the search parameters and
+value set expansions of the packages that tenants share, only the rows that differ. The migration
+compares what each tenant holds with the shared copy, keeps the differences, and gives the space back
+to the disk at once (13 MB for each tenant with the packages of R4). It changes no answer and queues no
+backfill. It takes about 0.6 seconds for each tenant, in one transaction as the server starts, so
+allow about ten minutes for a thousand tenants. It holds a lock on those tables while it runs, and
+needs room in the database's temporary space for the rows it keeps.
+Its version 11 is `quantity_canonical`, which does for each tenant what version 6 (SQLite) does
+above. A shared `quantity` parameter that a tenant has indexed gets a pending row of the tenant's
+own until its backfill is done.
+Its version 12 is `feed_checkpoints`, which adds the table with `instance_id` and row-level security.

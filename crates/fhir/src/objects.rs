@@ -942,6 +942,17 @@ impl PersistenceReader for ObjectsReader {
             .index_scan_ids(index_id, read_timestamp, interval, order, limit)
     }
 
+    fn index_scan_ids_counted(
+        &self,
+        index_id: &IndexId,
+        read_timestamp: Timestamp,
+        interval: &Interval,
+        limit: usize,
+    ) -> Result<Option<(Vec<IndexScanEntry>, usize)>, PersistError> {
+        self.inner
+            .index_scan_ids_counted(index_id, read_timestamp, interval, limit)
+    }
+
     fn get_persistence_global(
         &self,
         key: PersistenceGlobalKey,
@@ -1056,6 +1067,17 @@ impl PersistenceReader for ObjectsPersistence {
             .index_scan_ids(index_id, read_timestamp, interval, order, limit)
     }
 
+    fn index_scan_ids_counted(
+        &self,
+        index_id: &IndexId,
+        read_timestamp: Timestamp,
+        interval: &Interval,
+        limit: usize,
+    ) -> Result<Option<(Vec<IndexScanEntry>, usize)>, PersistError> {
+        self.direct
+            .index_scan_ids_counted(index_id, read_timestamp, interval, limit)
+    }
+
     fn get_persistence_global(
         &self,
         key: PersistenceGlobalKey,
@@ -1100,6 +1122,10 @@ impl Persistence for ObjectsPersistence {
         self.inner.publishes_notifications()
     }
 
+    fn set_announcing(&self, on: bool) {
+        self.inner.set_announcing(on)
+    }
+
     fn reader(&self) -> Arc<dyn PersistenceReader> {
         Arc::new(ObjectsReader {
             inner: self.inner.reader(),
@@ -1122,6 +1148,21 @@ impl Persistence for ObjectsPersistence {
         value: &serde_json::Value,
     ) -> Result<(), PersistError> {
         self.inner.write_persistence_global(key, value)
+    }
+
+    fn load_feed_checkpoints(
+        &self,
+        prefix: &str,
+    ) -> Result<Vec<(String, Timestamp)>, PersistError> {
+        self.inner.load_feed_checkpoints(prefix)
+    }
+
+    fn write_feed_checkpoints(
+        &self,
+        set: &[(String, Timestamp)],
+        remove: &[String],
+    ) -> Result<(), PersistError> {
+        self.inner.write_feed_checkpoints(set, remove)
     }
 }
 
@@ -1338,6 +1379,44 @@ mod tests {
             FhirError::from(objects.rehydrate(&gone.to_string()).unwrap_err()),
             FhirError::Unavailable(_)
         ));
+    }
+
+    #[test]
+    fn the_wrapper_passes_the_persistence_conformance_checks() {
+        use refhir_persistence::conformance;
+        let fake = FakeS3::start();
+        let objects = Arc::new(objects(&fake, 4));
+        let wrapped = objects.wrap(Arc::new(
+            refhir_sqlite::SqlitePersistence::open_in_memory().unwrap(),
+        ));
+        let p = wrapped.as_ref();
+        conformance::exercise(p);
+        conformance::exercise_index_scan_ids(p);
+        conformance::exercise_index_sizes(p);
+        conformance::exercise_index_scan_ranges(p);
+        conformance::exercise_older_snapshots(p);
+        conformance::exercise_index_scan_ids_counted(p);
+
+        let at = Timestamp::from_u64(1_000_000).unwrap();
+        let counted = p
+            .index_scan_ids_counted(&IndexId::new("scan_ids/by_name"), at, &Interval::all(), 10)
+            .unwrap();
+        assert!(counted.is_some(), "the counted scan reaches SQLite");
+        let counted = p
+            .reader()
+            .index_scan_ids_counted(&IndexId::new("scan_ids/by_name"), at, &Interval::all(), 10)
+            .unwrap();
+        assert!(
+            counted.is_some(),
+            "the reader's counted scan reaches SQLite"
+        );
+
+        p.write_feed_checkpoints(&[("subscriptions/a".into(), at)], &[])
+            .unwrap();
+        assert_eq!(
+            p.load_feed_checkpoints("subscriptions/").unwrap(),
+            [("subscriptions/a".to_string(), at)]
+        );
     }
 
     #[test]

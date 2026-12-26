@@ -44,6 +44,7 @@ pub(crate) const TENANT_TABLES: &[&str] = &[
     "request_log",
     "governance_members",
     "audit_log",
+    "feed_checkpoints",
 ];
 
 /// What a database holds, judged by its tables.

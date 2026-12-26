@@ -149,6 +149,8 @@ pub fn check(
     };
     let allowed_here = if exports {
         reads_something()
+    } else if path == "/$changes" {
+        crate::feed::reads_some_type(&record.scopes)
     } else {
         allowed(interaction) && (!creates || allowed("create"))
     };

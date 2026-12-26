@@ -12,6 +12,18 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
 
 ### Added
 
+- **A replica can follow the primary's commits over one connection.** With
+  `[cluster] commit_bus = "primary"` (or `REFHIR_COMMIT_BUS=primary`), a replica opens one WebSocket
+  to `/cluster/commits` on its `--primary-url`. The primary sends a note for each commit, with the
+  index keys it wrote. The replica applies each note to its snapshot and live queries, and does not
+  read the index log. When it misses a note or loses the connection, it reads the log, as before.
+  While every replica of a tenant is connected, the primary sends no Postgres `NOTIFY` for that
+  tenant. Every process needs the same `REFHIR_CLUSTER_SECRET`. The default, `"database"`, keeps
+  the current behavior. `/healthz?verbose=1` shows the stream under `commit_stream`. See
+  [The commit stream](docs/clustering.md#the-commit-stream).
+- **Tests of quantity, `ap`, and composite searches on SQLite and Postgres.** Each search states the
+  ids it must find. See [Searching by a quantity](docs/fhir-api.md#searching-by-a-quantity) for how
+  a search with a unit treats a value stored in another unit.
 - **Object storage for `$export` files and large `Binary` content.** The new `[objects]` section
   sets `backend = "s3"` to use any store with the S3 API and SigV4 signatures. A `Binary` larger
   than `binary_inline_limit` goes to the store under its SHA-256 before the write commits. FHIR
@@ -38,9 +50,37 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   it sends `ResumeFailed`, and the client does the full start. The Go and TypeScript clients do
   this on their own. A client that does not ask gets the same protocol as before
   ([Resume](docs/sync-protocol.md#resume)).
+- **R4 Subscription delivery survives a restart and a failover.** Delivery follows the change log
+  from a checkpoint in the new `feed_checkpoints` table. After a restart, or when a standby takes
+  over, the new process sends the notifications that the old one did not send. Each notification
+  has an `X-Refhir-Event-Id` header, which is the same when it is sent again, so a receiver can
+  drop duplicates. A failed notification keeps its place, so each Subscription gets its
+  notifications in commit order, and a failing endpoint does not hold up other Subscriptions. The
+  new `[subscriptions]` section sets the retries. `/healthz?verbose=1` shows the delivery lag and
+  the failing Subscriptions. **Schema migration 7 (SQLite), 8 (Postgres), or 12 (shared tenant
+  layout) adds the table** ([Subscriptions](docs/fhir-api.md#subscriptions)).
+- **Text search can read index rows.** With `[search] text_rows = true`, ReFHIR writes a row for
+  each word of the narrative, and a row for each three-character part of each string parameter.
+  `_text` and `:contains` then read those rows, and not every resource of the type. `_text`,
+  `_content`, and `:contains` ignore case and accents. Each word of a `_text` or `_content` value
+  must start a word of the resource. On the XS data set, the rows add 16% to the index log. The
+  switch is off by default, and with it off nothing changes. When it is turned on, the server
+  builds the rows at start
+  ([Searching text](docs/fhir-api.md#searching-text)).
 
 ### Changed
 
+- **A search in a UCUM unit finds the values stored in other units of the same dimension.**
+  `Observation?value-quantity=gt80|http://unitsofmeasure.org|kg` now finds 85000 g and 190 [lb_av],
+  and not only the values stored in kg. A value converts when its system is UCUM and the server
+  knows its unit. A composite search, and a unit with no system, do not convert
+  ([Searching by a quantity](docs/fhir-api.md#searching-by-a-quantity)). A quantity index now holds
+  each value whose code is a known UCUM unit in the canonical unit of its dimension, in place of
+  its own unit, so a write makes the same number of index rows as before. **Schema migration 6 (7 on Postgres, 11 in the
+  shared tenant layout) makes the first start after an upgrade rebuild each quantity index.** The
+  server runs these backfills as it starts, before it answers requests. The migration is
+  forward-only. Back up the database first, as for any migration
+  ([Schema migrations](docs/migrations.md)).
 - **A live sorted search changes only the entries that a commit wrote.** Before, each write that
   touched a live query ran the whole search again. Now the server keeps the last result of a plain
   sorted search whose page holds every match. It searches only the resources that the commits
@@ -61,9 +101,42 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   `Retry-After` ([Interactions](docs/fhir-api.md)).
 - **The REST benchmark report counts shed requests.** The table for each kind of request has a
   **Shed (503)** column, apart from **Wrong content**.
+- **A Subscription with no `channel.payload` gets an empty body.** This is what R4 specifies.
+  Before, the server sent the resource. To keep getting the resource, set `channel.payload`.
+- **A rest-hook endpoint that is not a public address goes to `error` at once.** Before, the
+  server tried it again, and the address failed the same way each time.
+- **A failed rest-hook notification is tried 8 times, with waits that double up to 60 seconds.**
+  Before, the attempts were at least 1.5 seconds apart. Set the attempts and the waits in
+  `[subscriptions]`.
+- **An empty tenant takes about 0.07 MB of the database, not 13 MB.** On a host that serves many
+  tenants (`--all-tenants`), every tenant had its own copy of the search parameters and value set
+  expansions of the packages that tenants share. Now a tenant reads them in place, and holds a row only
+  where it differs: a parameter still to be indexed, or an expansion that its own packages or
+  code systems change. Answers do not change, and neither do `served.disk_bytes` and
+  `served.storage_bytes`, which never counted these rows. **Schema migration 10 of the shared tenant
+  layout does this for the tenants that exist, and gives the space back to the disk.** It takes about
+  0.6 seconds for each tenant, as the server starts and before it answers requests. The migration is
+  forward-only. After the upgrade, a 0.2.1 binary refuses to start on the database. Back up the
+  database first ([Schema migrations](docs/migrations.md)). Databases that hold one tenant do not
+  change.
 
 ### Fixed
 
+- **`component-value-quantity` finds a blood pressure.** On an `Observation` with two or more
+  components, the search found nothing. The expression `Observation.component.value as Quantity`
+  failed on more than one value. A search expression now applies `as` to each value. This also
+  applies to the other R4 parameters that use `as` on a repeated element.
+- **The pages of a search do not repeat or skip a resource when others write.** The `next` link
+  held only the position of the next page. A create or a delete between two pages moved the
+  resources, so a page repeated or skipped one. The `next` link now also holds the time of the
+  first page, and each page reads the resources as they were at that time. A `next` link made
+  before this change still works, and reads the latest data.
+- **Observation and other profiled types keep the common search parameters.** A package can have
+  profiles of a type, such as `vitalsigns` for Observation. When the server read a profile before
+  the type itself, the type lost `_lastUpdated`, `_tag`, `_profile`, `_security`, `_source`,
+  `_text`, and `_content`. The order depended on the file system. Now a profile does not change the
+  parameters of its type. To get the missing parameters on an existing database, install the
+  package again.
 - **A composite search of a code and a value reads the index rows that can match.** A search such as
   `Observation?code-value-quantity=http://loinc.org|72514-3$gt5.005` read every Observation with the
   code, and then compared the value of each one. On 1,000 patients it read 24,378 Observations for
@@ -84,18 +157,20 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
 - **A compartment search reads the resources of its compartment.** `GET /Patient/{id}/Condition`
   read every Condition and kept those of the patient. Now it reads the Conditions that the index of
   each compartment parameter lists for the patient. A search by a token that is limited to one
-  patient is read in the same way. On the S benchmark data set (1,000 patients, 954,000 resources),
-  a patient's 14 Conditions took 4.2 s and now take 1.5 ms. A patient's 1,631 Observations took
-  67 s and now take 51 ms. A live query of a compartment now runs again only for a write to the
-  resources of that patient.
+  patient is read in the same way. On the S benchmark data set (1,000 patients, 951,444 resources),
+  the search for a patient's 14 Conditions read all 38,846 Conditions. Now it reads 14. The search
+  for a patient's 1,631 Observations read all 546,157 Observations. Now it reads 1,631. A live query
+  of a compartment now runs again only for a write to the resources of that patient.
 - **`_has` searches the other type first when that type holds less.**
-  `Patient?_has:Condition:patient:code=http://hl7.org/fhir/sid/icd-10|C00.0` asked each Patient
-  which Conditions refer to it. Now it finds the one Condition with that code, and then reads its
-  Patient. On the S data set it took 4.1 s and now takes 4.7 ms.
+  `Patient?_has:Condition:patient:code=http://hl7.org/fhir/sid/icd-10|C00.0` read all 1,123
+  Patients, and then the Conditions that refer to each one. On the S data set, that is all
+  38,846 Conditions. Now it finds the one Condition with that code, and then reads its Patient.
 - **A chain reads the resources that refer to what it found.**
   `Observation?subject:Patient.family=Abbott774&code=http://loinc.org|72514-3` decoded all 24,378
-  Observations with the code. Now it reads the Observations of the patients that the chain finds.
-  On the S data set it took 590 ms and now takes 14 ms.
+  Observations with the code. Now it reads the 167 Observations of the one patient that the chain
+  finds, and keeps the 10 with the code. When the patients have many Observations, it reads the ids
+  of the Observations with the code, and decodes only the matches. For `family=Ullrich385`
+  (8 patients, 7,224 Observations), it decodes 476 of the 24,378.
 - **A chain compares the type of a reference, not only its id.** A chain that found `Patient/1` also
   matched a reference to `Group/1`. Now it matches `Patient/1` only.
 

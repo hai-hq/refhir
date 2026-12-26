@@ -41,12 +41,21 @@ printf '* soft nofile 1048576\n* hard nofile 1048576\n' > /etc/security/limits.d
 process=refhir extra=''
 case "$role" in
   database)
-    process=postgres
+    process=postgres extra="--disk postgres=/data/postgres"
     "$dir/postgres.sh" install
     ;;
-  load) process=rest,sync,replay ;;
-  server) extra="--sqlite /data/run/refhir.sqlite" ;;
+  load) process=rest,sync,replay,feed,garage ;;
+  server) extra="--sqlite /data/run/refhir.sqlite --disk run=/data/run --disk search=/data/run/search" ;;
+  replica) extra="--disk search=/data/run/search" ;;
 esac
+# The prepared database goes on the data disk, where server.sh copies it by reference at each reset.
+if [ "$role" = server ] && mountpoint -q /data && [ -f "$dir/refhir.sqlite" ] && [ ! -L "$dir/refhir.sqlite" ]; then
+  mkdir -p /data/prepared
+  mv "$dir/refhir.sqlite" /data/prepared/refhir.sqlite
+  ln -s /data/prepared/refhir.sqlite "$dir/refhir.sqlite"
+fi
+# A user unit, such as a long run that systemd-run starts, keeps running after the user logs out.
+[ -z "${SUDO_USER:-}" ] || loginctl enable-linger "$SUDO_USER"
 cat > /etc/systemd/system/refhir-bench-hostd.service <<UNIT
 [Service]
 EnvironmentFile=$dir/machine.env

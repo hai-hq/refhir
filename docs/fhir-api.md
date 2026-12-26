@@ -257,6 +257,12 @@ resource gets its time the next time it is written.
   delete, the searches behind a chain, `_has` or `_include`, a live query, `$export` and the
   entries of a Bundle read every match. Without `_sort`, a page is in
   index order, which is not an order a client can rely on: send `_sort` for a stable one.
+- **All the pages of a search read the same snapshot.** The `next` link holds the time of the
+  first page. Each later page reads the resources as they were at that time. A write between two
+  pages does not move a resource to another page, so no resource is on two pages and none is
+  skipped. A resource that changes after the first page shows its version from the first page. To
+  see the changes, start the search again. A `next` link stays valid while the server keeps the
+  versions it reads.
 - `_sort` with a small `_count` costs about what the same search costs unsorted: it reads each
   match once and keeps only the first page. The time follows the number of matches the filters
   leave to be read, so a parameter whose index decides the match (`status`, `schedule`) keeps a
@@ -402,11 +408,90 @@ is every parameter of the type: `date` on an `Encounter` or an `Observation`, `c
   order is the same whatever zones were written. Dates that start at the same moment are in the
   order of their ids.
 
+### Searching by a quantity
+
+A `quantity` parameter, such as `value-quantity` on an `Observation`, takes a number, an optional
+prefix, and an optional unit: `[prefix]number|system|code`.
+
+- **A search with no unit compares the numbers only.** `value-quantity=gt80` finds 81 kg, 85000 g,
+  and 190 [lb_av].
+- **A search in a UCUM unit converts the UCUM values of the same dimension.**
+  `value-quantity=gt80|http://unitsofmeasure.org|kg` finds 81 kg, 85000 g, and 190 [lb_av],
+  because each is more than 80 kg. It does not find 180 cm, which is a length. A value converts
+  only when its system is `http://unitsofmeasure.org`.
+- **Some UCUM units do not convert.** A unit with an offset, such as `Cel`, does not convert, and
+  neither does a unit whose size varies, such as `mo` or `a`. A unit that the server does not know,
+  such as `mm[Hg]` or `mmol/L`, does not convert either. A search in one of these units finds only
+  the values stored in that unit.
+- **A code with no system, `gt80||kg`, matches the code or the unit text of the value.** It finds
+  a value of `{"value": 85, "unit": "kg"}` that has no system and no code. It does not convert.
+- **`ap` finds the values within 10% of the number.** `ap80|http://unitsofmeasure.org|kg` finds
+  the values from 72 kg to 88 kg, both included, in any unit of mass. When the number has few
+  decimals, the range is at least the precision of the number.
+- **A composite parameter compares the parts of one item.**
+  `code-value-quantity=http://loinc.org|29463-7$gt80|http://unitsofmeasure.org|kg` finds the body
+  weights above 80 kg. A composite parameter does not convert: this search does not find
+  85000 g. `component-code-value-quantity=http://loinc.org|8480-6$gt140` finds a
+  systolic pressure above 140. It does not find a blood pressure whose diastolic is above 140 and
+  whose systolic is not. Two separate parameters, `component-code` and
+  `component-value-quantity`, find that blood pressure too, because each can match a different
+  component.
+
+### Searching text
+
+`_text` searches the narrative of a resource (`text.div`, without the markup). `_content` searches
+every string in the resource. The `:contains` modifier searches the values of a string parameter,
+such as `name:contains=ller`.
+
+How these searches match depends on `[search] text_rows` (see
+[Configuration](configuration.md#search-search)).
+
+With `text_rows = false` (the default):
+
+- `_text` and `_content` find a resource whose text holds the value, case-insensitive.
+- `:contains` finds a resource with a value that holds the search value, case-insensitive.
+- The server checks each resource that the other parameters leave. With no other parameter, it
+  checks every resource of the type.
+
+With `text_rows = true`:
+
+- Text is folded before it is compared: lowercase, without accents, and in Unicode compatibility
+  form (NFKD). `José` and `JOSE` match the same searches. The ligature `ﬁ` matches `fi`.
+- A word is a run of letters and digits. Other characters separate words.
+- `_text` and `_content` find a resource when each word of the value starts a word of its text.
+  `_text=chest pain` finds "Pain in the chest". `_text=diabet` finds "diabetes" and "diabetic".
+  A value with no word (`_text=!!`) finds nothing.
+- `:contains` finds a resource with a folded value that holds the folded search value.
+- `_text:not` finds the resources that `_text` does not find. The same is true for `_content:not`.
+- A comma between values is OR, and a parameter given twice is AND, as for every parameter.
+- For `_text` and `:contains`, the server reads the index rows of the words and trigrams, so it
+  reads only the resources that can match. It then checks each of them, so the answer is exact.
+- `_content` has no index rows. The server checks each resource that the other parameters leave.
+- A `:contains` value with fewer than three characters after folding reads no trigram rows. The
+  server checks each resource that the other parameters leave, as with `text_rows = false`.
+- Without `_sort`, the matches come in id order, so a page does not repeat or skip a match.
+- A [live query](sync-protocol.md) on `_text` or `:contains` stays live. A write that makes a
+  resource match, or stop matching, runs the query again. A write to a resource that cannot match
+  does not.
+
+Index rows:
+
+- `_text` writes one row for each word of the narrative. A word is indexed by its first 40
+  characters. `_content` writes no rows, because a row for each word of the whole resource makes
+  the index log more than three times as large.
+- `:contains` uses one row for each trigram (three-character sequence) of each value of a string
+  parameter. Each string parameter has an index of its own.
+- A resource with more than 1,000 distinct words or trigrams for one parameter writes one overflow
+  row for that parameter, and no word or trigram rows. Each search of that parameter reads and
+  checks the resources with an overflow row.
+- Writes, updates, and deletes change the rows in the same commit as the resource.
+
 ## Operations
 
 | Operation | Where | Notes |
 |-----------|-------|-------|
 | `$everything` | `Patient/[id]` | Holds only the kinds of resource the caller's scopes let them read |
+| `$changes` | system | `GET`. Every committed change after a checkpoint, as NDJSON. Off by default. See [Change feed](#change-feed) |
 | `$export` | system, type, instance | Asynchronous (`202`, then `GET /export/{job}` and `GET /export/{job}/file`). Jobs are durable. With an object store, the status lists the file as a signed URL. See [Operations](operations.md#export-jobs) |
 | `$validate` | type, instance | Validates against the installed StructureDefinitions |
 | `$match` | `Patient`, `RelatedPerson` | Finds the Patients that may be the person a Patient resource describes, or the RelatedPersons that may be the person a RelatedPerson resource describes. See [Finding a patient](#finding-a-patient-patientmatch) and [Finding a carer or parent](#finding-a-carer-or-parent-relatedpersonmatch) |
@@ -889,15 +974,26 @@ token that writes one, or opens its `$websocket`, must be allowed to search all 
 query limit: the criteria's type and every type its `_has` and chained parameters reach. A token
 limited to one patient may do neither.
 
-**`rest-hook`.** Each notification is a `POST` to `channel.endpoint` with
-`Content-Type: application/fhir+json` (unless a `channel.header` entry sets another, in any
-case) and the full resource as the body. Any `2xx` is delivery. Redirects are not followed: a
-`3xx` is a failed delivery. A `rest-hook` channel with no endpoint fails the same way.
+**`rest-hook`.** Each notification is a `POST` to `channel.endpoint`. The body follows
+`channel.payload`, as R4 describes:
+
+- With `payload` set (for example `application/fhir+json`), the body is the full resource as JSON,
+  with `Content-Type: application/fhir+json`. A `channel.header` entry can set another
+  `Content-Type`, in any case. The server sends JSON for every `payload` value.
+- Without `payload`, the body is empty and the request has no `Content-Type`. Read the resource to
+  get its content.
+
+Each request has the header `X-Refhir-Event-Id`. Its value is
+`{commit}/{type}/{id}/_history/{version}`: the commit timestamp and the resource version. The value
+is the same each time the server sends that notification, so a receiver can use it to remove
+duplicates. Any `2xx` is delivery. The server does not follow redirects, so a `3xx` is a failed
+delivery. A `rest-hook` channel with no endpoint fails the same way.
 
 The endpoint must be a public address. The addresses its name resolves to are checked as the
 server connects, and a loopback, private, link-local or other internal one (a cloud metadata
 service, an admin port, the database) fails the delivery with `the endpoint is not a public
 address`, so whoever may write a Subscription cannot make the server call what only it can reach.
+This failure has no retry, and the Subscription goes to `error` at once.
 Set `[features] subscription_private_endpoints = true` where every receiver is on your own
 network. A failed delivery records only `the endpoint could not be reached`, that, or the HTTP
 status, never what the connection said.
@@ -907,7 +1003,48 @@ not answer holds up only its own. A tenant's server sends to at most 16 Subscrip
 at most 8 of those are ones whose last notification failed, so endpoints that are down do not keep
 the others waiting. A receiver that is behind loses nothing for it: the server holds about 1,024
 notifications for each Subscription in memory, and past that it matches the rest again from its log
-when it gets to them. Only a restart drops what waits.
+when it gets to them.
+
+**Delivery guarantees.** Delivery follows the change log from a checkpoint that the server stores
+in the database (the `feed_checkpoints` table). The log has no gaps below the published watermark,
+so the log itself is the outbox. No broker or other service is necessary.
+
+- **At least once.** The server sends each `rest-hook` notification until the receiver accepts it
+  or the attempts run out. A notification can come more than once, but only after a failure: a
+  restart, a failover, a timeout, or a receiver that answered after the server stopped waiting.
+  Use `X-Refhir-Event-Id` to remove duplicates.
+- **Order.** The notifications of one Subscription go out in commit order. A notification that
+  fails stays first, and the notifications after it wait until it is delivered or given up on.
+  The order of notifications across Subscriptions is not defined.
+- **A restart.** The server stores where delivery got to about once each second: the last commit
+  it matched, and for each Subscription with notifications still to send, the commit before the
+  oldest of them. After a restart, the server reads these values and matches those commits again.
+  It sends again what it delivered after the last stored value. The count of attempts starts
+  again.
+- **A failover.** Delivery runs in the process that holds the tenant's writer lease. A standby
+  that takes the lease reads the same checkpoint and continues from it. A process that lost the
+  lease cannot write the checkpoint.
+- **`websocket`.** A socket belongs to one process and closes when that process stops. The server
+  does not keep notifications for a closed socket. After a restart or a failover, open the socket
+  again. It gets the notifications of the commits that the new primary matches after the socket
+  opens, which can include commits from shortly before the restart. To find what changed while the
+  socket was closed, search with `_lastUpdated`.
+- **Stored state.** The checkpoint is a few small rows. A Subscription that is deleted, or set to
+  `off`, loses its row at the next write.
+
+`/healthz?verbose=1` shows how delivery is doing, in `subscriptions`:
+
+| Field | Meaning |
+|---|---|
+| `matched_ts` | The last commit that delivery matched. |
+| `checkpoint_ts` | The last commit that the stored checkpoint names. |
+| `lag_ts` | The number of commit timestamps between the published watermark and the oldest notification that is not delivered. |
+| `pending` | The number of Subscriptions with notifications still to send. |
+| `oldest_pending_ms` | How long the oldest notification that is not delivered has waited. |
+| `failing_count` | The number of Subscriptions whose last notification failed. |
+| `failing` | Up to 20 of them: `id`, the `attempts` made at the notification that waits, and `pending_ms`. |
+
+Set an alert on `lag_ts` or `oldest_pending_ms`.
 
 When the resource is itself a Subscription (a Subscription whose `criteria` are `Subscription` is
 told about every one that is written), its `channel.header` entries are left out of the body: they
@@ -916,8 +1053,8 @@ are credentials for its own receiver. Its `endpoint` is not, so do not put a sec
 `channel.header` is honored. Each entry is `Name: value` (for example
 `Authorization: Bearer 7f3c…`) and is added to the request. A name can be given once. An entry
 that is not a valid header, that repeats a name, or that sets `Host`, `Content-Length`,
-`Transfer-Encoding`, `Connection`, `Keep-Alive`, `Upgrade`, `TE`, `Trailer`, `Expect`, `Cookie` or
-a `Proxy-` header, makes the notification fail at once, with no request and no retry, and the
+`Transfer-Encoding`, `Connection`, `Keep-Alive`, `Upgrade`, `TE`, `Trailer`, `Expect`, `Cookie`,
+`X-Refhir-Event-Id` or a `Proxy-` header, makes the notification fail at once, with no request and no retry, and the
 Subscription goes to `error` as described below. Header values are stored in the Subscription
 like any other element, so anyone who can read the Subscription (or its history) can read them:
 use a credential that is good only for that receiver. Whoever may write a Subscription also
@@ -925,21 +1062,23 @@ chooses the URL the server posts to and the headers it sends. The endpoint can b
 address, and any address at all with `subscription_private_endpoints`, so grant that write as
 carefully as you would `$install`.
 
-`channel.payload` and `end` are **ignored**. The body is always the full resource as JSON, an
-absent `payload` does not make it empty as R4 says it should, and a Subscription does not expire.
+`end` is **ignored**: a Subscription does not expire.
 
-**Failures, retries and `status`.** A failed notification is tried three times a moment apart,
-then again each time the retry queue runs once the notification is due, which is at least a second
-and a half after its last attempt. The queue runs on every tick of a two second timer and after
-each commit, so a burst of commits does not use the attempts up. That is eight attempts in all,
-about ten seconds on a quiet server and never much less than seven. Before each retry the
-Subscription is read again: if it has been deleted, is `off` or sends somewhere else, the
-notification is dropped, and a header that was changed is the one sent. After the eighth attempt
-the notification is dropped, and the Subscription is updated as R4 describes:
+**Failures, retries and `status`.** Each Subscription has its own retry state. The server tries a
+failed notification three times, a moment apart. Then it waits before each next attempt. The first
+wait is 1.5 seconds, and each wait after it is two times longer, up to 60 seconds. By default the
+server makes 8 attempts in all, which takes about 47 seconds. To change the attempts and the waits,
+use `[subscriptions]` in the [configuration](configuration.md). The notifications that come after
+the failed one wait for it, so the order stays the same.
+
+Before each retry, the server reads the Subscription again. If the Subscription is deleted, is
+`off`, or has another endpoint, the server drops the notification. A changed header is the one that
+the server sends. After the last attempt, the server drops the notification and goes to the next
+one. It updates the Subscription as R4 describes:
 
 - `status` becomes `error` and `error` holds the time and what went wrong, at most 500
-  characters: after eight failed attempts, the attempts and the last failure; for a header that
-  cannot be sent, or a missing endpoint, which one.
+  characters: after the last failed attempt, the attempts and the last failure; for a header that
+  cannot be sent, a missing endpoint, or an address that is not public, which one.
 - This is written when the status changes, not for each failed notification. An endpoint that
   stays down leaves `error` as it was first written, and costs one new version.
 - Delivery goes on while the status is `error`. The next notification, or retry, that gets through
@@ -969,6 +1108,89 @@ lost, and a client that falls more than 1024 notifications behind and does not c
 disconnected. `status` never changes for this channel, since there is no delivery to fail.
 
 R5 topic-based Subscriptions (`SubscriptionTopic`) are not supported.
+
+## Change feed
+
+`GET /$changes` returns every committed change after a checkpoint, in commit order, as NDJSON. A
+data platform, a warehouse, or another service can follow every write with it, with no broker. The
+consumer keeps its own checkpoint, and the server keeps no state for it.
+
+To turn the feed on, set `feed_endpoint = true` under `[events]` in the
+[configuration](configuration.md). When the feed is off, the server answers `404`.
+
+### Read the feed
+
+1. Send `GET /$changes?since=0`.
+2. Process each line of the response.
+3. Store the value of the `X-Refhir-Checkpoint` response header.
+4. Send `GET /$changes?since={checkpoint}` to get the changes after it.
+
+The `Link` header with `rel="next"` holds the next request. A response with no lines is not the end
+of the feed. It means that no change of the types you asked for came after the checkpoint.
+
+| Parameter | Meaning |
+|-----------|---------|
+| `since` | The checkpoint: a value of `X-Refhir-Checkpoint`. The default is `0`, the start of the log. |
+| `_count` | The most resources in one response, from 1 to 10000. The default is 1000. A response never splits a commit, so a large transaction can go over this number. |
+| `_type` | A comma-separated list of resource types. The feed returns only these types. |
+| `_wait` | A number of seconds from 0 to 60. If no change comes after `since`, the server waits this long for a commit before it answers. The default is 0. |
+
+Each line is one changed resource:
+
+```json
+{"key":"Observation/o1","resourceType":"Observation","id":"o1","version":"42","ts":42,"deleted":false,"commitSize":2,"position":0,"resource":{"resourceType":"Observation","id":"o1","meta":{"versionId":"42","lastUpdated":"2026-12-25T10:00:00.000Z"},"status":"final"}}
+{"key":"Patient/p2","resourceType":"Patient","id":"p2","version":"42","ts":42,"deleted":false,"commitSize":2,"position":1,"resource":{"resourceType":"Patient","id":"p2","meta":{"versionId":"42","lastUpdated":"2026-12-25T10:00:00.000Z"}}}
+{"key":"Patient/p1","resourceType":"Patient","id":"p1","version":"43","ts":43,"deleted":true,"commitSize":1,"position":0,"resource":null}
+```
+
+| Field | Meaning |
+|-------|---------|
+| `key` | `{type}/{id}`. The changes to one resource are in the order they were written. |
+| `version` | The `meta.versionId` that the change wrote. |
+| `ts` | The commit timestamp. The resources of one transaction have the same `ts`. |
+| `deleted` | `true` for a delete. The `resource` of a delete is `null`. |
+| `commitSize` | The number of resources of this commit in the response. |
+| `position` | The place of this resource in its commit, from 0. |
+| `resource` | The resource as stored. |
+
+### What the feed promises
+
+- **No gaps.** The feed reads the log only up to the newest commit that is published. Every commit
+  at or below the checkpoint is in a response that you got, or it wrote nothing that you asked
+  for.
+- **At least once.** If you lose a response, ask again with the same checkpoint. To remove
+  duplicates, use the key and the version, or use `ts` as an idempotency key.
+- **Whole transactions.** A response never splits a commit. Use `ts`, `commitSize`, and
+  `position` to group the resources of one transaction.
+- **History.** The log keeps every version, so a new consumer can start at `since=0`.
+
+A replica serves the feed up to its own snapshot. To move the load of the consumers off the
+primary, send them to a replica.
+
+### Who may read the feed
+
+When SMART is on, the feed needs a token with a system read scope for each type that it returns,
+such as `system/Observation.read` or `system/*.rs`.
+
+- Without `_type`, the feed returns only the types that the token can read.
+- With `_type`, the server refuses the request with `403` if the token cannot read one of the
+  types.
+- A scope that is limited by a search, such as `system/Observation.rs?category=laboratory`, does
+  not let the feed return that type.
+- A `user/` or `patient/` scope does not let a token read the feed.
+- A `Binary` with a `securityContext` is returned only if the token can read the resource that it
+  names.
+
+The feed returns the resources of one tenant only: the tenant of the server that answers.
+
+If `view = "deidentified"` is set under `[events]`, the feed applies the
+[de-identified view](#de-identified-view) to each resource. A token with the `deidentified` scope
+gets the view in all cases. The view keeps the key, the id, and the version. Its pseudonyms stay
+the same from one response to the next, so a consumer can match records across responses.
+
+The [audit trail](governance.md) records each read of the feed as `changes-read`, with the
+checkpoint, the number of resources, and the types. It records a read even when `[audit] reads` is
+off.
 
 ## Reference checking
 
@@ -1109,6 +1331,8 @@ is given, so the client cannot leave it out. Such a token is also refused, with 
 - `$export` and its files, which would hand over whole records;
 - `/_audit`, `/_usage` and `/_requests`, which say who did what;
 - issuing a SMART Health Card, which signs the whole record.
+
+The [change feed](#change-feed) answers such a token in the view.
 
 Over `/sync` and MCP the same token gets the same view, on every query, push and tool call.
 

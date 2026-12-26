@@ -1412,7 +1412,8 @@ fn a_database_made_before_span_keys_has_them_built_when_the_new_release_starts()
         connection
             .execute_batch(
                 "DELETE FROM schema_migrations WHERE version >= 4; \
-                 DELETE FROM index_backfills; DELETE FROM backfill_parameter;",
+                 DELETE FROM index_backfills; DELETE FROM backfill_parameter; \
+                 DROP TABLE feed_checkpoints;",
             )
             .unwrap();
     }
