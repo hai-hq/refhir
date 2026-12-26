@@ -362,7 +362,11 @@ pub struct TenantHost {
     epoch: Instant,
     /// What the process is now: a standby becomes a primary when it takes over a tenant.
     role: RwLock<String>,
+    /// The commit stream's state, for `/healthz?verbose=1`.
+    commit_stream: RwLock<Option<StatusFn>>,
 }
+
+type StatusFn = Arc<dyn Fn() -> Value + Send + Sync>;
 
 type PoolStatsFn = Arc<dyn Fn(&str) -> Option<refhir_persistence::PoolStats> + Send + Sync>;
 
@@ -380,7 +384,13 @@ impl TenantHost {
             admin_failures: std::sync::Mutex::new(Vec::new()),
             pool_stats: RwLock::new(None),
             epoch: Instant::now(),
+            commit_stream: RwLock::new(None),
         })
+    }
+
+    /// What `/healthz?verbose=1` reports about the commit stream.
+    pub fn set_commit_stream_status(&self, status: impl Fn() -> Value + Send + Sync + 'static) {
+        *self.commit_stream.write().expect("commit stream") = Some(Arc::new(status));
     }
 
     pub fn config(&self) -> &HostConfig {
@@ -768,11 +778,16 @@ async fn host_healthz_full(
         tenants.insert(name, entry);
     }
     let ready = host.is_ready();
-    let body = json!({
+    let mut body = json!({
         "status": if ready { "ok" } else { "starting" },
         "role": host.role(),
         "tenants": Value::Object(tenants),
     });
+    if verbose {
+        if let Some(status) = host.commit_stream.read().expect("commit stream").as_ref() {
+            body["commit_stream"] = status();
+        }
+    }
     (
         if ready {
             StatusCode::OK

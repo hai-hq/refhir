@@ -55,6 +55,8 @@ sqlite_path = "/data/refhir.sqlite"
 # role = "primary"   # primary | standby | replica; REFHIR_ROLE
 # primary_url = "http://primary:8080"   # replicas send writes here; REFHIR_PRIMARY_URL
 # db_pool = 8        # most Postgres connections (SQLite: read connections, default 4); REFHIR_DB_POOL
+# commit_bus = "database"   # database | primary: how replicas hear of commits; REFHIR_COMMIT_BUS
+#                           # "primary" needs REFHIR_CLUSTER_SECRET on every process
 
 [tenants]
 # Serve every tenant of a shared Postgres database from this process, and create them over HTTP

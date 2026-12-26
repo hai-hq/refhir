@@ -2,6 +2,7 @@
 
 mod auth;
 mod cluster;
+pub mod commit_stream;
 mod governance;
 mod graphql;
 mod health;
@@ -25,6 +26,7 @@ use tokio::net::TcpListener;
 
 pub use auth::{FhirUserLookup, OidcConfig, SmartStore, SmartTrust};
 pub use cluster::{bootstrap_router, serve_bootstrap, Bootstrap};
+pub use commit_stream::{CommitFollower, CommitStream};
 pub use governance::{
     AuditConfig, Cidr, ClientRate, Costs, Governance, GovernanceConfig, ProxyConfig, QuotaConfig,
     QuotaLimits, RateLimitConfig, RequestLogConfig,
@@ -63,6 +65,29 @@ pub async fn serve(
         store,
         listener,
         config,
+        None,
+        shutdown_signal(),
+        shutdown_signal(),
+    )
+    .await
+}
+
+/// [`serve`], with `routes` answered outside every layer of the server (the commit stream).
+pub async fn serve_with_routes(
+    db: Arc<Database>,
+    catalog: Arc<RwLock<Catalog>>,
+    store: Arc<dyn ConformanceStore>,
+    listener: TcpListener,
+    config: ServerConfig,
+    routes: axum::Router,
+) -> std::io::Result<()> {
+    serve_until(
+        db,
+        catalog,
+        store,
+        listener,
+        config,
+        Some(routes),
         shutdown_signal(),
         shutdown_signal(),
     )
@@ -71,16 +96,22 @@ pub async fn serve(
 
 /// [`serve`], stopping when `shutdown` completes and giving up on the buffered rows when `force`
 /// does.
+#[allow(clippy::too_many_arguments)]
 async fn serve_until(
     db: Arc<Database>,
     catalog: Arc<RwLock<Catalog>>,
     store: Arc<dyn ConformanceStore>,
     listener: TcpListener,
     config: ServerConfig,
+    routes: Option<axum::Router>,
     shutdown: impl std::future::Future<Output = ()>,
     force: impl std::future::Future<Output = ()>,
 ) -> std::io::Result<()> {
     let (router, governance) = app_parts(db, catalog, store, config);
+    let router = match routes {
+        Some(routes) => routes.merge(router),
+        None => router,
+    };
     // The connection's address is what a caller with no token is told apart by.
     let server = axum::serve(
         listener,

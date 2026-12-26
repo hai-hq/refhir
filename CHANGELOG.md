@@ -12,6 +12,15 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
 
 ### Added
 
+- **A replica can follow the primary's commits over one connection.** With
+  `[cluster] commit_bus = "primary"` (or `REFHIR_COMMIT_BUS=primary`), a replica opens one WebSocket
+  to `/cluster/commits` on its `--primary-url`. The primary sends a note for each commit, with the
+  index keys it wrote. The replica applies each note to its snapshot and live queries, and does not
+  read the index log. When it misses a note or loses the connection, it reads the log, as before.
+  While every replica of a tenant is connected, the primary sends no Postgres `NOTIFY` for that
+  tenant. Every process needs the same `REFHIR_CLUSTER_SECRET`. The default, `"database"`, keeps
+  the current behavior. `/healthz?verbose=1` shows the stream under `commit_stream`. See
+  [The commit stream](docs/clustering.md#the-commit-stream).
 - **What a tenant takes on disk.** `GET /admin/tenants/{name}` answers `served.disk_bytes`, the disk
   the tenant's records take: every version of every resource (deleted ones included), attachments,
   search rows, and the tenant's share of the Postgres indexes on them. `served.audit_bytes` is the

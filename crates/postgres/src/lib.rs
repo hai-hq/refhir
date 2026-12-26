@@ -1102,6 +1102,10 @@ impl Persistence for PostgresPersistence {
         true
     }
 
+    fn set_announcing(&self, on: bool) {
+        self.announcer.set_quiet(!on);
+    }
+
     fn wait_for_publish(&self, timeout: std::time::Duration) -> bool {
         let own = match self.listener.as_ref() {
             Listener::Shared(subscription) => return subscription.wait(timeout),

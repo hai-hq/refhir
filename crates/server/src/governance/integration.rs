@@ -1329,6 +1329,7 @@ async fn rows_still_buffered_are_written_when_the_server_is_told_to_stop() {
             governance_store: Some(SharedGovernanceStore::new(rows.clone())),
             ..Default::default()
         },
+        None,
         async move {
             let _ = stopped.await;
         },
