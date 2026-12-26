@@ -157,6 +157,10 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   wrote all of the tenant's settings, so of two at once the later one undid the other. Now a change
   is made to the settings that the other one left. A `PATCH` for a tenant that is deleted meanwhile
   is a `409`. Before, it was a `200` and changed nothing.
+- **Rotating a tenant's health card key does not hide a settings change.** A process that rotated
+  the key before it had heard of a change another process made to that tenant took the change for
+  applied. It served the old settings until the tenant's next change or a restart. Now it applies
+  the change with the rotation.
 - **A replica does not go on refusing writes for a tenant that has room again.** After
   `GET /admin/tenants/{name}` on a replica, the replica compared the limit with the size it had
   measured then, and never measured again. Now only the primary, which writes, holds a tenant to

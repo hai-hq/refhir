@@ -1859,18 +1859,12 @@ impl TenantAdmin for Manager {
                 None
             }
         };
-        match cards.refresh(opened.auth_store.as_ref()) {
-            Ok(_) => {
-                if let Some(touched) = touched {
-                    *opened.applied.lock().expect("applied") = touched.updated_at;
-                }
-            }
-            Err(err) => {
-                // This process signs with the replaced key, which is still published, until the
-                // next pass over the registry reads the new one.
-                tracing::warn!("tenant `{name}`: the new health card key is not read yet: {err}");
-                self.cards_retry.store(true, Ordering::SeqCst);
-            }
+        let read = cards.refresh(opened.auth_store.as_ref());
+        if let Err(err) = &read {
+            // This process signs with the replaced key, which is still published, until the
+            // next pass over the registry reads the new one.
+            tracing::warn!("tenant `{name}`: the new health card key is not read yet: {err}");
+            self.cards_retry.store(true, Ordering::SeqCst);
         }
         tracing::info!(
             "tenant `{name}` signs its health cards with key {} (replacing {})",
@@ -1888,6 +1882,12 @@ impl TenantAdmin for Manager {
             .unwrap_or_default();
         if keys.first() != Some(&json!(rotated.kid)) {
             keys.insert(0, json!(rotated.kid));
+        }
+        // The key is in use, but the registry may hold a change this process has not seen yet, so
+        // what it says now is applied as any change is. Last, as that can open the tenant again,
+        // which flushes its audit trail.
+        if let (Ok(_), Some(touched)) = (read, touched) {
+            self.arc().apply_changes(name, &touched);
         }
         Ok(json!({
             "tenant": name,

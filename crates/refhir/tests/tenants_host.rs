@@ -2254,3 +2254,67 @@ fn changes_sent_to_one_tenant_at_the_same_moment_all_stand() {
         assert_eq!(body["public_url"], address, "round {round}: {body}");
     }
 }
+
+/// A process that lost the connection it hears announcements on looks at the registry only every
+/// few seconds. When it rotates a tenant's key before it has seen a change another process made, it
+/// serves that change too, and does not take its own rotation for all that was new.
+#[test]
+fn rotating_a_key_does_not_hide_a_change_made_just_before_it() {
+    let Some(admin) = admin_url("tenants host: a change before a rotation") else {
+        return;
+    };
+    let (database, app) = database_of_an_ordinary_role(&admin, "hostrotatechange");
+    let mut host = Host::start_with_package("rotate-change", &app, &[], refhir_fhir::cards_dir());
+    host.wait_ready();
+    let (status, body) = host.admin(
+        "POST",
+        "/admin/tenants",
+        Some(card_tenant("clinic", json!(true))),
+    );
+    assert_eq!(status, 201, "{body}");
+    host.wait_serving("clinic");
+    seed_card_material(&host, "clinic");
+
+    let mut registry = postgres::Client::connect(&database.url, postgres::NoTls).unwrap();
+    let mut server = postgres::Client::connect(&admin, postgres::NoTls).unwrap();
+    let mut accept_connections = |yes: bool| {
+        server
+            .batch_execute(&format!(
+                "ALTER DATABASE {} WITH ALLOW_CONNECTIONS {yes}",
+                refhir_postgres::test_support::database_name(&database.url)
+            ))
+            .unwrap();
+    };
+    accept_connections(false);
+    let ended = registry
+        .query(
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
+             WHERE datname = current_database() AND pid <> pg_backend_pid() \
+             AND query LIKE 'LISTEN %'",
+            &[],
+        )
+        .unwrap();
+    assert!(!ended.is_empty(), "nothing was listening");
+
+    let address = "https://gw.example.org/fhir/clinic";
+    let change = json!({"public_url": address, "limits": {"burst": 77}}).to_string();
+    let changed = registry
+        .execute(
+            "UPDATE refhir_tenants SET settings = settings || $1::text::jsonb, \
+             updated_at = now() WHERE name = 'clinic'",
+            &[&change],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+    let (status, rotated) = host.admin("POST", "/admin/tenants/clinic/health-cards/rotate", None);
+    assert_eq!(status, 200, "{rotated}");
+    let (_, body) = host.admin("GET", "/admin/tenants/clinic", None);
+    assert_eq!(body["settings"]["limits"]["burst"], 77, "{body}");
+    assert_eq!(body["served"]["limits"]["burst"], 77, "{body}");
+    accept_connections(true);
+
+    let card = issue_card(&host, "clinic");
+    assert_eq!(card_kid(&card), rotated["kid"].as_str().unwrap());
+    let claims = verified_claims(&card, &key_set(&host, "clinic")).unwrap();
+    assert_eq!(claims["iss"], format!("{address}/health-cards"));
+}
