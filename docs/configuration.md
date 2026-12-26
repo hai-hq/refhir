@@ -151,6 +151,80 @@ Installing the same version again, or a version older than the one the server ho
 | `refhir tenant create\|list\|show\|delete\|restore\|purge` | Add, list, remove and bring back the tenants of a shared Postgres database. See [Tenants](clustering.md#tenants-on-one-database) |
 | `refhir migrate --status\|--dry-run` | Report the database's schema version and what startup would do to it, without changing anything. See [Schema migrations](migrations.md) |
 
+## Search index (`[search]`)
+
+ReFHIR answers every search from the database by default. It can also keep a Tantivy index of each
+tenant on local disk and answer plain searches from it. Tantivy is in every build and in the release
+image, so it needs no build flag and no other service. These settings are in the same `[search]`
+table as `text_rows` ([Search](#search-search)).
+
+To turn on the index, set `backend = "tantivy"`:
+
+```toml
+[search]
+backend = "tantivy"
+route = ["token", "string", "reference", "uri", "sort", "total"]
+max_lag = "2s"
+
+[search.tantivy]
+dir = "/var/lib/refhir/search"
+serve = "each"
+```
+
+| Setting | Default | Meaning |
+|---------|---------|---------|
+| `backend` | `"database"` | `"database"` answers every search from the database. `"tantivy"` answers plain searches from the index. |
+| `route` | every kind | The kinds of search that can use the index: `token`, `string`, `reference`, `uri`, `date`, `number`, `quantity`, `sort`, and `total`. A search uses the index only when the list has every kind that the search uses. |
+| `max_lag` | `"2s"` | How far behind the database the index can be. Past it, searches use the database. Use `500ms` or `2s`. |
+| `tantivy.dir` | `"search"` | The directory that holds one directory for each tenant: `default` for a server with one tenant, and `tenant-{name}` for each tenant of an all-tenants host. |
+| `tantivy.serve` | `"each"` | Each ReFHIR process holds its own copy, and follows the commits that it applies. This is the only mode now. |
+
+### Which searches use the index
+
+A plain search `GET` uses the index, for example `GET /Observation?code=...` and
+`GET /Patient/123/Condition`. These always use the database:
+
+- Live queries on `/sync`, because they need the read set that only the database path records.
+- Searches inside a write: conditional create, update, and delete, assumptions, and the entries of
+  a transaction or a batch.
+- The searches that `_include`, `_revinclude`, a chain, and `_has` run.
+- A search that the index cannot answer exactly. The index answers token, string, reference, and
+  uri parameters with no modifier, `_id`, `_sort` by the parameters that sort as text, `_total`,
+  paging, and the compartment of the request. A date, number, quantity, composite, `near`, `_text`,
+  `_content`, `_filter`, a chain, `_has`, and every modifier use the database for now.
+- A parameter that reads the referenced resource, such as `patient` on `Observation`
+  (`subject.where(resolve() is Patient)`). Search by `subject=Patient/123` to use the index.
+- A compartment that a parameter of this kind decides, such as `GET /Patient/123/Encounter`. A
+  compartment that also lists the plain parameter, such as `subject` for `Observation` and
+  `Condition`, uses the index. This includes the compartment of a patient-scoped token.
+- A search when the index is behind by more than `max_lag`, has not caught up after a start, or
+  failed five times in a row. After five failures, searches use the database for 30 seconds.
+- A request with `X-Refhir-Min-Ts` above the index watermark, after a short wait.
+
+### How the index stays correct
+
+- The index follows the document log and the index log in commit order. It stores its watermark in
+  each Tantivy commit, and moves it only after a reader can see that commit. After a restart, it
+  continues from the stored watermark.
+- The index holds the database's own index keys for each resource, so a key range of the database
+  index is a term range of the Tantivy index. The two paths find the same resources in the same
+  order.
+- ReFHIR builds the query from the parsed search only. The tenant and the compartment of a
+  patient-scoped token come from the server, never from the query.
+- ReFHIR reads each resource of the page from the database at the index watermark. It checks the
+  resource again with the same checks as the database path, and it checks that the version is the
+  one the index matched. A failed check sends the request to the database path.
+- On the first start, and after a package changes the search parameters or the compartments,
+  ReFHIR builds a new copy from the start of the log. The database answers every search until the
+  copy has caught up.
+- When an all-tenants host purges a deleted tenant, it also deletes the tenant's index directory.
+- The audit event of a search records the path as `search path: index` or `search path: database`
+  in its outcome description, and the request log line has a `search_path` field. Both are present
+  only when `backend = "tantivy"`.
+
+The index holds identified data. Protect `tantivy.dir` as you protect the database: encrypt the
+disk, and keep the same retention and backups policy.
+
 ## Serving many tenants (`[tenants]`)
 
 Read when the process is started with `--all-tenants`. See

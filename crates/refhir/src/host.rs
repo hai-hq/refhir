@@ -1070,6 +1070,7 @@ impl Manager {
             deidentify: self.cfg.deidentify.clone(),
             mcp: self.cfg.mcp.clone(),
             events: self.cfg.events.clone(),
+            search: self.cfg.search.clone(),
             smart_trust: settings.smart_trust.clone(),
         };
         // Opened: the lease is the tenant's now.
@@ -1225,6 +1226,16 @@ impl Manager {
         match self.shared.purge_tenant(name) {
             Ok(rows) => {
                 tracing::info!("removed deleted tenant {name}: {rows} rows");
+                let index = self
+                    .cfg
+                    .search
+                    .tantivy_dir
+                    .join(refhir_server::search_tenant_dir(Some(name)));
+                if index.exists() {
+                    if let Err(err) = std::fs::remove_dir_all(&index) {
+                        tracing::warn!("search index of tenant `{name}` not removed: {err}");
+                    }
+                }
                 self.host.remove(name);
                 self.entries.lock().expect("entries").remove(name);
                 Some(rows)

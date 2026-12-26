@@ -403,6 +403,50 @@ impl Extractor {
         }
     }
 
+    /// Whether, on a resource of type `base`, every value this parameter reads is one that `other`
+    /// reads too, without reading another resource: `X.subject.where(resolve() is Patient)` and
+    /// `X.subject`. Operands rooted at another type read nothing from `base`.
+    pub fn reads_subset_of(&self, base: &str, other: &Extractor) -> bool {
+        let (Source::Path(mine), Source::Path(theirs)) = (&self.source, &other.source) else {
+            return false;
+        };
+        if self.kind != other.kind || other.reads_world() {
+            return false;
+        }
+        let theirs: Vec<(&str, Vec<&str>)> = theirs
+            .union_operands()
+            .into_iter()
+            .filter_map(|operand| operand.member_path())
+            .filter(|(root, _)| *root == base)
+            .collect();
+        mine.union_operands().into_iter().all(|operand| {
+            let Some(root) = operand.root_name() else {
+                return false;
+            };
+            if root != base {
+                let other_type = root.starts_with(|c: char| c.is_ascii_uppercase())
+                    && !matches!(root, "Resource" | "DomainResource");
+                return other_type;
+            }
+            let focus = operand.resolve_filter().map_or(operand, |(focus, _)| focus);
+            focus
+                .member_path()
+                .is_some_and(|path| theirs.contains(&path))
+        })
+    }
+
+    /// Whether what the parameter reads from a resource can change while the resource does not: a
+    /// referenced resource, the clock, a profile, or a value set.
+    pub fn reads_world(&self) -> bool {
+        match &self.source {
+            Source::Path(expr) => expr.depends_on_host(),
+            Source::Composite { focus, parts } => {
+                focus.depends_on_host() || parts.iter().any(|part| part.expr.depends_on_host())
+            }
+            _ => true,
+        }
+    }
+
     /// Whether the index range that `probe(query)` selects holds every resource of type `base` that
     /// matches, whenever it was stored. A search may then read that range in place of another
     /// parameter's and find the same matches.

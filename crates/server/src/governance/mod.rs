@@ -112,6 +112,8 @@ pub(crate) struct Finished<'a> {
     pub bytes_in: u64,
     pub bytes_out: u64,
     pub elapsed: Duration,
+    /// Which path answered a search, when the server has a search index.
+    pub search_path: Option<&'static str>,
 }
 
 pub struct Governance {
@@ -615,6 +617,7 @@ impl Governance {
                         query = query.as_deref(),
                         status = done.status,
                         elapsed_ms,
+                        search_path = done.search_path,
                         bytes_in = done.bytes_in,
                         bytes_out = done.bytes_out,
                         throttled,
@@ -1550,6 +1553,7 @@ mod tests {
             bytes_in: 0,
             bytes_out: 10,
             elapsed: Duration::from_millis(3),
+            search_path: None,
         };
         governance.finish(&scope, &done);
         governance.flush().await;

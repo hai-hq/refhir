@@ -90,6 +90,10 @@ pub(crate) async fn govern(
             bytes_in: declared.max(read.load(Ordering::Relaxed)),
             bytes_out: response_length(&response),
             elapsed: started.elapsed(),
+            search_path: response
+                .extensions()
+                .get::<crate::search::AnsweredBy>()
+                .map(|answered| answered.0.name()),
         },
     );
     response

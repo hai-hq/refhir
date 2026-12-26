@@ -116,6 +116,8 @@ pub struct ServerConfig {
     pub smart_trust: Option<crate::auth::SmartTrust>,
     /// `[events]`: the change feed at `GET /$changes`. Off by default.
     pub events: crate::feed::EventsConfig,
+    /// Where searches are answered (`[search]`).
+    pub search: crate::search::SearchConfig,
     /// How a test holds Subscription delivery back, and knows when it is done.
     #[cfg(test)]
     pub(crate) delivery: crate::jobs::DeliveryProbe,
@@ -188,6 +190,7 @@ impl Default for ServerConfig {
             mcp: crate::mcp::McpConfig::default(),
             smart_trust: None,
             events: crate::feed::EventsConfig::default(),
+            search: crate::search::SearchConfig::default(),
             #[cfg(test)]
             delivery: Default::default(),
         }
@@ -220,6 +223,8 @@ pub struct AppState {
     pub(crate) trust: crate::auth::TrustCell,
     /// The change feed, where it is served.
     pub(crate) feed: Option<Arc<crate::feed::FeedState>>,
+    /// The tenant's search index, when `[search] backend` names one.
+    pub(crate) search: Option<crate::search::SearchSetup>,
 }
 
 impl AppState {
@@ -564,6 +569,13 @@ pub fn tenant_app(
         mcp: Arc::default(),
         trust: crate::auth::TrustCell::new(config.smart_trust.clone()),
         feed,
+        search: crate::search::SearchSetup::open(
+            &config.search,
+            config.tenant.as_deref(),
+            &db,
+            &catalog,
+            config.min_ts_wait,
+        ),
     };
     let (sockets, stop) = (state.sockets.clone(), state.stop.clone());
     let delivery_health = state.delivery_health.clone();
@@ -829,25 +841,46 @@ async fn run_engine(
     crate::view::stamp(&mut args);
     // Whoever is running this is attributed in the audit trail by what the engine reports it
     // did, not by what the request said it would.
-    let audit = crate::governance::begin_audit(path, &args);
+    let mut audit = crate::governance::begin_audit(path, &args);
+    // Only the search the handler routed may use the index: the engine takes it for its first.
+    let route = crate::search::ROUTING
+        .try_with(|routing| routing.route.clone())
+        .ok()
+        .filter(|_| path.ends_with("/search"));
     let db = db.clone();
     let catalog = catalog.clone();
     let store = store.clone();
     let path = path.to_string();
     let outcome = match tokio::task::spawn_blocking(move || {
         let run = || refhir_fhir::commit_operation(store.as_ref(), &db, &catalog, &path, &args);
-        let result = match reads {
+        let read = || match reads {
             Reads::Content => run(),
             Reads::References => refhir_fhir::with_object_references(run),
         };
-        (result, refhir_fhir::take_search_work())
+        let (result, answered) = match route {
+            Some(route) => refhir_fhir::search_index::with_route(route, read),
+            None => (read(), None),
+        };
+        (result, answered, refhir_fhir::take_search_work())
     })
     .await
     {
-        Ok((result, work)) => {
+        Ok((result, answered, work)) => {
             let _ = SEARCH_WORK.try_with(|cell| cell.set(Some(work)));
+            if let Some(answered) = answered {
+                let _ = crate::search::ROUTING.try_with(|routing| routing.path.set(Some(answered)));
+                if let Some(audit) = audit.as_mut() {
+                    audit.search_path(answered.name());
+                }
+            }
             if let Ok(run) = &result {
-                crate::cluster::report_ts(run.ts);
+                // A page from the index is from its snapshot, which may be older than this one.
+                match answered {
+                    Some(refhir_fhir::search_index::SearchPath::Index(at)) => {
+                        crate::cluster::report_ts(at)
+                    }
+                    _ => crate::cluster::report_ts(run.ts),
+                }
             }
             result
         }
@@ -989,7 +1022,18 @@ async fn request_log(State(app): State<AppState>, request: Request<Body>, next: 
     let response = next.run(request).await;
     let status = response.status();
     let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
-    log_http_request(&method, uri.path(), uri.query(), status, elapsed_ms);
+    let search_path = response
+        .extensions()
+        .get::<crate::search::AnsweredBy>()
+        .map(|answered| answered.0.name());
+    log_http_request(
+        &method,
+        uri.path(),
+        uri.query(),
+        status,
+        elapsed_ms,
+        search_path,
+    );
     response
 }
 
@@ -999,6 +1043,7 @@ fn log_http_request(
     query: Option<&str>,
     status: StatusCode,
     elapsed_ms: f64,
+    search_path: Option<&str>,
 ) {
     let redacted = redact_query(query);
     let query = redacted.as_deref();
@@ -1009,6 +1054,7 @@ fn log_http_request(
             query,
             status = status.as_u16(),
             elapsed_ms,
+            search_path,
             "http request"
         );
     } else if status.is_client_error() {
@@ -1018,6 +1064,7 @@ fn log_http_request(
             query,
             status = status.as_u16(),
             elapsed_ms,
+            search_path,
             "http request"
         );
     } else {
@@ -1027,6 +1074,7 @@ fn log_http_request(
             query,
             status = status.as_u16(),
             elapsed_ms,
+            search_path,
             "http request"
         );
     }
@@ -2069,13 +2117,17 @@ async fn search(
     ask_for_default_page(&app, &mut args);
     let args = Value::Object(args);
     let path = format!("{resource_type}/search");
-    let (outcome, work) =
-        counting_search(execute(&app.db, &app.catalog, &app.store, &path, args)).await;
+    let ((outcome, work), answered) = routed_search(
+        &app,
+        &headers,
+        counting_search(execute(&app.db, &app.catalog, &app.store, &path, args)),
+    )
+    .await;
     let response = match outcome {
         Ok(result) => note_handling(render(StatusCode::OK, result.value, xml), lenient),
         Err(err) => note_handling(error_response(err), lenient),
     };
-    with_search_work(response, work)
+    with_search_work(with_search_path(response, answered), work)
 }
 
 /// The output of `run` and, when [`SEARCH_WORK_ENV`] is on, the search work it took.
@@ -2097,6 +2149,36 @@ fn with_search_work(mut response: Response, work: Option<refhir_fhir::SearchWork
     if let Some(value) = work.and_then(|work| header::HeaderValue::from_str(&work.to_string()).ok())
     {
         response.headers_mut().insert(SEARCH_WORK_HEADER, value);
+    }
+    response
+}
+
+/// Runs a plain search with the tenant's index lent to it, and says which path answered.
+async fn routed_search<T>(
+    app: &AppState,
+    headers: &HeaderMap,
+    work: impl std::future::Future<Output = T>,
+) -> (T, Option<refhir_fhir::search_index::SearchPath>) {
+    let Some(routing) = crate::search::routing(app.search.as_ref(), &app.db, headers) else {
+        return (work.await, None);
+    };
+    crate::search::ROUTING
+        .scope(routing, async {
+            let value = work.await;
+            let answered = crate::search::ROUTING.with(|routing| routing.path.get());
+            (value, answered)
+        })
+        .await
+}
+
+fn with_search_path(
+    mut response: Response,
+    answered: Option<refhir_fhir::search_index::SearchPath>,
+) -> Response {
+    if let Some(path) = answered {
+        response
+            .extensions_mut()
+            .insert(crate::search::AnsweredBy(path));
     }
     response
 }
@@ -2418,13 +2500,17 @@ async fn compartment_search(
     limit_to_patient(&app, &headers, uri.query(), &mut args);
     let lenient = handle_unreadable_values(&headers, &mut args);
     ask_for_default_page(&app, &mut args);
-    let (response, work) = counting_search(run_read(
+    let path = format!("{resource_type}/search");
+    let ((response, work), answered) = routed_search(
         &app,
-        &format!("{resource_type}/search"),
-        Value::Object(args),
-    ))
+        &headers,
+        counting_search(run_read(&app, &path, Value::Object(args))),
+    )
     .await;
-    with_search_work(note_handling(response, lenient), work)
+    with_search_work(
+        with_search_path(note_handling(response, lenient), answered),
+        work,
+    )
 }
 
 async fn meta_get(

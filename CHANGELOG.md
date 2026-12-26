@@ -27,6 +27,13 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   tenant. Every process needs the same `REFHIR_CLUSTER_SECRET`. The default, `"database"`, keeps
   the current behavior. `/healthz?verbose=1` shows the stream under `commit_stream`. See
   [The commit stream](docs/clustering.md#the-commit-stream).
+- **A search index beside the database, off by default.** With `[search] backend = "tantivy"`,
+  each ReFHIR process keeps a Tantivy index of each tenant in `[search.tantivy] dir`. It answers
+  plain token, string, reference, and URI searches from that index, with `_sort` and `_total`.
+  Every other search uses the database path. A search also uses the database path when the index
+  is more than `max_lag` behind. The server checks each result from the index against the database.
+  The default stays `backend = "database"`, and with it the search path does not change
+  ([Search index](docs/configuration.md#search-index-search)).
 - **Tests of quantity, `ap`, and composite searches on SQLite and Postgres.** Each search states the
   ids it must find. See [Searching by a quantity](docs/fhir-api.md#searching-by-a-quantity) for how
   a search with a unit treats a value stored in another unit.

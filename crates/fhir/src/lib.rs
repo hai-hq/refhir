@@ -90,5 +90,14 @@ pub use search::{
     Criteria, SortOrder, Work as SearchWork, AND, DEFAULT_COUNT, HANDLING, PATIENT_COMPARTMENT,
 };
 pub use submit::submission_writes;
+
+/// The search index seam: plans, routing, and the terms an index holds.
+pub mod search_index {
+    pub use crate::search::{
+        compartment_term, derived_terms, id_term_prefix, is_key_term, key_term, key_term_range,
+        sort_term_prefix, with_route, AccessFilter, IdPage, KeyRanges, Route, RouteCounters,
+        RouteKind, RoutePolicy, SearchIndex, SearchIndexError, SearchPath, SearchPlan,
+    };
+}
 pub use terms::INSTANCE;
 pub use text::{fold, start_text_rows, TextRows, MAX_TERMS, TEXT_ROWS_VERSION};

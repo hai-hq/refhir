@@ -886,6 +886,43 @@ impl Catalog {
         }
     }
 
+    /// Names this catalog's search definitions while it is held: a change to them makes a new
+    /// one. The search index compares it to the catalog it was built with.
+    pub fn search_id(&self) -> usize {
+        Arc::as_ptr(&self.core) as usize
+    }
+
+    /// A hash of the search parameters and compartments, the same for two catalogs that search
+    /// alike.
+    pub fn search_fingerprint(&self) -> u64 {
+        use std::fmt::Write;
+        use std::hash::Hasher;
+        struct Feed(std::collections::hash_map::DefaultHasher);
+        impl Write for Feed {
+            fn write_str(&mut self, text: &str) -> std::fmt::Result {
+                self.0.write(text.as_bytes());
+                Ok(())
+            }
+        }
+        let mut feed = Feed(std::collections::hash_map::DefaultHasher::new());
+        for model in self.core.types.values() {
+            let _ = write!(feed, "{}", model.name);
+            for param in &model.params {
+                let _ = write!(
+                    feed,
+                    "|{}|{:?}|{:?}|{:?}",
+                    param.name, param.kind, param.status, param.extractor
+                );
+            }
+        }
+        let _ = write!(feed, "{:?}", self.core.compartments);
+        feed.0.finish()
+    }
+
+    pub fn compartment_codes(&self) -> impl Iterator<Item = &str> {
+        self.core.compartments.keys().map(String::as_str)
+    }
+
     pub fn compartment(&self, code: &str) -> Option<&Compartment> {
         self.core.compartments.get(code)
     }
