@@ -153,6 +153,10 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   REST writes with `507`, but took every write a `/sync` socket sent. Now such a mutation fails with
   a `too-costly` outcome, also on a socket that was open before. Reads and deletes go on. See
   [Connections and limits per tenant](docs/clustering.md#connections-and-limits-per-tenant).
+- **A full tenant can still be read over MCP.** A tenant over its `storage_bytes` limit refused every
+  MCP request with `507`, also one that opened a session, read or searched. Now only the tools that
+  create or update a resource are refused, with a `too-costly` outcome. See
+  [Writes](docs/mcp.md#writes).
 - **Changes sent to one tenant at the same moment all stand.** Each `PATCH /admin/tenants/{name}`
   wrote all of the tenant's settings, so of two at once the later one undid the other. Now a change
   is made to the settings that the other one left. A `PATCH` for a tenant that is deleted meanwhile

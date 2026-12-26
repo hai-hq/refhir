@@ -431,6 +431,10 @@ The basis is required on every write unless `require_basis = false`, and the too
 and descriptions say so. Where it is required, an update or a delete must include the version of
 the resource it changes, so it cannot overwrite a version it never read.
 
+Where the server holds many tenants, a tenant over its
+[`storage_bytes` limit](clustering.md#connections-and-limits-per-tenant) is refused a create or an
+update, with a `too-costly` outcome. Reads, dry runs and deletes go on.
+
 A write runs as the token that made the connection: its scopes, its patient compartment and the
 server's validation apply as they do over REST. A connection held to the de-identified view
 cannot update a resource whose stored form has elements the view hides.

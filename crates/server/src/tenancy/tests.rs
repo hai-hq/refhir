@@ -1406,6 +1406,7 @@ fn only_requests_that_can_store_resources_count_against_the_storage_limit() {
         (Method::POST, "/oauth/token", false),
         (Method::POST, "/oauth/revoke", false),
         (Method::POST, "/graphql", false),
+        (Method::POST, "/mcp", false),
         (Method::DELETE, "/Patient/p1", false),
         (Method::GET, "/Patient", false),
     ] {

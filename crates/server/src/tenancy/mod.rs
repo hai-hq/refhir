@@ -567,9 +567,14 @@ impl TenantHost {
     }
 }
 
-/// The storage limit of the tenant a `/sync` socket is on. The host sees the socket's opening
-/// request and none of its messages, so the socket asks this before each one that writes, and is
-/// told by the limit and the measurement of that moment.
+tokio::task_local! {
+    /// The storage limit of the tenant whose request the task is serving.
+    static STORAGE_LIMIT: StorageLimit;
+}
+
+/// The storage limit of a tenant, for what the host cannot tell from the request alone: whether an
+/// MCP call writes, and what is sent over a `/sync` socket once it is open. Whoever runs such an
+/// operation asks this first, and is told by the limit and the measurement of that moment.
 #[derive(Clone)]
 pub(crate) struct StorageLimit {
     host: Arc<TenantHost>,
@@ -577,6 +582,11 @@ pub(crate) struct StorageLimit {
 }
 
 impl StorageLimit {
+    /// The one that holds for the request being served; `None` on a process that serves one tenant.
+    pub(crate) fn current() -> Option<Self> {
+        STORAGE_LIMIT.try_with(Self::clone).ok()
+    }
+
     /// Why operation `path` (`Patient/create`) may not run now: it can store more, and the tenant
     /// is over its limit.
     pub(crate) fn refuse(&self, path: &str) -> Option<String> {
@@ -683,24 +693,22 @@ async fn dispatch(State(host): State<Arc<TenantHost>>, request: Request<Body>) -
     let seen_path = path
         .as_ref()
         .map_or_else(|| request.uri().path(), |uri| uri.path());
-    let opens_socket = seen_path == "/sync";
     if stores_more(request.method(), seen_path) {
         if let Some(why) = host.refuse_if_full(&name) {
             return refusal(StatusCode::INSUFFICIENT_STORAGE, "too-costly", &why, None);
         }
     }
     let mut request = request;
-    if opens_socket {
-        request.extensions_mut().insert(StorageLimit {
-            host: host.clone(),
-            tenant: name.clone(),
-        });
-    }
     if let Some(path) = path {
         *request.uri_mut() = path;
     }
     let _in_flight = counters.begin();
-    let response = match app.router.clone().oneshot(request).await {
+    let limit = StorageLimit {
+        host: host.clone(),
+        tenant: name.clone(),
+    };
+    let served = STORAGE_LIMIT.scope(limit, app.router.clone().oneshot(request));
+    let response = match served.await {
         Ok(response) => response,
         Err(never) => match never {},
     };
@@ -712,6 +720,7 @@ async fn dispatch(State(host): State<Arc<TenantHost>>, request: Request<Body>) -
 /// create or install something (a create, a batch or transaction, `$install`, `$extract`, `$apply`,
 /// `$submit`). Reads, deletes, searches by `POST`, the other operations and the SMART endpoints
 /// are not: a tenant over its limit must still be able to sign in and delete its way back under it.
+/// Nor is `/mcp`, where a read is a `POST` too: a tool that writes asks [`StorageLimit`].
 fn stores_more(method: &Method, path: &str) -> bool {
     match *method {
         Method::PUT | Method::PATCH => true,
@@ -719,7 +728,9 @@ fn stores_more(method: &Method, path: &str) -> bool {
             let parts: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
             match parts.as_slice() {
                 [] => true,
-                [first] => !first.starts_with('$') && !matches!(*first, "oauth" | "graphql"),
+                [first] => {
+                    !first.starts_with('$') && !matches!(*first, "oauth" | "graphql" | "mcp")
+                }
                 [.., last] => matches!(*last, "$install" | "$extract" | "$apply" | "$submit"),
             }
         }
