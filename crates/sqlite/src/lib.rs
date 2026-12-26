@@ -17,6 +17,7 @@ use rusqlite::{
 };
 use serde_json::Value as JsonValue;
 
+mod bulk;
 mod lease;
 mod migrate;
 
@@ -60,6 +61,8 @@ pub struct SqlitePersistence {
     readers: Option<Arc<Pool<Inner>>>,
     lease: Arc<lease::LeaseState>,
     path: Option<Arc<PathBuf>>,
+    /// The writer's `synchronous` and `cache_size` before a bulk load changed them.
+    bulk: Arc<std::sync::Mutex<Option<bulk::Saved>>>,
 }
 
 impl SqlitePersistence {
@@ -110,6 +113,7 @@ impl SqlitePersistence {
             readers: None,
             lease: Arc::new(lease::LeaseState::default()),
             path: None,
+            bulk: Arc::new(std::sync::Mutex::new(None)),
         })
     }
 
@@ -726,6 +730,59 @@ impl Persistence for SqlitePersistence {
             let _ = tx.rollback();
             return Err(err);
         }
+        tx.commit().map_err(uncertain)
+    }
+
+    fn has_documents(&self) -> Result<bool, PersistError> {
+        let guard = self.read()?;
+        guard
+            .connection
+            .query_row("SELECT EXISTS (SELECT 1 FROM documents)", [], |row| {
+                row.get(0)
+            })
+            .map_err(definite)
+    }
+
+    fn begin_bulk_load(&self) -> Result<(), PersistError> {
+        let guard = self.inner.lock()?;
+        let saved = bulk::begin(&guard.connection)?;
+        self.bulk.lock().expect("bulk").get_or_insert(saved);
+        Ok(())
+    }
+
+    fn write_bulk(
+        &self,
+        documents: &[DocumentLogEntry],
+        indexes: &[PersistenceIndexEntry],
+    ) -> Result<(), PersistError> {
+        // In primary-key order, so each insert lands next to the one before it.
+        let mut documents = documents.to_vec();
+        documents.sort_by(|left, right| {
+            (left.ts, &left.id.tablet, &left.id.id).cmp(&(right.ts, &right.id.tablet, &right.id.id))
+        });
+        let mut indexes = indexes.to_vec();
+        indexes.sort_by(|left, right| {
+            (&left.index_id, &left.key, left.ts).cmp(&(&right.index_id, &right.key, right.ts))
+        });
+        self.write(&documents, &indexes, ConflictStrategy::Error)
+    }
+
+    fn end_bulk_load(&self) -> Result<(), PersistError> {
+        let Some(saved) = self.bulk.lock().expect("bulk").take() else {
+            return Ok(());
+        };
+        let guard = self.inner.lock()?;
+        bulk::end(&guard.connection, saved)
+    }
+
+    fn discard_after(&self, ts: Timestamp) -> Result<(), PersistError> {
+        let mut guard = self.inner.lock()?;
+        let tx = guard.connection.transaction().map_err(definite)?;
+        let after = i64_ts(ts)?;
+        tx.execute("DELETE FROM documents WHERE ts > ?1", params![after])
+            .map_err(definite)?;
+        tx.execute("DELETE FROM indexes WHERE ts > ?1", params![after])
+            .map_err(definite)?;
         tx.commit().map_err(uncertain)
     }
 

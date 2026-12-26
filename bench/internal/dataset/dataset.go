@@ -88,6 +88,29 @@ func Files(dir string) (shared, patients []string, err error) {
 	return shared, patients, err
 }
 
+// Dirs lists the folders that hold the Bundles of a data folder, for `refhir import`, and how many
+// Bundles and bytes they hold.
+func Dirs(dir string) (dirs []string, bundles int, bytes int64, err error) {
+	shared, patients, err := Files(dir)
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	seen := map[string]bool{}
+	for _, path := range append(shared, patients...) {
+		info, err := os.Stat(path)
+		if err != nil {
+			return nil, 0, 0, err
+		}
+		bytes += info.Size()
+		if parent := filepath.Dir(path); !seen[parent] {
+			seen[parent] = true
+			dirs = append(dirs, parent)
+		}
+	}
+	slices.Sort(dirs)
+	return dirs, len(shared) + len(patients), bytes, nil
+}
+
 type object = map[string]any
 
 // bundle is one patient's file.

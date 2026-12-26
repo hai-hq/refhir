@@ -43,6 +43,8 @@ type Target struct {
 	Variant string `json:"variant,omitempty"`
 	// DCRToken is set when SMART is on: the harness registers a client with it.
 	DCRToken string `json:"dcr_token,omitempty"`
+	// Imported is what `refhir import` loaded before the server started, when Options.Import was set.
+	Imported *Imported `json:"-"`
 	// Setup names the machines of a Suite D setup, such as medium-two (bench/infra/aws.sh).
 	Setup string `json:"setup,omitempty"`
 	// Tenants are the tenants the server serves from one Postgres database (--all-tenants), and
@@ -84,6 +86,8 @@ type Options struct {
 	// Reset is a command that puts the remote server in the state the next cells need. It gets
 	// BENCH_STATE (empty or prepared), BENCH_VARIANT and BENCH_CONFIG, and rewrites the targets file.
 	Reset string
+	// Import lists folders that `refhir import` loads before a local server starts (bench/data).
+	Import []string
 	// Restart is a command that stops the remote primary and starts it again on the same database.
 	// It gets BENCH_RESTART (soft or hard).
 	Restart string

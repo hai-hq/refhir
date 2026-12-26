@@ -40,6 +40,18 @@ impl WriteLog {
         }
     }
 
+    /// Drops every commit at or before `ts`.
+    pub fn forget_through(&mut self, ts: Timestamp) {
+        let Ok(next) = ts.succ() else {
+            self.by_index.clear();
+            return;
+        };
+        self.by_index.retain(|_, by_ts| {
+            *by_ts = by_ts.split_off(&next);
+            !by_ts.is_empty()
+        });
+    }
+
     pub fn is_stale(&self, reads: &ReadSet, from: Timestamp, to: Timestamp) -> Option<OccConflict> {
         let mut visited = 0u64;
         let found = self.first_stale(reads, from, to, &mut visited);

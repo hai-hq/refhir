@@ -12,6 +12,12 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
 
 ### Added
 
+- **Bulk import.** `refhir import` loads transaction Bundles, single resources, and NDJSON files
+  into an empty database. It validates, assigns ids, and indexes each resource with the code of the
+  FHIR API, and writes many Bundles in one commit: `COPY` on Postgres, and large transactions on
+  SQLite. Readers and replicas see the data when the import ends. A server does not start on a
+  database with an unfinished import, and the same command run again loads it from the start. The
+  benchmark harness uses it for scales that start with M or L. See [Bulk import](docs/import.md).
 - **A replica can follow the primary's commits over one connection.** With
   `[cluster] commit_bus = "primary"` (or `REFHIR_COMMIT_BUS=primary`), a replica opens one WebSocket
   to `/cluster/commits` on its `--primary-url`. The primary sends a note for each commit, with the
