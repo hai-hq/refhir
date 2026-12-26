@@ -196,7 +196,7 @@ approval = true
 # Word and trigram rows for _text and :contains. See docs/configuration.md.
 text_rows = false
 # Where searches are answered. "database" (the default) answers every search from the database.
-# "tantivy" keeps a Tantivy index of each tenant on local disk and answers plain searches from it.
+# "tantivy" (experimental) keeps a Tantivy index of each tenant on local disk and answers plain searches from it.
 # Live queries and searches inside a write always use the database. See docs/configuration.md.
 # backend = "tantivy"
 # route = ["token", "string", "reference", "uri", "sort", "total"]

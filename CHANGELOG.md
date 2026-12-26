@@ -88,6 +88,8 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
 
 ### Changed
 
+- **Tantivy search support is experimental.** The server logs a warning at start when
+  `search.backend = "tantivy"`. Its settings and behavior can change in a minor release.
 - **A search in a UCUM unit finds the values stored in other units of the same dimension.**
   `Observation?value-quantity=gt80|http://unitsofmeasure.org|kg` now finds 85000 g and 190 [lb_av],
   and not only the values stored in kg. A value converts when its system is UCUM and the server

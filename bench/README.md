@@ -148,7 +148,7 @@ If the connection stops, run `setup.sh` again. It uses each part that is already
 | Key | Holds | A new key comes with |
 | --- | --- | --- |
 | `bench/datasets/synthea/<scale>/<synthea-version>-seed-<seed>/` | The Synthea output, `settings.json`, and `manifest.json` | Another Synthea version or seed in `data/build.sh` |
-| `bench/datasets/prepared/<scale>/<refhir-version>/<packages-sha256>/` | `refhir.sqlite`, `refhir.dump`, their `.packages` files, the `load-*.json` files, and `manifest.sha256` | Another ReFHIR release or another packages bundle |
+| `bench/datasets/prepared/<scale>/<refhir-version>-<commit>/<packages-sha256>/` | `refhir.sqlite`, `refhir.dump`, their `.packages` files, the `load-*.json` files, and `manifest.sha256` | Another ReFHIR commit or another packages bundle |
 | `bench/results/<run-folder>/` | One results folder | Each run |
 
 - A key is complete when it holds `SHA256SUMS`. An upload writes that file last, so a stopped upload is not used.
@@ -161,7 +161,7 @@ If the connection stops, run `setup.sh` again. It uses each part that is already
 To remove a key, use your own AWS sign-in, because the machines cannot delete. Check the key before you remove it: versioning is off, so you cannot get it back.
 
 ```bash
-aws s3 rm --recursive s3://haihq-research-<account-id>/bench/datasets/prepared/S/0.2.1/<packages-sha256>/
+aws s3 rm --recursive s3://haihq-research-<account-id>/bench/datasets/prepared/S/0.2.1-<commit>/<packages-sha256>/
 ```
 
 ### Upload the results
@@ -381,7 +381,7 @@ Suite D measures plain ReFHIR at a small and a medium tier, and compares each op
 
 ```bash
 go run ./rest --targets targets.json --reset ./reset.sh --dataset data/sets/M1 --tier medium \
-    --arms database,text-rows,tantivy --workloads search-d,search-knee,parity,search-writes,paging,saturation
+    --arms database,text-rows --workloads search-d,search-knee,parity,search-writes,paging,saturation
 go run ./sync --targets targets.json --reset ./reset.sh --tier medium --scenarios 12 --server-arm commit-stream
 go run ./feed --targets targets.json --reset ./reset.sh --restart ./restart.sh --tier medium --server-arm feed
 ```

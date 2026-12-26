@@ -98,6 +98,8 @@ dataset() {
   [[ $version =~ ^[0-9A-Za-z.+-]+$ ]] || die "no version from $dir/refhir --version"
   packages=$(run_out '<packages-sha256>' sha256sum "$dir/refhir-packages.bundle" | cut -d' ' -f1)
   manifest=$(run_out '<manifest-sha256>' sha256sum "$set/manifest.json" | cut -d' ' -f1)
+  # A release number holds many commits, and a commit can change the index rows.
+  [ -z "${BENCH_REFHIR_COMMIT:-}" ] || version=$version-${BENCH_REFHIR_COMMIT:0:12}
   prepared=bench/datasets/prepared/$scale/$version/$packages
   if complete "$prepared"; then
     echo "prepared databases from $s3/$prepared"
