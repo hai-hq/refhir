@@ -44,7 +44,7 @@ func (d *dOptions) flags(fs *flag.FlagSet) {
 	d.arms = []string{"database"}
 	d.binarySizes = []int{1, 5, 20}
 	d.binaryRates = []float64{1, 10}
-	fs.Func("arms", "Suite D: the arms to run, one server each, such as database,tantivy (default database)", func(s string) error {
+	fs.Func("arms", "Suite D: the arms to run, one server each, such as database,text-rows (default database)", func(s string) error {
 		d.arms = list(s)
 		for _, name := range d.arms {
 			if _, err := arms.Find(name); err != nil {

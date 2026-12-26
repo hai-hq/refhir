@@ -153,6 +153,8 @@ Installing the same version again, or a version older than the one the server ho
 
 ## Search index (`[search]`)
 
+Tantivy support is experimental. Its settings and behavior can change in a minor release.
+
 ReFHIR answers every search from the database by default. It can also keep a Tantivy index of each
 tenant on local disk and answer plain searches from it. Tantivy is in every build and in the release
 image, so it needs no build flag and no other service. These settings are in the same `[search]`

@@ -568,7 +568,7 @@ jobs:
       - name: Suite D, REST sub-suites on SQLite
         run: >-
           go run ./rest --local --package-bundle refhir-packages.bundle --dataset data/sets/XS --tier small
-          --arms database,text-rows,feed,tantivy
+          --arms database,text-rows,feed
           --workloads search-d,search-knee,parity,search-writes,paging,restart,binary,objects-compat,export-group
           --rate 10 --write-rate 10 --paging-count 100 --paging-hold 5s --paging-writes 5
           --binary-sizes 1 --binary-rates 1 --saturation-start 10 --saturation-max 40

@@ -126,7 +126,7 @@ for role in "${roles[@]}"; do
   if [ "$role" = load ] && [ -n "$scale" ]; then
     ssh_to "$host" "sudo $remote/detach.sh dataset $remote/s3.sh dataset $scale"
     prepared=$(ssh_to "$host" cat "$remote/prepared.key")
-    [ "$DRY_RUN" != 1 ] || prepared=bench/datasets/prepared/$scale/'<version>/<packages-sha256>'
+    [ "$DRY_RUN" != 1 ] || prepared=bench/datasets/prepared/$scale/'<version>-<commit>/<packages-sha256>'
     case "$prepared" in bench/datasets/prepared/*) ;; *) echo "setup.sh: the load machine has no prepared key" >&2; exit 1 ;; esac
   fi
 done

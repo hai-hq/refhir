@@ -436,6 +436,9 @@ fn serve(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     };
     check_role(&cfg)?;
     check_commit_bus(&cfg)?;
+    if cfg.search.backend == refhir_server::SearchBackend::Tantivy {
+        tracing::warn!("search.backend = \"tantivy\" is experimental");
+    }
     // A tenant's files are its own: another tenant's process on this host must not write in them.
     if let Some(tenant) = &cfg.tenant {
         if cfg.export_dir == "export" {

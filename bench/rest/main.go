@@ -3,7 +3,7 @@
 //
 //	go run ./rest --local --dataset data/sets/S --backend sqlite
 //	go run ./rest --targets targets.json --dataset data/sets/M --workloads crud,search,mixed
-//	go run ./rest --targets targets.json --dataset data/sets/M1 --tier medium --arms database,tantivy --workloads search-d,saturation
+//	go run ./rest --targets targets.json --dataset data/sets/M1 --tier medium --arms database,text-rows --workloads search-d,saturation
 //
 // bench/README.md says how to run it, and what each field of the result means.
 package main

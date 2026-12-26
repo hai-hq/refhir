@@ -350,11 +350,14 @@ the prepared databases load through the API.
 
 ### D-1
 
+The Tantivy arm is out of the runs while Tantivy support is experimental. To run it, add `tantivy`
+to `--arms`.
+
 Run the arms one after the other on the same setup. `--rate` is the expected peak of the tier:
 
 ```bash
 ./rest --targets targets.json --reset ./reset.sh --dataset dataset --tier medium --rate 500 \
-    --arms database,text-rows,tantivy \
+    --arms database,text-rows \
     --workloads search,complex,search-d,search-knee,parity,search-writes,paging,restart
 ```
 
