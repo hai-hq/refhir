@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"time"
 )
@@ -158,6 +160,15 @@ func (b *Bundle) Next() string {
 		}
 	}
 	return ""
+}
+
+// NextFrom is the address of the next page, or empty. A relative link is read against base.
+func (b *Bundle) NextFrom(base string) string {
+	next := b.Next()
+	if u, err := url.Parse(next); next == "" || err == nil && u.IsAbs() {
+		return next
+	}
+	return strings.TrimSuffix(base, "/") + "/" + strings.TrimPrefix(next, "/")
 }
 
 // ParseBundle reads a Bundle.

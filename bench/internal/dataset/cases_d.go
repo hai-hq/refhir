@@ -30,7 +30,8 @@ type ManifestD struct {
 var (
 	// DKinds run in the search workloads of Suite D.
 	DKinds = []string{"broad", "text", "content", "contains", "sort-date", "total-large",
-		"weight-gt", "weight-gt-ucum", "weight-ap", "weight-composite", "bp-composite"}
+		"weight-gt", "weight-gt-ucum", "weight-ap", "weight-composite", "bp-composite",
+		"subject", "subject-include", "subject-revinclude"}
 	// PagingKind is the search the paging cell pages through.
 	PagingKind = "paging"
 )
@@ -183,8 +184,12 @@ func startsWord(text, w string) bool {
 	return false
 }
 
-// holds reports whether the folded text holds w. This is how they match with text rows off.
+// holds reports whether the folded text holds w.
 func holds(text, w string) bool { return strings.Contains(fold(text), w) }
+
+// lowered reports whether the lowercase text holds w, with its accents. This is how _text,
+// _content and :contains match with text rows off.
+func lowered(text, w string) bool { return strings.Contains(strings.ToLower(text), w) }
 
 // agreeing counts the resources that match w in each of several ways. A case is kept only when
 // every way gives one count, so that every arm and every reading of the parameter agrees on it.
@@ -235,26 +240,29 @@ func describeD(patients []string) ([]Case, error) {
 	// _text on the narrative of CarePlan, the type that Synthea writes a narrative for.
 	for _, w := range spread(all.narrated, 3*perKind) {
 		add("text", "CarePlan", "/CarePlan?_text="+q(w)+"&_count=20", "", func(b *bundle) []int {
-			var prefix, inside int
+			var prefix, inside, lower int
 			for _, r := range b.byType["CarePlan"] {
 				text := narrative(r)
 				prefix += btoi(startsWord(text, w))
 				inside += btoi(holds(text, w))
+				lower += btoi(lowered(text, w))
 			}
-			return []int{prefix, inside}
+			return []int{prefix, inside, lower}
 		})
 	}
 	// _content on Condition and Observation, with words of their codes' text.
 	for _, resource := range []string{"Condition", "Observation"} {
 		for _, w := range spread(all.words[resource], 2*perKind) {
 			add("content", resource, "/"+resource+"?_content="+q(w)+"&_count=20", "", func(b *bundle) []int {
-				out := make([]int, 4)
+				out := make([]int, 6)
 				for _, both := range b.stringsOf(resource) {
 					every, texts := both[0], both[1]
 					out[0] += btoi(anyOf(every, w, startsWord))
 					out[1] += btoi(anyOf(every, w, holds))
 					out[2] += btoi(anyOf(texts, w, startsWord))
 					out[3] += btoi(anyOf(texts, w, holds))
+					out[4] += btoi(anyOf(every, w, lowered))
+					out[5] += btoi(anyOf(texts, w, lowered))
 				}
 				return out
 			})
@@ -276,7 +284,8 @@ func describeD(patients []string) ([]Case, error) {
 				}
 				wide = append(wide, str(name, "text"))
 			}
-			return []int{btoi(anyOf(narrow, g, holds)), btoi(anyOf(append(narrow, wide...), g, holds))}
+			all := append(narrow, wide...)
+			return []int{btoi(anyOf(narrow, g, holds)), btoi(anyOf(all, g, holds)), btoi(anyOf(narrow, g, lowered)), btoi(anyOf(all, g, lowered))}
 		})
 	}
 	// _sort=-date on broad searches.
@@ -301,8 +310,9 @@ func describeD(patients []string) ([]Case, error) {
 			return one(where(b.byType["Observation"], coded(code)))
 		})
 	}
-	// Quantities on body weight. A value of 80 kg or more matches gt80: the range of the stored
-	// value reaches above 80. ap80 takes the values within 10%, from 72 to 88.
+	// Quantities on body weight. The server compares a stored value as an exact number, so gt80
+	// finds the values above 80. ap80 takes the values within 10%, from 72 to 88. A search in a UCUM
+	// unit also finds the values of the same dimension in other units.
 	weights := func(keep func(v float64, unit string, isUCUM bool) bool) func(*bundle) []int {
 		return func(b *bundle) []int {
 			return one(where(b.byType["Observation"], func(o object) bool {
@@ -311,11 +321,21 @@ func describeD(patients []string) ([]Case, error) {
 			}))
 		}
 	}
+	gtKg := func(v float64, unit string, isUCUM bool) bool {
+		value, bound, same := ucumCompare(v, unit, 80, "kg")
+		return isUCUM && same && value > bound
+	}
+	apKg := func(v float64, unit string, isUCUM bool) bool {
+		low, lowBound, same := ucumCompare(v, unit, 72, "kg")
+		_, highBound, _ := ucumCompare(v, unit, 88, "kg")
+		return isUCUM && same && low >= lowBound && low <= highBound
+	}
 	kg := "|" + ucum + "|kg"
-	add("weight-gt", "Observation", "/Observation?code="+q(weightCode)+"&value-quantity=gt80&_count=20", "", weights(func(v float64, _ string, _ bool) bool { return v >= 80 }))
-	add("weight-gt-ucum", "Observation", "/Observation?code="+q(weightCode)+"&value-quantity="+q("gt80"+kg)+"&_count=20", "", weights(func(v float64, unit string, isUCUM bool) bool { return isUCUM && unit == "kg" && v >= 80 }))
-	add("weight-ap", "Observation", "/Observation?code="+q(weightCode)+"&value-quantity="+q("ap80"+kg)+"&_count=20", "", weights(func(v float64, unit string, isUCUM bool) bool { return isUCUM && unit == "kg" && v >= 72 && v <= 88 }))
-	add("weight-composite", "Observation", "/Observation?code-value-quantity="+q(weightCode+"$gt80"+kg)+"&_count=20", "", weights(func(v float64, unit string, isUCUM bool) bool { return isUCUM && unit == "kg" && v >= 80 }))
+	add("weight-gt", "Observation", "/Observation?code="+q(weightCode)+"&value-quantity=gt80&_count=20", "", weights(func(v float64, _ string, _ bool) bool { return v > 80 }))
+	add("weight-gt-ucum", "Observation", "/Observation?code="+q(weightCode)+"&value-quantity="+q("gt80"+kg)+"&_count=20", "", weights(gtKg))
+	add("weight-ap", "Observation", "/Observation?code="+q(weightCode)+"&value-quantity="+q("ap80"+kg)+"&_count=20", "", weights(apKg))
+	// A composite compares in the unit of the search only.
+	add("weight-composite", "Observation", "/Observation?code-value-quantity="+q(weightCode+"$gt80"+kg)+"&_count=20", "", weights(func(v float64, unit string, isUCUM bool) bool { return isUCUM && unit == "kg" && v > 80 }))
 	// Blood pressure: only a composite can say that one component has both the code and the value.
 	for _, bp := range []struct {
 		code  string
@@ -326,7 +346,7 @@ func describeD(patients []string) ([]Case, error) {
 			return one(where(b.byType["Observation"], func(o object) bool {
 				for _, c := range list(o, "component") {
 					v, unit, isUCUM, ok := quantityOf(child(c, "valueQuantity"))
-					if ok && isUCUM && unit == "mm[Hg]" && v >= bp.limit && slices.Contains(codings(c, "code"), bp.code) {
+					if ok && isUCUM && unit == "mm[Hg]" && v > bp.limit && slices.Contains(codings(c, "code"), bp.code) {
 						return true
 					}
 				}
@@ -428,6 +448,26 @@ func quantileDay(days []string, counts map[string]int, p float64) string {
 		}
 	}
 	return days[len(days)-1]
+}
+
+// subjectKinds maps a Suite A case of one patient to the Suite D kind that searches by subject.
+var subjectKinds = map[string]string{"reference": "subject", "include": "subject-include", "revinclude": "subject-revinclude"}
+
+// SubjectCases makes Suite D cases from Suite A cases of one patient whose paths already hold the
+// server's id. Each searches by subject, not patient: patient reads the resource it names, so a
+// search index cannot answer it. In Synthea data both name the same patient, so Expect stays.
+func SubjectCases(resolved []Case) []Case {
+	var out []Case
+	for _, c := range resolved {
+		kind, ok := subjectKinds[c.Name]
+		if !ok || strings.Contains(c.Path, "{patient}") {
+			continue
+		}
+		c.Name = kind
+		c.Path = strings.Replace(c.Path, "?patient=Patient/", "?subject=Patient/", 1)
+		out = append(out, c)
+	}
+	return out
 }
 
 // DescribeD makes manifest-d.json for the Bundles of a data set, or of one tenant.

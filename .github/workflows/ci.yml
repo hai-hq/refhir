@@ -519,9 +519,34 @@ jobs:
       - name: Download the FHIR packages
         run: ../target/release/refhir package-bundle --out refhir-packages.bundle
 
+      # The Synthea output depends only on the build settings, so it is kept between runs. The
+      # prepared database depends on the server, so every run makes it again.
+      - name: Key of the Synthea output
+        id: synthea
+        run: echo "key=synthea-XS-$(data/build.sh XS --settings | sha256sum | cut -c1-16)-${{ hashFiles('bench/data/synthea.properties') }}" >> "$GITHUB_OUTPUT"
+
+      - name: Restore the Synthea output
+        id: synthea-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            bench/data/cache
+            bench/data/sets/XS/shard-*
+          key: ${{ steps.synthea.outputs.key }}
+
       # Scale S is 1.4 million resources, which take longer to load than this job may run.
+      # build.sh skips the shards that are already done.
       - name: Build the smallest data set
         run: data/build.sh XS --backends sqlite -- --package-bundle "$PWD/refhir-packages.bundle"
+
+      - name: Save the Synthea output
+        if: steps.synthea-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            bench/data/cache
+            bench/data/sets/XS/shard-*
+          key: ${{ steps.synthea.outputs.key }}
 
       - name: Suite A for 30 seconds
         run: >-
@@ -543,7 +568,7 @@ jobs:
       - name: Suite D, REST sub-suites on SQLite
         run: >-
           go run ./rest --local --package-bundle refhir-packages.bundle --dataset data/sets/XS --tier small
-          --arms database,feed,tantivy
+          --arms database,text-rows,feed,tantivy
           --workloads search-d,search-knee,parity,search-writes,paging,restart,binary,objects-compat,export-group
           --rate 10 --write-rate 10 --paging-count 100 --paging-hold 5s --paging-writes 5
           --binary-sizes 1 --binary-rates 1 --saturation-start 10 --saturation-max 40

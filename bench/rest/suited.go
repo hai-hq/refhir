@@ -276,6 +276,7 @@ func (b *bench) sessionD(ctx context.Context) error {
 	if b.cases, err = dataset.Resolve(ctx, b.c, b.manifest); err != nil {
 		return err
 	}
+	b.dcases = append(b.dcases, dataset.SubjectCases(b.cases)...)
 	if slices.Contains(b.arm.Options, "tantivy") {
 		if err := b.indexBuild(ctx); err != nil {
 			return err

@@ -39,7 +39,7 @@ var Options = map[string]Option{
 	},
 	"tantivy": {
 		Name: "tantivy", Section: "search", Waits: "the Tantivy search index",
-		Config: "[search]\nbackend = \"tantivy\"\nroute = [\"token\", \"string\", \"date\", \"quantity\", \"text\", \"total\", \"sort\"]\nmax_lag = \"2s\"\n\n[search.tantivy]\ndir = \"{data}/search\"\nserve = \"each\"\n",
+		Config: "[search]\nbackend = \"tantivy\"\nroute = [\"token\", \"string\", \"reference\", \"uri\", \"sort\", \"total\"]\nmax_lag = \"2s\"\n\n[search.tantivy]\ndir = \"{data}/search\"\nserve = \"each\"\n",
 	},
 	"commit-stream": {
 		Name: "commit-stream", Section: "cluster", Probe: "/cluster/commits", Secret: "REFHIR_CLUSTER_SECRET", Waits: "the commit stream from the primary",

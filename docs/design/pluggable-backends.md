@@ -444,7 +444,7 @@ Tantivy is in the default build, so it needs no build flag.
 ```toml
 [search]
 backend = "tantivy"               # default "database" until Suite D-1 decides. Or "opensearch".
-route = ["token", "string", "date", "quantity", "text", "total", "sort"]
+route = ["token", "string", "reference", "uri", "sort", "total"]  # date, quantity and text come later
 max_lag = "2s"
 
 [search.tantivy]

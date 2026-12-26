@@ -221,7 +221,11 @@ func choose(t *tally, ids []string) []counted {
 		text := fmt.Sprintf("%.3f", limit)
 		above := func(o object) bool { v, _, ok := quantity(o); return ok && v > limit }
 		add("quantity", "Observation", "/Observation?value-quantity="+q("gt"+text+"|http://unitsofmeasure.org|"+unit)+"&_count=20", "", func(b *bundle) int {
-			return where(b.byType["Observation"], func(o object) bool { _, u, _ := quantity(o); return u == unit && above(o) })
+			return where(b.byType["Observation"], func(o object) bool {
+				v, u, ok := quantity(o)
+				value, bound, same := ucumCompare(v, u, limit, unit)
+				return ok && same && value > bound
+			})
 		})
 		add("composite", "Observation", "/Observation?code-value-quantity="+q(code+"$gt"+text)+"&_count=20", "", func(b *bundle) int {
 			return where(b.byType["Observation"], func(o object) bool { return coded(code)(o) && above(o) })

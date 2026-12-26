@@ -359,6 +359,9 @@ Run the arms one after the other on the same setup. `--rate` is the expected pea
 ```
 
 - `search-d` sends the new cases. `search-knee` raises their rate until p99 passes 500 ms.
+- The `subject`, `subject-include` and `subject-revinclude` cases are Suite A's reference,
+  include and revinclude cases with `subject=` in place of `patient=`. `patient` reads the
+  resource it names, so only the database answers it. `subject` lets the index answer.
 - `parity` writes `parity.json`: the ids of every case with 10,000 matches or fewer. The report
   compares each arm with the database path. Both arms start from one prepared database.
 - `search-writes` sends the searches with 300 writes/s (`--write-rate`). It measures the index lag

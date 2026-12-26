@@ -9,6 +9,7 @@ import (
 	"io"
 	"math/rand/v2"
 	"net/http"
+	"strings"
 	"sync/atomic"
 
 	"github.com/hai-hq/refhir/bench/internal/dataset"
@@ -48,6 +49,15 @@ func (b *bench) createBinary(ctx context.Context, body []byte) (string, *fhir.Re
 		got.ID = locationID(resp.Header.Get("Location"))
 	}
 	return got.ID, resp, nil
+}
+
+// createdVersion is the versionId a create or update gave: from the body, else from the ETag.
+func createdVersion(resp *fhir.Response) string {
+	var got fhir.Resource
+	if json.Unmarshal(resp.Body, &got) == nil && got.Meta.VersionID != "" {
+		return got.Meta.VersionID
+	}
+	return strings.Trim(strings.TrimPrefix(resp.Header.Get("ETag"), "W/"), `"`)
 }
 
 // locationID is the id in a Location such as .../Binary/<id>/_history/1.
@@ -184,8 +194,9 @@ func (b *bench) objectsCompat(ctx context.Context) error {
 		} else if got, _, _, err := b.readBinary(ctx, "/Binary/"+id); err != nil || !bytes.Equal(got, second) {
 			fail("%d bytes: the read after the update does not give the new bytes", size)
 		}
-		if got, status, _, err := b.readBinary(ctx, "/Binary/"+id+"/_history/1"); err != nil || status != http.StatusOK || !bytes.Equal(got, first) {
-			fail("%d bytes: version 1 gave HTTP %d and %d bytes: %v", size, status, len(got), err)
+		version := createdVersion(resp)
+		if got, status, _, err := b.readBinary(ctx, "/Binary/"+id+"/_history/"+version); err != nil || status != http.StatusOK || !bytes.Equal(got, first) {
+			fail("%d bytes: the first version (%q) gave HTTP %d and %d bytes: %v", size, version, status, len(got), err)
 		}
 		if resp, err := b.c.Write(ctx, http.MethodDelete, "/Binary/"+id, nil, nil); err != nil || resp.Status >= 300 {
 			fail("%d bytes: delete failed: %v", size, err)
