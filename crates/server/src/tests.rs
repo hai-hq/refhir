@@ -4610,6 +4610,7 @@ async fn rest_hook_without_a_payload_sends_an_empty_body_with_an_event_id() {
     assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
     let patient = put(&app, patient("bare1")).await;
     assert_eq!(patient.status, StatusCode::CREATED, "{}", patient.body);
+    let version = patient.body["meta"]["versionId"].as_str().unwrap().to_string();
     let request =
         tokio::task::spawn_blocking(move || requests.recv_timeout(Duration::from_secs(8)))
             .await
@@ -4628,7 +4629,7 @@ async fn rest_hook_without_a_payload_sends_an_empty_body_with_an_event_id() {
         .expect("an event id");
     let (commit, rest) = event.split_once('/').unwrap();
     assert!(commit.parse::<u64>().is_ok(), "{event}");
-    assert_eq!(rest, "patient/bare1/_history/1", "{event}");
+    assert_eq!(rest, format!("patient/bare1/_history/{version}"), "{event}");
 }
 
 #[tokio::test]

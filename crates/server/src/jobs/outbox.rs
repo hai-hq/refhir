@@ -496,6 +496,9 @@ fn post(relay: &Relay, target: &Target, hook: &mut Hook) -> Option<Outcome> {
         ) else {
             return Some(Outcome::Delivered);
         };
+        if error == super::NOT_PUBLIC {
+            return Some(failure(&error));
+        }
         if hook.attempts >= limit {
             tracing::warn!(subscription = %target.id, attempts = hook.attempts, "rest-hook notification given up on");
             return Some(failure(&format!(

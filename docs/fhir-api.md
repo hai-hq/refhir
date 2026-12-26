@@ -894,6 +894,7 @@ The endpoint must be a public address. The addresses its name resolves to are ch
 server connects, and a loopback, private, link-local or other internal one (a cloud metadata
 service, an admin port, the database) fails the delivery with `the endpoint is not a public
 address`, so whoever may write a Subscription cannot make the server call what only it can reach.
+This failure has no retry, and the Subscription goes to `error` at once.
 Set `[features] subscription_private_endpoints = true` where every receiver is on your own
 network. A failed delivery records only `the endpoint could not be reached`, that, or the HTTP
 status, never what the connection said.
@@ -978,7 +979,7 @@ one. It updates the Subscription as R4 describes:
 
 - `status` becomes `error` and `error` holds the time and what went wrong, at most 500
   characters: after the last failed attempt, the attempts and the last failure; for a header that
-  cannot be sent, or a missing endpoint, which one.
+  cannot be sent, a missing endpoint, or an address that is not public, which one.
 - This is written when the status changes, not for each failed notification. An endpoint that
   stays down leaves `error` as it was first written, and costs one new version.
 - Delivery goes on while the status is `error`. The next notification, or retry, that gets through
