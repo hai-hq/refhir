@@ -196,6 +196,35 @@ struct Hit {
 struct Receiver {
     port: u16,
     hits: Arc<Mutex<Vec<Hit>>>,
+    gate: Arc<Gate>,
+}
+
+/// Holds every request after the first `after` until it is opened, and then drops them unrecorded.
+#[derive(Default)]
+struct Gate {
+    after: Mutex<Option<usize>>,
+    open: std::sync::atomic::AtomicBool,
+}
+
+impl Gate {
+    /// Whether a request that arrives after `seen` hits is held, and so dropped. A request that
+    /// arrives once the gate is open passes.
+    fn hold(&self, seen: usize) -> bool {
+        if self.open.load(std::sync::atomic::Ordering::SeqCst) {
+            return false;
+        }
+        let held = self
+            .after
+            .lock()
+            .unwrap()
+            .is_some_and(|after| seen >= after);
+        if held {
+            while !self.open.load(std::sync::atomic::Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        held
+    }
 }
 
 impl Receiver {
@@ -203,15 +232,26 @@ impl Receiver {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let hits = Arc::new(Mutex::new(Vec::new()));
-        let shared = hits.clone();
+        let gate = Arc::new(Gate::default());
+        let (shared, shared_gate) = (hits.clone(), gate.clone());
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(stream) = stream else { break };
-                let hits = shared.clone();
-                std::thread::spawn(move || serve(stream, &hits, delay));
+                let (hits, gate) = (shared.clone(), shared_gate.clone());
+                std::thread::spawn(move || serve(stream, &hits, &gate, delay));
             }
         });
-        Receiver { port, hits }
+        Receiver { port, hits, gate }
+    }
+
+    fn hold_after(&self, count: usize) {
+        *self.gate.after.lock().unwrap() = Some(count);
+    }
+
+    fn open(&self) {
+        self.gate
+            .open
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     fn url(&self, path: &str) -> String {
@@ -261,7 +301,7 @@ impl Receiver {
     }
 }
 
-fn serve(stream: std::net::TcpStream, hits: &Mutex<Vec<Hit>>, delay: Duration) {
+fn serve(stream: std::net::TcpStream, hits: &Mutex<Vec<Hit>>, gate: &Gate, delay: Duration) {
     let mut reader = BufReader::new(stream.try_clone().unwrap());
     let mut line = String::new();
     if reader.read_line(&mut line).is_err() {
@@ -289,6 +329,10 @@ fn serve(stream: std::net::TcpStream, hits: &Mutex<Vec<Hit>>, delay: Duration) {
     }
     let resource: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     let id = resource["id"].as_str().unwrap_or("").to_string();
+    let seen = hits.lock().unwrap().len();
+    if gate.hold(seen) {
+        return;
+    }
     hits.lock().unwrap().push(Hit {
         path: path.clone(),
         event,
@@ -351,7 +395,8 @@ fn assert_stable_events(hits: &[Hit]) {
 /// Kills the node with notifications still to send, and checks what a node on the same data sends
 /// after it: every notification, in order, and repeats only of what the first had not finished.
 fn crash_in_the_middle(dir: &Path, store: &Store, label: &str, failover: bool) {
-    let receiver = Receiver::start(Duration::from_millis(25));
+    let receiver = Receiver::start(Duration::ZERO);
+    receiver.hold_after(20);
     let mut first = Node::start(dir, &format!("{label}-first"), store, &[]);
     first.wait_ready(60);
     let mut standby =
@@ -364,6 +409,7 @@ fn crash_in_the_middle(dir: &Path, store: &Store, label: &str, failover: bool) {
     receiver.wait_for("/good", 20, 60);
     first.kill();
     let before = receiver.hits("/good");
+    receiver.open();
     let mut second = match standby.take() {
         Some(standby) => standby,
         None => Node::start(dir, &format!("{label}-second"), store, &[]),
