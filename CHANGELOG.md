@@ -10,7 +10,23 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
 
 ## [Unreleased]
 
+### Fixed
+
+- **`component-value-quantity` finds a blood pressure.** On an `Observation` with two or more
+  components, the search found nothing. The expression `Observation.component.value as Quantity`
+  failed on more than one value. A search expression now applies `as` to each value. This also
+  applies to the other R4 parameters that use `as` on a repeated element.
+- **The pages of a search do not repeat or skip a resource when others write.** The `next` link
+  held only the position of the next page. A create or a delete between two pages moved the
+  resources, so a page repeated or skipped one. The `next` link now also holds the time of the
+  first page, and each page reads the resources as they were at that time. A `next` link made
+  before this change still works, and reads the latest data.
+
 ### Added
+
+- **Tests of quantity, `ap`, and composite searches on SQLite and Postgres.** Each search states the
+  ids it must find. See [Searching by a quantity](docs/fhir-api.md#searching-by-a-quantity) for how
+  a search with a unit treats a value stored in another unit.
 
 - **What a tenant takes on disk.** `GET /admin/tenants/{name}` answers `served.disk_bytes`, the disk
   the tenant's records take: every version of every resource (deleted ones included), attachments,
