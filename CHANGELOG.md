@@ -136,6 +136,12 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
 
 ### Fixed
 
+- **A UCUM unit with a denominator or an exponent converts with the right factor.** The parser
+  multiplied by each prefix and base, also in a denominator, and did not apply an exponent. So
+  `mg/dL` converted as 0.0001 g/l, not 0.01 g/l, and `cm2` as 0.01 m2, not 0.0001 m2. FHIRPath
+  comparisons of such quantities gave wrong answers. With canonical quantity search (above), a
+  search in `mg/dL` also found values in `g/L` that are smaller. A database indexed by an earlier
+  build of this release holds wrong quantity keys: build it again.
 - **`component-value-quantity` finds a blood pressure.** On an `Observation` with two or more
   components, the search found nothing. The expression `Observation.component.value as Quantity`
   failed on more than one value. A search expression now applies `as` to each value. This also
