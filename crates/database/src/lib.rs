@@ -9,6 +9,7 @@ mod change_log;
 mod commit_bus;
 pub mod feed;
 mod reads;
+pub mod sink;
 mod snapshot_manager;
 mod subscription;
 mod transaction;

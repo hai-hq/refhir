@@ -1223,6 +1223,74 @@ impl Persistence for PostgresPersistence {
             Ok(())
         })
     }
+
+    fn load_feed_checkpoints(
+        &self,
+        prefix: &str,
+    ) -> Result<Vec<(String, Timestamp)>, PersistError> {
+        crate::off_runtime(|| {
+            let mut guard = self.inner.lock()?;
+            let rows = guard
+                .client
+                .query(
+                    &format!(
+                        "SELECT sink, ts FROM feed_checkpoints WHERE {}left(sink, $2) = $1 \
+                         ORDER BY sink",
+                        self.scope.and()
+                    ),
+                    &[&prefix, &(prefix.chars().count() as i32)],
+                )
+                .map_err(definite)?;
+            rows.iter()
+                .map(|row| {
+                    let ts: i64 = row.get(1);
+                    let ts = u64::try_from(ts)
+                        .ok()
+                        .and_then(|ts| Timestamp::from_u64(ts).ok())
+                        .ok_or_else(|| {
+                            PersistError::Definite(format!("bad feed checkpoint {ts}"))
+                        })?;
+                    Ok((row.get(0), ts))
+                })
+                .collect()
+        })
+    }
+
+    fn write_feed_checkpoints(
+        &self,
+        set: &[(String, Timestamp)],
+        remove: &[String],
+    ) -> Result<(), PersistError> {
+        if set.is_empty() && remove.is_empty() {
+            return Ok(());
+        }
+        crate::off_runtime(|| {
+            let mut guard = self.inner.lock()?;
+            let mut tx = guard.client.transaction().map_err(definite)?;
+            if let Some(epoch) = self.lease.epoch() {
+                lease::check_epoch(&mut tx, self.scope, epoch)?;
+            }
+            let upsert = format!(
+                "INSERT INTO feed_checkpoints ({}sink, ts) VALUES ({}$1, $2) \
+                 ON CONFLICT {} DO UPDATE SET ts = EXCLUDED.ts",
+                self.scope.cols(),
+                self.scope.vals(),
+                self.scope.conflict("sink")
+            );
+            for (sink, ts) in set {
+                tx.execute(&upsert, &[sink, &(ts.as_u64() as i64)])
+                    .map_err(definite)?;
+            }
+            let delete = format!(
+                "DELETE FROM feed_checkpoints WHERE {}sink = ANY($1)",
+                self.scope.and()
+            );
+            if !remove.is_empty() {
+                tx.execute(&delete, &[&remove]).map_err(definite)?;
+            }
+            tx.commit().map_err(definite)
+        })
+    }
 }
 
 /// The two statements a commit writes its rows with, prepared on the connection that writes them.

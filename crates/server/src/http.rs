@@ -95,6 +95,8 @@ pub struct ServerConfig {
     /// what only it can reach (a cloud metadata service, an admin port, the database). Turn it on
     /// only where every receiver is on your own network.
     pub subscription_private_endpoints: bool,
+    /// How a failed rest-hook notification is tried again.
+    pub subscription_retry: crate::jobs::HookRetry,
     /// The most assumptions one write may carry: queries the write rests on, each re-run in the
     /// write's own transaction and compared with the result the client relied on. Each is a
     /// search the write runs, so a write with more is refused (`400`) before any of them runs.
@@ -176,6 +178,7 @@ impl Default for ServerConfig {
             tenant: None,
             max_request_bytes: DEFAULT_MAX_REQUEST_BYTES,
             subscription_private_endpoints: false,
+            subscription_retry: crate::jobs::HookRetry::default(),
             max_assumptions: DEFAULT_MAX_ASSUMPTIONS,
             deidentify: None,
             mcp: crate::mcp::McpConfig::default(),
@@ -200,6 +203,8 @@ pub struct AppState {
     pub(crate) ready_probe: Arc<crate::health::ReadyProbe>,
     /// The `$websocket` sockets of this server's Subscriptions.
     pub(crate) sockets: Arc<crate::jobs::Sockets>,
+    /// How Subscription delivery is doing, for `/healthz?verbose=1`.
+    pub(crate) delivery_health: Arc<crate::jobs::DeliveryHealth>,
     /// Said when this server stops being served (a process that serves many tenants stops one),
     /// so the sockets and tasks that would otherwise keep it alive end.
     pub(crate) stop: Stop,
@@ -549,6 +554,7 @@ pub fn tenant_app(
         governance: governance.clone(),
         ready_probe: Arc::default(),
         sockets: Arc::default(),
+        delivery_health: Arc::default(),
         stop,
         public_url: PublicUrl::new(config.public_url.clone()),
         mcp: Arc::default(),
@@ -556,6 +562,7 @@ pub fn tenant_app(
         feed,
     };
     let (sockets, stop) = (state.sockets.clone(), state.stop.clone());
+    let delivery_health = state.delivery_health.clone();
     let public_url = state.public_url.clone();
     let trust = state.trust.clone();
     // Outermost first: cors, the legacy request line (silent once governance logs instead),
@@ -593,7 +600,15 @@ pub fn tenant_app(
         .with_state(state);
     // Hooks, subscriptions and terminology fetches run where commits are made.
     if !db.is_read_only() {
-        crate::jobs::attach(db, catalog.clone(), store, &config, sockets, stop.clone());
+        crate::jobs::attach(
+            db,
+            catalog.clone(),
+            store,
+            &config,
+            sockets,
+            delivery_health,
+            stop.clone(),
+        );
     }
     TenantApp {
         router,

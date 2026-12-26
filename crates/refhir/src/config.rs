@@ -28,6 +28,8 @@ pub struct FileConfig {
     pub terminology: TerminologySection,
     #[serde(default)]
     pub features: FeaturesSection,
+    #[serde(default)]
+    pub subscriptions: SubscriptionsSection,
     /// Present means on: a section with numbers in it that is not switched on would leave an
     /// operator believing they are protected.
     pub rate_limit: Option<RateLimitSection>,
@@ -446,6 +448,15 @@ pub struct FeaturesSection {
     pub subscription_private_endpoints: Option<bool>,
 }
 
+/// `[subscriptions]`: how a failed rest-hook notification is tried again.
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct SubscriptionsSection {
+    pub retry_attempts: Option<u8>,
+    pub retry_backoff_ms: Option<u64>,
+    pub retry_max_backoff_ms: Option<u64>,
+}
+
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct RateLimitSection {
@@ -594,6 +605,8 @@ pub struct ResolvedConfig {
     pub sdc_archiver: bool,
     /// Whether a Subscription's rest-hook may send to a loopback or private address.
     pub subscription_private_endpoints: bool,
+    /// How a failed rest-hook notification is tried again.
+    pub subscription_retry: refhir_server::HookRetry,
     /// Matches on the page of a search that names no `_count`; 0 is every match.
     pub default_page_size: usize,
     /// The largest request body, or `/sync` message, in bytes; above it the answer is a 413.
@@ -653,6 +666,7 @@ impl ResolvedConfig {
             trace_engine: false,
             sdc_archiver: false,
             subscription_private_endpoints: false,
+            subscription_retry: refhir_server::HookRetry::default(),
             default_page_size: refhir_server::DEFAULT_PAGE_SIZE,
             max_request_bytes: refhir_server::DEFAULT_MAX_REQUEST_BYTES,
             max_assumptions: refhir_server::DEFAULT_MAX_ASSUMPTIONS,
@@ -877,6 +891,19 @@ impl ResolvedConfig {
         }
         if let Some(v) = file.features.subscription_private_endpoints {
             self.subscription_private_endpoints = v;
+        }
+        let retry = &file.subscriptions;
+        if let Some(attempts) = retry.retry_attempts {
+            if attempts == 0 {
+                return Err("[subscriptions] retry_attempts must be 1 or more".into());
+            }
+            self.subscription_retry.attempts = attempts;
+        }
+        if let Some(ms) = retry.retry_backoff_ms {
+            self.subscription_retry.backoff = std::time::Duration::from_millis(ms);
+        }
+        if let Some(ms) = retry.retry_max_backoff_ms {
+            self.subscription_retry.max_backoff = std::time::Duration::from_millis(ms);
         }
         if let Some(change) = &file.deidentify {
             let policy = refhir_fhir::DeidentifyPolicy::builtin()

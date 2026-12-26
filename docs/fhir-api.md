@@ -960,15 +960,26 @@ token that writes one, or opens its `$websocket`, must be allowed to search all 
 query limit: the criteria's type and every type its `_has` and chained parameters reach. A token
 limited to one patient may do neither.
 
-**`rest-hook`.** Each notification is a `POST` to `channel.endpoint` with
-`Content-Type: application/fhir+json` (unless a `channel.header` entry sets another, in any
-case) and the full resource as the body. Any `2xx` is delivery. Redirects are not followed: a
-`3xx` is a failed delivery. A `rest-hook` channel with no endpoint fails the same way.
+**`rest-hook`.** Each notification is a `POST` to `channel.endpoint`. The body follows
+`channel.payload`, as R4 describes:
+
+- With `payload` set (for example `application/fhir+json`), the body is the full resource as JSON,
+  with `Content-Type: application/fhir+json`. A `channel.header` entry can set another
+  `Content-Type`, in any case. The server sends JSON for every `payload` value.
+- Without `payload`, the body is empty and the request has no `Content-Type`. Read the resource to
+  get its content.
+
+Each request has the header `X-Refhir-Event-Id`. Its value is
+`{commit}/{type}/{id}/_history/{version}`: the commit timestamp and the resource version. The value
+is the same each time the server sends that notification, so a receiver can use it to remove
+duplicates. Any `2xx` is delivery. The server does not follow redirects, so a `3xx` is a failed
+delivery. A `rest-hook` channel with no endpoint fails the same way.
 
 The endpoint must be a public address. The addresses its name resolves to are checked as the
 server connects, and a loopback, private, link-local or other internal one (a cloud metadata
 service, an admin port, the database) fails the delivery with `the endpoint is not a public
 address`, so whoever may write a Subscription cannot make the server call what only it can reach.
+This failure has no retry, and the Subscription goes to `error` at once.
 Set `[features] subscription_private_endpoints = true` where every receiver is on your own
 network. A failed delivery records only `the endpoint could not be reached`, that, or the HTTP
 status, never what the connection said.
@@ -978,7 +989,48 @@ not answer holds up only its own. A tenant's server sends to at most 16 Subscrip
 at most 8 of those are ones whose last notification failed, so endpoints that are down do not keep
 the others waiting. A receiver that is behind loses nothing for it: the server holds about 1,024
 notifications for each Subscription in memory, and past that it matches the rest again from its log
-when it gets to them. Only a restart drops what waits.
+when it gets to them.
+
+**Delivery guarantees.** Delivery follows the change log from a checkpoint that the server stores
+in the database (the `feed_checkpoints` table). The log has no gaps below the published watermark,
+so the log itself is the outbox. No broker or other service is necessary.
+
+- **At least once.** The server sends each `rest-hook` notification until the receiver accepts it
+  or the attempts run out. A notification can come more than once, but only after a failure: a
+  restart, a failover, a timeout, or a receiver that answered after the server stopped waiting.
+  Use `X-Refhir-Event-Id` to remove duplicates.
+- **Order.** The notifications of one Subscription go out in commit order. A notification that
+  fails stays first, and the notifications after it wait until it is delivered or given up on.
+  The order of notifications across Subscriptions is not defined.
+- **A restart.** The server stores where delivery got to about once each second: the last commit
+  it matched, and for each Subscription with notifications still to send, the commit before the
+  oldest of them. After a restart, the server reads these values and matches those commits again.
+  It sends again what it delivered after the last stored value. The count of attempts starts
+  again.
+- **A failover.** Delivery runs in the process that holds the tenant's writer lease. A standby
+  that takes the lease reads the same checkpoint and continues from it. A process that lost the
+  lease cannot write the checkpoint.
+- **`websocket`.** A socket belongs to one process and closes when that process stops. The server
+  does not keep notifications for a closed socket. After a restart or a failover, open the socket
+  again. It gets the notifications of the commits that the new primary matches after the socket
+  opens, which can include commits from shortly before the restart. To find what changed while the
+  socket was closed, search with `_lastUpdated`.
+- **Stored state.** The checkpoint is a few small rows. A Subscription that is deleted, or set to
+  `off`, loses its row at the next write.
+
+`/healthz?verbose=1` shows how delivery is doing, in `subscriptions`:
+
+| Field | Meaning |
+|---|---|
+| `matched_ts` | The last commit that delivery matched. |
+| `checkpoint_ts` | The last commit that the stored checkpoint names. |
+| `lag_ts` | The number of commit timestamps between the published watermark and the oldest notification that is not delivered. |
+| `pending` | The number of Subscriptions with notifications still to send. |
+| `oldest_pending_ms` | How long the oldest notification that is not delivered has waited. |
+| `failing_count` | The number of Subscriptions whose last notification failed. |
+| `failing` | Up to 20 of them: `id`, the `attempts` made at the notification that waits, and `pending_ms`. |
+
+Set an alert on `lag_ts` or `oldest_pending_ms`.
 
 When the resource is itself a Subscription (a Subscription whose `criteria` are `Subscription` is
 told about every one that is written), its `channel.header` entries are left out of the body: they
@@ -987,8 +1039,8 @@ are credentials for its own receiver. Its `endpoint` is not, so do not put a sec
 `channel.header` is honored. Each entry is `Name: value` (for example
 `Authorization: Bearer 7f3c…`) and is added to the request. A name can be given once. An entry
 that is not a valid header, that repeats a name, or that sets `Host`, `Content-Length`,
-`Transfer-Encoding`, `Connection`, `Keep-Alive`, `Upgrade`, `TE`, `Trailer`, `Expect`, `Cookie` or
-a `Proxy-` header, makes the notification fail at once, with no request and no retry, and the
+`Transfer-Encoding`, `Connection`, `Keep-Alive`, `Upgrade`, `TE`, `Trailer`, `Expect`, `Cookie`,
+`X-Refhir-Event-Id` or a `Proxy-` header, makes the notification fail at once, with no request and no retry, and the
 Subscription goes to `error` as described below. Header values are stored in the Subscription
 like any other element, so anyone who can read the Subscription (or its history) can read them:
 use a credential that is good only for that receiver. Whoever may write a Subscription also
@@ -996,21 +1048,23 @@ chooses the URL the server posts to and the headers it sends. The endpoint can b
 address, and any address at all with `subscription_private_endpoints`, so grant that write as
 carefully as you would `$install`.
 
-`channel.payload` and `end` are **ignored**. The body is always the full resource as JSON, an
-absent `payload` does not make it empty as R4 says it should, and a Subscription does not expire.
+`end` is **ignored**: a Subscription does not expire.
 
-**Failures, retries and `status`.** A failed notification is tried three times a moment apart,
-then again each time the retry queue runs once the notification is due, which is at least a second
-and a half after its last attempt. The queue runs on every tick of a two second timer and after
-each commit, so a burst of commits does not use the attempts up. That is eight attempts in all,
-about ten seconds on a quiet server and never much less than seven. Before each retry the
-Subscription is read again: if it has been deleted, is `off` or sends somewhere else, the
-notification is dropped, and a header that was changed is the one sent. After the eighth attempt
-the notification is dropped, and the Subscription is updated as R4 describes:
+**Failures, retries and `status`.** Each Subscription has its own retry state. The server tries a
+failed notification three times, a moment apart. Then it waits before each next attempt. The first
+wait is 1.5 seconds, and each wait after it is two times longer, up to 60 seconds. By default the
+server makes 8 attempts in all, which takes about 47 seconds. To change the attempts and the waits,
+use `[subscriptions]` in the [configuration](configuration.md). The notifications that come after
+the failed one wait for it, so the order stays the same.
+
+Before each retry, the server reads the Subscription again. If the Subscription is deleted, is
+`off`, or has another endpoint, the server drops the notification. A changed header is the one that
+the server sends. After the last attempt, the server drops the notification and goes to the next
+one. It updates the Subscription as R4 describes:
 
 - `status` becomes `error` and `error` holds the time and what went wrong, at most 500
-  characters: after eight failed attempts, the attempts and the last failure; for a header that
-  cannot be sent, or a missing endpoint, which one.
+  characters: after the last failed attempt, the attempts and the last failure; for a header that
+  cannot be sent, a missing endpoint, or an address that is not public, which one.
 - This is written when the status changes, not for each failed notification. An endpoint that
   stays down leaves `error` as it was first written, and costs one new version.
 - Delivery goes on while the status is `error`. The next notification, or retry, that gets through

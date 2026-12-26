@@ -43,6 +43,20 @@ feed_endpoint = true
 view = "full"
 ```
 
+## Subscription retries (`[subscriptions]`)
+
+These settings control how the server tries a failed `rest-hook` notification again. For the
+delivery guarantees, see [Subscriptions](fhir-api.md#subscriptions).
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `retry_attempts` | `8` | The attempts in all before the server drops a notification and sets the Subscription's `status` to `error`. The value must be 1 or more. |
+| `retry_backoff_ms` | `1500` | The wait after the first three attempts, which the server makes a moment apart. |
+| `retry_max_backoff_ms` | `60000` | The longest wait. Each wait is two times longer than the one before it, up to this value. |
+
+The notifications that come after a failed one wait for it, so a high value delays the
+Subscription that fails. Other Subscriptions do not wait.
+
 ## Search (`[search]`)
 
 | Setting | Default | Meaning |

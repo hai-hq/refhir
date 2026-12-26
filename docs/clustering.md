@@ -41,6 +41,9 @@ refhir --postgres $URL --role replica --primary-url http://primary:8080 # reads
 - **`/sync`** works on a replica: queries are answered and invalidated locally; mutations go to
   the primary on a connection of their own. `$websocket` subscriptions, Subscription delivery and
   `$export` live on the primary.
+- **Subscription delivery** stores its checkpoint in the database. A standby that takes over
+  continues from that checkpoint, so it sends the notifications that the old primary did not
+  send. See [Subscriptions](fhir-api.md#subscriptions).
 - **SMART.** Tokens, clients and the signing key are in the database, so any process accepts a
   token another issued. Every process must be given the same `--smart-dcr-token` and
   `--smart-confidential-secret`; standbys and replicas refuse to start without them.

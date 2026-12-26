@@ -90,7 +90,8 @@ fn a_database_made_before_canonical_units_has_its_quantity_index_rebuilt_when_th
         connection
             .execute_batch(
                 "DELETE FROM schema_migrations WHERE version >= 6; \
-                 DELETE FROM index_backfills; DELETE FROM backfill_parameter;",
+                 DELETE FROM index_backfills; DELETE FROM backfill_parameter; \
+                 DROP TABLE feed_checkpoints;",
             )
             .unwrap();
     }

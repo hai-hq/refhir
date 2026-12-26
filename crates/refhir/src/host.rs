@@ -1046,6 +1046,7 @@ impl Manager {
             max_request_bytes: self.cfg.max_request_bytes,
             max_assumptions: self.cfg.max_assumptions,
             subscription_private_endpoints: self.cfg.subscription_private_endpoints,
+            subscription_retry: self.cfg.subscription_retry,
             jobs: Some(refhir_server::SharedJobStore::new(Arc::new(
                 persistence.clone(),
             ))),

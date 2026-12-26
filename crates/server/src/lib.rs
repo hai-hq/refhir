@@ -39,7 +39,7 @@ pub use http::{
     TenantApp, ASSUMPTIONS_HEADER, DEFAULT_MAX_ASSUMPTIONS, DEFAULT_MAX_REQUEST_BYTES,
     DEFAULT_PAGE_SIZE,
 };
-pub use jobs::{export_everything, SharedJobStore};
+pub use jobs::{export_everything, HookRetry, SharedJobStore, EVENT_HEADER};
 pub use mcp::McpConfig;
 
 /// How long the rows still buffered are given to reach the database once the server is told to

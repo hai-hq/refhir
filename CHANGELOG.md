@@ -42,6 +42,15 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   it sends `ResumeFailed`, and the client does the full start. The Go and TypeScript clients do
   this on their own. A client that does not ask gets the same protocol as before
   ([Resume](docs/sync-protocol.md#resume)).
+- **R4 Subscription delivery survives a restart and a failover.** Delivery follows the change log
+  from a checkpoint in the new `feed_checkpoints` table. After a restart, or when a standby takes
+  over, the new process sends the notifications that the old one did not send. Each notification
+  has an `X-Refhir-Event-Id` header, which is the same when it is sent again, so a receiver can
+  drop duplicates. A failed notification keeps its place, so each Subscription gets its
+  notifications in commit order, and a failing endpoint does not hold up other Subscriptions. The
+  new `[subscriptions]` section sets the retries. `/healthz?verbose=1` shows the delivery lag and
+  the failing Subscriptions. **Schema migration 7 (SQLite), 8 (Postgres), or 12 (shared tenant
+  layout) adds the table** ([Subscriptions](docs/fhir-api.md#subscriptions)).
 - **Text search can read index rows.** With `[search] text_rows = true`, ReFHIR writes a row for
   each word of the narrative, and a row for each three-character part of each string parameter.
   `_text` and `:contains` then read those rows, and not every resource of the type. `_text`,
@@ -84,6 +93,13 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   `Retry-After` ([Interactions](docs/fhir-api.md)).
 - **The REST benchmark report counts shed requests.** The table for each kind of request has a
   **Shed (503)** column, apart from **Wrong content**.
+- **A Subscription with no `channel.payload` gets an empty body.** This is what R4 specifies.
+  Before, the server sent the resource. To keep getting the resource, set `channel.payload`.
+- **A rest-hook endpoint that is not a public address goes to `error` at once.** Before, the
+  server tried it again, and the address failed the same way each time.
+- **A failed rest-hook notification is tried 8 times, with waits that double up to 60 seconds.**
+  Before, the attempts were at least 1.5 seconds apart. Set the attempts and the waits in
+  `[subscriptions]`.
 - **An empty tenant takes about 0.07 MB of the database, not 13 MB.** On a host that serves many
   tenants (`--all-tenants`), every tenant had its own copy of the search parameters and value set
   expansions of the packages that tenants share. Now a tenant reads them in place, and holds a row only

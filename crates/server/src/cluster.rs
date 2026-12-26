@@ -202,6 +202,9 @@ pub(crate) async fn healthz(
             "publish_wait": stats.publish_wait_ns,
             "watermark": stats.watermark_ns,
         });
+        if let Some(delivery) = app.delivery_health.report() {
+            body["subscriptions"] = delivery;
+        }
         if let Some(pool) = stats.pool {
             body["pool"] = json!({
                 "max": pool.max,

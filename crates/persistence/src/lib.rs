@@ -542,6 +542,25 @@ pub trait Persistence: PersistenceReader {
         key: PersistenceGlobalKey,
         value: &JsonValue,
     ) -> Result<(), PersistError>;
+
+    /// The `feed_checkpoints` rows whose sink name starts with `prefix`, by name. A backend that
+    /// keeps none (an in-memory test double) has none.
+    fn load_feed_checkpoints(
+        &self,
+        _prefix: &str,
+    ) -> Result<Vec<(String, Timestamp)>, PersistError> {
+        Ok(Vec::new())
+    }
+
+    /// Sets the rows in `set` and removes the sinks in `remove`, in one transaction. Fenced like
+    /// `write`: a process that lost the writer lease gets `PersistError::Fenced`.
+    fn write_feed_checkpoints(
+        &self,
+        _set: &[(String, Timestamp)],
+        _remove: &[String],
+    ) -> Result<(), PersistError> {
+        Ok(())
+    }
 }
 
 /// Search parameter row state. `ready` is what search may use.
