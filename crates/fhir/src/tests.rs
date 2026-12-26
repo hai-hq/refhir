@@ -13853,7 +13853,8 @@ mod near_search {
             connection
                 .execute_batch(
                     "DELETE FROM schema_migrations WHERE version >= 3; \
-                     DELETE FROM index_backfills; DELETE FROM backfill_parameter;",
+                     DELETE FROM index_backfills; DELETE FROM backfill_parameter; \
+                     DROP TABLE feed_checkpoints;",
                 )
                 .unwrap();
             let ready: i64 = connection
