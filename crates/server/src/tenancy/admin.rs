@@ -791,6 +791,35 @@ async fn metrics(State(host): State<Arc<TenantHost>>, headers: HeaderMap) -> Res
                 format!("refhir_tenant_storage_bytes{{tenant=\"{name}\"}} {bytes}"),
             );
         }
+        if let Some((disk, age)) = host.disk(name) {
+            add(
+                "refhir_tenant_disk_bytes",
+                "gauge",
+                "Disk the tenant's records take, search rows and indexes included, as last estimated",
+                format!(
+                    "refhir_tenant_disk_bytes{{tenant=\"{name}\"}} {}",
+                    disk.records
+                ),
+            );
+            add(
+                "refhir_tenant_audit_bytes",
+                "gauge",
+                "Disk the tenant's audit trail takes, indexes included, as last estimated",
+                format!(
+                    "refhir_tenant_audit_bytes{{tenant=\"{name}\"}} {}",
+                    disk.audit
+                ),
+            );
+            add(
+                "refhir_tenant_disk_measured_seconds_ago",
+                "gauge",
+                "Age of the tenant's disk and audit sizes",
+                format!(
+                    "refhir_tenant_disk_measured_seconds_ago{{tenant=\"{name}\"}} {}",
+                    age.as_secs()
+                ),
+            );
+        }
         if let Some(stats) = pool_stats.as_ref().and_then(|stats| stats(name)) {
             add(
                 "refhir_tenant_connections_in_use",
@@ -863,6 +892,11 @@ fn with_served(host: &TenantHost, mut tenant: Value) -> Value {
     if let Some((bytes, age)) = host.storage(&name) {
         served["storage_bytes"] = json!(bytes);
         served["storage_measured_seconds_ago"] = json!(age.as_secs());
+    }
+    if let Some((disk, age)) = host.disk(&name) {
+        served["disk_bytes"] = json!(disk.records);
+        served["audit_bytes"] = json!(disk.audit);
+        served["disk_measured_seconds_ago"] = json!(age.as_secs());
     }
     if let Some(limits) = host.limits(&name) {
         served["limits"] = serde_json::to_value(limits).unwrap_or(Value::Null);

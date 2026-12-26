@@ -72,6 +72,7 @@ sqlite_path = "/data/refhir.sqlite"
 # export_on_delete = true # write a tenant's resources out before deleting it
 # delete_hook = "https://ops.example.com/hooks/tenant-deleted"
 # storage_check_interval = "5m"
+# disk_check_interval = "24h"    # measure each tenant's disk in the background (off by default)
 # [tenants.limits]        # for tenants that set none of their own
 # requests_per_second = 200
 # burst = 400
