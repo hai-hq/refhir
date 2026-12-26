@@ -1,12 +1,13 @@
 # bench: the benchmark harness
 
-This folder measures ReFHIR for published results. It has three suites:
+This folder measures ReFHIR for published results. It has three suites, and a fourth is planned:
 
 | Suite | Question | Program |
 | --- | --- | --- |
 | A | How fast is ReFHIR on a standard FHIR workload? | [`rest/`](rest) |
 | B | How fresh and how correct is a view from a live query, an R4 Subscription, or polling, and what does each cost? | [`sync/`](sync) |
 | C | What does an AI agent do when the data changes while it works? | [`agents/`](agents), [`replay/`](replay) |
+| D | What does a small and a medium deployment need, and which options pay off? Planned, not built. | [`SUITE-D.md`](SUITE-D.md) |
 
 It compares **patterns** that ReFHIR serves side by side. It does not run another FHIR server.
 
@@ -77,7 +78,7 @@ bench/infra/setup.sh --refhir ./refhir --refhir-commit abc1234 \
     --packages refhir-packages.bundle --dataset bench/data/sets/S --backend postgres
 ```
 
-`refhir` is a Linux build, and `refhir package-bundle --out refhir-packages.bundle` makes the packages file. A release image holds both. For replicas, use `REPLICAS=2` with `aws.sh up` and `--backend postgres-replicas`.
+`refhir` is a Linux build, and `refhir package-bundle --out refhir-packages.bundle` makes the packages file. A release image holds both. For replicas, use `REPLICAS=2` with `aws.sh up` and `--backend postgres-replicas`. For a SQLite run, `DATABASE=0` with `aws.sh up` makes no database machine.
 
 `aws.sh up` writes the on-demand Linux price of each machine to `infra/hosts.env`, for the cost column. It asks the AWS Price List API first. The API needs `jq` and the permission `pricing:GetProducts` in `us-east-1`. If the API gives no price, `aws.sh` uses [`infra/prices.tsv`](infra/prices.tsv). If neither has a price for an instance type, `aws.sh up` stops before it makes a machine. To add a type, add a row to `prices.tsv` from the [on-demand prices](https://aws.amazon.com/ec2/pricing/on-demand/), with the date that you checked it.
 
@@ -223,12 +224,12 @@ Every arm watches the same query:
 | 3 | 1 to 50,000 clients on one query |
 | 4 | 1,000 to 100,000 different queries, with writes that touch 0 to 100% of them |
 | 5 | Results of 10, 100 and 900 entries. A page holds at most 1,000. |
-| 6 | 100 commits in 100 ms |
+| 6 | 100 commits in 100 ms, every 5 seconds: 100 patients join, and the next burst makes them leave |
 | 7 | Every connection cut every 5 seconds |
 | 8.2, 8.3, 8.4 | Scenarios 2, 3 and 4 with the clients on two Postgres replicas |
 | 9 | 10 to 1,000 new live queries each second |
 | 10 | 100 clients on one resource that is written again and again |
-| 11 | The highest rate that each arm sustains |
+| 11 | The highest rate that each arm sustains, with writes that only rename patients on worklists |
 
 `--clients`, `--rates`, `--queries`, `--sizes`, `--touched` and `--churn-rates` replace the values of a scenario. Above about 30,000 clients, give the load machine more addresses and name them with `--local-addrs`.
 
@@ -242,7 +243,7 @@ Every arm watches the same query:
 
 After the last write, a cell waits until every client is right, or until nothing has moved for a while (at most a minute). A client that is only slow then counts as slow and not as wrong.
 
-**A rate is sustained** when no write failed or was given up, the p95 from the send is at most 1 second (plus the interval for a polling arm), and the last quarter of the window is not much slower than the first half (a median of at most twice as long, or 100 ms). Without the limit of 1 second, an arm that coalesces would sustain any rate, with views that grow old.
+**A rate is sustained** when no write failed or was given up, the p95 from the send is at most 1 second (plus the interval for a polling arm), and the last quarter of the window is not much slower than the first half (a median of at most twice as long, or 100 ms). Without the limit of 1 second, an arm that coalesces would sustain any rate, with views that grow old. The writes rename patients and never move one on or off a worklist. A missed removal makes a view old until a later write heals it, so with removals a Subscription arm would sustain no rate at all. Scenarios 1 and 6 measure removals.
 
 A live query can end with a transient error, and then the client asks again, as the [protocol](../docs/sync-protocol.md) says. `lost_live_queries` counts these. The run's folder has three files for each cell, `<cell>-plan`, `-writes` and `-views.ndjson.gz`: what was to be written, what was written, and what each client showed.
 

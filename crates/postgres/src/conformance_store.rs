@@ -2,14 +2,16 @@ use postgres::Transaction;
 use refhir_persistence::{
     compare_versions, not_in_packages, plan_package_parameters, superseded_package_ids,
     ConformanceStore, ExpansionChange, InstallError, InstallOutcome, InstalledParam, NewExpansion,
-    NewPackage, NewSearchParameter, NewStructureDefinition, NewTerminology, PackageRows,
-    ParamStatus, PendingParam, PersistError, PersistenceGlobalKey, PoolGuard, RetiredParam,
-    SharedCatalog, StoredBackfill, StoredExpansion, StoredPackage, StoredParameterRow,
-    StoredSearchParameter, StoredStructureDefinition, StoredTerminology, CONFORMANCE_PAGE_ROWS,
+    NewPackage, NewSearchParameter, NewStructureDefinition, NewTerminology, PackageParameterPlan,
+    PackageRows, ParamStatus, PendingParam, PersistError, PersistenceGlobalKey, PoolGuard,
+    RetiredParam, SharedCatalog, StoredBackfill, StoredExpansion, StoredPackage,
+    StoredParameterRow, StoredSearchParameter, StoredStructureDefinition, StoredTerminology,
+    CONFORMANCE_PAGE_ROWS,
 };
 
 use std::sync::Arc;
 
+use crate::overlay;
 use crate::scope::Scope;
 use crate::{definite, PostgresPersistence};
 
@@ -28,7 +30,8 @@ enum Shared {
 }
 
 /// A shared package being built inside a transaction. Definitions and terminology are rows under the
-/// shared catalog's instance; search parameters and expansions go to the tables tenants copy from.
+/// shared catalog's instance; search parameters and expansions go to tables of their own, which a
+/// tenant reads together with what it holds in their place (see [`crate::overlay`]).
 struct SharedRows<'a, 'c> {
     tx: &'a mut Transaction<'c>,
     package_id: i64,
@@ -80,6 +83,16 @@ impl PackageRows for SharedRows<'_, '_> {
         // The catalog's copy has no tenant column: nothing leads its columns or values.
         insert_expansions(self.tx, "base_expansions", "", "", self.package_id, rows)
     }
+}
+
+/// Where a tenant's rows of a package are read.
+#[derive(Clone, Copy)]
+enum TenantRows {
+    /// A table that holds the rows of a package under the instance that owns it: the tenant, or the
+    /// catalog's for a package that tenants share.
+    ByOwner(&'static str),
+    /// The expansions, the shared ones and the tenant's own in their place.
+    Expansions,
 }
 
 /// How many definitions, terminology resources, search parameters and expansions the shared copy of
@@ -199,12 +212,11 @@ fn sql_load_search_parameters(scope: Scope, replaced: &[i64]) -> String {
              FROM search_parameters{} ORDER BY package_id, base, code",
             where_not_in("package_id", replaced)
         ),
-        Scope::Tenant(id) => format!(
-            "SELECT s.package_id, s.url, s.base, s.code, s.param_type, s.expression, s.status, s.json \
-             FROM tenant_packages t JOIN search_parameters s \
-               ON s.instance_id = t.instance_id AND s.package_id = t.package_id \
-             WHERE t.instance_id = {id}{} ORDER BY t.seq, s.base, s.code",
-            and_not_in("t.package_id", replaced)
+        Scope::Tenant(_) => format!(
+            "SELECT package_id, url, base, code, param_type, expression, status, json \
+             FROM {} WHERE p.seq IS NOT NULL{} ORDER BY p.seq, p.base, p.code",
+            overlay::parameters(scope, "p"),
+            and_not_in("p.package_id", replaced)
         ),
     }
 }
@@ -254,11 +266,10 @@ fn sql_load_expansions(scope: Scope, replaced: &[i64]) -> String {
              ORDER BY package_id, url",
             where_not_in("package_id", replaced)
         ),
-        Scope::Tenant(id) => format!(
-            "SELECT e.package_id, e.url, e.json FROM tenant_packages t JOIN value_set_expansion e \
-               ON e.instance_id = t.instance_id AND e.package_id = t.package_id \
-             WHERE t.instance_id = {id}{} ORDER BY t.seq, e.url",
-            and_not_in("t.package_id", replaced)
+        Scope::Tenant(_) => format!(
+            "SELECT package_id, url, json FROM {} WHERE e.seq IS NOT NULL{} ORDER BY e.seq, e.url",
+            overlay::expansions(scope, "e"),
+            and_not_in("e.package_id", replaced)
         ),
     }
 }
@@ -275,7 +286,7 @@ fn sql_shared_catalog_extras(tenant: i32) -> String {
         "SELECT e.package_id, e.url, e.json FROM value_set_expansion e \
          JOIN tenant_packages t ON t.instance_id = {tenant} AND t.package_id = e.package_id \
               AND t.owner = 0 \
-         WHERE e.instance_id = {tenant} AND NOT EXISTS ( \
+         WHERE e.instance_id = {tenant} AND NOT e.removed AND NOT EXISTS ( \
              SELECT 1 FROM base_expansions b \
              WHERE b.package_id = e.package_id AND b.url = e.url AND b.json = e.json)"
     )
@@ -283,8 +294,9 @@ fn sql_shared_catalog_extras(tenant: i32) -> String {
 
 /// What [`ConformanceStore::shared_catalog`] asks of the database for tenant `tenant`: the ids of
 /// the shared packages it has, in its order; how many of its own packages are not `refhir.local`,
-/// and how many rows its own packages hold; a hash of its copy of the search parameters of the
-/// shared packages; how many expansions the shared copy holds that it does not; and how many it
+/// and how many rows its own packages hold; a hash of what it holds in place of the search
+/// parameters of the shared packages, and of the types it has yet to index them for; how many
+/// expansions the shared copy holds that it does not; and how many it
 /// holds that the shared copy does not (or holds otherwise), how big they are, a hash of them, and
 /// the rows themselves as a JSON array of (package id, url, json) if there are few enough to carry;
 /// and which database this is, since the packages' ids are the database's own.
@@ -310,14 +322,17 @@ fn sql_shared_catalog(tenant: i32) -> String {
                  + (SELECT count(*) FROM value_set_expansion \
                       WHERE instance_id = {tenant} AND package_id IN (SELECT package_id FROM own))), \
            (SELECT COALESCE(md5(string_agg(concat_ws('|', package_id, url, base, code, param_type, \
-                        COALESCE(expression, ''), status, md5(json)), ',' \
+                        COALESCE(expression, ''), status, removed, md5(json)), ',' \
                         ORDER BY package_id, url, base)), '') \
               FROM search_parameters \
-              WHERE instance_id = {tenant} AND package_id IN (SELECT package_id FROM shared)), \
-           (SELECT count(*) FROM base_expansions b \
-              WHERE b.package_id IN (SELECT package_id FROM shared) AND NOT EXISTS ( \
-                SELECT 1 FROM value_set_expansion e WHERE e.instance_id = {tenant} \
-                  AND e.package_id = b.package_id AND e.url = b.url)), \
+              WHERE instance_id = {tenant} AND package_id IN (SELECT package_id FROM shared)) \
+             || (SELECT COALESCE(md5(string_agg(package_id || '|' || waiting::text, ',' \
+                        ORDER BY package_id)), '') \
+              FROM tenant_packages \
+              WHERE instance_id = {tenant} AND owner = 0 AND waiting <> '{{}}'), \
+           (SELECT count(*) FROM value_set_expansion e \
+              WHERE e.instance_id = {tenant} AND e.removed \
+                AND e.package_id IN (SELECT package_id FROM shared)), \
            (SELECT count(*) FROM extras), \
            (SELECT COALESCE(sum(length(json)), 0)::bigint FROM extras), \
            (SELECT COALESCE(md5(string_agg(package_id || '|' || url || '|' || md5(json), ',' \
@@ -547,7 +562,8 @@ impl PostgresPersistence {
                 recorded.as_deref().unwrap_or("no count")
             ))));
         }
-        // The tenant's own search parameters, planned against what it has as an install would.
+        // The search parameters, planned against what the tenant has as an install would. The
+        // package is linked, so its own are left out of what the tenant has.
         let rows = tx
             .query(
                 "SELECT url, base, code, param_type, expression, status, json \
@@ -567,23 +583,18 @@ impl PostgresPersistence {
                 json: row.get(6),
             });
         }
-        let newly_pending = insert_search_parameters(
+        let mut left_out = superseded;
+        left_out.push(package_id);
+        let plan = plan_search_parameters(
             &mut tx,
             scope,
             package_id,
             &parameters,
-            (&predecessors, &superseded),
+            (&predecessors, &left_out),
         )?;
-        tx.execute(
-            &format!(
-                "INSERT INTO value_set_expansion ({}package_id, url, json) \
-                 SELECT {}package_id, url, json FROM base_expansions WHERE package_id = $1",
-                scope.cols(),
-                scope.vals()
-            ),
-            &[&package_id],
-        )
-        .map_err(definite)?;
+        let own = overlay::give_parameters(&mut tx, tenant, package_id, &parameters, &plan)?;
+        store_search_parameters(&mut tx, scope, package_id, &parameters, &own)?;
+        let newly_pending = plan.newly_pending;
         tx.commit().map_err(definite)?;
         Ok(Shared::Activated(InstallOutcome {
             package_id,
@@ -698,16 +709,12 @@ impl PostgresPersistence {
 
     /// [`PostgresPersistence::visit_pages`] for a tenant: the rows of each of its packages, in the
     /// order it got them and by url within one, a page at a time. `columns` are what to read, the
-    /// first two being `package_id` and `url`. `shared` says whether the rows of a package that every
-    /// tenant shares are held under the catalog's instance (definitions and terminology are) or are
-    /// always the tenant's own (expansions).
-    #[allow(clippy::too_many_arguments)]
+    /// first two being `package_id` and `url`.
     fn visit_tenant_pages<T: Send>(
         &self,
         tenant: i32,
-        table: &str,
+        table: TenantRows,
         columns: &str,
-        shared: bool,
         read: impl Fn(&postgres::Row) -> T + Sync,
         url_of: impl Fn(&T) -> String,
         visit: &mut dyn FnMut(Vec<T>) -> Result<(), PersistError>,
@@ -717,14 +724,21 @@ impl PostgresPersistence {
             if replaced.contains(&package_id) {
                 continue;
             }
-            let instance = if shared { owner } else { tenant };
-            let held = format!("instance_id = {instance} AND package_id = {package_id}");
+            let held = match table {
+                TenantRows::ByOwner(table) => {
+                    format!("{table} WHERE instance_id = {owner} AND package_id = {package_id}")
+                }
+                TenantRows::Expansions => format!(
+                    "{} WHERE package_id = {package_id}",
+                    overlay::expansions(self.scope, "e")
+                ),
+            };
             let first = format!(
-                "SELECT {columns} FROM {table} WHERE {held} \
+                "SELECT {columns} FROM {held} \
                  ORDER BY url LIMIT {CONFORMANCE_PAGE_ROWS}"
             );
             let next = format!(
-                "SELECT {columns} FROM {table} WHERE {held} AND url > $1 \
+                "SELECT {columns} FROM {held} AND url > $1 \
                  ORDER BY url LIMIT {CONFORMANCE_PAGE_ROWS}"
             );
             let mut after: Option<String> = None;
@@ -755,17 +769,10 @@ impl PostgresPersistence {
     fn row_json(
         &self,
         table: &str,
-        shared: bool,
+        held: &str,
         package_id: i64,
         url: &str,
     ) -> Result<Option<String>, PersistError> {
-        // A package every tenant shares has its rows under the catalog's instance, so for the
-        // tables it may be in, a tenant reads its own and the catalog's.
-        let held = if shared {
-            self.scope.and_shared()
-        } else {
-            self.scope.and()
-        };
         crate::off_runtime(|| {
             let mut guard = self.inner.lock()?;
             let row = guard
@@ -874,7 +881,14 @@ impl ConformanceStore for PostgresPersistence {
         package_id: i64,
         url: &str,
     ) -> Result<Option<String>, PersistError> {
-        self.row_json("structure_definitions", true, package_id, url)
+        // A package every tenant shares has its rows under the catalog's instance, so a tenant reads
+        // its own and the catalog's.
+        self.row_json(
+            "structure_definitions",
+            &self.scope.and_shared(),
+            package_id,
+            url,
+        )
     }
 
     fn load_terminology_json(
@@ -882,7 +896,7 @@ impl ConformanceStore for PostgresPersistence {
         package_id: i64,
         url: &str,
     ) -> Result<Option<String>, PersistError> {
-        self.row_json("terminology", true, package_id, url)
+        self.row_json("terminology", &self.scope.and_shared(), package_id, url)
     }
 
     fn load_expansion_json(
@@ -891,8 +905,8 @@ impl ConformanceStore for PostgresPersistence {
         url: &str,
     ) -> Result<Option<String>, PersistError> {
         if self.scope == Scope::CATALOG {
-            // What every tenant shares: the expansions each tenant's own copy was made from, and
-            // the few the catalog this reader was made for holds beyond them.
+            // What every tenant shares: the expansions of the shared packages, and the few that the
+            // catalog this reader was made for holds beyond them.
             if let Some(json) = self.overlay.get(&(package_id, url.to_string())) {
                 return Ok(Some(json.clone()));
             }
@@ -908,7 +922,7 @@ impl ConformanceStore for PostgresPersistence {
                 Ok(row.map(|row| row.get(0)))
             });
         }
-        self.row_json("value_set_expansion", false, package_id, url)
+        self.row_json(&overlay::expansions(self.scope, "e"), "", package_id, url)
     }
 
     fn shared(&self) -> Option<Arc<dyn ConformanceStore>> {
@@ -993,9 +1007,8 @@ impl ConformanceStore for PostgresPersistence {
             ),
             Scope::Tenant(tenant) => self.visit_tenant_pages(
                 tenant,
-                "structure_definitions",
+                TenantRows::ByOwner("structure_definitions"),
                 COLUMNS,
-                true,
                 structure_definition_from,
                 |row| row.url.clone(),
                 visit,
@@ -1054,9 +1067,8 @@ impl ConformanceStore for PostgresPersistence {
             ),
             Scope::Tenant(tenant) => self.visit_tenant_pages(
                 tenant,
-                "terminology",
+                TenantRows::ByOwner("terminology"),
                 "package_id, resource_type, url, json",
-                true,
                 terminology_from,
                 |row| row.url.clone(),
                 visit,
@@ -1091,24 +1103,33 @@ impl ConformanceStore for PostgresPersistence {
             let mut guard = self.inner.lock()?;
             let mut tx = guard.client.transaction().map_err(definite)?;
             self.fence(&mut tx)?;
+            if let Scope::Tenant(tenant) = self.scope {
+                for change in changes {
+                    let json = change.json.as_deref();
+                    overlay::change_expansion(
+                        &mut tx,
+                        tenant,
+                        change.package_id,
+                        &change.url,
+                        json,
+                    )?;
+                }
+                let packages: std::collections::BTreeSet<i64> =
+                    changes.iter().map(|change| change.package_id).collect();
+                let packages: Vec<i64> = packages.into_iter().collect();
+                overlay::drop_same_expansions(&mut tx, tenant, &packages)?;
+                return tx.commit().map_err(definite);
+            }
             for change in changes {
                 match &change.json {
                     Some(json) => tx.execute(
-                        &format!(
-                            "INSERT INTO value_set_expansion ({}package_id, url, json) \
-                         VALUES ({}$1, $2, $3) \
-                         ON CONFLICT {} DO UPDATE SET json = excluded.json",
-                            self.scope.cols(),
-                            self.scope.vals(),
-                            self.scope.conflict("package_id, url")
-                        ),
+                        "INSERT INTO value_set_expansion (package_id, url, json) \
+                         VALUES ($1, $2, $3) \
+                         ON CONFLICT (package_id, url) DO UPDATE SET json = excluded.json",
                         &[&change.package_id, &change.url, json],
                     ),
                     None => tx.execute(
-                        &format!(
-                            "DELETE FROM value_set_expansion WHERE {}package_id = $1 AND url = $2",
-                            self.scope.and()
-                        ),
+                        "DELETE FROM value_set_expansion WHERE package_id = $1 AND url = $2",
                         &[&change.package_id, &change.url],
                     ),
                 }
@@ -1148,8 +1169,8 @@ impl ConformanceStore for PostgresPersistence {
                 .query(
                     &format!(
                         "SELECT package_id, url, base, code, param_type, expression, status, json \
-                         FROM search_parameters WHERE {}package_id = $1 ORDER BY base, code",
-                        self.scope.and()
+                         FROM {} WHERE package_id = $1 ORDER BY base, code",
+                        overlay::parameters(self.scope, "p")
                     ),
                     &[&package_id],
                 )
@@ -1197,9 +1218,8 @@ impl ConformanceStore for PostgresPersistence {
             ),
             Scope::Tenant(tenant) => self.visit_tenant_pages(
                 tenant,
-                "value_set_expansion",
+                TenantRows::Expansions,
                 "package_id, url, json",
-                false,
                 expansion_from,
                 |row| row.url.clone(),
                 visit,
@@ -1213,16 +1233,17 @@ impl ConformanceStore for PostgresPersistence {
             return Ok(Vec::new());
         }
         crate::off_runtime(|| {
-            let (in_s, in_t) = (self.scope.and_in("s"), self.scope.and_in("t"));
+            let held = overlay::parameters(self.scope, "s");
+            let in_force = overlay::parameters(self.scope, "t");
             let mut guard = self.inner.lock()?;
             let rows = guard
                 .client
                 .query(
                     &format!(
-                        "SELECT DISTINCT s.base, s.code FROM search_parameters s \
-                         WHERE {in_s}s.package_id = ANY($1) AND NOT EXISTS ( \
-                               SELECT 1 FROM search_parameters t \
-                               WHERE {in_t}t.base = s.base AND t.code = s.code \
+                        "SELECT DISTINCT s.base, s.code FROM {held} \
+                         WHERE s.package_id = ANY($1) AND NOT EXISTS ( \
+                               SELECT 1 FROM {in_force} \
+                               WHERE t.base = s.base AND t.code = s.code \
                                  AND NOT (t.package_id = ANY($1))) \
                          ORDER BY s.base, s.code"
                     ),
@@ -1375,6 +1396,7 @@ impl ConformanceStore for PostgresPersistence {
             let status = status.as_str().to_string();
             let url = url.to_string();
             let base = base.to_string();
+            overlay::own_parameter(&mut tx, self.scope, package_id, &url, &base)?;
             tx.execute(
                 &format!(
                     "UPDATE search_parameters SET status = $1 \
@@ -1443,16 +1465,17 @@ impl ConformanceStore for PostgresPersistence {
             let mut guard = self.inner.lock()?;
             let mut tx = guard.client.transaction().map_err(definite)?;
             self.fence(&mut tx)?;
+            overlay::own_parameter(&mut tx, self.scope, package_id, &param.url, &param.base)?;
             let prior = tx
-            .query_opt(
-                &format!(
-                    "SELECT code, param_type, COALESCE(expression, ''), status FROM search_parameters \
-                     WHERE {}package_id = $1 AND url = $2 AND base = $3",
-                    self.scope.and()
-                ),
-                &[&package_id, &param.url, &param.base],
-            )
-            .map_err(definite)?;
+                .query_opt(
+                    &format!(
+                        "SELECT code, param_type, COALESCE(expression, ''), status FROM {} \
+                     WHERE package_id = $1 AND url = $2 AND base = $3",
+                        overlay::parameters(self.scope, "p")
+                    ),
+                    &[&package_id, &param.url, &param.base],
+                )
+                .map_err(definite)?;
             let incoming = param.expression.clone().unwrap_or_default();
             if let Some(row) = prior {
                 let code: String = row.get(0);
@@ -1481,10 +1504,14 @@ impl ConformanceStore for PostgresPersistence {
                      ON CONFLICT {} DO UPDATE SET \
                      code = EXCLUDED.code, param_type = EXCLUDED.param_type, \
                      expression = EXCLUDED.expression, status = EXCLUDED.status, \
-                     json = EXCLUDED.json",
+                     json = EXCLUDED.json{}",
                     self.scope.cols(),
                     self.scope.vals(),
-                    self.scope.conflict("package_id, url, base")
+                    self.scope.conflict("package_id, url, base"),
+                    match self.scope {
+                        Scope::Classic => "",
+                        Scope::Tenant(_) => ", removed = false",
+                    }
                 ),
                 &[
                     &package_id,
@@ -1509,15 +1536,7 @@ impl ConformanceStore for PostgresPersistence {
             let mut guard = self.inner.lock()?;
             let mut tx = guard.client.transaction().map_err(definite)?;
             self.fence(&mut tx)?;
-            let url = url.to_string();
-            tx.execute(
-                &format!(
-                    "DELETE FROM search_parameters WHERE {}package_id = $1 AND url = $2",
-                    self.scope.and()
-                ),
-                &[&package_id, &url],
-            )
-            .map_err(definite)?;
+            overlay::delete_parameters(&mut tx, self.scope, package_id, url, None)?;
             tx.commit().map_err(definite)
         })
     }
@@ -1595,6 +1614,9 @@ impl ConformanceStore for PostgresPersistence {
                 tx.execute(&insert, &[&package_id, &expansion.url, &expansion.json])
                     .map_err(definite)?;
             }
+            if let Scope::Tenant(tenant) = self.scope {
+                overlay::only_own_expansions(&mut tx, tenant, package_id)?;
+            }
             tx.commit().map_err(definite)?;
             Ok(())
         })
@@ -1613,6 +1635,10 @@ impl ConformanceStore for PostgresPersistence {
             // Marking parameters ready changes what search may use, so a stale primary must not
             // be able to do it after a successor took over.
             self.fence(&mut tx)?;
+            if let Scope::Tenant(tenant) = self.scope {
+                overlay::finish_jobs(&mut tx, tenant, &[(backfill_id, package_id, base)])?;
+                return tx.commit().map_err(definite);
+            }
             let urls: Vec<String> = tx
                 .query(
                     &format!(
@@ -1657,6 +1683,11 @@ impl ConformanceStore for PostgresPersistence {
             let mut guard = self.inner.lock()?;
             let mut tx = guard.client.transaction().map_err(definite)?;
             self.fence(&mut tx)?;
+            if let Scope::Tenant(tenant) = self.scope {
+                // Id 0 is no job's, so this covers every parameter that waits.
+                overlay::finish_jobs(&mut tx, tenant, &[(0, package_id, base)])?;
+                return tx.commit().map_err(definite);
+            }
             tx.execute(
                 &format!(
                     "UPDATE search_parameters SET status = 'ready' \
@@ -1682,14 +1713,23 @@ impl ConformanceStore for PostgresPersistence {
             let mut guard = self.inner.lock()?;
             let mut tx = guard.client.transaction().map_err(definite)?;
             self.fence(&mut tx)?;
+            // A job with no list of its own indexes what waits now: the shared parameters, which it
+            // only says it covers, and the tenant's own, which are listed below.
+            let (column, covers) = match self.scope {
+                Scope::Tenant(tenant) if urls.is_empty() => {
+                    (", covers_shared", overlay::covers_shared(tenant, "$3"))
+                }
+                _ => ("", String::new()),
+            };
             let row = tx
                 .query_one(
                     &format!(
                         "INSERT INTO index_backfills \
-                     ({}package_id, watermark_ts, tablet, cursor_id, done) \
-                     VALUES ({}$1, $2, $3, NULL, 0) RETURNING id",
+                     ({}package_id, watermark_ts, tablet, cursor_id, done{column}) \
+                     VALUES ({}$1, $2, $3, NULL, 0{}{covers}) RETURNING id",
                         self.scope.cols(),
-                        self.scope.vals()
+                        self.scope.vals(),
+                        if covers.is_empty() { "" } else { ", " }
                     ),
                     &[&package_id, &watermark_ts, &tablet],
                 )
@@ -1740,13 +1780,20 @@ impl ConformanceStore for PostgresPersistence {
             let mut guard = self.inner.lock()?;
             let mut tx = guard.client.transaction().map_err(definite)?;
             self.fence(&mut tx)?;
+            let (column, covers) = match self.scope {
+                Scope::Tenant(tenant) => (
+                    ", covers_shared",
+                    format!(", {}", overlay::covers_shared(tenant, "tablet")),
+                ),
+                Scope::Classic => ("", String::new()),
+            };
             // The jobs are numbered in the order of `tablets`, which is the order they run in.
             let ids: Vec<i64> = tx
                 .query(
                     &format!(
                         "INSERT INTO index_backfills \
-                         ({}package_id, watermark_ts, tablet, cursor_id, done) \
-                         SELECT {}$1, $2, tablet, NULL, 0 FROM UNNEST($3::text[]) AS tablets(tablet) \
+                         ({}package_id, watermark_ts, tablet, cursor_id, done{column}) \
+                         SELECT {}$1, $2, tablet, NULL, 0{covers} FROM UNNEST($3::text[]) AS tablets(tablet) \
                          RETURNING id",
                         self.scope.cols(),
                         self.scope.vals()
@@ -1819,24 +1866,28 @@ impl ConformanceStore for PostgresPersistence {
             }
             // What `complete_backfill` does for each job: the parameters snapshotted onto it
             // become ready, or every pending one of its package and type when it has no snapshot.
-            tx.execute(
-                &format!(
+            if let Scope::Tenant(tenant) = self.scope {
+                let finished: Vec<(i64, i64, &str)> = jobs
+                    .iter()
+                    .filter(|job| open.contains(&job.id))
+                    .map(|job| (job.id, job.package_id, job.tablet.as_str()))
+                    .collect();
+                overlay::finish_jobs(&mut tx, tenant, &finished)?;
+            } else {
+                tx.execute(
                     "UPDATE search_parameters parameter SET status = 'ready' \
                      FROM index_backfills job \
-                     WHERE {job}job.id = ANY($1) AND {parameter}parameter.package_id = job.package_id \
+                     WHERE job.id = ANY($1) AND parameter.package_id = job.package_id \
                        AND parameter.base = job.tablet AND parameter.status = 'pending' \
                        AND (NOT EXISTS (SELECT 1 FROM backfill_parameter snapshot \
-                                        WHERE {snapshot}snapshot.backfill_id = job.id) \
+                                        WHERE snapshot.backfill_id = job.id) \
                             OR EXISTS (SELECT 1 FROM backfill_parameter snapshot \
-                                       WHERE {snapshot}snapshot.backfill_id = job.id \
+                                       WHERE snapshot.backfill_id = job.id \
                                          AND snapshot.url = parameter.url))",
-                    job = self.scope.and_in("job"),
-                    parameter = self.scope.and_in("parameter"),
-                    snapshot = self.scope.and_in("snapshot"),
-                ),
-                &[&open],
-            )
-            .map_err(definite)?;
+                    &[&open],
+                )
+                .map_err(definite)?;
+            }
             tx.execute(
                 &format!(
                     "UPDATE index_backfills SET claimed_epoch = $1, done = 1 \
@@ -2098,6 +2149,9 @@ impl<'a, 'c> Installer<'a, 'c> {
     fn finish(mut self) -> Result<(InstallOutcome, usize), InstallError> {
         // A package that is installed again and brings no expansions has none afterwards.
         self.clear_expansions()?;
+        if let (Scope::Tenant(tenant), 0, true) = (self.scope, self.owner, self.existing) {
+            overlay::only_own_expansions(self.tx, tenant, self.package_id)?;
+        }
         Ok((
             InstallOutcome {
                 package_id: self.package_id,
@@ -2246,10 +2300,24 @@ fn insert_search_parameters(
     scope: Scope,
     package_id: i64,
     parameters: &[NewSearchParameter],
+    packages: (&[i64], &[i64]),
+) -> Result<Vec<PendingParam>, InstallError> {
+    let plan = plan_search_parameters(tx, scope, package_id, parameters, packages)?;
+    store_search_parameters(tx, scope, package_id, parameters, &plan.inserts)?;
+    Ok(plan.newly_pending)
+}
+
+/// The first half of [`insert_search_parameters`]: decides about each parameter, and removes the
+/// stored ones that yield to the package's.
+fn plan_search_parameters(
+    tx: &mut Transaction<'_>,
+    scope: Scope,
+    package_id: i64,
+    parameters: &[NewSearchParameter],
     (predecessors, superseded): (&[i64], &[i64]),
-) -> Result<Vec<refhir_persistence::PendingParam>, InstallError> {
+) -> Result<PackageParameterPlan, InstallError> {
     if parameters.is_empty() {
-        return Ok(Vec::new());
+        return Ok(PackageParameterPlan::default());
     }
     let bases: Vec<&str> = parameters.iter().map(|row| row.base.as_str()).collect();
     let codes: Vec<&str> = parameters.iter().map(|row| row.code.as_str()).collect();
@@ -2258,10 +2326,10 @@ fn insert_search_parameters(
             &format!(
                 "SELECT base, code, package_id, url, COALESCE(expression, ''), param_type, status, \
                         json \
-                 FROM search_parameters \
-                 WHERE {}(base, code) IN (SELECT * FROM UNNEST($1::text[], $2::text[])) \
+                 FROM {} \
+                 WHERE (base, code) IN (SELECT * FROM UNNEST($1::text[], $2::text[])) \
                    AND NOT (package_id = ANY($3))",
-                scope.and()
+                overlay::parameters(scope, "p")
             ),
             &[&bases, &codes, &superseded],
         )
@@ -2286,22 +2354,27 @@ fn insert_search_parameters(
         .collect();
     let plan = plan_package_parameters(package_id, parameters, stored)?;
     for removal in &plan.removals {
-        tx.execute(
-            &format!(
-                "DELETE FROM search_parameters \
-                 WHERE {}package_id = $1 AND url = $2 AND base = $3 AND code = $4",
-                scope.and()
-            ),
-            &[
-                &removal.package_id,
-                &removal.url,
-                &removal.base,
-                &removal.code,
-            ],
-        )
-        .map_err(definite)?;
+        overlay::delete_parameters(
+            tx,
+            scope,
+            removal.package_id,
+            &removal.url,
+            Some((&removal.base, &removal.code)),
+        )?;
     }
-    for run in runs(&plan.inserts, |(at, _)| {
+    Ok(plan)
+}
+
+/// The second half of [`insert_search_parameters`]: stores the `inserts` among the parameters, each
+/// a position in the list and the status to store it with.
+fn store_search_parameters(
+    tx: &mut Transaction<'_>,
+    scope: Scope,
+    package_id: i64,
+    parameters: &[NewSearchParameter],
+    inserts: &[(usize, ParamStatus)],
+) -> Result<(), InstallError> {
+    for run in runs(inserts, |(at, _)| {
         parameters[*at].json.len() + parameters[*at].url.len()
     }) {
         let rows: Vec<(&NewSearchParameter, ParamStatus)> = run
@@ -2310,7 +2383,7 @@ fn insert_search_parameters(
             .collect();
         insert_parameters(tx, ParameterTable::Own(scope), package_id, &rows)?;
     }
-    Ok(plan.newly_pending)
+    Ok(())
 }
 
 /// What a package of this `name` and `version`, about to be stored, finds: the packages an earlier
@@ -2353,8 +2426,8 @@ fn replaced_by(
 ///
 /// Every statement is limited to the tenant's own rows. A package that every tenant shares keeps
 /// its definitions and terminology under the shared catalog (instance 0), which no tenant's
-/// statement reaches, so the tenant gives up its link to it and its own copies of what changes per
-/// tenant; [`drop_unlinked_shared`] removes the shared copy when no tenant has it.
+/// statement reaches, so the tenant gives up its link to it and the rows it has in place of shared
+/// ones; [`drop_unlinked_shared`] removes the shared copy when no tenant has it.
 fn delete_superseded(
     tx: &mut Transaction<'_>,
     scope: Scope,
@@ -2480,7 +2553,7 @@ fn drop_shared_package(tx: &mut Transaction<'_>, package_id: i64) -> Result<(), 
 }
 
 /// Where a run of search parameters goes: a tenant's (or a classic database's) own table, or the
-/// shared catalog's copy that tenants are given theirs from, which keeps each row's place in the
+/// shared catalog's, which keeps each row's place in the
 /// package (`ord`, counting from `first_ord`) since a package may define one parameter twice.
 enum ParameterTable {
     Own(Scope),

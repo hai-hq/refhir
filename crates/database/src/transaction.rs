@@ -132,6 +132,20 @@ impl Transaction {
         self.begin_ts
     }
 
+    /// Reads at the earlier snapshot `ts` from now on. Only a transaction that has read and written
+    /// nothing can move, so that it never mixes two snapshots. Returns whether it moved.
+    pub fn rewind(&mut self, ts: Timestamp) -> bool {
+        if ts >= self.begin_ts
+            || !self.writes.is_empty()
+            || !self.known.is_empty()
+            || !self.reads.is_empty()
+        {
+            return false;
+        }
+        self.begin_ts = ts;
+        true
+    }
+
     pub fn read_set(&self) -> &ReadSet {
         &self.reads
     }

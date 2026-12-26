@@ -36,6 +36,17 @@ pub fn evaluate<'a>(
     evaluate_expr(expr, root, model, host)
 }
 
+/// Like `evaluate`, but `as` keeps every item that casts, where FHIRPath rejects a collection.
+/// For the expression of an R4 search parameter.
+pub fn evaluate_search<'a>(
+    expr: &Expr,
+    root: &'a Json,
+    model: &Model,
+    host: &dyn Host,
+) -> Result<Vec<Value<'a>>, Error> {
+    crate::eval::evaluate_search(expr, root, model, host)
+}
+
 pub fn evaluate_at<'a>(
     expr: &Expr,
     focus: &'a Json,

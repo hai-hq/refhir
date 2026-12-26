@@ -47,6 +47,14 @@ case "$role" in
   load) process=rest,sync,replay ;;
   server) extra="--sqlite /data/run/refhir.sqlite" ;;
 esac
+# The prepared database goes on the data disk, where server.sh copies it by reference at each reset.
+if [ "$role" = server ] && mountpoint -q /data && [ -f "$dir/refhir.sqlite" ] && [ ! -L "$dir/refhir.sqlite" ]; then
+  mkdir -p /data/prepared
+  mv "$dir/refhir.sqlite" /data/prepared/refhir.sqlite
+  ln -s /data/prepared/refhir.sqlite "$dir/refhir.sqlite"
+fi
+# A user unit, such as a long run that systemd-run starts, keeps running after the user logs out.
+[ -z "${SUDO_USER:-}" ] || loginctl enable-linger "$SUDO_USER"
 cat > /etc/systemd/system/refhir-bench-hostd.service <<UNIT
 [Service]
 EnvironmentFile=$dir/machine.env

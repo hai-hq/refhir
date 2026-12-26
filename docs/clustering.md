@@ -154,10 +154,10 @@ refhir --postgres $URL --tenant acme --role replica --primary-url http://acme:80
   `--public-url`. The tenant's processes share `--smart-dcr-token` and
   `--smart-confidential-secret`, as above.
 - **Packages.** The FHIR packages that ship with ReFHIR (the core definitions, terminology and
-  what they depend on) are stored once for all tenants. A new tenant is linked to them and is
-  given its own copy of their search parameters and value set expansions (about 20 MB of rows for
-  R4), which it keeps its index state and any change in; it does not read the prepared packages
-  file or compile anything, so it takes seconds (see
+  what they depend on) are stored once for all tenants. A new tenant is linked to them and reads
+  them in place, their search parameters and value set expansions included. It holds rows of its own
+  only for its index state and for what it changes, so an empty tenant takes about 0.1 MB. It does
+  not read the prepared packages file or compile anything, so it takes seconds (see
   [How long a new tenant takes](#how-long-a-new-tenant-takes)), and its start-up does not grow
   with the number of tenants. What a tenant writes (its own definitions, code systems and search
   parameters) and every package installed from a registry or a directory stay its own.
@@ -302,8 +302,8 @@ made then does it. A tenant made before it is done waits for what is left of it,
 What a tenant costs to make after that depends on its packages:
 
 - **The release's packages only** (`"packages": []`), the first tenant or the thousandth: it is
-  linked to the stored packages and given its own rows of their search parameters and value set
-  expansions (a few dozen small transactions and about 20 MB of rows), and it holds the catalog the
+  linked to the stored packages, whose search parameters and value set expansions it reads in place
+  (a few dozen small transactions and about 0.1 MB of rows), and it holds the catalog the
   warm-up compiled. **A few seconds**, most of it the database committing; the process uses well
   under a second of CPU. It does not grow with the number of tenants.
 - **Packages of its own** (`"packages": ["name@version", …]`, a directory or a `.tgz`): the first
@@ -436,8 +436,8 @@ Each process keeps its own figures, and starts without any. A replica measures n
 - **search rows**, and the Postgres indexes on them and on the document log.
 
 It does not count **installed packages** (those of the release, of `packages`, or of `$install`), nor
-the tenant's own copies of their search parameters and value set expansions: a new tenant with packages
-and no records reports 0. A conformance resource written through the FHIR API is a record like any
+the rows a tenant keeps where its search parameters and value set expansions differ from theirs: a new
+tenant with packages and no records reports 0. A conformance resource written through the FHIR API is a record like any
 other, and is counted. The request log, usage counters, jobs and sign-in state are in neither
 figure.
 

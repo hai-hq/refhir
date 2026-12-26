@@ -17,6 +17,10 @@ impl ReadSet {
         self.indexed.entry(index).or_default().push(interval);
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.indexed.is_empty()
+    }
+
     pub fn overlaps(&self, index: &IndexId, key: &[u8]) -> bool {
         match self.indexed.get(index) {
             Some(intervals) => intervals.iter().any(|interval| interval.contains(key)),
