@@ -351,7 +351,7 @@ fn status_says_when_a_postgres_database_is_shared_by_tenants() {
     assert!(shared.status.success(), "{}", stderr(&shared));
     let said = stdout(&shared);
     assert!(said.contains("layout: shared by tenants"), "{said}");
-    assert!(said.contains("up to date at version 9"), "{said}");
+    assert!(said.contains("up to date at version 10"), "{said}");
 
     // A database made without tenants says nothing of the kind.
     let plain = common::fresh_database(&admin, "migrateplain");

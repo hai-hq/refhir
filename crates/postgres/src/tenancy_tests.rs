@@ -966,7 +966,13 @@ const ADDED_TABLES: &[&str] = &[
 ];
 
 /// A column the shared layout adds to a table the classic one has, besides the tenant column.
-const ADDED_COLUMNS: &[(&str, &str)] = &[("packages", "digest"), ("packages", "row_counts")];
+const ADDED_COLUMNS: &[(&str, &str)] = &[
+    ("packages", "digest"),
+    ("packages", "row_counts"),
+    ("search_parameters", "removed"),
+    ("value_set_expansion", "removed"),
+    ("index_backfills", "covers_shared"),
+];
 
 /// (table, column) -> type, and index name -> its columns in order.
 type Columns = std::collections::BTreeMap<(String, String), String>;
