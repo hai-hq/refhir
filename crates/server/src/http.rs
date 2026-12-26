@@ -95,6 +95,8 @@ pub struct ServerConfig {
     /// what only it can reach (a cloud metadata service, an admin port, the database). Turn it on
     /// only where every receiver is on your own network.
     pub subscription_private_endpoints: bool,
+    /// How a failed rest-hook notification is tried again.
+    pub subscription_retry: crate::jobs::HookRetry,
     /// The most assumptions one write may carry: queries the write rests on, each re-run in the
     /// write's own transaction and compared with the result the client relied on. Each is a
     /// search the write runs, so a write with more is refused (`400`) before any of them runs.
@@ -109,6 +111,8 @@ pub struct ServerConfig {
     /// carries a token is checked against it even where `auth` is off. A tenant's can be changed
     /// while it is served ([`TenantApp::set_smart_trust`]).
     pub smart_trust: Option<crate::auth::SmartTrust>,
+    /// `[events]`: the change feed at `GET /$changes`. Off by default.
+    pub events: crate::feed::EventsConfig,
     /// How a test holds Subscription delivery back, and knows when it is done.
     #[cfg(test)]
     pub(crate) delivery: crate::jobs::DeliveryProbe,
@@ -174,10 +178,12 @@ impl Default for ServerConfig {
             tenant: None,
             max_request_bytes: DEFAULT_MAX_REQUEST_BYTES,
             subscription_private_endpoints: false,
+            subscription_retry: crate::jobs::HookRetry::default(),
             max_assumptions: DEFAULT_MAX_ASSUMPTIONS,
             deidentify: None,
             mcp: crate::mcp::McpConfig::default(),
             smart_trust: None,
+            events: crate::feed::EventsConfig::default(),
             #[cfg(test)]
             delivery: Default::default(),
         }
@@ -197,6 +203,8 @@ pub struct AppState {
     pub(crate) ready_probe: Arc<crate::health::ReadyProbe>,
     /// The `$websocket` sockets of this server's Subscriptions.
     pub(crate) sockets: Arc<crate::jobs::Sockets>,
+    /// How Subscription delivery is doing, for `/healthz?verbose=1`.
+    pub(crate) delivery_health: Arc<crate::jobs::DeliveryHealth>,
     /// Said when this server stops being served (a process that serves many tenants stops one),
     /// so the sockets and tasks that would otherwise keep it alive end.
     pub(crate) stop: Stop,
@@ -206,6 +214,8 @@ pub struct AppState {
     pub(crate) mcp: Arc<crate::mcp::McpState>,
     /// The authorization server whose tokens are accepted (see [`ServerConfig::smart_trust`]).
     pub(crate) trust: crate::auth::TrustCell,
+    /// The change feed, where it is served.
+    pub(crate) feed: Option<Arc<crate::feed::FeedState>>,
 }
 
 impl AppState {
@@ -405,6 +415,7 @@ pub fn tenant_app(
         .route("/_usage", get(crate::governance::usage))
         .route("/_requests", get(crate::governance::requests))
         .route("/$export", post(export_system))
+        .route("/$changes", get(crate::feed::changes))
         .route("/export/:job", get(export_status))
         .route("/export/:job/file", get(export_file))
         .route("/", post(bundle_post))
@@ -523,6 +534,8 @@ pub fn tenant_app(
             .map(|shared| shared.0.clone()),
     );
     governance.start_background();
+    let stop = Stop::default();
+    let feed = crate::feed::start(&db, &config.events, &stop);
     let state = AppState {
         db: db.clone(),
         catalog: catalog.clone(),
@@ -541,12 +554,15 @@ pub fn tenant_app(
         governance: governance.clone(),
         ready_probe: Arc::default(),
         sockets: Arc::default(),
-        stop: Stop::default(),
+        delivery_health: Arc::default(),
+        stop,
         public_url: PublicUrl::new(config.public_url.clone()),
         mcp: Arc::default(),
         trust: crate::auth::TrustCell::new(config.smart_trust.clone()),
+        feed,
     };
     let (sockets, stop) = (state.sockets.clone(), state.stop.clone());
+    let delivery_health = state.delivery_health.clone();
     let public_url = state.public_url.clone();
     let trust = state.trust.clone();
     // Outermost first: cors, the legacy request line (silent once governance logs instead),
@@ -584,7 +600,15 @@ pub fn tenant_app(
         .with_state(state);
     // Hooks, subscriptions and terminology fetches run where commits are made.
     if !db.is_read_only() {
-        crate::jobs::attach(db, catalog.clone(), store, &config, sockets, stop.clone());
+        crate::jobs::attach(
+            db,
+            catalog.clone(),
+            store,
+            &config,
+            sockets,
+            delivery_health,
+            stop.clone(),
+        );
     }
     TenantApp {
         router,
@@ -687,6 +711,19 @@ tokio::task_local! {
     /// Whether the REST request being handled carries [`ASSUMPTIONS_HEADER`]. `execute` refuses
     /// such a request, so an operation that does not check assumptions cannot commit one unchecked.
     static CARRIES_ASSUMPTIONS: bool;
+    /// The search work of the operation `run_engine` ran, for [`SEARCH_WORK_HEADER`].
+    static SEARCH_WORK: std::cell::Cell<Option<refhir_fhir::SearchWork>>;
+}
+
+/// The response header that states the work of a search, when [`SEARCH_WORK_ENV`] is `1`.
+pub const SEARCH_WORK_HEADER: &str = "x-refhir-search-work";
+
+/// The environment variable that turns on [`SEARCH_WORK_HEADER`].
+pub const SEARCH_WORK_ENV: &str = "REFHIR_SEARCH_WORK_HEADER";
+
+fn search_work_header_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var(SEARCH_WORK_ENV).is_ok_and(|value| value == "1"))
 }
 
 /// Say, for the rest of the request, whether it carries assumptions.
@@ -773,11 +810,13 @@ async fn run_engine(
     let store = store.clone();
     let path = path.to_string();
     let outcome = match tokio::task::spawn_blocking(move || {
-        refhir_fhir::commit_operation(store.as_ref(), &db, &catalog, &path, &args)
+        let result = refhir_fhir::commit_operation(store.as_ref(), &db, &catalog, &path, &args);
+        (result, refhir_fhir::take_search_work())
     })
     .await
     {
-        Ok(result) => {
+        Ok((result, work)) => {
+            let _ = SEARCH_WORK.try_with(|cell| cell.set(Some(work)));
             if let Ok(run) = &result {
                 crate::cluster::report_ts(run.ts);
             }
@@ -904,7 +943,7 @@ fn apply_cors(headers: &mut HeaderMap, path: &str, origin: Option<&str>, origin_
     headers.insert(
         header::ACCESS_CONTROL_EXPOSE_HEADERS,
         "Location, Content-Location, ETag, WWW-Authenticate, X-Refhir-Commit-Ts, Retry-After, \
-         X-Request-Id, RateLimit-Limit, RateLimit-Remaining, RateLimit-Reset, Preference-Applied"
+         X-Refhir-Checkpoint, Link, X-Request-Id, RateLimit-Limit, RateLimit-Remaining, RateLimit-Reset, Preference-Applied"
             .parse()
             .unwrap(),
     );
@@ -1994,18 +2033,37 @@ async fn search(
     let lenient = handle_unreadable_values(&headers, &mut args);
     ask_for_default_page(&app, &mut args);
     let args = Value::Object(args);
-    match execute(
-        &app.db,
-        &app.catalog,
-        &app.store,
-        &format!("{resource_type}/search"),
-        args,
-    )
-    .await
-    {
+    let path = format!("{resource_type}/search");
+    let (outcome, work) =
+        counting_search(execute(&app.db, &app.catalog, &app.store, &path, args)).await;
+    let response = match outcome {
         Ok(result) => note_handling(render(StatusCode::OK, result.value, xml), lenient),
         Err(err) => note_handling(error_response(err), lenient),
+    };
+    with_search_work(response, work)
+}
+
+/// The output of `run` and, when [`SEARCH_WORK_ENV`] is on, the search work it took.
+async fn counting_search<T>(
+    run: impl std::future::Future<Output = T>,
+) -> (T, Option<refhir_fhir::SearchWork>) {
+    if !search_work_header_on() {
+        return (run.await, None);
     }
+    SEARCH_WORK
+        .scope(std::cell::Cell::new(None), async {
+            let outcome = run.await;
+            (outcome, SEARCH_WORK.with(std::cell::Cell::get))
+        })
+        .await
+}
+
+fn with_search_work(mut response: Response, work: Option<refhir_fhir::SearchWork>) -> Response {
+    if let Some(value) = work.and_then(|work| header::HeaderValue::from_str(&work.to_string()).ok())
+    {
+        response.headers_mut().insert(SEARCH_WORK_HEADER, value);
+    }
+    response
 }
 
 async fn instance_history(
@@ -2318,13 +2376,13 @@ async fn compartment_search(
     limit_to_patient(&app, &headers, uri.query(), &mut args);
     let lenient = handle_unreadable_values(&headers, &mut args);
     ask_for_default_page(&app, &mut args);
-    let response = run_read(
+    let (response, work) = counting_search(run_read(
         &app,
         &format!("{resource_type}/search"),
         Value::Object(args),
-    )
+    ))
     .await;
-    note_handling(response, lenient)
+    with_search_work(note_handling(response, lenient), work)
 }
 
 async fn meta_get(
@@ -3423,6 +3481,10 @@ pub(crate) fn outcome_json(code: &str, diagnostics: &str) -> Value {
 
 fn outcome(status: StatusCode, code: &str, diagnostics: &str) -> Response {
     fhir_json(status, outcome_json(code, diagnostics))
+}
+
+pub(crate) fn outcome_response(status: StatusCode, code: &str, diagnostics: &str) -> Response {
+    outcome(status, code, diagnostics)
 }
 
 fn fhir_status(err: &FhirError) -> StatusCode {

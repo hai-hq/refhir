@@ -6,7 +6,10 @@
 //! An uncertain persist exits the process: it cannot tell whether the transaction reached disk.
 
 mod change_log;
+mod commit_bus;
+pub mod feed;
 mod reads;
+pub mod sink;
 mod snapshot_manager;
 mod subscription;
 mod transaction;
@@ -15,7 +18,7 @@ mod write_log;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use refhir_persistence::{
@@ -50,6 +53,9 @@ fn write_keys_summary(keys: &[(IndexId, Vec<u8>)], limit: usize) -> String {
         .join(", ")
 }
 
+pub use commit_bus::{
+    CommitBus, CommitNote, CommitSource, DatabaseSource, Heard, InProcessBus, NoteQueue,
+};
 pub use reads::ReadSet;
 pub use subscription::{Invalidation, SubToken};
 pub use transaction::{
@@ -254,6 +260,8 @@ pub struct DatabaseStats {
     pub watermark_ns: u64,
     /// Refreshes of a read-only database that moved its snapshot forward.
     pub refreshes: u64,
+    /// Reads of the index log (`load_index_writes`) by a read-only database.
+    pub log_reads: u64,
     pub pool: Option<PoolStats>,
 }
 
@@ -266,6 +274,7 @@ struct Counters {
     publish_wait_ns: AtomicU64,
     watermark_ns: AtomicU64,
     refreshes: AtomicU64,
+    log_reads: AtomicU64,
 }
 
 fn add_ns(counter: &AtomicU64, started: Instant) {
@@ -313,6 +322,8 @@ struct Watermark {
     /// Highest timestamp actually recorded. The lock makes concurrent publishers share one
     /// write: whoever gets it records the newest target, the rest find it already covered.
     written: Mutex<u64>,
+    /// A copy of `written` that is read without waiting for a write in progress.
+    recorded: AtomicU64,
     /// The last attempt to record it failed, and nothing has recorded it since.
     failing: AtomicBool,
     /// A thread is retrying a failed write.
@@ -334,6 +345,7 @@ impl Watermark {
         match &result {
             Ok(()) => {
                 *written = target;
+                self.recorded.fetch_max(target, Ordering::SeqCst);
                 self.failing.store(false, Ordering::SeqCst);
             }
             Err(_) => self.failing.store(true, Ordering::SeqCst),
@@ -360,6 +372,21 @@ pub struct Database {
     advanced: (Mutex<()>, Condvar),
     /// When a reader last confirmed it was in step with the writer's watermark.
     refreshed_at: Mutex<Option<Instant>>,
+    /// Writer side: where each published commit is noted for readers in other processes.
+    bus: OnceLock<Arc<dyn CommitBus>>,
+    /// Reader side: what `start_follower` follows, and what it did.
+    follow: OnceLock<Arc<dyn CommitSource>>,
+    follow_counters: FollowCounters,
+}
+
+/// What a reader did with what its [`CommitSource`] gave it. Cumulative since start.
+#[derive(Default)]
+struct FollowCounters {
+    notes_applied: AtomicU64,
+    notes_refused: AtomicU64,
+    notes_skipped: AtomicU64,
+    timer_refreshes: AtomicU64,
+    last_note: Mutex<Option<Instant>>,
 }
 
 impl Database {
@@ -370,6 +397,9 @@ impl Database {
         persistence.advance_published_ts(latest)?;
         let db = Self::new(persistence, latest, Mode::Writer);
         *db.watermark.written.lock().expect("published") = latest.as_u64();
+        db.watermark
+            .recorded
+            .store(latest.as_u64(), Ordering::SeqCst);
         db.watermark.target.store(latest.as_u64(), Ordering::SeqCst);
         Ok(db)
     }
@@ -404,6 +434,9 @@ impl Database {
             refresh_lock: Mutex::new(()),
             advanced: (Mutex::new(()), Condvar::new()),
             refreshed_at: Mutex::new((mode == Mode::Reader).then(Instant::now)),
+            bus: OnceLock::new(),
+            follow: OnceLock::new(),
+            follow_counters: FollowCounters::default(),
         }
     }
 
@@ -429,6 +462,46 @@ impl Database {
     /// succeeded since, so readers are not being told about the newest commits.
     pub fn watermark_failing(&self) -> bool {
         self.watermark.failing.load(Ordering::SeqCst)
+    }
+
+    /// Writer side: the newest published watermark recorded in the database. From memory.
+    pub fn recorded_published(&self) -> Timestamp {
+        Timestamp::from_u64(self.watermark.recorded.load(Ordering::SeqCst))
+            .unwrap_or(Timestamp::ZERO)
+    }
+
+    /// Writer side: notes each commit published from now on to `bus`. Set once; a reader ignores
+    /// it, since it publishes nothing.
+    pub fn set_commit_bus(&self, bus: Arc<dyn CommitBus>) -> bool {
+        self.mode == Mode::Writer && self.bus.set(bus).is_ok()
+    }
+
+    /// Whether the persistence announces each publish to readers that listen for it.
+    pub fn set_announcing(&self, on: bool) {
+        self.persistence.set_announcing(on);
+    }
+
+    /// What the commit bus (writer) or the followed source (reader) reports, if there is one.
+    pub fn commit_stream_status(&self) -> Option<serde_json::Value> {
+        if let Some(bus) = self.bus.get() {
+            return Some(bus.status());
+        }
+        let source = self.follow.get()?;
+        let c = &self.follow_counters;
+        let last_note = c
+            .last_note
+            .lock()
+            .expect("last note")
+            .map(|at| at.elapsed());
+        Some(serde_json::json!({
+            "streaming": source.streaming(),
+            "notes_applied": c.notes_applied.load(Ordering::Relaxed),
+            "notes_refused": c.notes_refused.load(Ordering::Relaxed),
+            "notes_skipped": c.notes_skipped.load(Ordering::Relaxed),
+            "timer_refreshes": c.timer_refreshes.load(Ordering::Relaxed),
+            "last_note_ms_ago": last_note.map(|age| age.as_millis() as u64),
+            "source": source.status(),
+        }))
     }
 
     pub fn is_read_only(&self) -> bool {
@@ -465,6 +538,28 @@ impl Database {
         state.changes.changed(tablet, from, to)
     }
 
+    /// A value the database keeps besides the logs.
+    pub fn global(
+        &self,
+        key: PersistenceGlobalKey,
+    ) -> Result<Option<serde_json::Value>, PersistError> {
+        self.persistence.get_persistence_global(key)
+    }
+
+    /// Stores a value the database keeps besides the logs. A read-only database refuses.
+    pub fn set_global(
+        &self,
+        key: PersistenceGlobalKey,
+        value: &serde_json::Value,
+    ) -> Result<(), PersistError> {
+        if self.mode == Mode::Reader {
+            return Err(PersistError::Definite(
+                "a read-only database keeps no values".into(),
+            ));
+        }
+        self.persistence.write_persistence_global(key, value)
+    }
+
     pub fn reader(&self) -> Arc<dyn PersistenceReader> {
         self.reader.clone()
     }
@@ -479,6 +574,7 @@ impl Database {
             publish_wait_ns: c.publish_wait_ns.load(Ordering::Relaxed),
             watermark_ns: c.watermark_ns.load(Ordering::Relaxed),
             refreshes: c.refreshes.load(Ordering::Relaxed),
+            log_reads: c.log_reads.load(Ordering::Relaxed),
             pool: self.persistence.pool_stats(),
         }
     }
@@ -616,6 +712,7 @@ impl Database {
         }
         add_ns(&self.counters.publish_wait_ns, waiting);
         state.pending.pop_front();
+        let prev_ts = state.snapshot.latest_ts();
         state.log.append(ts, &keys);
         state.changes.known(ts, written);
         state.snapshot.push(ts);
@@ -627,6 +724,10 @@ impl Database {
             write_keys = keys.len(),
             "commit published, snapshot advanced"
         );
+        // Under the lock, so notes leave in commit order.
+        if let Some(bus) = self.bus.get() {
+            bus.publish(CommitNote { ts, prev_ts, keys });
+        }
         self.cv.notify_all();
         drop(state);
         // Recorded after the in-order pop, so the watermark never covers a timestamp whose
@@ -737,6 +838,7 @@ impl Database {
         let end = target
             .succ()
             .map_err(|_| PersistError::Definite("timestamp overflow".into()))?;
+        self.counters.log_reads.fetch_add(1, Ordering::Relaxed);
         let rows = self.reader.load_index_writes(TimestampRange {
             start_inclusive: start,
             end_exclusive: end,
@@ -813,6 +915,124 @@ impl Database {
         if let Err(err) = spawned {
             tracing::error!(target: ENGINE, "could not start the refresh thread: {err}");
         }
+    }
+
+    /// Reader side: applies `note` if it is the commit after the last one applied, and says
+    /// whether it did. A note that does not follow (a gap, a repeat, or one out of order) changes
+    /// nothing: read the log instead with [`Database::refresh`].
+    pub fn apply_note(&self, note: CommitNote) -> bool {
+        if self.mode != Mode::Reader || note.ts <= note.prev_ts {
+            return false;
+        }
+        let _one_at_a_time = self.refresh_lock.lock().expect("refresh");
+        if note.prev_ts != self.latest_ts() {
+            return false;
+        }
+        self.apply_external_commit(note.ts, &note.keys);
+        // The writer notes only what its recorded watermark covers.
+        self.seen_published
+            .fetch_max(note.ts.as_u64(), Ordering::SeqCst);
+        *self.refreshed_at.lock().expect("refreshed") = Some(Instant::now());
+        true
+    }
+
+    /// Reader side: reads the writer's published watermark, without the log. Marks the reader in
+    /// step if its snapshot has reached it.
+    pub fn read_watermark(&self) -> Result<Timestamp, PersistError> {
+        let Some(published) = read_published(self.persistence.as_ref())? else {
+            return Ok(self.latest_ts());
+        };
+        self.seen_published
+            .store(published.as_u64(), Ordering::SeqCst);
+        if self.latest_ts() >= published {
+            *self.refreshed_at.lock().expect("refreshed") = Some(Instant::now());
+        }
+        Ok(published)
+    }
+
+    /// Reader side: follows `source` in the background until the database is dropped, in place
+    /// of [`Database::start_refresher`]. Applies each note that follows the last commit, and reads
+    /// the log for any other note or wake-up. Every `interval` it reads the watermark: while
+    /// notes stream, it reads the log only when the snapshot has not reached the watermark of the
+    /// tick before (a note was lost), and otherwise on every tick.
+    pub fn start_follower(self: &Arc<Self>, source: Arc<dyn CommitSource>, interval: Duration) {
+        if self.mode != Mode::Reader || self.follow.set(source.clone()).is_err() {
+            return;
+        }
+        let weak: Weak<Database> = Arc::downgrade(self);
+        let spawned = std::thread::Builder::new()
+            .name("refhir-follow".into())
+            .spawn(move || {
+                let mut next_tick = Instant::now() + interval;
+                // The watermark of the last tick, while the snapshot had not reached it.
+                let mut behind: Option<Timestamp> = None;
+                loop {
+                    let heard = source.next(next_tick.saturating_duration_since(Instant::now()));
+                    let Some(db) = weak.upgrade() else {
+                        return;
+                    };
+                    if let Err(err) = db.follow_step(
+                        heard,
+                        source.as_ref(),
+                        &mut next_tick,
+                        &mut behind,
+                        interval,
+                    ) {
+                        tracing::warn!(target: ENGINE, "following the writer failed: {err}");
+                    }
+                }
+            });
+        if let Err(err) = spawned {
+            tracing::error!(target: ENGINE, "could not start the follow thread: {err}");
+        }
+    }
+
+    fn follow_step(
+        &self,
+        heard: Option<Heard>,
+        source: &dyn CommitSource,
+        next_tick: &mut Instant,
+        behind: &mut Option<Timestamp>,
+        interval: Duration,
+    ) -> Result<(), PersistError> {
+        let c = &self.follow_counters;
+        match heard {
+            Some(Heard::Note(note)) => {
+                *c.last_note.lock().expect("last note") = Some(Instant::now());
+                // Already read from the log, as after the catch-up that starts a stream.
+                if note.ts <= self.latest_ts() {
+                    c.notes_skipped.fetch_add(1, Ordering::Relaxed);
+                } else if self.apply_note(note) {
+                    c.notes_applied.fetch_add(1, Ordering::Relaxed);
+                    self.counters.refreshes.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    c.notes_refused.fetch_add(1, Ordering::Relaxed);
+                    self.refresh()?;
+                }
+            }
+            Some(Heard::Wake) => {
+                self.refresh()?;
+            }
+            None => {}
+        }
+        if Instant::now() < *next_tick {
+            return Ok(());
+        }
+        *next_tick = Instant::now() + interval;
+        if !source.streaming() {
+            *behind = None;
+            c.timer_refreshes.fetch_add(1, Ordering::Relaxed);
+            self.refresh()?;
+            return Ok(());
+        }
+        let published = self.read_watermark()?;
+        let latest = self.latest_ts();
+        if behind.is_some_and(|seen| latest < seen) {
+            c.timer_refreshes.fetch_add(1, Ordering::Relaxed);
+            self.refresh()?;
+        }
+        *behind = (self.latest_ts() < published).then_some(published);
+        Ok(())
     }
 
     /// Waits until the snapshot has reached `ts`. False if `timeout` passes first.
@@ -933,6 +1153,8 @@ mod tests {
     use refhir_sqlite::SqlitePersistence;
     use refhir_types::{exact_key, DocumentId, IndexId, Interval, Order, TabletId};
     use serde_json::json;
+
+    mod commit_bus;
 
     fn memory_db() -> Database {
         Database::open(Arc::new(SqlitePersistence::open_in_memory().unwrap())).unwrap()

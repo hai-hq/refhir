@@ -36,6 +36,7 @@ mod spatial;
 mod submit;
 mod summary;
 mod terms;
+mod text;
 
 #[cfg(test)]
 mod tests;
@@ -52,8 +53,8 @@ pub use catalog::{
 pub use conform::{commit_operation, import_operation, is_conformance_type, repair_conformance};
 pub use deidentify::{
     new_pseudonym_key, Action as DeidentifyAction, DeidentifyPolicy, PolicyOverride,
-    TypePolicy as DeidentifyTypePolicy, DEIDENTIFIED_SCOPE, DEIDENTIFY, OBSERVATION_VALUE,
-    PSEUDONYM_KEY,
+    ResourceDeidentifier, TypePolicy as DeidentifyTypePolicy, DEIDENTIFIED_SCOPE, DEIDENTIFY,
+    OBSERVATION_VALUE, PSEUDONYM_KEY,
 };
 pub use error::{outcome_code, FhirError};
 pub use memory::release_unused_memory;
@@ -77,8 +78,9 @@ pub use run::{
 };
 pub use scopes::scope_allows;
 pub use search::{
-    add_param, definitions_stamp, join_repeated, resource_in_compartment, Criteria, SortOrder, AND,
-    DEFAULT_COUNT, HANDLING, PATIENT_COMPARTMENT,
+    add_param, definitions_stamp, join_repeated, resource_in_compartment, take_search_work,
+    Criteria, SortOrder, Work as SearchWork, AND, DEFAULT_COUNT, HANDLING, PATIENT_COMPARTMENT,
 };
 pub use submit::submission_writes;
 pub use terms::INSTANCE;
+pub use text::{fold, start_text_rows, TextRows, MAX_TERMS, TEXT_ROWS_VERSION};

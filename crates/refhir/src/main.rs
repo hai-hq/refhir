@@ -16,7 +16,7 @@ use std::sync::{Arc, RwLock};
 
 use config::{
     apply_env, check_release_matches_database, database_value, discover_config_path, load_file,
-    release_from_plan, FhirRelease, PackagePlan, ResolvedConfig, Role,
+    release_from_plan, CommitBusKind, FhirRelease, PackagePlan, ResolvedConfig, Role,
 };
 use refhir_database::Database;
 use refhir_fhir::{Catalog, CatalogClock};
@@ -435,6 +435,7 @@ fn serve(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
         load_health_cards_key(&cfg)?
     };
     check_role(&cfg)?;
+    check_commit_bus(&cfg)?;
     // A tenant's files are its own: another tenant's process on this host must not write in them.
     if let Some(tenant) = &cfg.tenant {
         if cfg.export_dir == "export" {
@@ -519,7 +520,7 @@ fn serve(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let (db, catalog, smart_tables) = if role == Role::Replica {
-        start_replica(&cfg, persistence, store.clone(), auth_store)?
+        start_replica(&cfg, &runtime, persistence, store.clone(), auth_store)?
     } else {
         // Becoming the writer comes first: `Database::open` reads the newest timestamp, which
         // is only final once no other process can still commit.
@@ -586,6 +587,7 @@ fn serve(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
         current.set_reference_policy(policy);
         current.set_update_create(cfg.update_as_create);
     }
+    refhir_fhir::start_text_rows(&db, &catalog, cfg.text_rows, role != Role::Replica)?;
 
     let mut smart_dcr_token = cfg.smart_dcr_token;
     let mut smart_confidential_secret = cfg.smart_confidential_secret;
@@ -606,50 +608,90 @@ fn serve(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
         };
         smart = Some(Arc::new(tables));
     }
+    // The primary streams each commit to the replicas that follow it.
+    let commit_stream =
+        (role != Role::Replica && cfg.commit_bus == CommitBusKind::Primary).then(|| {
+            let stream =
+                refhir_server::CommitStream::new(cfg.cluster_secret.as_deref().unwrap_or_default());
+            let _enter = runtime.enter();
+            stream.attach(cfg.tenant.clone(), &db);
+            tracing::info!(
+                "streaming commits to replicas on {}",
+                refhir_server::commit_stream::PATH
+            );
+            stream.router()
+        });
     runtime.block_on(bootstrap.stop());
     let local = listener.local_addr()?;
     tracing::info!("listening on http://{local}");
-    runtime.block_on(refhir_server::serve(
-        db,
-        catalog,
-        store,
-        listener,
-        refhir_server::ServerConfig {
-            auth: cfg.auth,
-            export_dir: cfg.export_dir,
-            terminology_urls: cfg.terminology_urls,
-            sdc_archiver: cfg.sdc_archiver,
-            public_url: cfg.public_url,
-            smart_patient: cfg.smart_patient,
-            smart_encounter: cfg.smart_encounter,
-            smart_fhir_user: cfg.smart_fhir_user,
-            smart_dcr_token,
-            smart_confidential_secret,
-            oidc: cfg.oidc,
-            smart_demo_login: cfg.smart_demo_login,
-            health_cards,
-            smart,
-            primary_url: cfg.primary_url,
-            tenant: cfg.tenant,
-            max_staleness: Duration::from_secs(5),
-            ready_timeout: Duration::from_secs(2),
-            ready_cache: Duration::from_secs(1),
-            min_ts_wait: Duration::from_millis(250),
-            sync_token_recheck: Duration::from_secs(30),
-            default_page_size: cfg.default_page_size,
-            max_request_bytes: cfg.max_request_bytes,
-            max_assumptions: cfg.max_assumptions,
-            subscription_private_endpoints: cfg.subscription_private_endpoints,
-            deidentify: cfg.deidentify,
-            mcp: cfg.mcp,
-            smart_trust: None,
-            // Export jobs are rows in the same database, so they outlive a restart.
-            jobs: Some(refhir_server::SharedJobStore::new(job_store)),
-            // So are usage, the request log and the audit trail.
-            governance: cfg.governance,
-            governance_store: Some(refhir_server::SharedGovernanceStore::new(governance_store)),
-        },
-    ))?;
+    let config = refhir_server::ServerConfig {
+        auth: cfg.auth,
+        export_dir: cfg.export_dir,
+        terminology_urls: cfg.terminology_urls,
+        sdc_archiver: cfg.sdc_archiver,
+        public_url: cfg.public_url,
+        smart_patient: cfg.smart_patient,
+        smart_encounter: cfg.smart_encounter,
+        smart_fhir_user: cfg.smart_fhir_user,
+        smart_dcr_token,
+        smart_confidential_secret,
+        oidc: cfg.oidc,
+        smart_demo_login: cfg.smart_demo_login,
+        health_cards,
+        smart,
+        primary_url: cfg.primary_url,
+        tenant: cfg.tenant,
+        max_staleness: Duration::from_secs(5),
+        ready_timeout: Duration::from_secs(2),
+        ready_cache: Duration::from_secs(1),
+        min_ts_wait: Duration::from_millis(250),
+        sync_token_recheck: Duration::from_secs(30),
+        default_page_size: cfg.default_page_size,
+        max_request_bytes: cfg.max_request_bytes,
+        max_assumptions: cfg.max_assumptions,
+        subscription_private_endpoints: cfg.subscription_private_endpoints,
+        subscription_retry: cfg.subscription_retry,
+        deidentify: cfg.deidentify,
+        mcp: cfg.mcp,
+        events: cfg.events,
+        smart_trust: None,
+        // Export jobs are rows in the same database, so they outlive a restart.
+        jobs: Some(refhir_server::SharedJobStore::new(job_store)),
+        // So are usage, the request log and the audit trail.
+        governance: cfg.governance,
+        governance_store: Some(refhir_server::SharedGovernanceStore::new(governance_store)),
+    };
+    runtime.block_on(async move {
+        match commit_stream {
+            Some(routes) => {
+                refhir_server::serve_with_routes(db, catalog, store, listener, config, routes).await
+            }
+            None => refhir_server::serve(db, catalog, store, listener, config).await,
+        }
+    })?;
+    Ok(())
+}
+
+/// The commit stream needs Postgres, the cluster secret, and on a replica the primary's address.
+fn check_commit_bus(cfg: &ResolvedConfig) -> Result<(), Box<dyn std::error::Error>> {
+    if cfg.commit_bus != CommitBusKind::Primary {
+        return Ok(());
+    }
+    if cfg.postgres.is_none() {
+        return Err(
+            "commit_bus = \"primary\" streams commits to replicas, which need --postgres".into(),
+        );
+    }
+    let secret = cfg.cluster_secret.as_deref().unwrap_or_default();
+    if secret.is_empty() {
+        return Err("commit_bus = \"primary\" needs the cluster secret: set \
+                    REFHIR_CLUSTER_SECRET to the same value on every process"
+            .into());
+    }
+    refhir_server::commit_stream::check_secret(secret)?;
+    if cfg.role == Role::Replica && cfg.primary_url.is_none() {
+        return Err("a replica with commit_bus = \"primary\" needs --primary-url".into());
+    }
     Ok(())
 }
 
@@ -861,6 +903,7 @@ type ReplicaParts = (Arc<Database>, Arc<RwLock<Catalog>>, Arc<dyn AuthStore>);
 /// installed its packages, then follows the primary's watermark and catalog version.
 fn start_replica(
     cfg: &ResolvedConfig,
+    runtime: &tokio::runtime::Runtime,
     persistence: Arc<dyn Persistence>,
     store: Arc<dyn ConformanceStore>,
     auth_store: Arc<dyn AuthStore>,
@@ -888,13 +931,24 @@ fn start_replica(
     // A replica follows the stable version: it never loads a parameter that is still pending.
     let (loaded, version) = Catalog::open_consistent(store.as_ref(), CatalogClock::Stable)?;
     let catalog = Arc::new(RwLock::new(loaded));
-    // With a notification channel the refresher wakes the moment the writer publishes, so the
-    // timer is only a safety net for a missed notice.
-    db.start_refresher(if persistence_notifies {
-        REPLICA_NOTIFIED_REFRESH
+    if cfg.commit_bus == CommitBusKind::Primary {
+        let follower = refhir_server::CommitFollower::new(
+            cfg.primary_url.as_deref().unwrap_or_default(),
+            cfg.cluster_secret.as_deref().unwrap_or_default(),
+            false,
+        )?;
+        let _enter = runtime.enter();
+        let source = follower.source(cfg.tenant.clone(), persistence.clone());
+        db.start_follower(source, REPLICA_NOTIFIED_REFRESH);
     } else {
-        REPLICA_REFRESH
-    });
+        // With a notification channel the refresher wakes the moment the writer publishes, so the
+        // timer is only a safety net for a missed notice.
+        db.start_refresher(if persistence_notifies {
+            REPLICA_NOTIFIED_REFRESH
+        } else {
+            REPLICA_REFRESH
+        });
+    }
     refhir_fhir::watch_catalog(store, &catalog, version, CATALOG_POLL, CatalogClock::Stable);
     Ok((db, catalog, auth_store))
 }

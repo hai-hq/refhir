@@ -28,7 +28,9 @@ start with a dot.
 
 The import reads the same configuration file, environment variables, and flags as `refhir`. It
 uses the same database, the same packages, and the same reference policy (`--references`). The
-import installs the packages first, as the server does at its first start.
+import installs the packages first, as the server does at its first start. With
+`[search] text_rows = true`, the import writes the text rows of each resource, so the server does
+not build them when it starts ([Configuration](configuration.md)).
 
 | Flag | Meaning | Default |
 |---|---|---|

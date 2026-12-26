@@ -265,6 +265,7 @@ fn import(options: Options) -> Result<(), Box<dyn std::error::Error>> {
         let db = Database::open(persistence.clone())?;
         let catalog = Arc::new(RwLock::new(Catalog::open(store.as_ref())?));
         crate::install_and_backfill(&cfg.packages, store.as_ref(), &db, &catalog)?;
+        refhir_fhir::start_text_rows(&db, &catalog, cfg.text_rows, true)?;
         catalog
     };
     {
@@ -969,6 +970,17 @@ impl PersistenceReader for BulkLoad {
             .index_scan_ids(index_id, read_timestamp, interval, order, limit)
     }
 
+    fn index_scan_ids_counted(
+        &self,
+        index_id: &IndexId,
+        read_timestamp: Timestamp,
+        interval: &Interval,
+        limit: usize,
+    ) -> Result<Option<(Vec<IndexScanEntry>, usize)>, PersistError> {
+        self.inner
+            .index_scan_ids_counted(index_id, read_timestamp, interval, limit)
+    }
+
     fn get_persistence_global(
         &self,
         key: PersistenceGlobalKey,
@@ -1032,5 +1044,24 @@ impl Persistence for BulkLoad {
 
     fn has_documents(&self) -> Result<bool, PersistError> {
         self.inner.has_documents()
+    }
+
+    fn set_announcing(&self, on: bool) {
+        self.inner.set_announcing(on)
+    }
+
+    fn load_feed_checkpoints(
+        &self,
+        prefix: &str,
+    ) -> Result<Vec<(String, Timestamp)>, PersistError> {
+        self.inner.load_feed_checkpoints(prefix)
+    }
+
+    fn write_feed_checkpoints(
+        &self,
+        set: &[(String, Timestamp)],
+        remove: &[String],
+    ) -> Result<(), PersistError> {
+        self.inner.write_feed_checkpoints(set, remove)
     }
 }

@@ -199,6 +199,7 @@ fn run_in_transaction(
             "operation started"
         );
         set_status(0);
+        search::take_search_work();
         // A definition or code system that could not be read from the store was answered as if it
         // were not there. That is not an answer to give, or to commit a write on: the request
         // fails, as any other failure of the store does.

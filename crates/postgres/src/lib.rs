@@ -796,89 +796,26 @@ impl PersistenceReader for PostgresPersistence {
         order: Order,
         limit: Option<usize>,
     ) -> Result<Vec<IndexScanEntry>, PersistError> {
-        crate::off_runtime(|| {
-            if limit == Some(0) {
-                return Ok(Vec::new());
-            }
-            // The index table's primary key is (index_id, key, ts), so reading it ordered by key and
-            // ts needs no sort, no join and no grouping. Tombstones are rows too: the latest version
-            // of each key is picked in `LiveEntries`.
-            //
-            // With a limit on an ascending scan the rows are read in chunks of a few more than the
-            // limit, so a search for a page of matches does not read the whole range. A chunk can end
-            // in the middle of a key's versions, so the next one starts again from that key, and
-            // grows if one key alone fills a chunk.
-            let ts = i64_ts(read_timestamp)?;
-            let ord = order_sql(order);
-            let upper = if interval.end.is_some() {
-                " AND key < $4"
-            } else {
-                ""
-            };
-            let mut chunk = limit
-                .filter(|_| order == Order::Asc)
-                .map(|limit| limit.saturating_mul(2).saturating_add(16));
-            let mut start = interval.start.clone();
-            let mut live = LiveEntries::new(order, limit);
-            loop {
-                // `LIMIT` is a bigint, and a client's `_count` can be any usize.
-                let cap = chunk
-                    .map(|rows| format!(" LIMIT {}", rows.min(i64::MAX as usize)))
-                    .unwrap_or_default();
-                let sql = sql_index_scan_ids(self.scope, upper, ord, &cap);
-                let rows = {
-                    let mut guard = self.inner.lock()?;
-                    if let Some(end) = &interval.end {
-                        guard
-                            .client
-                            .query(&sql, &[&index_id.as_bytes(), &ts, &start, end])
-                    } else {
-                        guard
-                            .client
-                            .query(&sql, &[&index_id.as_bytes(), &ts, &start])
-                    }
-                    .map_err(definite)?
-                };
-                let read = rows.len();
-                for row in rows {
-                    let key: Vec<u8> = row.get(0);
-                    let deleted: i32 = row.get(1);
-                    let id = if deleted != 0 {
-                        None
-                    } else {
-                        let table_id: Option<Vec<u8>> = row.get(2);
-                        let document_id: Option<Vec<u8>> = row.get(3);
-                        match (table_id, document_id) {
-                            (Some(table_id), Some(document_id)) => {
-                                Some(index_target(table_id, document_id)?)
-                            }
-                            _ => {
-                                return Err(PersistError::Definite(format!(
-                                    "index {} has a live row that points at no document",
-                                    index_id.as_str()
-                                )))
-                            }
-                        }
-                    };
-                    if live.push(key, id) {
-                        return Ok(live.finish());
-                    }
-                }
-                let Some(rows_per_chunk) = chunk else {
-                    return Ok(live.finish());
-                };
-                if read < rows_per_chunk {
-                    return Ok(live.finish());
-                }
-                let Some(resume) = live.end_chunk() else {
-                    return Ok(live.finish());
-                };
-                if resume == start {
-                    chunk = Some(rows_per_chunk.saturating_mul(2));
-                }
-                start = resume;
-            }
-        })
+        self.scan_ids(index_id, read_timestamp, interval, order, limit, false)
+            .map(|(rows, _)| rows)
+    }
+
+    fn index_scan_ids_counted(
+        &self,
+        index_id: &IndexId,
+        read_timestamp: Timestamp,
+        interval: &Interval,
+        limit: usize,
+    ) -> Result<Option<(Vec<IndexScanEntry>, usize)>, PersistError> {
+        let (rows, total) = self.scan_ids(
+            index_id,
+            read_timestamp,
+            interval,
+            Order::Asc,
+            Some(limit),
+            true,
+        )?;
+        Ok(Some((rows, total.unwrap_or(0))))
     }
 
     fn get_persistence_global(
@@ -936,6 +873,113 @@ impl PersistenceReader for PostgresPersistence {
 }
 
 impl PostgresPersistence {
+    /// `index_scan_ids`, and with `counted` how many documents have a live row in the whole range,
+    /// returned with the first chunk: one request to storage, not two.
+    #[allow(clippy::too_many_arguments)]
+    fn scan_ids(
+        &self,
+        index_id: &IndexId,
+        read_timestamp: Timestamp,
+        interval: &Interval,
+        order: Order,
+        limit: Option<usize>,
+        counted: bool,
+    ) -> Result<(Vec<IndexScanEntry>, Option<usize>), PersistError> {
+        crate::off_runtime(|| {
+            if limit == Some(0) && !counted {
+                return Ok((Vec::new(), None));
+            }
+            // The index table's primary key is (index_id, key, ts), so reading it ordered by key and
+            // ts needs no sort, no join and no grouping. Tombstones are rows too: the latest version
+            // of each key is picked in `LiveEntries`.
+            //
+            // With a limit on an ascending scan the rows are read in chunks of a few more than the
+            // limit, so a search for a page of matches does not read the whole range. A chunk can end
+            // in the middle of a key's versions, so the next one starts again from that key, and
+            // grows if one key alone fills a chunk.
+            let ts = i64_ts(read_timestamp)?;
+            let ord = order_sql(order);
+            let upper = if interval.end.is_some() {
+                " AND key < $4"
+            } else {
+                ""
+            };
+            let mut chunk = limit
+                .filter(|_| order == Order::Asc)
+                .map(|limit| limit.saturating_mul(2).saturating_add(16));
+            let mut start = interval.start.clone();
+            let mut live = LiveEntries::new(order, limit);
+            // The count rides on the first chunk as a subquery Postgres runs once, so it costs no
+            // round trip. An empty first chunk means an empty range.
+            let mut total = counted.then_some(0);
+            let mut first = counted;
+            loop {
+                // `LIMIT` is a bigint, and a client's `_count` can be any usize.
+                let cap = chunk
+                    .map(|rows| format!(" LIMIT {}", rows.min(i64::MAX as usize)))
+                    .unwrap_or_default();
+                let sql = sql_index_scan_ids(self.scope, upper, ord, &cap, first);
+                let rows = {
+                    let mut guard = self.inner.lock()?;
+                    if let Some(end) = &interval.end {
+                        guard
+                            .client
+                            .query(&sql, &[&index_id.as_bytes(), &ts, &start, end])
+                    } else {
+                        guard
+                            .client
+                            .query(&sql, &[&index_id.as_bytes(), &ts, &start])
+                    }
+                    .map_err(definite)?
+                };
+                let read = rows.len();
+                if first {
+                    if let Some(row) = rows.first() {
+                        total = Some(row.get::<_, i64>(4) as usize);
+                    }
+                    first = false;
+                }
+                for row in rows {
+                    let key: Vec<u8> = row.get(0);
+                    let deleted: i32 = row.get(1);
+                    let id = if deleted != 0 {
+                        None
+                    } else {
+                        let table_id: Option<Vec<u8>> = row.get(2);
+                        let document_id: Option<Vec<u8>> = row.get(3);
+                        match (table_id, document_id) {
+                            (Some(table_id), Some(document_id)) => {
+                                Some(index_target(table_id, document_id)?)
+                            }
+                            _ => {
+                                return Err(PersistError::Definite(format!(
+                                    "index {} has a live row that points at no document",
+                                    index_id.as_str()
+                                )))
+                            }
+                        }
+                    };
+                    if live.push(key, id) {
+                        return Ok((live.finish(), total));
+                    }
+                }
+                let Some(rows_per_chunk) = chunk else {
+                    return Ok((live.finish(), total));
+                };
+                if read < rows_per_chunk {
+                    return Ok((live.finish(), total));
+                }
+                let Some(resume) = live.end_chunk() else {
+                    return Ok((live.finish(), total));
+                };
+                if resume == start {
+                    chunk = Some(rows_per_chunk.saturating_mul(2));
+                }
+                start = resume;
+            }
+        })
+    }
+
     /// The statement behind `index_scan`: the live document of each key of an index at a read
     /// timestamp, the keys picked by `key_filter` (`$1` is the index, `$2` the read timestamp, and
     /// the filter's own parameters follow), in key order.
@@ -1188,6 +1232,10 @@ impl Persistence for PostgresPersistence {
         true
     }
 
+    fn set_announcing(&self, on: bool) {
+        self.announcer.set_quiet(!on);
+    }
+
     fn wait_for_publish(&self, timeout: std::time::Duration) -> bool {
         let own = match self.listener.as_ref() {
             Listener::Shared(subscription) => return subscription.wait(timeout),
@@ -1258,6 +1306,74 @@ impl Persistence for PostgresPersistence {
                 )
                 .map_err(definite)?;
             Ok(())
+        })
+    }
+
+    fn load_feed_checkpoints(
+        &self,
+        prefix: &str,
+    ) -> Result<Vec<(String, Timestamp)>, PersistError> {
+        crate::off_runtime(|| {
+            let mut guard = self.inner.lock()?;
+            let rows = guard
+                .client
+                .query(
+                    &format!(
+                        "SELECT sink, ts FROM feed_checkpoints WHERE {}left(sink, $2) = $1 \
+                         ORDER BY sink",
+                        self.scope.and()
+                    ),
+                    &[&prefix, &(prefix.chars().count() as i32)],
+                )
+                .map_err(definite)?;
+            rows.iter()
+                .map(|row| {
+                    let ts: i64 = row.get(1);
+                    let ts = u64::try_from(ts)
+                        .ok()
+                        .and_then(|ts| Timestamp::from_u64(ts).ok())
+                        .ok_or_else(|| {
+                            PersistError::Definite(format!("bad feed checkpoint {ts}"))
+                        })?;
+                    Ok((row.get(0), ts))
+                })
+                .collect()
+        })
+    }
+
+    fn write_feed_checkpoints(
+        &self,
+        set: &[(String, Timestamp)],
+        remove: &[String],
+    ) -> Result<(), PersistError> {
+        if set.is_empty() && remove.is_empty() {
+            return Ok(());
+        }
+        crate::off_runtime(|| {
+            let mut guard = self.inner.lock()?;
+            let mut tx = guard.client.transaction().map_err(definite)?;
+            if let Some(epoch) = self.lease.epoch() {
+                lease::check_epoch(&mut tx, self.scope, epoch)?;
+            }
+            let upsert = format!(
+                "INSERT INTO feed_checkpoints ({}sink, ts) VALUES ({}$1, $2) \
+                 ON CONFLICT {} DO UPDATE SET ts = EXCLUDED.ts",
+                self.scope.cols(),
+                self.scope.vals(),
+                self.scope.conflict("sink")
+            );
+            for (sink, ts) in set {
+                tx.execute(&upsert, &[sink, &(ts.as_u64() as i64)])
+                    .map_err(definite)?;
+            }
+            let delete = format!(
+                "DELETE FROM feed_checkpoints WHERE {}sink = ANY($1)",
+                self.scope.and()
+            );
+            if !remove.is_empty() {
+                tx.execute(&delete, &[&remove]).map_err(definite)?;
+            }
+            tx.commit().map_err(definite)
         })
     }
 }
@@ -1713,12 +1829,29 @@ fn sql_insert_indexes(scope: Scope, overwrite: bool) -> String {
 
 /// The rows of index `$1` from key `$3` (to `$4` when `upper` is ` AND key < $4`) at or before
 /// timestamp `$2`, in key order. `cap` is empty or ` LIMIT n`.
-fn sql_index_scan_ids(scope: Scope, upper: &str, ord: &str, cap: &str) -> String {
+fn sql_index_scan_ids(scope: Scope, upper: &str, ord: &str, cap: &str, counted: bool) -> String {
     let scoped = scope.and();
+    let total = if counted {
+        format!(", ({})", sql_index_count(scope, upper))
+    } else {
+        String::new()
+    };
     format!(
-        "SELECT key, deleted, table_id, document_id FROM indexes \
+        "SELECT key, deleted, table_id, document_id{total} FROM indexes \
          WHERE {scoped}index_id = $1 AND ts <= $2 AND key >= $3{upper} \
          ORDER BY key {ord}, ts {ord}{cap}"
+    )
+}
+
+/// How many documents have a live row in index `$1` from key `$3` (up to `$4` when `upper` names
+/// it) at timestamp `$2`: the latest row of each key, read backward along the primary key, unless
+/// it is a tombstone.
+fn sql_index_count(scope: Scope, upper: &str) -> String {
+    let scoped = scope.and();
+    format!(
+        "SELECT count(DISTINCT document_id) FROM (SELECT DISTINCT ON (key) deleted, document_id \
+         FROM indexes WHERE {scoped}index_id = $1 AND ts <= $2 AND key >= $3{upper} \
+         ORDER BY key DESC, ts DESC) AS live WHERE deleted = 0"
     )
 }
 
@@ -2052,6 +2185,7 @@ mod tests {
         conformance::exercise_index_sizes(&persistence);
         conformance::exercise_index_scan_ranges(&persistence);
         conformance::exercise_older_snapshots(&persistence);
+        conformance::exercise_index_scan_ids_counted(&persistence);
     }
 
     #[test]

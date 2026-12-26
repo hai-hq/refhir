@@ -525,6 +525,20 @@ impl PersistenceReader for SqlitePersistence {
         Ok(live.finish())
     }
 
+    /// SQLite runs in this process, so the rows and the count are two statements.
+    fn index_scan_ids_counted(
+        &self,
+        index_id: &IndexId,
+        read_timestamp: Timestamp,
+        interval: &Interval,
+        limit: usize,
+    ) -> Result<Option<(Vec<IndexScanEntry>, usize)>, PersistError> {
+        let rows =
+            self.index_scan_ids(index_id, read_timestamp, interval, Order::Asc, Some(limit))?;
+        let total = self.index_count(index_id, read_timestamp, interval)?;
+        Ok(Some((rows, total)))
+    }
+
     fn get_persistence_global(
         &self,
         key: PersistenceGlobalKey,
@@ -614,6 +628,38 @@ impl PersistenceReader for SqlitePersistence {
 }
 
 impl SqlitePersistence {
+    /// For each key the row with the latest `ts` (SQLite takes the bare columns from the row of
+    /// `max(ts)`), then the documents of the keys whose latest row is not a tombstone.
+    fn index_count(
+        &self,
+        index_id: &IndexId,
+        read_timestamp: Timestamp,
+        interval: &Interval,
+    ) -> Result<usize, PersistError> {
+        let upper = if interval.end.is_some() {
+            " AND key < ?4"
+        } else {
+            ""
+        };
+        let sql = format!(
+            "SELECT count(DISTINCT document_id) FROM (SELECT document_id, deleted, max(ts) \
+             FROM indexes WHERE index_id = ?1 AND ts <= ?2 AND key >= ?3{upper} GROUP BY key) \
+             WHERE deleted = 0"
+        );
+        let guard = self.read()?;
+        let mut stmt = guard.connection.prepare_cached(&sql).map_err(definite)?;
+        let ts = i64_ts(read_timestamp)?;
+        let index_bytes = index_id.as_bytes();
+        let mut args: Vec<&dyn rusqlite::ToSql> = vec![&index_bytes, &ts, &interval.start];
+        if let Some(end) = &interval.end {
+            args.push(end);
+        }
+        let count: i64 = stmt
+            .query_row(args.as_slice(), |row| row.get(0))
+            .map_err(definite)?;
+        Ok(count as usize)
+    }
+
     fn one_document(
         &self,
         sql: &str,
@@ -798,6 +844,79 @@ impl Persistence for SqlitePersistence {
             .map_err(definite)?;
         Ok(())
     }
+
+    fn load_feed_checkpoints(
+        &self,
+        prefix: &str,
+    ) -> Result<Vec<(String, Timestamp)>, PersistError> {
+        let guard = self.inner.lock()?;
+        let mut stmt = guard
+            .connection
+            .prepare_cached(
+                "SELECT sink, ts FROM feed_checkpoints WHERE substr(sink, 1, ?2) = ?1 ORDER BY sink",
+            )
+            .map_err(definite)?;
+        let rows = stmt
+            .query_map(params![prefix, prefix.chars().count() as i64], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })
+            .map_err(definite)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(definite)?;
+        rows.into_iter()
+            .map(|(sink, ts)| Ok((sink, ts_from_i64(ts)?)))
+            .collect()
+    }
+
+    fn write_feed_checkpoints(
+        &self,
+        set: &[(String, Timestamp)],
+        remove: &[String],
+    ) -> Result<(), PersistError> {
+        if set.is_empty() && remove.is_empty() {
+            return Ok(());
+        }
+        let mut guard = self.inner.lock()?;
+        let epoch = self.lease.epoch();
+        let behavior = if epoch.is_some() {
+            TransactionBehavior::Immediate
+        } else {
+            TransactionBehavior::Deferred
+        };
+        let tx = guard
+            .connection
+            .transaction_with_behavior(behavior)
+            .map_err(definite)?;
+        if let Some(epoch) = epoch {
+            lease::check_epoch(&tx, epoch)?;
+        }
+        {
+            let mut upsert = tx
+                .prepare_cached(
+                    "INSERT OR REPLACE INTO feed_checkpoints (sink, ts) VALUES (?1, ?2)",
+                )
+                .map_err(definite)?;
+            for (sink, ts) in set {
+                upsert
+                    .execute(params![sink, ts.as_u64() as i64])
+                    .map_err(definite)?;
+            }
+            let mut delete = tx
+                .prepare_cached("DELETE FROM feed_checkpoints WHERE sink = ?1")
+                .map_err(definite)?;
+            for sink in remove {
+                delete.execute(params![sink]).map_err(definite)?;
+            }
+        }
+        tx.commit().map_err(definite)
+    }
+}
+
+fn ts_from_i64(ts: i64) -> Result<Timestamp, PersistError> {
+    u64::try_from(ts)
+        .ok()
+        .and_then(|ts| Timestamp::from_u64(ts).ok())
+        .ok_or_else(|| PersistError::Definite(format!("bad feed checkpoint {ts}")))
 }
 
 /// How many intervals a statement of `index_scan_ranges` holds: the least of these that fits the
@@ -1037,6 +1156,7 @@ mod tests {
         conformance::exercise_index_sizes(&persistence);
         conformance::exercise_index_scan_ranges(&persistence);
         conformance::exercise_older_snapshots(&persistence);
+        conformance::exercise_index_scan_ids_counted(&persistence);
     }
 
     fn temp_db(tag: &str) -> PathBuf {

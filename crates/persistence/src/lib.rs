@@ -59,6 +59,10 @@ pub enum PersistenceGlobalKey {
     /// Set while `refhir import` loads the database: the published timestamp when it started.
     /// A primary does not start while it is set, so an interrupted import is never published.
     ImportInProgress,
+    /// Whether the text rows of every stored resource are built, and by which rules:
+    /// `{"version": n, "built": bool}`. A writer started with text rows off sets `built` to false,
+    /// since it stops keeping them.
+    TextRows,
 }
 
 impl PersistenceGlobalKey {
@@ -71,6 +75,7 @@ impl PersistenceGlobalKey {
             PersistenceGlobalKey::CatalogRevision => "catalog_revision",
             PersistenceGlobalKey::TerminologyVersion => "terminology_version",
             PersistenceGlobalKey::ImportInProgress => "import_in_progress",
+            PersistenceGlobalKey::TextRows => "text_rows",
         }
     }
 }
@@ -444,6 +449,22 @@ pub trait PersistenceReader: Send + Sync {
         Ok(rows)
     }
 
+    /// The first `limit` rows of an ascending `index_scan_ids`, and how many documents have a live
+    /// row in the whole range, each counted once, in one request to storage. A search uses it for
+    /// an exact `total` without listing every match.
+    ///
+    /// `None` when the backend cannot count without listing the rows. The default is `None`, and
+    /// a search then lists the rows as it did before.
+    fn index_scan_ids_counted(
+        &self,
+        _index_id: &IndexId,
+        _read_timestamp: Timestamp,
+        _interval: &Interval,
+        _limit: usize,
+    ) -> Result<Option<(Vec<IndexScanEntry>, usize)>, PersistError> {
+        Ok(None)
+    }
+
     fn get_persistence_global(
         &self,
         key: PersistenceGlobalKey,
@@ -506,6 +527,10 @@ pub trait Persistence: PersistenceReader {
         false
     }
 
+    /// Writer side: whether to announce each publish to readers that wait in `wait_for_publish`.
+    /// On by default. Off while every reader hears of commits another way.
+    fn set_announcing(&self, _on: bool) {}
+
     fn reader(&self) -> Arc<dyn PersistenceReader>;
 
     /// Documents and index rows in one SQL transaction.
@@ -564,6 +589,25 @@ pub trait Persistence: PersistenceReader {
         Err(PersistError::Definite(
             "this backend cannot remove an unfinished import".into(),
         ))
+    }
+
+    /// The `feed_checkpoints` rows whose sink name starts with `prefix`, by name. A backend that
+    /// keeps none (an in-memory test double) has none.
+    fn load_feed_checkpoints(
+        &self,
+        _prefix: &str,
+    ) -> Result<Vec<(String, Timestamp)>, PersistError> {
+        Ok(Vec::new())
+    }
+
+    /// Sets the rows in `set` and removes the sinks in `remove`, in one transaction. Fenced like
+    /// `write`: a process that lost the writer lease gets `PersistError::Fenced`.
+    fn write_feed_checkpoints(
+        &self,
+        _set: &[(String, Timestamp)],
+        _remove: &[String],
+    ) -> Result<(), PersistError> {
+        Ok(())
     }
 }
 
@@ -4411,6 +4455,82 @@ pub mod conformance {
             4 + 1 + 40,
             "a, b, c, e plus the hot key plus forty"
         );
+    }
+
+    /// `index_scan_ids_counted` lists what `index_scan_ids` lists and counts each document of the
+    /// range once. Run after `exercise_index_scan_ids`, on the same database. A backend that
+    /// cannot count passes.
+    pub fn exercise_index_scan_ids_counted(p: &dyn Persistence) {
+        let tablet = TabletId::new("scan_ids");
+        let index = IndexId::new("scan_ids/by_name");
+        let at = |n: u64| Timestamp::from_u64(n).unwrap();
+        // One document under two keys of the range: two entries, one document.
+        let ts = p.max_ts().unwrap().map_or(1, |ts| ts.as_u64() + 1);
+        let twice = DocumentId::new(tablet, b"twice");
+        let key = |key: &str| PersistenceIndexEntry {
+            ts: at(ts),
+            index_id: index.clone(),
+            key: key.as_bytes().to_vec(),
+            value: Some(twice.clone()),
+        };
+        let document = DocumentLogEntry {
+            ts: at(ts),
+            id: twice.clone(),
+            value: Some("{}".to_string()),
+            prev_ts: None,
+        };
+        p.write(
+            &[document],
+            &[key("m|1"), key("m|2")],
+            ConflictStrategy::Error,
+        )
+        .expect("write");
+
+        let intervals = [
+            Interval::all(),
+            Interval::prefix(b"b".to_vec()),
+            Interval::prefix(b"k".to_vec()),
+            Interval::prefix(b"m".to_vec()),
+            Interval {
+                start: b"a|d1".to_vec(),
+                end: Some(b"c".to_vec()),
+            },
+            Interval {
+                start: b"zzz".to_vec(),
+                end: None,
+            },
+        ];
+        for read_at in [9, 10, 11, 12, 14, 30, 45, ts] {
+            for interval in &intervals {
+                let full = p
+                    .index_scan_ids(&index, at(read_at), interval, Order::Asc, None)
+                    .unwrap();
+                let documents: std::collections::BTreeSet<_> =
+                    full.iter().map(|row| row.id.clone()).collect();
+                for limit in [1, 3, 25, 1000, usize::MAX] {
+                    let Some((rows, total)) = p
+                        .index_scan_ids_counted(&index, at(read_at), interval, limit)
+                        .unwrap()
+                    else {
+                        return;
+                    };
+                    let want = p
+                        .index_scan_ids(&index, at(read_at), interval, Order::Asc, Some(limit))
+                        .unwrap();
+                    let keys = |rows: &[IndexScanEntry]| -> Vec<Vec<u8>> {
+                        rows.iter().map(|row| row.key.clone()).collect()
+                    };
+                    let context = format!("at {read_at}, {interval:?}, limit {limit}");
+                    assert_eq!(keys(&rows), keys(&want), "{context}: other rows");
+                    assert_eq!(total, documents.len(), "{context}: another total");
+                }
+            }
+        }
+        let (_, total) = p
+            .index_scan_ids_counted(&index, at(ts), &Interval::prefix(b"m".to_vec()), 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(total, 1, "two keys of one document count once");
     }
 
     /// `index_sizes` answers for each range in the order asked, never past the limit, at least the

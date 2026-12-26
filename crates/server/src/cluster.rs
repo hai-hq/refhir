@@ -195,12 +195,16 @@ pub(crate) async fn healthz(
         body["commits"] = json!(stats.commits);
         body["occ_conflicts"] = json!(stats.occ_conflicts);
         body["refreshes"] = json!(stats.refreshes);
+        body["log_reads"] = json!(stats.log_reads);
         body["time_ns"] = json!({
             "validate": stats.validate_ns,
             "persist": stats.persist_ns,
             "publish_wait": stats.publish_wait_ns,
             "watermark": stats.watermark_ns,
         });
+        if let Some(delivery) = app.delivery_health.report() {
+            body["subscriptions"] = delivery;
+        }
         if let Some(pool) = stats.pool {
             body["pool"] = json!({
                 "max": pool.max,
@@ -211,6 +215,9 @@ pub(crate) async fn healthz(
                 "waits": pool.waits,
                 "wait_ns": pool.wait_ns,
             });
+        }
+        if let Some(stream) = app.db.commit_stream_status() {
+            body["commit_stream"] = stream;
         }
     }
     let status = if healthy {

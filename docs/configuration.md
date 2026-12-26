@@ -16,9 +16,80 @@ Configuration file search order: `./refhir.toml`, `/etc/refhir/refhir.toml`, or 
 
 `[server].max_request_bytes` (or `REFHIR_MAX_REQUEST_BYTES`, and it has no CLI flag) is the largest request the server takes, in bytes: a REST request's body, or one `/sync` message. It is 33554432 (32 MiB) by default, room for a 10 MB file sent as a `Binary` in JSON. A larger request is refused with `413` and an `OperationOutcome` (`too-costly`); a `/sync` message more than twice as large closes the socket (close code 1009). A replica holds a request to the same limit before it sends it to the primary, and a host that serves every tenant (`--all-tenants`) applies it to each tenant. A `/sync` client must read messages as large as the limit for a reply that carries a large `Binary`.
 
+`[cluster].commit_bus` (or `REFHIR_COMMIT_BUS`, and it has no CLI flag) sets how a replica hears of the primary's commits. Use it with Postgres only.
+
+| Value | What a replica does |
+|-------|---------------------|
+| `"database"` (default) | It waits for a Postgres `NOTIFY` from the primary, then reads the commit's index rows from the database. |
+| `"primary"` | It gets a note for each commit from the primary over one WebSocket on `--primary-url`, and reads nothing from the database for it. |
+
+With `"primary"`, give every process (primary, standby, and replica) the same cluster secret in `REFHIR_CLUSTER_SECRET`. The secret has 16 characters or more. To make one, run `openssl rand -hex 32`. A process with `"primary"` and no secret does not start. Set the same value of `commit_bus` on every process. See [The commit stream](clustering.md#the-commit-stream).
+
 `[mcp]` sets up the [MCP](mcp.md) endpoint at `/mcp`: `enabled` (on by default), `writes` (off by default) and `write_types` (the resource types MCP clients may write, needed when `writes` is on), `require_basis` (on: a write must say what it was decided on), `approval` (on: write tools say they need a person's approval), `max_sessions` (1000), `max_sessions_per_caller` (16), `max_watches` (100, the resources one session may subscribe to) and `session_idle_seconds` (1800).
 
 `[deidentify]` changes what the [de-identified view](fhir-api.md#de-identified-view) hides: `data_types` and `types.<Type>.elements` set an action (`remove`, `mask`, `generalise` or `keep`) for a data type or an element, `types.<Type>.free_text` and `types.<Type>.extensions` keep or remove a type's free text and extensions, and `keep_types` and `keep_extensions` replace the lists of types returned as stored and extensions kept. A host that serves every tenant applies it to each tenant.
+
+`[events]` sets up what other systems can follow:
+
+- `feed_endpoint` serves the [change feed](fhir-api.md#change-feed) at `GET /$changes`. It is off by default.
+- `view` is `"full"` (the default) or `"deidentified"`. With `"deidentified"`, the feed applies the [de-identified view](fhir-api.md#de-identified-view) to each resource for every caller.
+- `sink` is `"none"`. This build has no event sinks, and it refuses any other value.
+
+To keep the pseudonyms of the de-identified feed the same after a restart, set `REFHIR_EVENTS_PSEUDONYM_KEY`. Without it, each start makes a new key.
+
+```toml
+[events]
+feed_endpoint = true
+view = "full"
+```
+
+## Subscription retries (`[subscriptions]`)
+
+These settings control how the server tries a failed `rest-hook` notification again. For the
+delivery guarantees, see [Subscriptions](fhir-api.md#subscriptions).
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `retry_attempts` | `8` | The attempts in all before the server drops a notification and sets the Subscription's `status` to `error`. The value must be 1 or more. |
+| `retry_backoff_ms` | `1500` | The wait after the first three attempts, which the server makes a moment apart. |
+| `retry_max_backoff_ms` | `60000` | The longest wait. Each wait is two times longer than the one before it, up to this value. |
+
+The notifications that come after a failed one wait for it, so a high value delays the
+Subscription that fails. Other Subscriptions do not wait.
+
+## Search (`[search]`)
+
+| Setting | Default | Meaning |
+|---------|---------|---------|
+| `text_rows` | `false` | Write word and trigram rows, and read them for `_text` and `:contains` |
+
+```toml
+[search]
+text_rows = true
+```
+
+With `text_rows = true`:
+
+- Each write adds index rows for the words of the narrative and the trigrams of each string
+  parameter value. They are in the same commit as the other index rows.
+- `_text` and `:contains` read these rows, also in a live query. `_content` writes no rows and
+  checks each resource. All three ignore case and accents. See
+  [Searching text](fhir-api.md#searching-text).
+- The primary builds the rows of all stored resources when it starts, before it serves requests.
+  It builds them again only when the rows are not complete, or when a new release changes how
+  they are made.
+- A SearchParameter that you add or change gets its trigram rows in the same backfill as its
+  other rows.
+
+With `text_rows = false`, the server writes no text rows, and these searches check each resource.
+A primary that starts with `false` records that the rows are not kept. When you set `true` again,
+the next start builds the rows again.
+
+Set the same value on every process of a deployment. A replica reads the rows only if the primary
+built them before the replica started.
+
+The rows make the index log larger. Each word, trigram, or overflow row has the same cost as any
+other index row. On the XS benchmark data set, the rows add 16% to the rows of the index log.
 
 ## Upgrading a package
 
