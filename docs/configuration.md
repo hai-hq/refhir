@@ -222,6 +222,19 @@ A plain search `GET` uses the index, for example `GET /Observation?code=...` and
   in its outcome description, and the request log line has a `search_path` field. Both are present
   only when `backend = "tantivy"`.
 
+### The state of the index
+
+With `backend = "tantivy"`, `GET /healthz?verbose=1` has a `search` part:
+
+| Field | What it is |
+| --- | --- |
+| `backend` | `tantivy`. |
+| `ready` | Whether the index has caught up since the process started. |
+| `lag_ms` | How far the index is behind the latest commit: 0 when it holds it. `null` before it is ready. |
+| `index_searches` | The plain searches that the index answered since the process started. |
+| `fallbacks` | The plain searches that the database answered since the process started. |
+| `build_seconds` | The time from the start of the process until the index first caught up. `null` before it is ready. |
+
 The index holds identified data. Protect `tantivy.dir` as you protect the database: encrypt the
 disk, and keep the same retention and backups policy.
 
