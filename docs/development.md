@@ -59,6 +59,9 @@ cargo build -p refhir
 `REFHIR_SKIP_DEFAULT_PACKAGES=1` keeps those processes from downloading the R4 package; the
 Rust tests use the copies under `crates/fhir/fixtures`.
 
+Debug builds keep only file and line numbers, which keeps each worktree's `target/` small. To
+step through code with local variables in a debugger, build with `CARGO_PROFILE_DEV_DEBUG=true`.
+
 Check that the Markdown links still resolve:
 
 ```bash
