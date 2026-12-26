@@ -76,18 +76,20 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
 - **A compartment search reads the resources of its compartment.** `GET /Patient/{id}/Condition`
   read every Condition and kept those of the patient. Now it reads the Conditions that the index of
   each compartment parameter lists for the patient. A search by a token that is limited to one
-  patient is read in the same way. On the S benchmark data set (1,000 patients, 954,000 resources),
-  a patient's 14 Conditions took 4.2 s and now take 1.5 ms. A patient's 1,631 Observations took
-  67 s and now take 51 ms. A live query of a compartment now runs again only for a write to the
-  resources of that patient.
+  patient is read in the same way. On the S benchmark data set (1,000 patients, 951,444 resources),
+  the search for a patient's 14 Conditions read all 38,846 Conditions. Now it reads 14. The search
+  for a patient's 1,631 Observations read all 546,157 Observations. Now it reads 1,631. A live query
+  of a compartment now runs again only for a write to the resources of that patient.
 - **`_has` searches the other type first when that type holds less.**
-  `Patient?_has:Condition:patient:code=http://hl7.org/fhir/sid/icd-10|C00.0` asked each Patient
-  which Conditions refer to it. Now it finds the one Condition with that code, and then reads its
-  Patient. On the S data set it took 4.1 s and now takes 4.7 ms.
+  `Patient?_has:Condition:patient:code=http://hl7.org/fhir/sid/icd-10|C00.0` read all 1,123
+  Patients, and then the Conditions that refer to each one. On the S data set, that is all
+  38,846 Conditions. Now it finds the one Condition with that code, and then reads its Patient.
 - **A chain reads the resources that refer to what it found.**
   `Observation?subject:Patient.family=Abbott774&code=http://loinc.org|72514-3` decoded all 24,378
-  Observations with the code. Now it reads the Observations of the patients that the chain finds.
-  On the S data set it took 590 ms and now takes 14 ms.
+  Observations with the code. Now it reads the 167 Observations of the one patient that the chain
+  finds, and keeps the 10 with the code. When the patients have many Observations, it reads the ids
+  of the Observations with the code, and decodes only the matches. For `family=Ullrich385`
+  (8 patients, 7,224 Observations), it decodes 476 of the 24,378.
 - **A chain compares the type of a reference, not only its id.** A chain that found `Patient/1` also
   matched a reference to `Group/1`. Now it matches `Patient/1` only.
 
