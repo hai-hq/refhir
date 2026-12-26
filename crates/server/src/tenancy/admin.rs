@@ -174,6 +174,37 @@ impl HealthCardsChange {
     }
 }
 
+/// What `PATCH /admin/tenants/{name}` says of a tenant's limits. A member left out stays as it is;
+/// `null` (`Some(None)`) takes the tenant's own value away, so the host's default applies again.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LimitsChange {
+    #[serde(default, deserialize_with = "present")]
+    pub requests_per_second: Option<Option<f64>>,
+    #[serde(default, deserialize_with = "present")]
+    pub burst: Option<Option<u32>>,
+    #[serde(default, deserialize_with = "present")]
+    pub storage_bytes: Option<Option<u64>>,
+    #[serde(default, deserialize_with = "present")]
+    pub connections: Option<Option<usize>>,
+}
+
+impl LimitsChange {
+    /// `current`, the tenant's own limits, with this change made, checked as a new tenant's are.
+    pub fn resolve(&self, current: &TenantLimits) -> Result<TenantLimits, String> {
+        let limits = TenantLimits {
+            requests_per_second: self
+                .requests_per_second
+                .unwrap_or(current.requests_per_second),
+            burst: self.burst.unwrap_or(current.burst),
+            storage_bytes: self.storage_bytes.unwrap_or(current.storage_bytes),
+            connections: self.connections.unwrap_or(current.connections),
+        };
+        limits.validate()?;
+        Ok(limits)
+    }
+}
+
 /// The body of `PATCH /admin/tenants/{name}`: what to change of a tenant that exists. What it
 /// leaves out stays.
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -195,6 +226,10 @@ pub struct UpdateTenant {
     /// [`TenantSettings::smart_trust`]); `Some(None)`, from `null`, takes it away.
     #[serde(default, deserialize_with = "present")]
     pub smart_trust: Option<Option<crate::auth::SmartTrust>>,
+    /// The tenant's own limits (see [`TenantSettings::limits`]); `Some(None)`, from `null`, takes
+    /// all of them away.
+    #[serde(default, deserialize_with = "present")]
+    pub limits: Option<Option<LimitsChange>>,
 }
 
 /// A member that is there, as `Some`, whether it is `null` (`Some(None)`) or not.
@@ -621,6 +656,11 @@ async fn update(
     if let Some(Some(trust)) = &request.smart_trust {
         if let Err(message) = trust.validate() {
             return error(&AdminError::new(StatusCode::BAD_REQUEST, message));
+        }
+    }
+    if let Some(Some(change)) = &request.limits {
+        if let Err(message) = change.resolve(&TenantLimits::default()) {
+            return error(&AdminError::invalid(message));
         }
     }
     let admin = match admin(&host) {

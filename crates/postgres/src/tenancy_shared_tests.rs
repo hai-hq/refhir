@@ -144,6 +144,59 @@ fn a_tenant_holds_no_more_than_its_share_of_the_pool() {
     assert!(stats.waits >= 1);
 }
 
+/// A tenant's share can be changed while it is open: a higher one lets go on whoever waits, and a
+/// lower one takes nothing away and holds once what is in use comes back.
+#[test]
+fn a_tenants_share_of_the_pool_changes_while_it_is_open() {
+    let Some(admin) = test_url("tenancy: pool share changed") else {
+        return;
+    };
+    let url = shared(&admin, "tshreshare", &["busy"]);
+    let shared = connections(&operator_url(&url), 3);
+    let busy = PostgresPersistence::open_tenant(&shared, "busy", 1).unwrap();
+    // Each holder says when it has a connection, and keeps it until told to let go.
+    let hold = || {
+        let (holding, held) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let busy = busy.clone();
+        let thread = std::thread::spawn(move || {
+            let guard = busy.inner.lock().unwrap();
+            holding.send(()).unwrap();
+            released.recv().unwrap();
+            drop(guard);
+        });
+        (held, release, thread)
+    };
+    let (soon, never) = (Duration::from_secs(30), Duration::from_millis(500));
+    let first = hold();
+    first.0.recv_timeout(soon).unwrap();
+    let (second, third) = (hold(), hold());
+    assert!(second.0.recv_timeout(never).is_err() && third.0.try_recv().is_err());
+    // Both that waited go on, without the first giving its connection back.
+    busy.set_connection_share(3);
+    second.0.recv_timeout(soon).expect("the second still waits");
+    third.0.recv_timeout(soon).expect("the third still waits");
+    assert_eq!(busy.pool_stats().unwrap().in_use, 3);
+
+    busy.set_connection_share(1);
+    let stats = busy.pool_stats().unwrap();
+    assert_eq!((stats.max, stats.in_use), (1, 3), "nothing is taken away");
+    let fourth = hold();
+    for (_, release, thread) in [first, second] {
+        release.send(()).unwrap();
+        thread.join().unwrap();
+    }
+    assert!(
+        fourth.0.recv_timeout(never).is_err(),
+        "one is in use, which is the whole share"
+    );
+    third.1.send(()).unwrap();
+    third.2.join().unwrap();
+    fourth.0.recv_timeout(soon).expect("the share is free");
+    fourth.1.send(()).unwrap();
+    fourth.2.join().unwrap();
+}
+
 /// Every tenant's lease is held on one session. Another process (another `SharedConnections`)
 /// finds each busy, takes one once it is given up, and a tenant served by a process of its own
 /// is never confused with them.

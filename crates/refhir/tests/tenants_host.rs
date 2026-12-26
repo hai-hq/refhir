@@ -2020,3 +2020,152 @@ fn a_tenant_trusts_an_authorization_server_set_and_taken_away_without_a_restart(
     assert_eq!(status, 400, "{body}");
     assert_eq!(discovery()["jwks_uri"], trust["jwks_uri"]);
 }
+
+#[test]
+fn a_tenants_limits_change_while_it_is_served_on_every_process_and_after_a_restart() {
+    let Some(admin) = admin_url("tenants host: limits changed") else {
+        return;
+    };
+    let (_database, app) = database_of_an_ordinary_role(&admin, "hostlimits");
+    // Storage is measured by the background once, before there is a tenant, and then not for an
+    // hour: what a new limit does here, it does without that.
+    let settings = types_package("limits");
+    let config = settings.join("limits.toml");
+    std::fs::write(
+        &config,
+        "[tenants]\nstorage_check_interval = \"1h\"\nconnections_per_tenant = 3\n\
+         [tenants.limits]\nstorage_bytes = 500000000\n",
+    )
+    .unwrap();
+    let config = config.to_str().unwrap();
+    let mut host = Host::start("limits", &app, &["--config", config]);
+    host.wait_ready();
+    let mut replica = Host::start(
+        "limits-replica",
+        &app,
+        &[
+            "--config",
+            config,
+            "--role",
+            "replica",
+            "--primary-url",
+            &host.base(),
+        ],
+    );
+    replica.wait_ready();
+    let mut body = create_body("sandbox");
+    body["limits"] = json!({"storage_bytes": 100000000, "connections": 2});
+    let (status, body) = host.admin("POST", "/admin/tenants", Some(body));
+    assert_eq!(status, 201, "{body}");
+    assert_eq!(
+        host.admin("POST", "/admin/tenants", Some(create_body("other")))
+            .0,
+        201
+    );
+    assert_eq!(put_patient(&host, "sandbox", "p1", "Ann"), 201);
+    assert_eq!(put_patient(&host, "sandbox", "p2", "Bee"), 201);
+    replica.wait_serving("sandbox");
+
+    let patch = |through: &Host, limits: Value| {
+        through.admin(
+            "PATCH",
+            "/admin/tenants/sandbox",
+            Some(json!({"limits": limits})),
+        )
+    };
+    let share = |host: &Host| {
+        let (_, health) = host.admin("GET", "/healthz?verbose=1", None);
+        health["tenants"]["sandbox"]["pool"]["max"].clone()
+    };
+    assert_eq!(share(&host), 2);
+
+    // Lowered under what the tenant holds, it refuses the next write, and keeps what it has.
+    let (status, body) = patch(&host, json!({"storage_bytes": 1}));
+    assert_eq!(status, 200, "{body}");
+    let own = json!({"storage_bytes": 1, "connections": 2});
+    assert_eq!(body["settings"]["limits"], own, "{body}");
+    assert_eq!(body["served"]["limits"], own, "{body}");
+    assert!(body["served"]["storage_bytes"].as_u64().unwrap() > 1);
+    assert_eq!(put_patient(&host, "sandbox", "p3", "Cat"), 507);
+    assert_eq!(family(&host, "sandbox", "p1"), (200, json!("Ann")));
+    let url = format!("{}/t/sandbox/Patient/p2", host.base());
+    assert!(matches!(call("DELETE", &url, &[], None).0, 200 | 204));
+    assert_eq!(put_patient(&host, "other", "p1", "Oti"), 201);
+
+    // What is not valid is refused and changes nothing, the valid member beside it included.
+    for (limits, refusal) in [
+        (json!({"storage_bytes": 900, "burst": 0}), 422),
+        (json!({"storage_bytes": -1}), 400),
+        (json!({"disk_bytes": 1}), 400),
+    ] {
+        let (status, body) = patch(&host, limits.clone());
+        assert_eq!(status, refusal, "{limits}: {body}");
+    }
+    let (_, body) = host.admin("GET", "/admin/tenants/sandbox", None);
+    assert_eq!(body["settings"]["limits"], own, "{body}");
+    assert_eq!(body["served"]["limits"], own, "{body}");
+
+    // Raised, the full tenant takes the next write. A change can be sent to the replica, too.
+    let (status, body) = patch(&replica, json!({"storage_bytes": 200000000}));
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(put_patient(&host, "sandbox", "p3", "Cat"), 201);
+    let own = json!({"storage_bytes": 200000000, "connections": 2});
+    assert_eq!(body["settings"]["limits"], own, "{body}");
+
+    // `null` takes the tenant's own value away: the host's default is in force again.
+    let (status, body) = patch(&host, json!({"storage_bytes": null, "connections": null}));
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["settings"]["limits"], json!({}), "{body}");
+    let default = json!({"storage_bytes": 500000000});
+    assert_eq!(body["served"]["limits"], default, "{body}");
+    assert_eq!(share(&host), 3);
+
+    // The rate, the burst and the share of the pool are changed on the other process as well.
+    let rate = json!({"requests_per_second": 0.001, "burst": 1, "connections": 1});
+    let (status, body) = patch(&host, rate.clone());
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(share(&host), 1);
+    let metadata = |host: &Host| {
+        let url = format!("{}/t/sandbox/metadata", host.base());
+        call("GET", &url, &[], None).0
+    };
+    assert_eq!((metadata(&host), metadata(&host)), (200, 429));
+    let mut in_force = rate.clone();
+    in_force["storage_bytes"] = json!(500000000);
+    wait_until("the change on the replica", &replica, || {
+        listed(&replica, "sandbox")["limits"] == in_force
+    });
+    assert_eq!(share(&replica), 1);
+    assert_eq!((metadata(&replica), metadata(&replica)), (200, 429));
+
+    // None of it opened the tenant again.
+    for host in [&host, &replica] {
+        let log = host.log();
+        assert_eq!(log.matches("serving tenant sandbox").count(), 1, "{log}");
+    }
+
+    // A restart serves it with the limits it was given last.
+    replica.kill();
+    host.kill();
+    let mut host = Host::start("limits-again", &app, &["--config", config]);
+    host.wait_ready();
+    wait_until("the tenant", &host, || {
+        listed(&host, "sandbox")["status"] == "ready"
+    });
+    assert_eq!(listed(&host, "sandbox")["limits"], in_force);
+    assert_eq!(share(&host), 1);
+    assert_eq!((metadata(&host), metadata(&host)), (200, 429));
+
+    // `null` in place of the object takes all of them away, and the change is in the audit trail.
+    let (status, body) = patch(&host, Value::Null);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["settings"]["limits"], json!({}), "{body}");
+    assert_eq!(body["served"]["limits"], default, "{body}");
+    assert_eq!(family(&host, "sandbox", "p1"), (200, json!("Ann")));
+    assert_eq!(family(&host, "sandbox", "p3"), (200, json!("Cat")));
+    let trail = format!("{}/t/sandbox/_audit?_count=100", host.base());
+    wait_until("the change in the audit trail", &host, || {
+        let trail = call("GET", &trail, &[], None).1.to_string();
+        trail.contains("\"code\":\"limits\"") && trail.contains("0.001")
+    });
+}

@@ -36,8 +36,8 @@ use tower::ServiceExt;
 use crate::governance::limiter::Limiter;
 use crate::http::TenantApp;
 pub use admin::{
-    AdminError, CreateTenant, DeleteTenant, HealthCardsChange, HealthCardsSettings, TenantAdmin,
-    TenantSettings, UpdateTenant,
+    AdminError, CreateTenant, DeleteTenant, HealthCardsChange, HealthCardsSettings, LimitsChange,
+    TenantAdmin, TenantSettings, UpdateTenant,
 };
 pub use metrics::TenantCounters;
 
@@ -445,6 +445,14 @@ impl TenantHost {
         let mut slots = self.slots.write().expect("slots");
         let slot = slots.get_mut(name)?;
         Some(std::mem::replace(&mut slot.state, state))
+    }
+
+    /// Changes only the limits of tenant `name`, which must be there, and returns what they were.
+    /// The next request is held to them.
+    pub fn set_limits(&self, name: &str, limits: TenantLimits) -> Option<TenantLimits> {
+        let mut slots = self.slots.write().expect("slots");
+        let slot = slots.get_mut(name)?;
+        Some(std::mem::replace(&mut slot.limits, limits))
     }
 
     /// Stops routing to tenant `name` and forgets it, returning what it was.

@@ -755,6 +755,32 @@ async fn a_tenant_over_its_rate_or_storage_is_refused_and_counted() {
     let b = host.counters("b").unwrap().json();
     // The write that went over, and the batch.
     assert_eq!(b["refused_storage"], 2);
+
+    // Limits changed while the tenant is served hold from its next request, with the tenant's
+    // server, its counters and what was measured as they were.
+    let storage = |bytes| TenantLimits {
+        storage_bytes: bytes,
+        ..TenantLimits::default()
+    };
+    let patient = || json!({"resourceType": "Patient", "id": "more"});
+    let before = host.set_limits("b", storage(Some(8))).unwrap();
+    assert_eq!(before.storage_bytes, Some(10));
+    let full = put(&router, "b", patient()).await;
+    assert_eq!(full.status, StatusCode::INSUFFICIENT_STORAGE);
+    let read = call(&router, "GET", "/t/b/Patient/big", &[], None).await;
+    assert_eq!(read.status, StatusCode::OK, "{}", read.body);
+    let deleted = call(&router, "DELETE", "/t/b/Patient/big", &[], None).await;
+    assert!(deleted.status.is_success(), "{}", deleted.body);
+    host.set_limits("b", storage(Some(9)));
+    let write = put(&router, "b", patient()).await;
+    assert_eq!(write.status, StatusCode::CREATED, "{}", write.body);
+    assert_eq!(host.counters("b").unwrap().json()["refused_storage"], 3);
+    let metadata = || call(&router, "GET", "/t/a/metadata", &[], None);
+    assert_eq!(metadata().await.status, StatusCode::TOO_MANY_REQUESTS);
+    host.set_limits("a", TenantLimits::default());
+    assert_eq!(metadata().await.status, StatusCode::OK);
+    assert!(host.set_limits("nobody", TenantLimits::default()).is_none());
+    assert!(host.state("nobody").is_none());
 }
 
 /// What the admin API was asked, for a test to look at.
@@ -767,6 +793,8 @@ struct Recorder {
     /// The `smart_trust` each create and update was given: `"unchanged"` when an update left it
     /// out.
     trust: std::sync::Mutex<Vec<Value>>,
+    /// The limits each update was given.
+    limits: std::sync::Mutex<Vec<Option<Option<LimitsChange>>>>,
 }
 
 impl TenantAdmin for Recorder {
@@ -806,6 +834,7 @@ impl TenantAdmin for Recorder {
             None => json!("unchanged"),
             Some(trust) => serde_json::to_value(trust).unwrap(),
         });
+        self.limits.lock().unwrap().push(request.limits);
         let change = request.health_cards.unwrap_or_default();
         self.cards.lock().unwrap().push(json!({
             "enabled": change.enabled,
@@ -1559,4 +1588,96 @@ async fn the_admin_api_takes_a_trusted_issuer_and_null_takes_it_away() {
         assert_eq!(patched.status, StatusCode::BAD_REQUEST, "{given}");
     }
     assert_eq!(recorder.trust.lock().unwrap().len(), 4, "nothing was asked");
+}
+
+#[tokio::test]
+async fn the_admin_api_changes_limits_and_refuses_what_a_new_tenant_could_not_have() {
+    let host = two_tenants();
+    let recorder = Arc::new(Recorder::default());
+    host.set_admin(recorder.clone());
+    let router = host.router();
+    let bearer = format!("Bearer {ADMIN_TOKEN}");
+    let headers = [("authorization", bearer.as_str())];
+    let current = TenantLimits {
+        requests_per_second: Some(5.0),
+        burst: Some(7),
+        storage_bytes: Some(100),
+        connections: Some(2),
+    };
+    // What each body makes of `current`: a member left out stays, and `null` takes one away.
+    for (limits, expected) in [
+        (json!({}), current.clone()),
+        (
+            json!({"storage_bytes": 200}),
+            TenantLimits {
+                storage_bytes: Some(200),
+                ..current.clone()
+            },
+        ),
+        (
+            json!({"requests_per_second": 2.5, "burst": null, "connections": 3}),
+            TenantLimits {
+                requests_per_second: Some(2.5),
+                burst: None,
+                storage_bytes: Some(100),
+                connections: Some(3),
+            },
+        ),
+        (
+            json!({"requests_per_second": null, "burst": null, "storage_bytes": null, "connections": null}),
+            TenantLimits::default(),
+        ),
+    ] {
+        let body = json!({"limits": limits});
+        let patched = call(&router, "PATCH", "/admin/tenants/a", &headers, Some(body)).await;
+        assert_eq!(patched.status, StatusCode::OK, "{}", patched.body);
+        let asked = recorder.limits.lock().unwrap().pop().unwrap();
+        let resolved = asked.unwrap().unwrap().resolve(&current).unwrap();
+        assert_eq!(resolved, expected, "{limits}");
+    }
+    // `null` for all of them is told from a body that does not name them.
+    for (body, expected) in [
+        (json!({"limits": null}), Some(None)),
+        (json!({"public_url": null}), None),
+    ] {
+        let patched = call(&router, "PATCH", "/admin/tenants/a", &headers, Some(body)).await;
+        assert_eq!(patched.status, StatusCode::OK, "{}", patched.body);
+        assert_eq!(recorder.limits.lock().unwrap().pop().unwrap(), expected);
+    }
+
+    // Refused as `POST` refuses them, with nothing asked of the process.
+    for (limits, status) in [
+        (json!({"burst": 0}), StatusCode::UNPROCESSABLE_ENTITY),
+        (json!({"connections": 0}), StatusCode::UNPROCESSABLE_ENTITY),
+        (
+            json!({"storage_bytes": 5, "requests_per_second": 0}),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            json!({"requests_per_second": -1}),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (json!({"storage_bytes": -1}), StatusCode::BAD_REQUEST),
+        (json!({"storage_bytes": "100MB"}), StatusCode::BAD_REQUEST),
+        (json!({"storage": 5}), StatusCode::BAD_REQUEST),
+        (json!(5), StatusCode::BAD_REQUEST),
+    ] {
+        for (method, uri, body) in [
+            (
+                "POST",
+                "/admin/tenants",
+                json!({"name": "d", "limits": limits}),
+            ),
+            ("PATCH", "/admin/tenants/a", json!({"limits": limits})),
+        ] {
+            let refused = call(&router, method, uri, &headers, Some(body)).await;
+            assert_eq!(
+                refused.status, status,
+                "{method} {limits}: {}",
+                refused.body
+            );
+        }
+    }
+    assert!(recorder.limits.lock().unwrap().is_empty());
+    assert!(recorder.created.lock().unwrap().is_empty());
 }

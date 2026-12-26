@@ -50,6 +50,13 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   `refhir import` stores large `Binary` content too. `backend = "local"` is the default and
   changes nothing. See
   [Object storage](docs/configuration.md#object-storage-objects).
+- **A tenant's limits can be changed after it is made.** `PATCH /admin/tenants/{name}` takes
+  `limits`: `requests_per_second`, `burst`, `storage_bytes`, and `connections`. A limit left out
+  stays as it is, and `null` goes back to the host's default. Every process applies the change with
+  no restart, and the tenant is not opened again. A full tenant with a higher `storage_bytes` takes
+  its next write. A lower one refuses new writes and deletes nothing. A value that is not valid
+  changes nothing. Before, a tenant's limits were set only when it was made. See
+  [A tenant's limits](docs/clustering.md#a-tenants-limits).
 - **What a tenant takes on disk.** `GET /admin/tenants/{name}` answers `served.disk_bytes`, the disk
   the tenant's records take: every version of every resource (deleted ones included), attachments,
   search rows, and the tenant's share of the Postgres indexes on them. `served.audit_bytes` is the

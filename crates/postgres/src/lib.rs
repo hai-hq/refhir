@@ -287,6 +287,14 @@ impl PostgresPersistence {
             overlay: Arc::default(),
         })
     }
+
+    /// Changes the `share` a tenant was opened with ([`PostgresPersistence::open_tenant`]) while
+    /// it is open. A higher one lets requests that wait for a connection go on at once; a lower one
+    /// takes no connection away, and holds as those in use come back. Does nothing for a
+    /// persistence with a pool of its own.
+    pub fn set_connection_share(&self, share: usize) {
+        self.inner.set_share(share);
+    }
 }
 
 /// Rows up to which [`PostgresPersistence::storage_usage`] adds up every row's size.
