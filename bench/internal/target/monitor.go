@@ -73,6 +73,9 @@ func (m *Monitor) take(ctx context.Context, conn *pgx.Conn) {
 		}
 	}
 	s.Processes = m.t.Processes(ctx)
+	if disks := m.t.Disks(ctx); len(disks) > 0 {
+		s.Disks = disks
+	}
 	for role, address := range m.t.NodeExporters {
 		if series := nodeSeries(ctx, address); len(series) > 0 {
 			if s.Nodes == nil {
@@ -191,6 +194,12 @@ func Usage(samples []run.Sample) map[string]float64 {
 		}
 	}
 	for _, s := range samples {
+		for role, sizes := range s.Disks {
+			for name, size := range sizes {
+				key := role + "_disk_" + name + "_max_bytes"
+				out[key] = max(out[key], float64(size))
+			}
+		}
 		for role, processes := range s.Processes {
 			var rss float64
 			for _, p := range processes {

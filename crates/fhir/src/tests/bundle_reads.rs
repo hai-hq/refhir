@@ -116,6 +116,17 @@ impl PersistenceReader for Counting {
         self.store
             .index_scan_ids(index_id, read_timestamp, interval, order, limit)
     }
+    fn index_scan_ids_counted(
+        &self,
+        index_id: &IndexId,
+        read_timestamp: Timestamp,
+        interval: &Interval,
+        limit: usize,
+    ) -> Result<Option<(Vec<IndexScanEntry>, usize)>, PersistError> {
+        self.read();
+        self.store
+            .index_scan_ids_counted(index_id, read_timestamp, interval, limit)
+    }
     fn get_persistence_global(
         &self,
         key: PersistenceGlobalKey,

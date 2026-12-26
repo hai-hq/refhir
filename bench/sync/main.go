@@ -3,6 +3,7 @@
 //
 //	go run ./sync --local --scenarios 1
 //	go run ./sync --targets targets.json --scenarios 2,3 --arms live,sub-ws
+//	go run ./sync --targets targets.json --scenarios 12 --tier medium
 //
 // One process makes every write and holds every client, so they share one clock. After each cell the
 // oracle works out the true result of every query from the writer's log, and judges each client's
@@ -21,6 +22,7 @@ import (
 	"strings"
 	"syscall"
 
+	suiteArms "github.com/hai-hq/refhir/bench/internal/arms"
 	"github.com/hai-hq/refhir/bench/internal/run"
 	"github.com/hai-hq/refhir/bench/internal/target"
 )
@@ -31,13 +33,16 @@ type options struct {
 	scenarios           []string
 	hookListen, hookURL string
 	satMax              float64
+	tier                string
+	setup               string
+	serverArm           string
 }
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 	o := &options{Options: target.Flags(flag.CommandLine)}
-	scenarios := flag.String("scenarios", "1,2,3,4,5,6,7,9,10,11", "scenarios to run; 8.2, 8.3 and 8.4 are 2, 3 and 4 with the clients on the replicas")
+	scenarios := flag.String("scenarios", "1,2,3,4,5,6,7,9,10,11", "scenarios to run; 8.2, 8.3 and 8.4 are 2, 3 and 4 with the clients on the replicas; 12 runs in every tenant at once")
 	armList := flag.String("arms", strings.Join(arms, ","), "arms to run")
 	clients := flag.String("clients", "", "client counts in place of the scenario's own (2, 3, 11)")
 	queries := flag.String("queries", "", "numbers of queries in place of the scenario's own (4)")
@@ -49,6 +54,9 @@ func main() {
 	flag.Float64Var(&o.satMax, "max-rate", 10000, "scenario 11: the last rate to try")
 	flag.StringVar(&o.hookListen, "hook-listen", "127.0.0.1:0", "address the rest-hook receiver listens on")
 	flag.StringVar(&o.hookURL, "hook-url", "", "host:port at which the server reaches the receiver, when it is not the one it listens on")
+	flag.StringVar(&o.tier, "tier", "", "Suite D: small or medium, for the record")
+	flag.StringVar(&o.setup, "setup", "", "Suite D: the machines, when the targets file does not name them")
+	flag.StringVar(&o.serverArm, "server-arm", "database", "Suite D: the server configuration, such as commit-stream (bench/SUITE-D.md)")
 	from := flag.String("local-addrs", "", "addresses of this machine to connect from, for more than about 30,000 clients")
 	flag.Parse()
 	for _, addr := range split(*from) {
@@ -111,11 +119,23 @@ func (o *options) run(ctx context.Context) error {
 		specs = append(specs, more...)
 	}
 	raiseFileLimit()
-	t, err := target.Open(ctx, o.Options, target.Variant{Empty: true})
+	server, err := suiteArms.Find(o.serverArm)
+	if err != nil {
+		return err
+	}
+	variant := server.Variant(suiteArms.Objects{})
+	variant.Empty = true
+	t, err := target.Open(ctx, o.Options, variant)
+	if refused, ok := target.IsRefused(err); ok {
+		return o.notRun(ctx, nil, server, "the server did not start with the arm's config: "+refused.Log)
+	}
 	if err != nil {
 		return err
 	}
 	defer t.Close()
+	if why := server.Missing(t.IgnoredSections, func(path string) int { return t.Status(ctx, path) }); why != "" {
+		return o.notRun(ctx, t, server, why)
+	}
 	for _, s := range specs {
 		if s.replicas && len(t.Replicas) == 0 {
 			return fmt.Errorf("scenario %s needs replicas: use the postgres-replicas backend", s.scenario)
@@ -127,6 +147,10 @@ func (o *options) run(ctx context.Context) error {
 	}
 	if err := t.Describe(ctx, r); err != nil {
 		return err
+	}
+	r.Tier, r.Setup = o.tier, o.setupOf(t)
+	if o.serverArm != "database" || o.tier != "" {
+		r.Arm = server.Describe(r.Server.Version, "")
 	}
 	if strings.Contains(r.Server.Config, "[rate_limit]") {
 		return fmt.Errorf("the server's config has a [rate_limit]: Suite B runs without one")
@@ -144,9 +168,12 @@ func (o *options) run(ctx context.Context) error {
 	for b.repeat = 1; b.repeat <= o.Repeats; b.repeat++ {
 		for _, s := range specs {
 			var err error
-			if s.adds > 0 {
+			switch {
+			case s.tenants:
+				err = b.manyTenants(ctx, s)
+			case s.adds > 0:
 				err = b.churn(ctx, s)
-			} else {
+			default:
 				_, err = b.cell(ctx, s)
 			}
 			if err != nil {

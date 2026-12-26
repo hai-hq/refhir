@@ -696,6 +696,19 @@ tokio::task_local! {
     /// Whether the REST request being handled carries [`ASSUMPTIONS_HEADER`]. `execute` refuses
     /// such a request, so an operation that does not check assumptions cannot commit one unchecked.
     static CARRIES_ASSUMPTIONS: bool;
+    /// The search work of the operation `run_engine` ran, for [`SEARCH_WORK_HEADER`].
+    static SEARCH_WORK: std::cell::Cell<Option<refhir_fhir::SearchWork>>;
+}
+
+/// The response header that states the work of a search, when [`SEARCH_WORK_ENV`] is `1`.
+pub const SEARCH_WORK_HEADER: &str = "x-refhir-search-work";
+
+/// The environment variable that turns on [`SEARCH_WORK_HEADER`].
+pub const SEARCH_WORK_ENV: &str = "REFHIR_SEARCH_WORK_HEADER";
+
+fn search_work_header_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var(SEARCH_WORK_ENV).is_ok_and(|value| value == "1"))
 }
 
 /// Say, for the rest of the request, whether it carries assumptions.
@@ -782,11 +795,13 @@ async fn run_engine(
     let store = store.clone();
     let path = path.to_string();
     let outcome = match tokio::task::spawn_blocking(move || {
-        refhir_fhir::commit_operation(store.as_ref(), &db, &catalog, &path, &args)
+        let result = refhir_fhir::commit_operation(store.as_ref(), &db, &catalog, &path, &args);
+        (result, refhir_fhir::take_search_work())
     })
     .await
     {
-        Ok(result) => {
+        Ok((result, work)) => {
+            let _ = SEARCH_WORK.try_with(|cell| cell.set(Some(work)));
             if let Ok(run) = &result {
                 crate::cluster::report_ts(run.ts);
             }
@@ -2003,18 +2018,37 @@ async fn search(
     let lenient = handle_unreadable_values(&headers, &mut args);
     ask_for_default_page(&app, &mut args);
     let args = Value::Object(args);
-    match execute(
-        &app.db,
-        &app.catalog,
-        &app.store,
-        &format!("{resource_type}/search"),
-        args,
-    )
-    .await
-    {
+    let path = format!("{resource_type}/search");
+    let (outcome, work) =
+        counting_search(execute(&app.db, &app.catalog, &app.store, &path, args)).await;
+    let response = match outcome {
         Ok(result) => note_handling(render(StatusCode::OK, result.value, xml), lenient),
         Err(err) => note_handling(error_response(err), lenient),
+    };
+    with_search_work(response, work)
+}
+
+/// The output of `run` and, when [`SEARCH_WORK_ENV`] is on, the search work it took.
+async fn counting_search<T>(
+    run: impl std::future::Future<Output = T>,
+) -> (T, Option<refhir_fhir::SearchWork>) {
+    if !search_work_header_on() {
+        return (run.await, None);
     }
+    SEARCH_WORK
+        .scope(std::cell::Cell::new(None), async {
+            let outcome = run.await;
+            (outcome, SEARCH_WORK.with(std::cell::Cell::get))
+        })
+        .await
+}
+
+fn with_search_work(mut response: Response, work: Option<refhir_fhir::SearchWork>) -> Response {
+    if let Some(value) = work.and_then(|work| header::HeaderValue::from_str(&work.to_string()).ok())
+    {
+        response.headers_mut().insert(SEARCH_WORK_HEADER, value);
+    }
+    response
 }
 
 async fn instance_history(
@@ -2327,13 +2361,13 @@ async fn compartment_search(
     limit_to_patient(&app, &headers, uri.query(), &mut args);
     let lenient = handle_unreadable_values(&headers, &mut args);
     ask_for_default_page(&app, &mut args);
-    let response = run_read(
+    let (response, work) = counting_search(run_read(
         &app,
         &format!("{resource_type}/search"),
         Value::Object(args),
-    )
+    ))
     .await;
-    note_handling(response, lenient)
+    with_search_work(note_handling(response, lenient), work)
 }
 
 async fn meta_get(

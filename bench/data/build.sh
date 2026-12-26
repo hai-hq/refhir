@@ -3,6 +3,7 @@
 #
 #   bench/data/build.sh S                 1,000 patients
 #   bench/data/build.sh M --jobs 16       100,000 patients
+#   bench/data/build.sh M1 --jobs 16      100,000 patients with one year of history, in 8 tenants
 #   bench/data/build.sh XS --no-prepare   10 patients, for development
 #   bench/data/build.sh S --settings      prints the settings.json of a build, and builds nothing
 #
@@ -25,20 +26,37 @@ LOCATION=Massachusetts
 
 here=$(cd "$(dirname "$0")" && pwd)
 scale=${1:-}
+years=''
 case "$scale" in
   XS) shards=1 each=10 ;;
   S) shards=4 each=250 ;;
+  M1) shards=100 each=1000 years=1 ;;
   M) shards=100 each=1000 ;;
   L) shards=1000 each=1000 ;;
-  *) sed -n '2,9p' "$0" | cut -c3- >&2; exit 2 ;;
+  *) sed -n '2,10p' "$0" | cut -c3- >&2; exit 2 ;;
 esac
 shift
 settings() {
   cat <<JSON
 {"scale": "$scale", "synthea": "$SYNTHEA_VERSION", "jar_sha256": "$SYNTHEA_SHA256", "seed": $SEED,
  "shards": $shards, "patients_asked": $((shards * each)), "reference_date": "$REFERENCE_DATE",
- "location": "$LOCATION"}
+ "location": "$LOCATION"${years:+, \"years_of_history\": $years}}
 JSON
+}
+
+# tenants: how a scale is split into the tenants of one Postgres database, by shard. M1 has three
+# large tenants of 30 shards and five small ones of 2 shards (bench/SUITE-D.md).
+tenants() {
+  [ "$scale" = M1 ] || return 0
+  local first=0 name size n out=''
+  for name in t1:30 t2:30 t3:30 s1:2 s2:2 s3:2 s4:2 s5:2; do
+    size=${name#*:} name=${name%%:*} n=''
+    for i in $(seq "$first" $((first + size - 1))); do n+="${n:+, }\"$(printf 'shard-%04d' "$i")\""; done
+    out+="${out:+,
+  }{\"name\": \"$name\", \"shards\": [$n]}"
+    first=$((first + size))
+  done
+  printf '{"tenants": [\n  %s\n]}\n' "$out"
 }
 jobs=4 prepare=1 backends=sqlite,postgres
 extra=()
@@ -84,18 +102,20 @@ shard() {
   # The clinicians have one seed in every shard, so that the shards share one set of them.
   (cd "$dir" && java -Duser.timezone=UTC -jar "$jar" -c "$here/synthea.properties" \
     -s $((SEED + n)) -cs $SEED -r $REFERENCE_DATE -e $REFERENCE_DATE -p "$each" \
-    --exporter.baseDirectory="$dir" "$LOCATION" > "$dir/synthea.log" 2>&1) \
+    --exporter.baseDirectory="$dir" ${years:+--exporter.years_of_history="$years"} "$LOCATION" > "$dir/synthea.log" 2>&1) \
     || { echo "Synthea failed: $dir/synthea.log" >&2; return 1; }
   touch "$dir/done"
 }
 export -f shard
-export out jar here SEED REFERENCE_DATE LOCATION each
+export out jar here SEED REFERENCE_DATE LOCATION each years
 
 mkdir -p "$out"
 echo "making $((shards * each)) patients in $shards shards, $jobs at once"
 seq 0 $((shards - 1)) | xargs -P "$jobs" -I{} bash -c 'set -euo pipefail; shard {}'
 
 settings > "$out/settings.json"
+tenants > "$out/tenants.json"
+[ -s "$out/tenants.json" ] || rm "$out/tenants.json"
 cd "$here/.."
 "${tool[@]}" manifest --dir "$out"
 if [ "$prepare" = 1 ]; then

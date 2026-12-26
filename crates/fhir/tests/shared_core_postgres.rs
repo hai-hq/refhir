@@ -250,8 +250,10 @@ fn tenants_with_the_same_definitions_hold_one_catalog_and_a_change_is_a_tenants_
     let tenant_id: i32 = admin_query(&url, "SELECT id FROM refhir_tenants WHERE name = 'b'");
     let mut db = Client::connect(&url, NoTls).unwrap();
     db.execute(
-        "UPDATE search_parameters SET status = 'pending' WHERE instance_id = $1 \
-         AND ctid = (SELECT ctid FROM search_parameters WHERE instance_id = $1 LIMIT 1)",
+        "INSERT INTO search_parameters (instance_id, package_id, url, base, code, param_type, \
+             expression, status, json) \
+         SELECT $1, package_id, url, base, code, param_type, expression, 'pending', json \
+         FROM base_search_parameters LIMIT 1",
         &[&tenant_id],
     )
     .unwrap();
@@ -265,7 +267,7 @@ fn tenants_with_the_same_definitions_hold_one_catalog_and_a_change_is_a_tenants_
     assert!(!b_alone.shares_definitions_with(&a_catalog));
     drop(b_alone);
     db.execute(
-        "UPDATE search_parameters SET status = 'ready' WHERE instance_id = $1",
+        "DELETE FROM search_parameters WHERE instance_id = $1",
         &[&tenant_id],
     )
     .unwrap();
@@ -304,28 +306,27 @@ fn tenants_with_the_same_definitions_hold_one_catalog_and_a_change_is_a_tenants_
         &[&tenant_id],
     )
     .unwrap();
-    // The shared copy is written only by whoever builds a shared package, which says so.
-    db.batch_execute("SET refhir.shared_writer = 'on'").unwrap();
     db.execute(
-        "INSERT INTO base_expansions (package_id, url, json) VALUES ($1, 'urn:test:base-only', '{}')",
-        &[&package_id],
+        "INSERT INTO value_set_expansion (instance_id, package_id, url, json, removed) \
+         VALUES ($1, $2, 'urn:test:not-in-b', '', true)",
+        &[&tenant_id, &package_id],
     )
     .unwrap();
     assert!(b.store.shared_catalog().unwrap().is_none());
     db.execute(
-        "DELETE FROM base_expansions WHERE url = 'urn:test:base-only'",
-        &[],
+        "DELETE FROM value_set_expansion WHERE instance_id = $1 AND removed",
+        &[&tenant_id],
     )
     .unwrap();
     assert_eq!(b.store.shared_catalog().unwrap().unwrap().key, key_b);
 
-    // Whether a catalog can be shared is only a saving: a store that cannot say (here the shared
-    // copy cannot be read) gives the tenant a catalog of its own and no error.
-    db.batch_execute("ALTER TABLE base_expansions RENAME TO base_expansions_away")
+    // Whether a catalog can be shared is only a saving: a store that cannot say (here which
+    // database it is) gives the tenant a catalog of its own and no error.
+    db.batch_execute("ALTER FUNCTION pg_control_system() RENAME TO pg_control_system_away")
         .unwrap();
     assert!(b.store.shared_catalog().is_err());
     let alone = Catalog::open(&b.store);
-    db.batch_execute("ALTER TABLE base_expansions_away RENAME TO base_expansions")
+    db.batch_execute("ALTER FUNCTION pg_control_system_away() RENAME TO pg_control_system")
         .unwrap();
     let alone = alone.expect("the catalog was not opened because the store could not say");
     assert!(!alone.shares_definitions_with(&b_catalog));

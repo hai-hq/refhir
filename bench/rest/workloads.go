@@ -259,12 +259,19 @@ func (b *bench) mixedSearches() [][]dataset.Case {
 // saturation raises the rate of the mixed workload until the server passes a limit, then looks
 // between the last rate it held and the first it did not. The knee is the highest rate it held.
 func (b *bench) saturation(ctx context.Context) error {
+	_, err := b.knee(ctx, "saturation", "saturation", nil, b.mixed)
+	return err
+}
+
+// knee raises the rate of a workload until the server passes a limit, looks between the last rate
+// it held and the first it did not, and adds a cell named name with the highest rate it held.
+func (b *bench) knee(ctx context.Context, name, workload string, params map[string]any, do func(context.Context, int64) load.Result) (*run.Cell, error) {
 	held, failed := 0.0, 0.0
 	step := func(rate float64) (bool, error) {
 		rate = math.Round(rate)
 		// The rate is part of what the cell is, and which rates run depends on the server, so each
 		// step is a note of the search for the knee and not a cell to compare.
-		c, err := b.cell(ctx, "saturation-step", "saturation", rate, nil, b.mixed)
+		c, err := b.cell(ctx, name+"-step", workload, rate, params, do)
 		if err != nil {
 			return false, err
 		}
@@ -281,7 +288,7 @@ func (b *bench) saturation(ctx context.Context) error {
 	for rate := b.satStart; rate <= b.satMax; rate *= 2 {
 		ok, err := step(rate)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if !ok {
 			break
@@ -292,10 +299,10 @@ func (b *bench) saturation(ctx context.Context) error {
 			break
 		}
 		if _, err := step((held + failed) / 2); err != nil {
-			return err
+			return nil, err
 		}
 	}
-	c := &run.Cell{Name: "saturation", Workload: "saturation", Repeat: b.repeat, WarmupS: b.Warmup.Seconds(), WindowS: b.Window.Seconds(), Metrics: map[string]float64{"knee_per_s": held}}
+	c := &run.Cell{Name: name, Workload: workload, Params: params, Repeat: b.repeat, WarmupS: b.Warmup.Seconds(), WindowS: b.Window.Seconds(), Metrics: map[string]float64{"knee_per_s": held}}
 	if held == 0 {
 		c.Notes = append(c.Notes, fmt.Sprintf("the server did not hold the first rate, %.0f/s: start lower", b.satStart))
 	}
@@ -303,8 +310,8 @@ func (b *bench) saturation(ctx context.Context) error {
 		c.Notes = append(c.Notes, fmt.Sprintf("the server held every rate up to %.0f/s, so the knee is higher", held))
 	}
 	b.r.Cells = append(b.r.Cells, c)
-	fmt.Printf("%-22s #%d  knee %.0f/s\n", "saturation", b.repeat, held)
-	return nil
+	fmt.Printf("%-22s #%d  knee %.0f/s\n", name, b.repeat, held)
+	return c, nil
 }
 
 // export runs one system $export and reads the file. It has no arrival rate: it is one long job.
@@ -313,15 +320,36 @@ func (b *bench) export(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	monitor := b.t.Watch(ctx)
-	start := time.Now()
-	resp, err := b.c.Write(ctx, http.MethodPost, "/$export", nil, map[string]string{"Prefer": "respond-async"})
+	_, got, err := b.exportCell(ctx, "export", "/$export")
 	if err != nil {
 		return err
 	}
+	if got.lines != want {
+		return fmt.Errorf("the export holds %d resources, and the server holds %d", got.lines, want)
+	}
+	return nil
+}
+
+// exported is what an export's file held.
+type exported struct {
+	lines, patients int
+	size            int64
+}
+
+// exportCell starts an export at kickoff, waits for it, reads its file, and adds a cell.
+func (b *bench) exportCell(ctx context.Context, name, kickoff string) (*run.Cell, exported, error) {
+	var got exported
+	monitor := b.t.Watch(ctx)
+	start := time.Now()
+	resp, err := b.c.Write(ctx, http.MethodPost, kickoff, nil, map[string]string{"Prefer": "respond-async"})
+	if err != nil {
+		monitor.Stop()
+		return nil, got, err
+	}
 	job := resp.Header.Get("Content-Location")
 	if resp.Status != http.StatusAccepted || job == "" {
-		return fmt.Errorf("$export: HTTP %d: %s", resp.Status, fhir.Diagnostics(resp.Body))
+		monitor.Stop()
+		return nil, got, fmt.Errorf("%s: HTTP %d: %s", kickoff, resp.Status, fhir.Diagnostics(resp.Body))
 	}
 	if _, path, ok := strings.Cut(job, "/export/"); ok {
 		job = b.t.Primary + "/export/" + path
@@ -329,33 +357,33 @@ func (b *bench) export(ctx context.Context) error {
 	for {
 		resp, err := b.c.Do(ctx, http.MethodGet, job, nil, nil)
 		if err != nil {
-			return err
+			monitor.Stop()
+			return nil, got, err
 		}
 		if resp.Status == http.StatusOK && bytes.Contains(resp.Body, []byte(`"completed"`)) {
 			break
 		}
 		if resp.Status >= 400 || bytes.Contains(resp.Body, []byte(`"failed"`)) {
-			return fmt.Errorf("the export failed: HTTP %d: %s", resp.Status, load.Snippet(resp.Body))
+			monitor.Stop()
+			return nil, got, fmt.Errorf("the export failed: HTTP %d: %s", resp.Status, load.Snippet(resp.Body))
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
 	built := time.Since(start)
-	lines, size, err := b.download(ctx, job+"/file")
+	got, err = b.download(ctx, job+"/file")
 	if err != nil {
-		return err
+		monitor.Stop()
+		return nil, got, err
 	}
 	took := time.Since(start)
-	c := &run.Cell{Name: "export", Workload: "export", Repeat: b.repeat, WindowS: took.Seconds(), Samples: monitor.Stop()}
+	c := &run.Cell{Name: name, Workload: name, Repeat: b.repeat, WindowS: took.Seconds(), Samples: monitor.Stop()}
 	c.Metrics = target.Usage(c.Samples)
 	c.Metrics["total_s"], c.Metrics["build_s"] = took.Seconds(), built.Seconds()
-	c.Metrics["resources"], c.Metrics["megabytes"] = float64(lines), float64(size)/1e6
-	c.Metrics["resources_per_s"], c.Metrics["megabytes_per_s"] = float64(lines)/took.Seconds(), float64(size)/1e6/took.Seconds()
+	c.Metrics["resources"], c.Metrics["megabytes"] = float64(got.lines), float64(got.size)/1e6
+	c.Metrics["resources_per_s"], c.Metrics["megabytes_per_s"] = float64(got.lines)/took.Seconds(), float64(got.size)/1e6/took.Seconds()
 	b.r.Cells = append(b.r.Cells, c)
-	fmt.Printf("%-22s #%d  %d resources, %.0f/s, %.1f MB/s\n", "export", b.repeat, lines, c.Metrics["resources_per_s"], c.Metrics["megabytes_per_s"])
-	if lines != want {
-		return fmt.Errorf("the export holds %d resources, and the server holds %d", lines, want)
-	}
-	return nil
+	fmt.Printf("%-22s #%d  %d resources, %.0f/s, %.1f MB/s\n", name, b.repeat, got.lines, c.Metrics["resources_per_s"], c.Metrics["megabytes_per_s"])
+	return c, got, nil
 }
 
 // total is how many resources the server holds, of the types the suite knows it holds.
@@ -371,39 +399,46 @@ func (b *bench) total(ctx context.Context) (int, error) {
 	return all, nil
 }
 
-// download reads an NDJSON file without keeping it, and counts its lines and bytes.
-func (b *bench) download(ctx context.Context, url string) (lines int, size int64, err error) {
+// download reads an NDJSON file without keeping it, and counts its lines, its Patients, and its
+// bytes.
+func (b *bench) download(ctx context.Context, url string) (exported, error) {
+	var got exported
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
-		return 0, 0, err
+		return got, err
 	}
 	token, err := b.t.Token(ctx)
 	if err != nil {
-		return 0, 0, err
+		return got, err
 	}
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
 	resp, err := b.c.HTTP.Do(req)
 	if err != nil {
-		return 0, 0, err
+		return got, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return 0, 0, fmt.Errorf("the export's file: HTTP %d", resp.StatusCode)
+		return got, fmt.Errorf("the export's file: HTTP %d", resp.StatusCode)
 	}
 	reader := bufio.NewReaderSize(resp.Body, 1<<20)
+	first := true
 	for {
 		line, err := reader.ReadSlice('\n')
-		size += int64(len(line))
-		if len(line) > 0 && line[len(line)-1] == '\n' {
-			lines++
+		got.size += int64(len(line))
+		if first && bytes.Contains(line, []byte(`"resourceType":"Patient"`)) {
+			got.patients++
+		}
+		first = len(line) > 0 && line[len(line)-1] == '\n'
+		if first {
+			got.lines++
 		}
 		if err == io.EOF {
-			return lines, size, nil
+			return got, nil
 		}
 		if err != nil && err != bufio.ErrBufferFull {
-			return 0, 0, err
+			return exported{}, err
 		}
 	}
 }

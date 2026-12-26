@@ -40,9 +40,38 @@ type Run struct {
 	Machines []Machine      `json:"machines"`
 	Settings map[string]any `json:"settings"`
 	Cells    []*Cell        `json:"cells"`
+	// Tier, Setup and Arm are set by the sub-suites of Suite D (bench/SUITE-D.md).
+	Tier  string `json:"tier,omitempty"`
+	Setup string `json:"setup,omitempty"`
+	Arm   *Arm   `json:"arm,omitempty"`
 	// Problems are the shared rules this run broke. A run with any is not published.
 	Problems []string `json:"problems"`
 }
+
+// The status of an arm.
+const (
+	ArmRan    = "ran"
+	ArmNotRun = "not run"
+)
+
+// Arm is the configuration a run of Suite D compared, and the options it turned on.
+type Arm struct {
+	Name    string      `json:"name"`
+	Options []ArmOption `json:"options"`
+	Status  string      `json:"status"`
+	// Reason says why an arm did not run, such as an option the server does not have.
+	Reason string `json:"reason,omitempty"`
+}
+
+// ArmOption is one option an arm turned on.
+type ArmOption struct {
+	Name    string `json:"name"`
+	Config  string `json:"config,omitempty"`
+	Version string `json:"version"`
+}
+
+// NotRun reports whether the run is an arm that did not run.
+func (r *Run) NotRun() bool { return r.Arm != nil && r.Arm.Status == ArmNotRun }
 
 // Harness is the code that made the run.
 type Harness struct {
@@ -156,6 +185,9 @@ type Sample struct {
 	// Nodes holds the node exporter series the harness keeps, keyed by role.
 	Nodes    map[string]map[string]float64 `json:"nodes,omitempty"`
 	Postgres map[string]float64            `json:"postgres,omitempty"`
+	// Disks holds the size of the folders each machine reports, such as the search index, keyed by
+	// role and then by name.
+	Disks map[string]map[string]int64 `json:"disks,omitempty"`
 }
 
 // Process is what one process has used.
@@ -238,6 +270,10 @@ func (r *Run) Check() []string {
 	}
 	if models, ok := r.Settings["models"]; ok && strings.Contains(fmt.Sprint(models), "rules") {
 		add("the transcripts are not of a model")
+	}
+	if r.NotRun() {
+		// It measured nothing: the report lists it with its reason.
+		return out
 	}
 	if r.Local {
 		add("the run is local: the server, the database and the load generator shared a machine")
