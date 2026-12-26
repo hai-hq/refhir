@@ -68,8 +68,8 @@ func (r *report) rest(runs []*run.Run) {
 		r.line("")
 		r.cellChart(loaded)
 		r.line("### Each kind of request\n")
-		r.line("| Server | Cell | Request | Answers in each repeat | p50 ms | p95 ms | p99 ms | p99.9 ms | Errors | Wrong content |")
-		r.line("| --- | --- | --- | --: | --: | --: | --: | --: | --: | --: |")
+		r.line("| Server | Cell | Request | Answers in each repeat | p50 ms | p95 ms | p99 ms | p99.9 ms | Errors | Shed (503) | Wrong content |")
+		r.line("| --- | --- | --- | --: | --: | --: | --: | --: | --: | --: | --: |")
 		for _, g := range loaded {
 			var ops []string
 			for _, c := range g.cells {
@@ -97,8 +97,8 @@ func (r *report) rest(runs []*run.Run) {
 					}
 					return n
 				}
-				r.line("| %s | %s | %s | %d | %s | %s | %s | %s | %d | %d |", config(g.run), g.name, name, sum(func(o *run.Op) int64 { return o.Count })/int64(len(g.cells)),
-					at(50), at(95), at(99), at(99.9), sum(func(o *run.Op) int64 { return o.Errors }), sum(func(o *run.Op) int64 { return o.Wrong }))
+				r.line("| %s | %s | %s | %d | %s | %s | %s | %s | %d | %d | %d |", config(g.run), g.name, name, sum(func(o *run.Op) int64 { return o.Count })/int64(len(g.cells)),
+					at(50), at(95), at(99), at(99.9), sum(func(o *run.Op) int64 { return o.Errors }), sum(func(o *run.Op) int64 { return o.Shed }), sum(func(o *run.Op) int64 { return o.Wrong }))
 			}
 		}
 		r.line("")

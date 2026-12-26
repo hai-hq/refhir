@@ -321,13 +321,13 @@ This is on by default. `WithReadYourWrites(false)` stops the header from being s
 
 ## Reconnect
 
-If the WebSocket drops or the server sends `FatalError`, the client dials again, resets its query-set version to `0`, and re-sends **Add** for every live `Watch`.
+If the WebSocket drops or the server sends `FatalError`, the client dials again and resumes the connection. It sends `Resume` with the last version it saw and every live `Watch`. The server sends only the results that changed while the client was away. When the server cannot resume, the client resets its query-set version to `0` and sends **Add** for every live `Watch`.
 
-- Watches eventually get a fresh `QueryUpdated` via `Next` (or `Latest` after that).
+- A `Watch` whose result changed gets the new result through `Next` (or `Latest` after that). A `Watch` whose result did not change gets nothing new.
 - **In-flight mutations are not retried.** They fail with `refhir.ErrDisconnected`, which means "in doubt": the write may have been applied, so check before sending a create again.
 - **A mutation is never held until the redial and sent then.** While the client has no socket, `Mutate` fails at once with `refhir.ErrNotSent`: nothing was written, so it is safe to try again once `client.Connected()` is true. A call whose `ctx` ends while the client dials again is not sent when the connection returns, whether a `Mutate` or a `Watch`. A `Watch` made during the redial waits and is added after it.
 
-There is no resume token; after reconnect the first watch result is the current committed state.
+After a reconnect, `Latest` of every `Watch` is the current committed state, or a newer result follows. The protocol side is in [Reconnect and recovery](../../docs/sync-protocol.md#reconnect-and-recovery).
 
 **A refused upgrade, and renewing the token.** The server ends a socket whose token expired or was revoked, so a long-lived session needs a new token at the redial. With `WithTokenSource` the client asks the source for each dial. If the server answers HTTP 401, it asks the source once more and dials again before giving up, since the source may have renewed the token in the meantime; the watches stay open and see the new result, as after any drop. A second 401, or a source that returns the very token just refused, ends the session, as does HTTP 403 at once, since the token will not work if asked again: every `Watch` and `Mutate` returns a `*refhir.UpgradeError` (`Status`, `RetryAfter`), as does `Dial` if the first upgrade is refused. With `Bearer` the client has only the one token, so a 401 at a redial ends the session. An error from the source is not final: the redial tries again after the backoff, and `Dial` returns it. Any other refusal is retried after the longer of the backoff and the server's `Retry-After` (at most a minute). The protocol side is in [Renewing a token](../../docs/sync-protocol.md#renewing-a-token).
 

@@ -305,3 +305,153 @@ func TestRetryAfterParsing(t *testing.T) {
 		t.Errorf("retryAfter(date in the past) = %v, want 0", got)
 	}
 }
+
+// readResume reads the next message, which must be a Resume.
+func readResume(t *testing.T, ctx context.Context, conn *websocket.Conn) (resumeMessage, bool) {
+	_, data, err := conn.Read(ctx)
+	if err != nil {
+		return resumeMessage{}, false
+	}
+	var msg resumeMessage
+	if json.Unmarshal(data, &msg) != nil || msg.Type != "Resume" {
+		t.Errorf("want a Resume, got %s", data)
+		return resumeMessage{}, false
+	}
+	return msg, true
+}
+
+// withSession adds a session id to a Transition.
+func withSession(data []byte, session string, resumed bool) []byte {
+	var msg map[string]any
+	_ = json.Unmarshal(data, &msg)
+	msg["session"] = session
+	if resumed {
+		msg["resumed"] = true
+	}
+	out, _ := json.Marshal(msg)
+	return out
+}
+
+// firstConnection answers the first change with a session, pushes once, and drops the socket.
+func firstConnection(s *scriptedSync, ctx context.Context, conn *websocket.Conn) {
+	ids, kinds, ok := s.readQuerySet(ctx, conn)
+	if !ok {
+		return
+	}
+	_ = conn.Write(ctx, websocket.MessageText, withSession(transition(0, 1, ids, kinds), "s1", false))
+	_ = conn.Write(ctx, websocket.MessageText, transition(1, 2, ids, kinds))
+	time.Sleep(50 * time.Millisecond)
+}
+
+func TestResumeCarriesOnFromTheLastVersion(t *testing.T) {
+	s := newScriptedSync(t)
+	resumed := make(chan resumeMessage, 1)
+	s.serve = func(conn *websocket.Conn, n int) {
+		ctx := context.Background()
+		if n == 1 {
+			firstConnection(s, ctx, conn)
+			return
+		}
+		msg, ok := readResume(t, ctx, conn)
+		if !ok {
+			return
+		}
+		resumed <- msg
+		// Nothing changed: the answer holds no result.
+		answer := withSession(transition(msg.Version, msg.Version+1, nil, nil), "s2", true)
+		if conn.Write(ctx, websocket.MessageText, answer) != nil {
+			return
+		}
+		version := msg.Version + 1
+		for {
+			ids, kinds, ok := s.readQuerySet(ctx, conn)
+			if !ok {
+				return
+			}
+			if conn.Write(ctx, websocket.MessageText, transition(version, version+1, ids, kinds)) != nil {
+				return
+			}
+			version++
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	client, err := Dial(ctx, s.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { client.Close() })
+	watch, err := client.Watch(ctx, "Patient/search", map[string]any{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { watch.Close() })
+	var msg resumeMessage
+	select {
+	case msg = <-resumed:
+	case <-ctx.Done():
+		t.Fatal("no Resume")
+	}
+	if msg.Session != "s1" || msg.Version != 2 || len(msg.Queries) != 1 || msg.Queries[0].UdfPath != "Patient/search" {
+		t.Fatalf("resume = %+v", msg)
+	}
+	// A change after the resume is based on the resumed version.
+	second, err := client.Watch(ctx, "Patient/read", map[string]any{"id": "a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { second.Close() })
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if got := s.bases[len(s.bases)-1]; got != 3 {
+		t.Fatalf("bases = %v, want the last at 3", s.bases)
+	}
+	if watch.Updates() != 2 {
+		t.Fatalf("updates = %d, want 2", watch.Updates())
+	}
+}
+
+func TestFailedResumeFallsBackToAFullStart(t *testing.T) {
+	s := newScriptedSync(t)
+	s.serve = func(conn *websocket.Conn, n int) {
+		ctx := context.Background()
+		if n == 1 {
+			firstConnection(s, ctx, conn)
+			return
+		}
+		if _, ok := readResume(t, ctx, conn); !ok {
+			return
+		}
+		if conn.Write(ctx, websocket.MessageText, []byte(`{"type":"ResumeFailed","reason":"too-old"}`)) != nil {
+			return
+		}
+		ids, kinds, ok := s.readQuerySet(ctx, conn)
+		if !ok {
+			return
+		}
+		_ = conn.Write(ctx, websocket.MessageText, transition(0, 1, ids, kinds))
+		_, _, _ = conn.Read(ctx)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	client, err := Dial(ctx, s.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { client.Close() })
+	watch, err := client.Watch(ctx, "Patient/search", map[string]any{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { watch.Close() })
+	for watch.Updates() < 3 {
+		if _, err := watch.Next(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if want := []uint64{0, 0}; len(s.bases) != 2 || s.bases[0] != 0 || s.bases[1] != 0 {
+		t.Fatalf("bases = %v, want %v", s.bases, want)
+	}
+}

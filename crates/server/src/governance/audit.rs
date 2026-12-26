@@ -460,7 +460,7 @@ pub fn rows_for(
             let status = crate::http::run_error_status(err).as_u16();
             let code = match err {
                 RunError::Fhir(fhir) => outcome_code(fhir),
-                RunError::Commit(refhir_database::CommitError::Occ(_)) => "conflict",
+                RunError::Commit(refhir_database::CommitError::Occ(_)) => "transient",
                 RunError::Commit(_) => "exception",
             };
             let mut row = base_row(scope, ts_ms, action, &subtype, status);

@@ -138,7 +138,9 @@ type Op struct {
 	// Errors counts every request that gave no correct answer: refused, failed, unfinished or wrong.
 	Errors int64 `json:"errors"`
 	// Wrong is the part of Errors whose response was a success with the wrong content.
-	Wrong        int64            `json:"wrong"`
+	Wrong int64 `json:"wrong"`
+	// Shed is the part of Errors the server refused on purpose with 503, to retry later.
+	Shed         int64            `json:"shed"`
 	Status       map[string]int64 `json:"status"`
 	BytesIn      int64            `json:"bytes_in"`
 	Latency      *Histogram       `json:"latency"`

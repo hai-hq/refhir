@@ -218,6 +218,11 @@ type Client struct {
 	closing   bool
 	// held is what was queued on cmds while the session dialled again, to be run once it is back.
 	held []command
+	// session is the id the server gave for resuming this connection, or empty.
+	session string
+	// resuming is true from sending Resume until its answer. No change to the query set is sent
+	// meanwhile.
+	resuming bool
 
 	// down is true from the moment the socket drops until the session has dialled again. It is read
 	// by Mutate and Connected from any goroutine.
@@ -546,7 +551,7 @@ func (c *Client) mutate(cmd command) {
 }
 
 func (c *Client) flush() {
-	if c.flight != nil || c.conn == nil || len(c.queue) == 0 {
+	if c.flight != nil || c.resuming || c.conn == nil || len(c.queue) == 0 {
 		return
 	}
 	mods := c.queue
@@ -566,6 +571,7 @@ func (c *Client) flush() {
 		BaseVersion:   base,
 		NewVersion:    base + 1,
 		Modifications: mods,
+		Resumable:     true,
 	}
 	if err := c.writeJSON(msg); err != nil {
 		c.dropSocket()
@@ -597,6 +603,16 @@ func (c *Client) onMessage(data []byte) {
 			return
 		}
 		c.onMutation(msg)
+	case "ResumeFailed":
+		if !c.resuming {
+			c.dropSocket()
+			return
+		}
+		// The server cannot resume: start again from version 0.
+		c.resuming = false
+		c.session = ""
+		c.version = 0
+		c.resubscribe()
 	case "FatalError":
 		c.dropSocket()
 	default:
@@ -609,9 +625,21 @@ func (c *Client) onTransition(msg transitionMessage) {
 		c.dropSocket()
 		return
 	}
+	if msg.Resumed != c.resuming {
+		c.dropSocket()
+		return
+	}
 	c.version = msg.EndVersion
+	if msg.Session != "" {
+		c.session = msg.Session
+	}
 	for _, mod := range msg.Modifications {
 		c.apply(mod)
+	}
+	if msg.Resumed {
+		c.resuming = false
+		c.flush()
+		return
 	}
 	// A push can land between the change being sent and its answer, so the answer is not at the
 	// version the change was based on. It is found by what it holds: one item for each
@@ -686,6 +714,11 @@ func (c *Client) onDown() {
 	c.failMutations(ErrDisconnected)
 	c.flight = nil
 	c.queue = nil
+	if c.resuming {
+		// The socket dropped before the resume was answered: the next connection starts afresh.
+		c.resuming = false
+		c.session = ""
+	}
 	if c.conn != nil {
 		c.conn.CloseNow()
 		c.conn = nil
@@ -703,9 +736,12 @@ func (c *Client) onDown() {
 		return
 	}
 	c.conn = conn
-	c.version = 0
 	go c.read(conn, c.gen)
-	c.resubscribe()
+	if !c.resume() {
+		c.session = ""
+		c.version = 0
+		c.resubscribe()
+	}
 	c.refuseQueuedMutations()
 	c.down.Store(false)
 	held := c.held
@@ -734,15 +770,41 @@ func (c *Client) refuseQueuedMutations() {
 	}
 }
 
-func (c *Client) resubscribe() {
-	if len(c.subs) == 0 {
-		return
+// resume asks the server to carry on from the last version this session saw, with the queries it
+// watches now. It reports false when there is nothing to resume.
+func (c *Client) resume() bool {
+	if c.session == "" || c.version == 0 {
+		return false
 	}
+	queries := make([]resumedQuery, 0, len(c.subs))
+	for _, id := range c.sortedSubs() {
+		sub := c.subs[id]
+		sub.sent = true
+		queries = append(queries, resumedQuery{QueryID: id, UdfPath: sub.path, Args: sub.args})
+	}
+	msg := resumeMessage{Type: "Resume", Session: c.session, Version: c.version, Queries: queries}
+	if err := c.writeJSON(msg); err != nil {
+		c.dropSocket()
+		return true
+	}
+	c.resuming = true
+	return true
+}
+
+func (c *Client) sortedSubs() []uint64 {
 	ids := make([]uint64, 0, len(c.subs))
 	for id := range c.subs {
 		ids = append(ids, id)
 	}
 	slices.Sort(ids)
+	return ids
+}
+
+func (c *Client) resubscribe() {
+	if len(c.subs) == 0 {
+		return
+	}
+	ids := c.sortedSubs()
 	mods := make([]modification, 0, len(ids))
 	for _, id := range ids {
 		sub := c.subs[id]

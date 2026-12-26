@@ -40,6 +40,17 @@ func TestLatencyRunsFromThePlannedTime(t *testing.T) {
 	}
 }
 
+func TestShedIsCountedApart(t *testing.T) {
+	rec := NewRecorder()
+	rec.Add(Result{Op: "x", Status: 503, Err: "HTTP 503"}, time.Millisecond)
+	rec.Add(Result{Op: "x", Status: 409, Err: "HTTP 409"}, time.Millisecond)
+	rec.Add(Result{Op: "x", Status: 200}, time.Millisecond)
+	op := rec.Ops()["x"]
+	if op.Errors != 2 || op.Shed != 1 || op.Wrong != 0 || op.Status["503"] != 1 {
+		t.Errorf("errors %d shed %d wrong %d status %v", op.Errors, op.Shed, op.Wrong, op.Status)
+	}
+}
+
 func TestErrorsWrongAndUnfinished(t *testing.T) {
 	do := func(ctx context.Context, n int64) Result {
 		switch n % 4 {

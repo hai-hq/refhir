@@ -22,7 +22,7 @@ called a reactive query. See [How live FHIR queries work](/docs/concepts/how-it-
 
 **`meta.versionId`.** The version of a resource. ReFHIR sets it to the commit timestamp of the
 write that produced that version, so it also orders versions. A mismatched `If-Match` is refused
-with a `409`.
+with a `412`.
 
 **Operation.** The name of what a live query or a `/sync` mutation runs, written
 `{ResourceType}/{operation}`, such as `Patient/search` or `Patient/update`. In the protocol it is

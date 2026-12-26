@@ -137,8 +137,14 @@ another by `fullUrl`. To allow absolute URLs and targets that are not on this se
 
 Another write changed the resource after you read it. This is what `If-Match` is for. Read the
 current version and decide again. In a `transaction` Bundle the whole bundle is refused and nothing
-is written. A `409` with `OCC retries exhausted` means the server retried a
-conflicting commit and gave up; send the request again.
+is written.
+
+### `503` on a write: `OCC retries exhausted under write contention`
+
+Other writes changed the same data each time the server tried to commit this one. The server ran
+the write again 4 times and then shed it. Nothing is written. Send the same request again after the
+seconds in `Retry-After`. Many of these responses mean that the server is past the write rate it
+can sustain.
 
 ## Authorization
 

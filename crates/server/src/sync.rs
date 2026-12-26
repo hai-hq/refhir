@@ -21,6 +21,7 @@ use crate::governance::{classify_operation, json_len, Class, RequestScope, SyncM
 use crate::http::{self, execute, OperationError};
 
 pub(crate) mod incremental;
+mod resume;
 pub(crate) mod shared;
 
 use shared::{Joined, Outcome, Run, Source, Told, Watcher};
@@ -182,6 +183,9 @@ struct LiveQuery {
     run: Arc<Run>,
     /// The snapshot of the result the client has.
     shown: Timestamp,
+    path: String,
+    /// The arguments as the client sent them.
+    asked: Value,
 }
 
 /// How the server learns that a live query, or a resource watched over MCP, has to be run again.
@@ -381,6 +385,10 @@ struct Live {
     socket: u64,
     /// Where the runs it watches send the id of a query with a new outcome.
     notices: UnboundedSender<u64>,
+    /// The name a client resumes this connection by, once it asked for one.
+    session: Option<String>,
+    /// What the client was told, kept while there is a session.
+    record: resume::Record,
 }
 
 impl Live {
@@ -391,6 +399,35 @@ impl Live {
             floor: 0,
             socket: shared::next_id(),
             notices,
+            session: None,
+            record: resume::Record::default(),
+        }
+    }
+
+    /// Remembers what a `Transition` that ends at `version` told the client.
+    fn record(&mut self, version: u64, items: &[Item]) {
+        if self.session.is_none() {
+            return;
+        }
+        for item in items {
+            match item {
+                Item::Updated { query_id, told } => {
+                    if let Some(query) = self.queries.get(query_id) {
+                        self.record.updated(
+                            *query_id,
+                            &query.path,
+                            &query.asked,
+                            version,
+                            told.fingerprint(),
+                        );
+                    }
+                }
+                Item::Json(value) => {
+                    if let Some(query_id) = value["queryId"].as_u64() {
+                        self.record.forget(query_id);
+                    }
+                }
+            }
         }
     }
 
@@ -582,6 +619,20 @@ pub async fn handle_socket(
     for (id, query) in &live.queries {
         query.run.leave(live.socket, *id);
     }
+    if let Some(name) = live.session.take() {
+        let parked = resume::Parked::new(
+            Arc::as_ptr(&engine.source.db) as usize,
+            caller(session.as_ref()),
+            live.version,
+            std::mem::take(&mut live.record),
+        );
+        resume::park(name, parked);
+    }
+}
+
+/// Who asks, as a resume checks it.
+fn caller(session: Option<&SyncSession>) -> String {
+    session.map_or_else(|| "anonymous".to_string(), SyncSession::share_owner)
 }
 
 async fn handle_text(
@@ -610,6 +661,7 @@ async fn handle_text(
             base_version,
             new_version,
             modifications,
+            resumable,
         } => {
             tracing::debug!(
                 target: ENGINE,
@@ -647,86 +699,10 @@ async fn handle_text(
                         udf_path,
                         args,
                     } => {
-                        // A live query is run again whenever a write overlaps it, so it is a
-                        // cost that goes on after the message, and it is limited as one. The
-                        // message is only the size of this one query, not of the whole frame.
-                        let message = SyncMessage::begin(
-                            scope,
-                            Class::Sync,
-                            &udf_path,
-                            scope.map_or(0, |_| udf_path.len() + json_len(&args)),
-                        );
-                        if let Some(cap) =
-                            scope.and_then(|scope| scope.governance().live_query_cap())
-                        {
-                            // Replacing a query is not holding another one.
-                            let others = live.queries.len()
-                                - usize::from(live.queries.contains_key(&query_id));
-                            if others >= cap {
-                                message.limit_reached();
-                                transition.push(failed(
-                                    query_id,
-                                    QueryError::new(
-                                        "too-costly",
-                                        format!(
-                                            "too many live queries: a connection may hold {cap}"
-                                        ),
-                                    ),
-                                ));
-                                continue;
-                            }
-                        }
-                        if let Err(rejection) = message.admit().await {
-                            transition.push(failed(
-                                query_id,
-                                QueryError::new("throttled", rejection.message()),
-                            ));
-                            continue;
-                        }
-                        // Each run of it signs a new card, so a subscription would issue one on
-                        // every write the record sees. A card is issued when it is asked for. The
-                        // name alone refuses it, so the query it would replace is kept.
-                        if health_cards_issue(&udf_path).is_some() {
-                            let reason = format!(
-                                "{udf_path} signs a new card each time it runs and cannot be \
-                                 subscribed: send it as a Mutation"
-                            );
-                            message.done(400, || 0);
-                            transition
-                                .push(failed(query_id, QueryError::new("not-supported", reason)));
-                            continue;
-                        }
-                        // Only now, with the new query let in, is the one it replaces let go: a
-                        // client refused for going too fast keeps the subscription it had.
-                        live.drop_query(query_id);
-                        let args = match authorize(session, db, catalog, &udf_path, &args, true) {
-                            Ok(args) => args,
-                            Err(err) => {
-                                message.deny(&args, &err);
-                                transition.push(failed(query_id, QueryError::refused(err)));
-                                continue;
-                            }
-                        };
-                        let added = message
-                            .run(add_query(engine, live, session, query_id, &udf_path, &args))
-                            .await;
-                        match added {
-                            Ok((told, run)) => {
-                                message.done(200, || told.text.len());
-                                live.queries.insert(
-                                    query_id,
-                                    LiveQuery {
-                                        run,
-                                        shown: told.ts,
-                                    },
-                                );
-                                transition.push(Item::Updated { query_id, told });
-                            }
-                            Err(err) => {
-                                message.done(400, || 0);
-                                transition.push(Item::Json(query_failed(query_id, err)));
-                            }
-                        }
+                        let item =
+                            watch_query(engine, live, session, scope, query_id, udf_path, args)
+                                .await;
+                        transition.push(item);
                     }
                     QueryModification::Remove { query_id } => {
                         live.drop_query(query_id);
@@ -744,8 +720,22 @@ async fn handle_text(
                 updates = transition.len(),
                 "sync Transition (query set change)"
             );
-            send_transition(sink, start, live.version, transition).await
+            if resumable && live.session.is_none() {
+                live.session = Some(resume::new_session());
+            }
+            live.record(live.version, &transition);
+            let extra = live
+                .session
+                .as_ref()
+                .filter(|_| resumable)
+                .map(|session| json!({"session": session}));
+            send_transition(sink, start, live.version, transition, extra).await
         }
+        ClientMessage::Resume {
+            session: name,
+            version,
+            queries,
+        } => resume_session(sink, engine, live, session, scope, name, version, queries).await,
         ClientMessage::Mutation {
             request_id,
             udf_path,
@@ -981,6 +971,184 @@ fn authorize(
     Ok(args)
 }
 
+/// Add one live query, or replace the one with its id. The item is its first result, or why it
+/// failed.
+async fn watch_query(
+    engine: &Engine,
+    live: &mut Live,
+    session: Option<&SyncSession>,
+    scope: Option<&Arc<RequestScope>>,
+    query_id: u64,
+    udf_path: String,
+    args: Value,
+) -> Item {
+    let Source { db, catalog, .. } = &engine.source;
+    // A live query is run again whenever a write overlaps it, so it is a cost that goes on after
+    // the message, and it is limited as one. The message is only the size of this one query, not
+    // of the whole frame.
+    let message = SyncMessage::begin(
+        scope,
+        Class::Sync,
+        &udf_path,
+        scope.map_or(0, |_| udf_path.len() + json_len(&args)),
+    );
+    if let Some(cap) = scope.and_then(|scope| scope.governance().live_query_cap()) {
+        // Replacing a query is not holding another one.
+        let others = live.queries.len() - usize::from(live.queries.contains_key(&query_id));
+        if others >= cap {
+            message.limit_reached();
+            return failed(
+                query_id,
+                QueryError::new(
+                    "too-costly",
+                    format!("too many live queries: a connection may hold {cap}"),
+                ),
+            );
+        }
+    }
+    if let Err(rejection) = message.admit().await {
+        return failed(query_id, QueryError::new("throttled", rejection.message()));
+    }
+    // Each run of it signs a new card, so a subscription would issue one on every write the record
+    // sees. A card is issued when it is asked for. The name alone refuses it, so the query it
+    // would replace is kept.
+    if health_cards_issue(&udf_path).is_some() {
+        let reason = format!(
+            "{udf_path} signs a new card each time it runs and cannot be subscribed: send it as \
+             a Mutation"
+        );
+        message.done(400, || 0);
+        return failed(query_id, QueryError::new("not-supported", reason));
+    }
+    // Only now, with the new query let in, is the one it replaces let go: a client refused for
+    // going too fast keeps the subscription it had.
+    live.drop_query(query_id);
+    live.record.forget(query_id);
+    let authorized = match authorize(session, db, catalog, &udf_path, &args, true) {
+        Ok(authorized) => authorized,
+        Err(err) => {
+            message.deny(&args, &err);
+            return failed(query_id, QueryError::refused(err));
+        }
+    };
+    let added = message
+        .run(add_query(
+            engine,
+            live,
+            session,
+            query_id,
+            &udf_path,
+            &authorized,
+        ))
+        .await;
+    match added {
+        Ok((told, run)) => {
+            message.done(200, || told.text.len());
+            live.queries.insert(
+                query_id,
+                LiveQuery {
+                    run,
+                    shown: told.ts,
+                    path: udf_path,
+                    asked: args,
+                },
+            );
+            Item::Updated { query_id, told }
+        }
+        Err(err) => {
+            message.done(400, || 0);
+            failed(query_id, err)
+        }
+    }
+}
+
+/// Carry on a connection that ended: watch the client's queries again, and send only the results
+/// that differ from what it had at `version`. When the server cannot tell what it had, it says so
+/// with `ResumeFailed`, and the connection stays open at version 0 for a full start.
+#[allow(clippy::too_many_arguments)]
+async fn resume_session(
+    sink: &mut (impl SinkExt<Message, Error = axum::Error> + Unpin),
+    engine: &Engine,
+    live: &mut Live,
+    session: Option<&SyncSession>,
+    scope: Option<&Arc<RequestScope>>,
+    name: String,
+    version: u64,
+    mut queries: Vec<ResumedQuery>,
+) -> Result<(), ()> {
+    if live.version != 0 || !live.queries.is_empty() || live.session.is_some() {
+        fatal(sink, "Resume must be the first message of a connection").await?;
+        return Err(());
+    }
+    let db = Arc::as_ptr(&engine.source.db) as usize;
+    let parked = resume::take(&name).filter(|parked| {
+        parked.db == db && parked.owner == caller(session) && version <= parked.version
+    });
+    let parked = match parked {
+        Some(parked) if version < parked.record.oldest => Err("too-old"),
+        Some(parked) => Ok(parked),
+        None => Err("unknown"),
+    };
+    let parked = match parked {
+        Ok(parked) => parked,
+        Err(reason) => {
+            tracing::debug!(target: ENGINE, version, reason, "sync Resume refused");
+            return send_json(sink, &json!({"type": "ResumeFailed", "reason": reason})).await;
+        }
+    };
+    let end = version + 1;
+    live.version = end;
+    live.floor = end;
+    live.session = Some(resume::new_session());
+    queries.sort_by_key(|query| query.query_id);
+    let mut sent = Vec::new();
+    let mut unchanged = 0usize;
+    for query in queries {
+        let had = parked
+            .record
+            .queries
+            .get(&query.query_id)
+            .filter(|history| history.path == query.udf_path && history.args == query.args)
+            .and_then(|history| history.at(version));
+        let item = watch_query(
+            engine,
+            live,
+            session,
+            scope,
+            query.query_id,
+            query.udf_path,
+            query.args,
+        )
+        .await;
+        if let Item::Updated { query_id, told } = &item {
+            if had == Some(told.fingerprint()) {
+                // The client has this result. It is remembered as told at `end`.
+                live.record(
+                    end,
+                    &[Item::Updated {
+                        query_id: *query_id,
+                        told: told.clone(),
+                    }],
+                );
+                unchanged += 1;
+                continue;
+            }
+        }
+        sent.push(item);
+    }
+    tracing::debug!(
+        target: ENGINE,
+        start_version = version,
+        end_version = end,
+        updates = sent.len(),
+        unchanged,
+        "sync Transition (resume)"
+    );
+    live.record(end, &sent);
+    let extra = json!({"resumed": true, "session": live.session});
+    send_transition(sink, version, end, sent, Some(extra)).await
+}
+
 /// Watch a query: join the run that other sockets share, or start one. The answer is the state
 /// after some commit, no older than the last one when the server took the `Add`.
 async fn add_query(
@@ -1126,7 +1294,8 @@ async fn push_updates(
         updates = transition.len(),
         "sync Transition (invalidation)"
     );
-    let text = transition_text(start, end, &transition);
+    live.record(end, &transition);
+    let text = transition_text(start, end, &transition, None);
     if let Some(scope) = scope {
         scope.governance().record_push(scope, text.len());
     }
@@ -1147,7 +1316,7 @@ fn failed(query_id: u64, error: QueryError) -> Item {
     Item::Json(query_failed(query_id, error))
 }
 
-fn transition_text(start: u64, end: u64, items: &[Item]) -> String {
+fn transition_text(start: u64, end: u64, items: &[Item], extra: Option<Value>) -> String {
     let mut text = format!(
         r#"{{"type":"Transition","startVersion":{start},"endVersion":{end},"modifications":["#
     );
@@ -1165,7 +1334,13 @@ fn transition_text(start: u64, end: u64, items: &[Item]) -> String {
             }
         }
     }
-    text.push_str("]}");
+    text.push(']');
+    if let Some(Value::Object(extra)) = extra {
+        for (name, value) in extra {
+            text.push_str(&format!(",{}:{value}", Value::String(name)));
+        }
+    }
+    text.push('}');
     text
 }
 
@@ -1174,8 +1349,9 @@ async fn send_transition(
     start: u64,
     end: u64,
     items: Vec<Item>,
+    extra: Option<Value>,
 ) -> Result<(), ()> {
-    send_text(sink, transition_text(start, end, &items)).await
+    send_text(sink, transition_text(start, end, &items, extra)).await
 }
 
 /// Whether a socket read failed on a message or frame larger than the socket reads.
@@ -1277,6 +1453,16 @@ enum ClientMessage {
         #[serde(rename = "newVersion")]
         new_version: u64,
         modifications: Vec<QueryModification>,
+        /// Asks for a session name, to resume the connection by after it ends.
+        #[serde(default)]
+        resumable: bool,
+    },
+    /// The first message of a connection that carries on one that ended.
+    Resume {
+        session: String,
+        /// The `endVersion` of the last `Transition` the client applied.
+        version: u64,
+        queries: Vec<ResumedQuery>,
     },
     Mutation {
         #[serde(rename = "requestId")]
@@ -1289,6 +1475,15 @@ enum ClientMessage {
         #[serde(default)]
         assumptions: Option<Value>,
     },
+}
+
+#[derive(Deserialize)]
+struct ResumedQuery {
+    #[serde(rename = "queryId")]
+    query_id: u64,
+    #[serde(rename = "udfPath")]
+    udf_path: String,
+    args: Value,
 }
 
 #[derive(Deserialize)]
