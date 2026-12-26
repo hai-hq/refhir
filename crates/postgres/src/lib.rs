@@ -1094,6 +1094,91 @@ impl Persistence for PostgresPersistence {
         crate::off_runtime(|| self.lease.acquire(&self.url))
     }
 
+    fn has_documents(&self) -> Result<bool, PersistError> {
+        crate::off_runtime(|| {
+            let mut guard = self.inner.lock()?;
+            guard
+                .client
+                .query_one(
+                    &format!(
+                        "SELECT EXISTS (SELECT 1 FROM documents{})",
+                        self.scope.where_only()
+                    ),
+                    &[],
+                )
+                .map(|row| row.get(0))
+                .map_err(definite)
+        })
+    }
+
+    /// `COPY` in binary, not waiting for the log to reach the disk at each commit. Postgres
+    /// refuses `COPY FROM` on a table whose row-level security binds the role, so such a role
+    /// writes with `write`.
+    fn write_bulk(
+        &self,
+        documents: &[DocumentLogEntry],
+        indexes: &[PersistenceIndexEntry],
+    ) -> Result<(), PersistError> {
+        if self.row_security {
+            return self.write(documents, indexes, ConflictStrategy::Error);
+        }
+        crate::off_runtime(|| {
+            let mut guard = self.inner.lock()?;
+            let inner: &mut Inner = &mut guard;
+            let mut tx = inner.client.transaction().map_err(definite)?;
+            let mut written = tx
+                .batch_execute("SET LOCAL synchronous_commit = off")
+                .map_err(definite);
+            if let (Ok(()), Some(epoch)) = (&written, self.lease.epoch()) {
+                written = lease::check_epoch(&mut tx, self.scope, epoch);
+            }
+            if written.is_ok() {
+                written = copy_rows(&mut tx, self.scope, documents, indexes);
+            }
+            if let Err(err) = written {
+                let _ = tx.rollback();
+                return Err(err);
+            }
+            let committed = tx.commit().map_err(uncertain);
+            if committed.is_err() {
+                guard.discard();
+            }
+            committed
+        })
+    }
+
+    /// Fresh statistics, so the first queries after a load are planned for its size. The log of
+    /// this commit reaches the disk, and with it the log of every commit before it.
+    fn end_bulk_load(&self) -> Result<(), PersistError> {
+        crate::off_runtime(|| {
+            let mut guard = self.inner.lock()?;
+            guard
+                .client
+                .batch_execute("ANALYZE documents; ANALYZE indexes;")
+                .map_err(definite)
+        })
+    }
+
+    fn discard_after(&self, ts: Timestamp) -> Result<(), PersistError> {
+        crate::off_runtime(|| {
+            let mut guard = self.inner.lock()?;
+            let inner: &mut Inner = &mut guard;
+            let mut tx = inner.client.transaction().map_err(definite)?;
+            if let Some(epoch) = self.lease.epoch() {
+                lease::check_epoch(&mut tx, self.scope, epoch)?;
+            }
+            let after = i64_ts(ts)?;
+            for table in ["documents", "indexes"] {
+                tx.execute(
+                    &format!("DELETE FROM {table} WHERE {}ts > $1", self.scope.and()),
+                    &[&after],
+                )
+                .map_err(definite)?;
+            }
+            tx.commit().map_err(uncertain)
+        })
+    }
+
     fn advance_published_ts(&self, ts: Timestamp) -> Result<(), PersistError> {
         crate::off_runtime(|| {
             let mut guard = self.inner.lock()?;
@@ -1291,6 +1376,115 @@ impl Persistence for PostgresPersistence {
             tx.commit().map_err(definite)
         })
     }
+}
+
+/// The rows of one bulk commit, sent with `COPY` in binary, each table in primary-key order so
+/// that each row lands next to the one before it.
+fn copy_rows(
+    tx: &mut Transaction<'_>,
+    scope: Scope,
+    documents: &[DocumentLogEntry],
+    indexes: &[PersistenceIndexEntry],
+) -> Result<(), PersistError> {
+    use postgres::binary_copy::BinaryCopyInWriter;
+    use postgres::types::Type;
+
+    let tenant = match scope {
+        Scope::Tenant(id) => Some(id),
+        Scope::Classic => None,
+    };
+    let types = |columns: &[Type]| {
+        let mut all = Vec::with_capacity(columns.len() + 1);
+        if tenant.is_some() {
+            all.push(Type::INT4);
+        }
+        all.extend_from_slice(columns);
+        all
+    };
+
+    let mut documents: Vec<&DocumentLogEntry> = documents.iter().collect();
+    documents.sort_by(|left, right| {
+        (left.ts, &left.id.tablet, &left.id.id).cmp(&(right.ts, &right.id.tablet, &right.id.id))
+    });
+    let sink = tx
+        .copy_in(&format!(
+            "COPY documents ({}id, ts, table_id, json_value, deleted, prev_ts) \
+             FROM STDIN (FORMAT binary)",
+            scope.cols()
+        ))
+        .map_err(definite)?;
+    let column_types = types(&[
+        Type::BYTEA,
+        Type::INT8,
+        Type::BYTEA,
+        Type::TEXT,
+        Type::INT4,
+        Type::INT8,
+    ]);
+    let mut writer = BinaryCopyInWriter::new(sink, &column_types);
+    for document in documents {
+        let ts = i64_ts(document.ts)?;
+        let table = document.id.tablet.as_bytes();
+        let deleted = i32::from(document.value.is_none());
+        let prev_ts = document.prev_ts.and_then(|ts| ts.to_i64().ok());
+        let mut row: Vec<&(dyn ToSql + Sync)> = Vec::with_capacity(7);
+        if let Some(tenant) = &tenant {
+            row.push(tenant);
+        }
+        row.extend([
+            &document.id.id as &(dyn ToSql + Sync),
+            &ts,
+            &table,
+            &document.value,
+            &deleted,
+            &prev_ts,
+        ]);
+        writer.write(&row).map_err(definite)?;
+    }
+    writer.finish().map_err(definite)?;
+
+    let mut indexes: Vec<&PersistenceIndexEntry> = indexes.iter().collect();
+    indexes.sort_by(|left, right| {
+        (&left.index_id, &left.key, left.ts).cmp(&(&right.index_id, &right.key, right.ts))
+    });
+    let sink = tx
+        .copy_in(&format!(
+            "COPY indexes ({}index_id, ts, key, deleted, table_id, document_id) \
+             FROM STDIN (FORMAT binary)",
+            scope.cols()
+        ))
+        .map_err(definite)?;
+    let column_types = types(&[
+        Type::BYTEA,
+        Type::INT8,
+        Type::BYTEA,
+        Type::INT4,
+        Type::BYTEA,
+        Type::BYTEA,
+    ]);
+    let mut writer = BinaryCopyInWriter::new(sink, &column_types);
+    for index in indexes {
+        let index_id = index.index_id.as_bytes();
+        let ts = i64_ts(index.ts)?;
+        let deleted = i32::from(index.value.is_none());
+        let table = index.value.as_ref().map(|id| id.tablet.as_bytes());
+        let document = index.value.as_ref().map(|id| id.id.as_slice());
+        let mut row: Vec<&(dyn ToSql + Sync)> = Vec::with_capacity(7);
+        if let Some(tenant) = &tenant {
+            row.push(tenant);
+        }
+        row.extend([
+            &index_id as &(dyn ToSql + Sync),
+            &ts,
+            &index.key,
+            &deleted,
+            &table,
+            &document,
+        ]);
+        writer.write(&row).map_err(definite)?;
+    }
+    writer.finish().map_err(definite)?;
+    Ok(())
 }
 
 /// The two statements a commit writes its rows with, prepared on the connection that writes them.

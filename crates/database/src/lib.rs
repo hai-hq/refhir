@@ -612,6 +612,14 @@ impl Database {
         Transaction::new(ts.min(self.latest_ts()), self.reader.clone())
     }
 
+    /// Drops what the write log holds of commits at or before `ts`. A transaction that began
+    /// before `ts` can then no longer be checked for conflicts, so only a caller that runs one
+    /// transaction at a time may call it: a bulk load, whose log would otherwise keep every key
+    /// it wrote.
+    pub fn forget_writes_through(&self, ts: Timestamp) {
+        self.state.lock().expect("committer").log.forget_through(ts);
+    }
+
     pub fn commit(&self, tx: Transaction) -> Result<Timestamp, CommitError> {
         self.commit_with(tx, |_json, _ts| {})
     }
@@ -1141,12 +1149,12 @@ impl Database {
             .remove(token);
     }
 
-    #[cfg(any(test, feature = "test-util"))]
     /// Sets the work each commit does before it takes a timestamp. Only the first call counts.
     pub fn set_before_commit(&self, hook: Arc<dyn BeforeCommit>) {
         let _ = self.before_commit.set(hook);
     }
 
+    #[cfg(any(test, feature = "test-util"))]
     pub fn testing_fail_next_commits(&self, n: usize) {
         self.state.lock().expect("committer").occ_faults = n;
     }

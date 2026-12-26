@@ -4,6 +4,7 @@
 //	go run ./data manifest-d --dir sets/S         write manifest-d.json and the tenants' manifests
 //	go run ./data load --dir sets/S --url http://…   load a running server, and list what it refuses
 //	go run ./data prepare --dir sets/S            make the database files the suites start from
+//	go run ./data prepare --dir sets/M --import on  the same, loaded with `refhir import`
 package main
 
 import (
@@ -14,6 +15,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 
 	"github.com/hai-hq/refhir/bench/internal/dataset"
 	"github.com/hai-hq/refhir/bench/internal/fhir"
@@ -39,6 +41,7 @@ func run(ctx context.Context, args []string) error {
 	threads := fs.Int("threads", 8, "connections to load with")
 	url := fs.String("url", "http://127.0.0.1:8080", "load: the server")
 	backends := fs.String("backends", "sqlite,postgres", "prepare: which databases to make")
+	importMode := fs.String("import", "auto", "prepare: on loads with `refhir import`, off through the API, auto with import for scales that start with M or L")
 	shared := target.Flags(fs)
 	_ = fs.Parse(args[1:])
 	if *dir == "" {
@@ -79,7 +82,7 @@ func run(ctx context.Context, args []string) error {
 		}
 		return nil
 	case "prepare":
-		return prepare(ctx, shared, *dir, *threads, *backends)
+		return prepare(ctx, shared, *dir, *threads, *backends, *importMode)
 	}
 	return fmt.Errorf("no command %q", command)
 }
@@ -139,8 +142,12 @@ func load(ctx context.Context, c *fhir.Client, dir string, threads int) (*datase
 }
 
 // prepare loads the data into a server of its own for each database, and saves the database.
-func prepare(ctx context.Context, o *target.Options, dir string, threads int, backends string) error {
+func prepare(ctx context.Context, o *target.Options, dir string, threads int, backends, importMode string) error {
 	m, err := dataset.Read(dir)
+	if err != nil {
+		return err
+	}
+	useImport, err := importFor(importMode, m.Settings.Scale)
 	if err != nil {
 		return err
 	}
@@ -150,22 +157,54 @@ func prepare(ctx context.Context, o *target.Options, dir string, threads int, ba
 		if !ok {
 			return fmt.Errorf("no database %q", backend)
 		}
-		if err := prepareOne(ctx, *o, backend, dir, filepath.Join(dir, name), threads, m); err != nil {
+		if err := prepareOne(ctx, *o, backend, dir, filepath.Join(dir, name), threads, m, useImport); err != nil {
 			return fmt.Errorf("%s: %w", backend, err)
 		}
 	}
 	return nil
 }
 
-func prepareOne(ctx context.Context, o target.Options, backend, dir, out string, threads int, m *dataset.Manifest) error {
+// importFor says whether to load with `refhir import`. Through the API a large set takes days.
+func importFor(mode, scale string) (bool, error) {
+	switch mode {
+	case "on":
+		return true, nil
+	case "off":
+		return false, nil
+	case "auto":
+		return strings.HasPrefix(scale, "M") || strings.HasPrefix(scale, "L"), nil
+	}
+	return false, fmt.Errorf("--import is on, off or auto, not %q", mode)
+}
+
+func prepareOne(ctx context.Context, o target.Options, backend, dir, out string, threads int, m *dataset.Manifest, useImport bool) error {
 	o.Local, o.Backend, o.Prepared = true, backend, ""
+	var bundles int
+	var bytes int64
+	if useImport {
+		dirs, n, size, err := dataset.Dirs(dir)
+		if err != nil {
+			return err
+		}
+		o.Import, bundles, bytes = dirs, n, size
+	}
 	t, err := target.Open(ctx, &o, target.Default)
 	if err != nil {
 		return err
 	}
 	defer t.Close()
-	loaded, err := load(ctx, fhir.New(t.Primary, t.Reads(), nil, threads), dir, threads)
-	if err != nil {
+	var loaded *dataset.Loaded
+	if t.Imported != nil {
+		loaded = &dataset.Loaded{
+			Method:    "import",
+			Bundles:   bundles,
+			Resources: t.Imported.Resources,
+			Bytes:     bytes,
+			Seconds:   t.Imported.Seconds,
+			Refusals:  []dataset.Refusal{},
+		}
+		fmt.Printf("%d resources in %.1f s (%.0f/s) with refhir import\n", loaded.Resources, loaded.Seconds, float64(loaded.Resources)/loaded.Seconds)
+	} else if loaded, err = load(ctx, fhir.New(t.Primary, t.Reads(), nil, threads), dir, threads); err != nil {
 		return err
 	}
 	if err := write(filepath.Join(dir, "load-"+backend+".json"), loaded); err != nil {

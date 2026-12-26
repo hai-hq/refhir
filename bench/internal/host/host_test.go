@@ -35,13 +35,17 @@ func TestUsageOfThisProcess(t *testing.T) {
 }
 
 // The runs record synchronous=FULL for SQLite because ReFHIR leaves it at SQLite's default. If the
-// server starts to set it, SQLite() must record what it sets.
+// server starts to set it, SQLite() must record what it sets. bulk.rs is only for `refhir import`,
+// which restores the setting before a server can open the file.
 func TestRefhirSetsNoSynchronous(t *testing.T) {
 	files, err := filepath.Glob("../../../crates/sqlite/src/*.rs")
 	if err != nil || len(files) == 0 {
 		t.Skip("the ReFHIR source is not here")
 	}
 	for _, file := range files {
+		if filepath.Base(file) == "bulk.rs" {
+			continue
+		}
 		data, err := os.ReadFile(file)
 		if err != nil {
 			t.Fatal(err)

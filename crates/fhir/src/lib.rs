@@ -53,7 +53,7 @@ pub use catalog::{
     retain_shared_catalogs, shared_catalogs_compiled, Catalog, CatalogClock, CatalogStamp,
     ReferencePolicy,
 };
-pub use conform::{commit_operation, repair_conformance};
+pub use conform::{commit_operation, import_operation, is_conformance_type, repair_conformance};
 pub use deidentify::{
     new_pseudonym_key, Action as DeidentifyAction, DeidentifyPolicy, PolicyOverride,
     ResourceDeidentifier, TypePolicy as DeidentifyTypePolicy, DEIDENTIFIED_SCOPE, DEIDENTIFY,
@@ -81,8 +81,8 @@ pub use package::{
 pub use prepared::{install_prepared, write_prepared, PreparedBundle, BUNDLE_FILE};
 pub use refhir_persistence::ConformanceStore;
 pub use run::{
-    binary_readable, dispatch, import_resource, run, stamp_stored_json, RunError, RunResult,
-    CONTROL_ARGS, MAX_OCC_FAILURES, PROVENANCE,
+    binary_readable, dispatch, import_resource, run, stage_import, stage_transaction,
+    stamp_stored_json, RunError, RunResult, CONTROL_ARGS, MAX_OCC_FAILURES, PROVENANCE,
 };
 pub use scopes::scope_allows;
 pub use search::{

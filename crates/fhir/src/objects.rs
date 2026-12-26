@@ -1150,6 +1150,30 @@ impl Persistence for ObjectsPersistence {
         self.inner.write_persistence_global(key, value)
     }
 
+    fn has_documents(&self) -> Result<bool, PersistError> {
+        self.inner.has_documents()
+    }
+
+    fn begin_bulk_load(&self) -> Result<(), PersistError> {
+        self.inner.begin_bulk_load()
+    }
+
+    fn write_bulk(
+        &self,
+        documents: &[DocumentLogEntry],
+        indexes: &[PersistenceIndexEntry],
+    ) -> Result<(), PersistError> {
+        self.inner.write_bulk(documents, indexes)
+    }
+
+    fn end_bulk_load(&self) -> Result<(), PersistError> {
+        self.inner.end_bulk_load()
+    }
+
+    fn discard_after(&self, ts: Timestamp) -> Result<(), PersistError> {
+        self.inner.discard_after(ts)
+    }
+
     fn load_feed_checkpoints(
         &self,
         prefix: &str,
@@ -1410,6 +1434,31 @@ mod tests {
             counted.is_some(),
             "the reader's counted scan reaches SQLite"
         );
+
+        let before = p.max_ts().unwrap().unwrap();
+        let stub = json!({"resourceType": "Binary", "id": "gone",
+            "_data": {"extension": [{"url": OBJECT_EXTENSION, "valueString": "c".repeat(64)}]}});
+        let after = before.succ().unwrap();
+        p.write(
+            &[DocumentLogEntry {
+                ts: after,
+                id: DocumentId::new(refhir_types::TabletId::new("Binary"), b"gone"),
+                value: Some(stub.to_string()),
+                prev_ts: None,
+            }],
+            &[],
+            ConflictStrategy::Error,
+        )
+        .unwrap();
+        fake.set_down(true);
+        assert!(p.has_documents().unwrap(), "answered without the store");
+        fake.set_down(false);
+        p.discard_after(before).unwrap();
+        let range = TimestampRange {
+            start_inclusive: after,
+            end_exclusive: after.succ().unwrap(),
+        };
+        assert!(p.load_documents(range, Order::Asc).unwrap().is_empty());
 
         p.write_feed_checkpoints(&[("subscriptions/a".into(), at)], &[])
             .unwrap();

@@ -15,6 +15,7 @@ refhir-persistence = { path = "../persistence" }
 refhir-postgres = { path = "../postgres" }
 refhir-server = { path = "../server" }
 refhir-sqlite = { path = "../sqlite" }
+refhir-types = { path = "../types" }
 tokio = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true, features = ["env-filter"] }
@@ -30,7 +31,6 @@ postgres = { workspace = true }
 ureq = { workspace = true }
 tungstenite = "0.24"
 serde_json = { workspace = true }
-refhir-types = { path = "../types" }
 rusqlite = { workspace = true }
 base64 = { workspace = true }
 flate2 = { workspace = true }
