@@ -11,7 +11,7 @@
 mod store;
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex, RwLock, Weak};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use refhir_database::Database;
@@ -36,6 +36,8 @@ pub struct TantivyIndex {
     generation: RwLock<Option<Arc<Generation>>>,
     /// When the index last held every commit of the database snapshot. `None` until it has.
     caught_up_at: Mutex<Option<Instant>>,
+    opened_at: Instant,
+    built_in: OnceLock<Duration>,
     /// The catalog that plans may be made with: its definitions are the ones the index holds.
     validated: Mutex<Option<Catalog>>,
     advanced: (Mutex<()>, Condvar),
@@ -54,6 +56,8 @@ impl TantivyIndex {
             root: root.to_path_buf(),
             generation: RwLock::new(None),
             caught_up_at: Mutex::new(None),
+            opened_at: Instant::now(),
+            built_in: OnceLock::new(),
             validated: Mutex::new(None),
             advanced: (Mutex::new(()), Condvar::new()),
         });
@@ -174,6 +178,10 @@ impl SearchIndex for TantivyIndex {
                 .is_some_and(|catalog| catalog.search_id() == plan.catalog)
     }
 
+    fn built_in(&self) -> Option<Duration> {
+        self.built_in.get().copied()
+    }
+
     fn search(&self, plan: &SearchPlan) -> Result<IdPage, SearchIndexError> {
         let generation = self
             .current()
@@ -251,6 +259,7 @@ fn step(
     generation.apply(&catalog, &commits, through)?;
     if caught_up {
         *index.caught_up_at.lock().expect("caught up") = Some(started);
+        index.built_in.get_or_init(|| index.opened_at.elapsed());
         let mut validated = index.validated.lock().expect("validated");
         if validated.as_ref().map(Catalog::search_id) != Some(catalog.search_id()) {
             *validated = Some(catalog);

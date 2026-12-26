@@ -219,6 +219,9 @@ pub(crate) async fn healthz(
         if let Some(stream) = app.db.commit_stream_status() {
             body["commit_stream"] = stream;
         }
+        if let Some(search) = &app.search {
+            body["search"] = search.report(app.db.latest_ts());
+        }
     }
     let status = if healthy {
         StatusCode::OK

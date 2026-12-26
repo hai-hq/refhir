@@ -3,6 +3,7 @@
 use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -11,6 +12,7 @@ use refhir_database::Database;
 use refhir_fhir::search_index::{Route, RouteKind, RoutePolicy, SearchIndex, SearchPath};
 use refhir_fhir::Catalog;
 use refhir_types::Timestamp;
+use serde_json::{json, Value};
 
 /// Where searches are answered.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -62,6 +64,37 @@ impl Default for SearchConfig {
 pub(crate) struct SearchSetup {
     pub index: Arc<dyn SearchIndex>,
     pub policy: Arc<RoutePolicy>,
+    pub counts: Arc<SearchCounts>,
+}
+
+/// The plain searches that the index answered, and those that the database answered.
+#[derive(Default)]
+pub(crate) struct SearchCounts {
+    index: AtomicU64,
+    database: AtomicU64,
+}
+
+impl SearchSetup {
+    pub fn count(&self, answered: Option<SearchPath>) {
+        let counter = match answered {
+            Some(SearchPath::Index(_)) => &self.counts.index,
+            _ => &self.counts.database,
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The `search` part of `/healthz?verbose`.
+    pub fn report(&self, latest: Timestamp) -> Value {
+        let lag = self.index.lag(latest);
+        json!({
+            "backend": "tantivy",
+            "ready": self.index.watermark().is_some(),
+            "lag_ms": lag.map(|lag| lag.as_millis() as u64),
+            "index_searches": self.counts.index.load(Ordering::Relaxed),
+            "fallbacks": self.counts.database.load(Ordering::Relaxed),
+            "build_seconds": self.index.built_in().map(|took| took.as_secs_f64()),
+        })
+    }
 }
 
 impl SearchSetup {
@@ -79,6 +112,7 @@ impl SearchSetup {
         let dir = config.tantivy_dir.join(tenant_dir(tenant));
         match refhir_search::TantivyIndex::start(&dir, db, catalog.clone()) {
             Ok(index) => Some(SearchSetup {
+                counts: Arc::new(SearchCounts::default()),
                 index,
                 policy: Arc::new(RoutePolicy::new(
                     config.max_lag,
@@ -141,3 +175,61 @@ pub(crate) fn routing(
 /// The path that answered this request's search, for the request log.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct AnsweredBy(pub SearchPath);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use refhir_fhir::search_index::{IdPage, SearchIndexError, SearchPlan};
+
+    struct Fake;
+
+    impl SearchIndex for Fake {
+        fn watermark(&self) -> Option<Timestamp> {
+            Some(Timestamp::from_u64(5).unwrap())
+        }
+        fn lag(&self, _snapshot: Timestamp) -> Option<Duration> {
+            Some(Duration::from_millis(40))
+        }
+        fn wait_for(&self, _ts: Timestamp, _timeout: Duration) -> bool {
+            true
+        }
+        fn can_answer(&self, _plan: &SearchPlan) -> bool {
+            true
+        }
+        fn search(&self, _plan: &SearchPlan) -> Result<IdPage, SearchIndexError> {
+            Err(SearchIndexError("fake".into()))
+        }
+        fn built_in(&self) -> Option<Duration> {
+            Some(Duration::from_millis(1500))
+        }
+    }
+
+    #[test]
+    fn the_health_report_counts_each_path() {
+        let setup = SearchSetup {
+            index: Arc::new(Fake),
+            policy: Arc::new(RoutePolicy::new(
+                Duration::from_secs(2),
+                Duration::ZERO,
+                BTreeSet::new(),
+            )),
+            counts: Arc::new(SearchCounts::default()),
+        };
+        let at = Timestamp::from_u64(5).unwrap();
+        setup.count(Some(SearchPath::Index(at)));
+        setup.count(Some(SearchPath::Index(at)));
+        setup.count(Some(SearchPath::Database));
+        setup.count(None);
+        assert_eq!(
+            setup.report(at),
+            json!({
+                "backend": "tantivy",
+                "ready": true,
+                "lag_ms": 40,
+                "index_searches": 2,
+                "fallbacks": 2,
+                "build_seconds": 1.5,
+            })
+        );
+    }
+}
