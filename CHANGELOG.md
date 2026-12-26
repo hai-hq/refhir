@@ -43,6 +43,16 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   with the same arguments and the same access, and sends each connection its own `Transition`.
   Callers with different scopes or a different patient never share a result
   ([Shared runs](docs/sync-protocol.md#shared-runs)).
+- **A write that loses every OCC retry is a `503`, not a `409`.** The server sheds it with
+  `503 Service Unavailable`, `Retry-After: 1`, and an `OperationOutcome` whose code is `transient`.
+  Before, it was a `409` with the code `conflict`, so clients and load balancers could not tell it
+  from a real version conflict. A stale `If-Match` is still a `412`, and a stale `meta.versionId` is
+  still a `409`. In a `batch` Bundle the entry gets `503 Service Unavailable`. A `transaction`
+  Bundle gets `503` as a whole and writes nothing. GraphQL answers `503` with `Retry-After`. MCP
+  tools and `/sync` mutations carry the code `transient`. To retry these writes, honor
+  `Retry-After` ([Interactions](docs/fhir-api.md)).
+- **The REST benchmark report counts shed requests.** The table for each kind of request has a
+  **Shed (503)** column, apart from **Wrong content**.
 
 ### Fixed
 
@@ -80,19 +90,6 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   On the S data set it took 590 ms and now takes 14 ms.
 - **A chain compares the type of a reference, not only its id.** A chain that found `Patient/1` also
   matched a reference to `Group/1`. Now it matches `Patient/1` only.
-
-### Changed
-
-- **A write that loses every OCC retry is a `503`, not a `409`.** The server sheds it with
-  `503 Service Unavailable`, `Retry-After: 1`, and an `OperationOutcome` whose code is `transient`.
-  Before, it was a `409` with the code `conflict`, so clients and load balancers could not tell it
-  from a real version conflict. A stale `If-Match` is still a `412`, and a stale `meta.versionId` is
-  still a `409`. In a `batch` Bundle the entry gets `503 Service Unavailable`. A `transaction`
-  Bundle gets `503` as a whole and writes nothing. GraphQL answers `503` with `Retry-After`. MCP
-  tools and `/sync` mutations carry the code `transient`. To retry these writes, honor
-  `Retry-After` ([Interactions](docs/fhir-api.md)).
-- **The REST benchmark report counts shed requests.** The table for each kind of request has a
-  **Shed (503)** column, apart from **Wrong content**.
 
 ## [0.2.1] - 2026-12-23
 
