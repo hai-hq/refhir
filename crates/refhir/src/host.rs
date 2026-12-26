@@ -82,6 +82,10 @@ fn check_secrets_pinned(
     Ok(())
 }
 
+/// How many times a change to a tenant's settings is tried when others change it at the same time.
+/// A try fails only when another request's change was made, so this many got in before it.
+const UPDATE_ATTEMPTS: usize = 50;
+
 /// How long to wait before the `attempts`th retry of a tenant that failed to open: the first wait,
 /// doubling, up to the longest.
 fn retry_delay(attempts: u32) -> Duration {
@@ -1738,31 +1742,46 @@ impl TenantAdmin for Manager {
         };
         // An install can take minutes: the change is made to the tenant as it is now, so what
         // another request changed meanwhile stays.
-        let tenant = match &request.packages {
+        let mut tenant = match &request.packages {
             Some(_) => self.live_tenant(name)?,
             None => tenant,
         };
-        let (raw, mut changes) = self.plan_update(name, &tenant, &request)?;
-        if !installed.is_empty() && !changes.iter().any(|(subtype, _)| *subtype == "packages") {
-            let packages = Self::settings_of(&tenant).packages;
-            changes.push((
-                "packages",
-                json!({"tenant": name, "packages": {"from": packages, "to": packages}}),
-            ));
-        }
-        for (subtype, detail) in &mut changes {
-            if *subtype == "packages" {
-                detail["installed"] = json!(installed);
+        let mut attempts = 0;
+        let (updated, changes) = loop {
+            let (raw, mut changes) = self.plan_update(name, &tenant, &request)?;
+            if !installed.is_empty() && !changes.iter().any(|(subtype, _)| *subtype == "packages") {
+                let packages = Self::settings_of(&tenant).packages;
+                changes.push((
+                    "packages",
+                    json!({"tenant": name, "packages": {"from": packages, "to": packages}}),
+                ));
             }
-        }
-        if changes.is_empty() {
-            return Ok(self.describe(&tenant));
-        }
-        let updated = self
-            .shared
-            .update_tenant_settings(name, &raw)
-            .map_err(Self::admin_error)?
-            .ok_or_else(|| AdminError::not_found(name))?;
+            for (subtype, detail) in &mut changes {
+                if *subtype == "packages" {
+                    detail["installed"] = json!(installed);
+                }
+            }
+            if changes.is_empty() {
+                return Ok(self.describe(&tenant));
+            }
+            if let Some(updated) = self
+                .shared
+                .update_tenant_settings(&tenant, &raw)
+                .map_err(Self::admin_error)?
+            {
+                break (updated, changes);
+            }
+            // Another request changed the tenant since it was read: the change is made to what
+            // that one left, so both stand.
+            attempts += 1;
+            if attempts == UPDATE_ATTEMPTS {
+                return Err(AdminError::new(
+                    StatusCode::CONFLICT,
+                    format!("tenant `{name}` is being changed by other requests: ask again"),
+                ));
+            }
+            tenant = self.live_tenant(name)?;
+        };
         if request.packages.is_some() {
             // A tenant that failed to open, perhaps for a package it no longer lists, is tried
             // again at once with the list it now has.

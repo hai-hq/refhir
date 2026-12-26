@@ -1647,7 +1647,8 @@ fn a_tenant_given_its_own_address_names_it_and_can_be_moved_without_a_restart() 
         return;
     };
     let (_database, app) = database_of_an_ordinary_role(&admin, "hostaddress");
-    let mut host = Host::start_with_package("address", &app, &[], refhir_fhir::cards_dir());
+    let args = ["--smart-demo-login"];
+    let mut host = Host::start_with_package("address", &app, &args, refhir_fhir::cards_dir());
     host.wait_ready();
 
     // A proxy in front serves the tenant at an address no template makes: its server ID, with an
@@ -1669,15 +1670,22 @@ fn a_tenant_given_its_own_address_names_it_and_can_be_moved_without_a_restart() 
     let template = |name: &str| format!("{}/t/{name}", host.base());
     assert_eq!(plain["public_url"], template("plain"));
     assert!(plain["settings"].get("public_url").is_none(), "{plain}");
+    // One with SMART on, which has an authorization server for discovery to name.
+    let login = "fs-login";
+    let login_gateway = "http://localhost:3007/fhir/fs_login";
+    let mut body = create_body(login);
+    body["smart"] = json!(true);
+    body["public_url"] = json!(login_gateway);
+    let (status, body) = host.admin("POST", "/admin/tenants", Some(body));
+    assert_eq!(status, 201, "{body}");
 
     // SMART discovery and the cards name it; requests still find the tenant by its path.
+    let discovery = |name: &str| {
+        let url = format!("{}/t/{name}/.well-known/smart-configuration", host.base());
+        call("GET", &url, &[], None)
+    };
     let smart = |name: &str| {
-        let (status, document) = call(
-            "GET",
-            &format!("{}/t/{name}/.well-known/smart-configuration", host.base()),
-            &[],
-            None,
-        );
+        let (status, document) = discovery(name);
         assert_eq!(status, 200, "{name}: {document}");
         document
     };
@@ -1685,24 +1693,32 @@ fn a_tenant_given_its_own_address_names_it_and_can_be_moved_without_a_restart() 
         let card = issue_card(&host, name);
         verified_claims(&card, &key_set(&host, name)).unwrap()["iss"].clone()
     };
-    let document = smart(tenant);
-    assert_eq!(document["issuer"], gateway);
+    let document = smart(login);
+    assert_eq!(document["issuer"], login_gateway);
     for (member, path) in [
         ("authorization_endpoint", "/oauth/authorize"),
         ("token_endpoint", "/oauth/token"),
         ("jwks_uri", "/.well-known/jwks.json"),
     ] {
-        assert_eq!(document[member], format!("{gateway}{path}"), "{member}");
+        assert_eq!(
+            document[member],
+            format!("{login_gateway}{path}"),
+            "{member}"
+        );
     }
+    assert_eq!(discovery(tenant).0, 404, "SMART is off, so there is none");
     seed_card_material(&host, tenant);
     seed_card_material(&host, "plain");
     assert_eq!(iss(tenant), format!("{gateway}/health-cards"));
     // The tenant without one keeps the template's address.
-    assert_eq!(smart("plain")["issuer"], template("plain"));
     assert_eq!(iss("plain"), format!("{}/health-cards", template("plain")));
 
     // What is not an absolute http(s) address with no query or fragment is refused: no tenant is
     // made, and the one that exists keeps its address.
+    let patch = |name: &str, url: Value| {
+        let path = format!("/admin/tenants/{name}");
+        host.admin("PATCH", &path, Some(json!({"public_url": url})))
+    };
     for url in [
         "gw.example.org/fhir",
         "ftp://gw.example.org/fhir",
@@ -1715,40 +1731,37 @@ fn a_tenant_given_its_own_address_names_it_and_can_be_moved_without_a_restart() 
         body["public_url"] = json!(url);
         let (status, body) = host.admin("POST", "/admin/tenants", Some(body));
         assert_eq!(status, 400, "{url:?}: {body}");
-        let (status, body) = host.admin(
-            "PATCH",
-            &format!("/admin/tenants/{tenant}"),
-            Some(json!({"public_url": url})),
-        );
-        assert_eq!(status, 400, "{url:?}: {body}");
+        for name in [tenant, login] {
+            let (status, body) = patch(name, json!(url));
+            assert_eq!(status, 400, "{url:?}: {body}");
+        }
     }
     assert_eq!(host.admin("GET", "/admin/tenants/refused", None).0, 404);
-    assert_eq!(smart(tenant)["issuer"], gateway);
+    assert_eq!(iss(tenant), format!("{gateway}/health-cards"));
+    assert_eq!(smart(login)["issuer"], login_gateway);
 
     // Moved with PATCH, it names the new address from the next request, with no restart; `null`
     // gives it the template's again.
     let moved = "https://gw.example.org/fhir/fs_9f71220f06a50a94";
-    let (status, body) = host.admin(
-        "PATCH",
-        &format!("/admin/tenants/{tenant}"),
-        Some(json!({"public_url": moved})),
-    );
-    assert_eq!(status, 200, "{body}");
-    assert_eq!(body["public_url"], moved);
+    let login_moved = "https://gw.example.org/fhir/fs_login";
+    for (name, moved) in [(tenant, moved), (login, login_moved)] {
+        let (status, body) = patch(name, json!(moved));
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["public_url"], moved);
+    }
     assert_eq!(
-        smart(tenant)["token_endpoint"],
-        format!("{moved}/oauth/token")
+        smart(login)["token_endpoint"],
+        format!("{login_moved}/oauth/token")
     );
     assert_eq!(iss(tenant), format!("{moved}/health-cards"));
-    let (status, body) = host.admin(
-        "PATCH",
-        &format!("/admin/tenants/{tenant}"),
-        Some(json!({"public_url": null})),
-    );
-    assert_eq!(status, 200, "{body}");
-    assert_eq!(body["public_url"], template(tenant));
-    assert!(body["settings"].get("public_url").is_none(), "{body}");
-    assert_eq!(smart(tenant)["issuer"], template(tenant));
+    for name in [tenant, login] {
+        let (status, body) = patch(name, Value::Null);
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["public_url"], template(name));
+        assert!(body["settings"].get("public_url").is_none(), "{body}");
+    }
+    assert_eq!(smart(login)["issuer"], template(login));
+    assert_eq!(iss(tenant), format!("{}/health-cards", template(tenant)));
 }
 
 const TARIFF: &str = "https://example.org/fhir/CodeSystem/tariff";
@@ -1971,13 +1984,12 @@ fn a_tenant_trusts_an_authorization_server_set_and_taken_away_without_a_restart(
     host.wait_serving("gated");
 
     let base = format!("{}/t/gated", host.base());
+    let discover = || {
+        let url = format!("{base}/.well-known/smart-configuration");
+        call("GET", &url, &[], None)
+    };
     let discovery = || {
-        let (status, document) = call(
-            "GET",
-            &format!("{base}/.well-known/smart-configuration"),
-            &[],
-            None,
-        );
+        let (status, document) = discover();
         assert_eq!(status, 200, "{document}");
         document
     };
@@ -1996,8 +2008,8 @@ fn a_tenant_trusts_an_authorization_server_set_and_taken_away_without_a_restart(
     assert_eq!(patients(None), 200);
     assert_eq!(patients(Some("not-a-token")), 401);
 
-    // `null` takes it away from the next request: discovery names the tenant's own server, and
-    // SMART off ignores a token again.
+    // `null` takes it away from the next request: with SMART off the tenant has no authorization
+    // server left for discovery to name, and it ignores a token again.
     let (status, body) = host.admin(
         "PATCH",
         "/admin/tenants/gated",
@@ -2005,7 +2017,7 @@ fn a_tenant_trusts_an_authorization_server_set_and_taken_away_without_a_restart(
     );
     assert_eq!(status, 200, "{body}");
     assert!(body["settings"].get("smart_trust").is_none(), "{body}");
-    assert_eq!(discovery()["issuer"], base);
+    assert_eq!(discover().0, 404);
     assert_eq!(patients(Some("not-a-token")), 200);
 
     let (status, body) = host.admin(
@@ -2195,4 +2207,50 @@ fn a_tenants_limits_change_while_it_is_served_on_every_process_and_after_a_resta
         let trail = call("GET", &trail, &[], None).1.to_string();
         trail.contains("\"code\":\"limits\"") && trail.contains("0.001")
     });
+}
+
+#[test]
+fn changes_sent_to_one_tenant_at_the_same_moment_all_stand() {
+    let Some(admin) = admin_url("tenants host: changes at once") else {
+        return;
+    };
+    let (_database, app) = database_of_an_ordinary_role(&admin, "hostatonce");
+    let mut host = Host::start("at-once", &app, &[]);
+    host.wait_ready();
+    let (status, body) = host.admin("POST", "/admin/tenants", Some(create_body("busy")));
+    assert_eq!(status, 201, "{body}");
+
+    for round in 1..=10u64 {
+        let address = format!("https://gw.example.org/fhir/r{round}");
+        let changes = [
+            json!({"limits": {"storage_bytes": 1_000_000_000 + round}}),
+            json!({"limits": {"burst": 1000 + round}}),
+            json!({"limits": {"requests_per_second": 1000 + round}}),
+            json!({"limits": {"connections": 1 + round % 5}}),
+            json!({"public_url": address}),
+            json!({"health_cards": {"enabled": false}}),
+        ];
+        let together = std::sync::Barrier::new(changes.len());
+        std::thread::scope(|scope| {
+            for change in &changes {
+                let (host, together) = (&host, &together);
+                scope.spawn(move || {
+                    together.wait();
+                    let sent = Some(change.clone());
+                    let (status, body) = host.admin("PATCH", "/admin/tenants/busy", sent);
+                    assert_eq!(status, 200, "{change}: {body}");
+                });
+            }
+        });
+        let (_, body) = host.admin("GET", "/admin/tenants/busy", None);
+        let limits = json!({
+            "storage_bytes": 1_000_000_000 + round,
+            "burst": 1000 + round,
+            "requests_per_second": (1000 + round) as f64,
+            "connections": 1 + round % 5,
+        });
+        assert_eq!(body["settings"]["limits"], limits, "round {round}: {body}");
+        assert_eq!(body["served"]["limits"], limits, "round {round}: {body}");
+        assert_eq!(body["public_url"], address, "round {round}: {body}");
+    }
 }

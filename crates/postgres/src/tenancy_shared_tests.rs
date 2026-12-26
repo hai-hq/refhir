@@ -616,7 +616,7 @@ fn a_tenants_settings_are_changed_in_the_registry_and_announced() {
 
     let settings = json!({"health_cards": {"enabled": true, "issuer": "https://cards.example"}});
     let changed = shared
-        .update_tenant_settings("acme", &settings)
+        .update_tenant_settings(&before, &settings)
         .unwrap()
         .unwrap();
     assert_eq!(changed.settings, settings);
@@ -629,6 +629,11 @@ fn a_tenants_settings_are_changed_in_the_registry_and_announced() {
     );
     assert_eq!(shared.get_tenant("other").unwrap().unwrap(), other);
 
+    // A change made to the tenant as it was before is not made: it would undo that one.
+    let late = shared.update_tenant_settings(&before, &json!({"smart": true}));
+    assert!(late.unwrap().is_none());
+    assert_eq!(shared.get_tenant("acme").unwrap().unwrap(), changed);
+
     // A touch changes no setting and is announced all the same.
     std::thread::sleep(Duration::from_millis(20));
     let touched = shared.touch_tenant("acme").unwrap().unwrap();
@@ -640,18 +645,22 @@ fn a_tenants_settings_are_changed_in_the_registry_and_announced() {
     );
 
     // No such tenant, and a deleted one, are left as they are.
-    assert!(shared
-        .update_tenant_settings("nobody", &settings)
-        .unwrap()
-        .is_none());
+    let nobody = crate::Tenant {
+        name: "nobody".into(),
+        ..other.clone()
+    };
+    for gone in [&nobody, &other] {
+        if gone.name == "other" {
+            shared.delete_tenant("other", 3600).unwrap();
+        }
+        let updated = shared.update_tenant_settings(gone, &settings).unwrap();
+        assert!(updated.is_none(), "{}", gone.name);
+    }
     assert!(shared.touch_tenant("nobody").unwrap().is_none());
-    shared.delete_tenant("other", 3600).unwrap();
     let deleted = shared.get_tenant("other").unwrap().unwrap();
-    let again = shared
-        .update_tenant_settings("other", &settings)
-        .unwrap()
-        .unwrap();
-    assert_eq!(again, deleted);
+    let again = shared.update_tenant_settings(&deleted, &settings).unwrap();
+    assert!(again.is_none(), "deleted, whenever it was read");
+    assert_eq!(shared.get_tenant("other").unwrap().unwrap(), deleted);
     assert_eq!(shared.touch_tenant("other").unwrap().unwrap(), deleted);
 }
 
