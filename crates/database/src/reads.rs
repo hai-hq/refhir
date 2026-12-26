@@ -38,6 +38,18 @@ impl ReadSet {
         self.indexed.values().map(Vec::len).sum()
     }
 
+    /// The indexes it reads.
+    pub fn indexes(&self) -> impl Iterator<Item = &IndexId> {
+        self.indexed.keys()
+    }
+
+    /// Adds what `other` reads.
+    pub fn extend(&mut self, other: ReadSet) {
+        for (index, intervals) in other.indexed {
+            self.indexed.entry(index).or_default().extend(intervals);
+        }
+    }
+
     /// Short summary for reactive-engine tracing.
     pub fn summary(&self) -> String {
         let indexes = self.indexed.len();

@@ -41,7 +41,8 @@ type SQLiteFacts struct {
 
 // Machine describes this machine. Its cloud type, region, zone and price are not visible from
 // inside in the same way everywhere, so they come from BENCH_MACHINE_TYPE, BENCH_REGION,
-// BENCH_ZONE and BENCH_PRICE_PER_HOUR, which the setup script writes.
+// BENCH_ZONE, BENCH_PRICE_PER_HOUR, BENCH_PRICE_SOURCE and BENCH_PRICE_DATE, which the setup
+// script writes.
 func Machine(role string) run.Machine {
 	name, _ := os.Hostname()
 	price, _ := strconv.ParseFloat(os.Getenv("BENCH_PRICE_PER_HOUR"), 64)
@@ -49,6 +50,7 @@ func Machine(role string) run.Machine {
 		Role: role, Hostname: name, Cores: runtime.NumCPU(), OS: runtime.GOOS,
 		Kernel: output("uname", "-sr"), Type: os.Getenv("BENCH_MACHINE_TYPE"),
 		Region: os.Getenv("BENCH_REGION"), Zone: os.Getenv("BENCH_ZONE"), PricePerHour: price,
+		PriceSource: os.Getenv("BENCH_PRICE_SOURCE"), PriceDate: os.Getenv("BENCH_PRICE_DATE"),
 	}
 	if runtime.GOOS == "darwin" {
 		m.MemoryBytes, _ = strconv.ParseInt(output("sysctl", "-n", "hw.memsize"), 10, 64)

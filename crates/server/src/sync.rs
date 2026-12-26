@@ -20,6 +20,11 @@ use crate::auth::SyncSession;
 use crate::governance::{classify_operation, json_len, Class, RequestScope, SyncMessage};
 use crate::http::{self, execute, OperationError};
 
+pub(crate) mod incremental;
+pub(crate) mod shared;
+
+use shared::{Joined, Outcome, Run, Source, Told, Watcher};
+
 const ENGINE: &str = "refhir_engine";
 
 /// Where a replica sends the mutations it cannot commit itself.
@@ -174,14 +179,9 @@ async fn forwarded_response(
 }
 
 struct LiveQuery {
-    standing: Standing,
+    run: Arc<Run>,
     /// The snapshot of the result the client has.
     shown: Timestamp,
-    path: String,
-    args: Value,
-    /// What its de-identified answers make pseudonyms with: the same on every push, so a client
-    /// can follow a value from one push to the next, and another watch's differs.
-    key: String,
 }
 
 /// How the server learns that a live query, or a resource watched over MCP, has to be run again.
@@ -316,7 +316,7 @@ impl Behind {
 
 /// Run `path` with `key` as the pseudonym key of a de-identified answer.
 async fn execute_keyed(
-    engine: &Engine,
+    source: &Source,
     path: &str,
     args: Value,
     key: &str,
@@ -325,7 +325,7 @@ async fn execute_keyed(
     crate::view::REQUEST_VIEW
         .scope(
             view,
-            execute(&engine.db, &engine.catalog, &engine.store, path, args),
+            execute(&source.db, &source.catalog, &source.store, path, args),
         )
         .await
 }
@@ -363,16 +363,12 @@ fn health_cards_issue(path: &str) -> Option<&str> {
 
 /// What a socket needs from the server to run its queries and be told when they change.
 struct Engine {
-    db: Arc<Database>,
-    catalog: Arc<RwLock<Catalog>>,
-    store: Arc<dyn ConformanceStore>,
+    source: Source,
     cards: Cards,
     max_assumptions: usize,
-    inv_tx: UnboundedSender<Invalidation>,
 }
 
 /// One socket's live queries, and the version it is at.
-#[derive(Default)]
 struct Live {
     queries: HashMap<u64, LiveQuery>,
     /// Where the socket is: a pushed `Transition` moves it on by one, and so does the answer to a
@@ -381,44 +377,35 @@ struct Live {
     /// Where the last `ModifyQuerySet` left the socket. No later change can be based on less: the
     /// next one names this version, or a later one if pushes have moved the socket on since.
     floor: u64,
+    /// This socket, as the runs it watches know it.
+    socket: u64,
+    /// Where the runs it watches send the id of a query with a new outcome.
+    notices: UnboundedSender<u64>,
 }
 
 impl Live {
-    /// Resolves when a query that was overtaken is due to be run again, and never while there is
-    /// none.
-    async fn due(&self) {
-        let due = self
-            .queries
-            .values()
-            .filter_map(|query| query.standing.due());
-        match due.min() {
-            Some(at) => tokio::time::sleep_until(at).await,
-            None => std::future::pending().await,
+    fn new(notices: UnboundedSender<u64>) -> Self {
+        Self {
+            queries: HashMap::new(),
+            version: 0,
+            floor: 0,
+            socket: shared::next_id(),
+            notices,
         }
     }
 
-    /// The queries that are due to be run again now.
-    fn overdue(&self) -> HashSet<u64> {
-        let now = Instant::now();
-        self.queries
-            .iter()
-            .filter(|(_, query)| query.standing.due().is_some_and(|due| due <= now))
-            .map(|(id, _)| *id)
-            .collect()
-    }
-
-    /// Whether a commit told of query `id` is a reason to run it now. A query that is behind is
-    /// run when it is due, whatever is committed until then.
-    fn follows(&self, id: u64) -> bool {
-        self.queries
-            .get(&id)
-            .is_some_and(|query| query.standing.due().is_none())
+    fn watcher(&self, query: u64) -> Watcher {
+        Watcher {
+            socket: self.socket,
+            query,
+            tx: self.notices.clone(),
+        }
     }
 
     /// Let a query go.
-    fn drop_query(&mut self, db: &Database, id: u64) {
+    fn drop_query(&mut self, id: u64) {
         if let Some(query) = self.queries.remove(&id) {
-            query.standing.end(db);
+            query.run.leave(self.socket, id);
         }
     }
 }
@@ -512,16 +499,13 @@ pub async fn handle_socket(
         max_assumptions,
     } = served;
     let (mut sink, mut stream) = socket.split();
-    let (inv_tx, mut inv_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (notice_tx, mut notice_rx) = tokio::sync::mpsc::unbounded_channel();
     let engine = Engine {
-        db,
-        catalog,
-        store,
+        source: Source { db, catalog, store },
         cards,
         max_assumptions,
-        inv_tx,
     };
-    let mut live = Live::default();
+    let mut live = Live::new(notice_tx);
     let mut watch = TokenWatch::new(session.as_ref());
 
     loop {
@@ -572,33 +556,12 @@ pub async fn handle_socket(
                     }
                 }
             }
-            Some(inv) = inv_rx.recv() => {
+            Some(id) = notice_rx.recv() => {
                 let mut ids = HashSet::new();
-                ids.insert(inv.query_id);
-                while let Ok(more) = inv_rx.try_recv() {
-                    ids.insert(more.query_id);
+                ids.insert(id);
+                while let Ok(more) = notice_rx.try_recv() {
+                    ids.insert(more);
                 }
-                ids.retain(|id| live.follows(*id));
-                if ids.is_empty() {
-                    continue;
-                }
-                tracing::debug!(
-                    target: ENGINE,
-                    write_ts = inv.write_ts.as_u64(),
-                    query_ids = ?ids,
-                    "sync invalidation received, rerunning queries"
-                );
-                if push_updates(&mut sink, &engine, &mut live, session.as_ref(), scope.as_ref(), ids).await.is_err() {
-                    break;
-                }
-            }
-            () = live.due() => {
-                let ids = live.overdue();
-                tracing::debug!(
-                    target: ENGINE,
-                    query_ids = ?ids,
-                    "live queries were overtaken by commits, rerunning them"
-                );
                 if push_updates(&mut sink, &engine, &mut live, session.as_ref(), scope.as_ref(), ids).await.is_err() {
                     break;
                 }
@@ -616,8 +579,8 @@ pub async fn handle_socket(
         }
     }
 
-    for query in live.queries.values() {
-        query.standing.end(&engine.db);
+    for (id, query) in &live.queries {
+        query.run.leave(live.socket, *id);
     }
 }
 
@@ -638,12 +601,9 @@ async fn handle_text(
         }
     };
     let Engine {
-        db,
-        catalog,
-        store,
+        source: Source { db, catalog, store },
         cards,
         max_assumptions,
-        ..
     } = engine;
     match message {
         ClientMessage::ModifyQuerySet {
@@ -704,7 +664,7 @@ async fn handle_text(
                                 - usize::from(live.queries.contains_key(&query_id));
                             if others >= cap {
                                 message.limit_reached();
-                                transition.push(query_failed(
+                                transition.push(failed(
                                     query_id,
                                     QueryError::new(
                                         "too-costly",
@@ -717,7 +677,7 @@ async fn handle_text(
                             }
                         }
                         if let Err(rejection) = message.admit().await {
-                            transition.push(query_failed(
+                            transition.push(failed(
                                 query_id,
                                 QueryError::new("throttled", rejection.message()),
                             ));
@@ -732,59 +692,48 @@ async fn handle_text(
                                  subscribed: send it as a Mutation"
                             );
                             message.done(400, || 0);
-                            transition.push(query_failed(
-                                query_id,
-                                QueryError::new("not-supported", reason),
-                            ));
+                            transition
+                                .push(failed(query_id, QueryError::new("not-supported", reason)));
                             continue;
                         }
                         // Only now, with the new query let in, is the one it replaces let go: a
                         // client refused for going too fast keeps the subscription it had.
-                        live.drop_query(db, query_id);
+                        live.drop_query(query_id);
                         let args = match authorize(session, db, catalog, &udf_path, &args, true) {
                             Ok(args) => args,
                             Err(err) => {
                                 message.deny(&args, &err);
-                                transition.push(query_failed(query_id, QueryError::refused(err)));
+                                transition.push(failed(query_id, QueryError::refused(err)));
                                 continue;
                             }
                         };
-                        let key = refhir_fhir::new_pseudonym_key();
                         let added = message
-                            .run(add_query(engine, query_id, &udf_path, &args, &key))
+                            .run(add_query(engine, live, session, query_id, &udf_path, &args))
                             .await;
                         match added {
-                            Ok((value, shown, standing)) => {
-                                message.done(200, || json_len(&value));
+                            Ok((told, run)) => {
+                                message.done(200, || told.text.len());
                                 live.queries.insert(
                                     query_id,
                                     LiveQuery {
-                                        standing,
-                                        shown,
-                                        path: udf_path,
-                                        args,
-                                        key,
+                                        run,
+                                        shown: told.ts,
                                     },
                                 );
-                                transition.push(json!({
-                                    "type": "QueryUpdated",
-                                    "queryId": query_id,
-                                    "value": value,
-                                    "logLines": []
-                                }));
+                                transition.push(Item::Updated { query_id, told });
                             }
                             Err(err) => {
                                 message.done(400, || 0);
-                                transition.push(query_failed(query_id, err));
+                                transition.push(Item::Json(query_failed(query_id, err)));
                             }
                         }
                     }
                     QueryModification::Remove { query_id } => {
-                        live.drop_query(db, query_id);
-                        transition.push(json!({
+                        live.drop_query(query_id);
+                        transition.push(Item::Json(json!({
                             "type": "QueryRemoved",
                             "queryId": query_id
-                        }));
+                        })));
                     }
                 }
             }
@@ -1032,16 +981,72 @@ fn authorize(
     Ok(args)
 }
 
-/// Run a query for the first time. Its result is the answer to the `Add` even when a commit
-/// overtook it: it was taken after the client asked, and the newer one follows.
+/// Watch a query: join the run that other sockets share, or start one. The answer is the state
+/// after some commit, no older than the last one when the server took the `Add`.
 async fn add_query(
     engine: &Engine,
+    live: &Live,
+    session: Option<&SyncSession>,
     query_id: u64,
     path: &str,
     args: &Value,
+) -> Result<(Arc<Told>, Arc<Run>), QueryError> {
+    let source = &engine.source;
+    let owner = shared::owner(session, args);
+    match shared::join(source, path, args, owner, live.watcher(query_id)) {
+        Joined::First(starting) => {
+            let pseudonym = starting.run().pseudonym.clone();
+            let result = match first_run(source, path, args, &pseudonym).await {
+                Ok(result) => result,
+                Err(err) => {
+                    starting.fail(QueryError::new(&err.code, err.message.clone()));
+                    return Err(err);
+                }
+            };
+            let run = starting.run().clone();
+            let plan = incremental::Plan::new(&source.catalog.read().expect("catalog"), path, args);
+            let told = starting.start(source, result, plan);
+            Ok((told, run))
+        }
+        Joined::Existing(run) => {
+            let told = match run.first().await {
+                Outcome::Updated(told) => told,
+                Outcome::Failed(err) => {
+                    run.leave(live.socket, query_id);
+                    return Err(QueryError::new(&err.code, err.message.clone()));
+                }
+            };
+            if Run::is_current(&source.db, &told) {
+                tracing::debug!(
+                    target: ENGINE,
+                    query_id,
+                    operation = path,
+                    snapshot_ts = told.ts.as_u64(),
+                    "live query joined a shared run"
+                );
+                return Ok((told, run));
+            }
+            // A commit since the run's last result: this answer is run now, and the run follows.
+            match first_run(source, path, args, &run.pseudonym).await {
+                Ok(result) => Ok((Arc::new(Told::new(result)), run)),
+                Err(err) => {
+                    run.leave(live.socket, query_id);
+                    Err(err)
+                }
+            }
+        }
+    }
+}
+
+/// Run a query that is being added. A commit may overtake it: it was taken after the client
+/// asked, and the newer result follows.
+async fn first_run(
+    source: &Source,
+    path: &str,
+    args: &Value,
     key: &str,
-) -> Result<(Value, Timestamp, Standing), QueryError> {
-    let result = execute_keyed(engine, path, args.clone(), key)
+) -> Result<RunResult, QueryError> {
+    let result = execute_keyed(source, path, args.clone(), key)
         .await
         .map_err(|err| QueryError::from_run(&err))?;
     if result.wrote {
@@ -1050,24 +1055,10 @@ async fn add_query(
             format!("{path} writes and cannot be subscribed"),
         ));
     }
-    let standing = Standing::first(
-        &engine.db,
-        result.reads,
-        result.ts,
-        query_id,
-        &engine.inv_tx,
-    );
-    tracing::debug!(
-        target: ENGINE,
-        query_id,
-        operation = path,
-        snapshot_ts = result.ts.as_u64(),
-        overtaken = matches!(standing, Standing::Behind(_)),
-        "live query added"
-    );
-    Ok((result.value, result.ts, standing))
+    Ok(result)
 }
 
+/// Tell the client the new outcomes of the queries `ids`.
 async fn push_updates(
     sink: &mut (impl SinkExt<Message, Error = axum::Error> + Unpin),
     engine: &Engine,
@@ -1077,69 +1068,57 @@ async fn push_updates(
     ids: HashSet<u64>,
 ) -> Result<(), ()> {
     let start = live.version;
-    live.version += 1;
-    let end = live.version;
     let mut transition = Vec::new();
     for query_id in ids {
-        let Some(query) = live.queries.get(&query_id) else {
+        let Some(query) = live.queries.get_mut(&query_id) else {
             continue;
         };
-        let path = query.path.clone();
-        match rerun(engine, query_id, query).await {
-            Ok((value, ts, standing)) => {
-                let Some(query) = live.queries.get_mut(&query_id) else {
-                    continue;
-                };
-                query.standing = standing;
-                // At the same snapshot it is the result the client has: the commit that overtook
-                // the last run is not in a snapshot yet, or failed.
-                if !query.standing.tells(ts != query.shown) {
+        match query.run.latest() {
+            Some(Outcome::Updated(told)) => {
+                // Never older than what the client has, and not the same result again.
+                if told.ts <= query.shown {
                     continue;
                 }
-                query.shown = ts;
+                query.shown = told.ts;
                 if let Some(patient) = session.and_then(|session| session.patient()) {
                     let allowed = {
-                        let loaded = engine.catalog.read().expect("catalog");
-                        crate::auth::delivered_in_patient(&engine.db, &loaded, patient, &value)
+                        let loaded = engine.source.catalog.read().expect("catalog");
+                        crate::auth::delivered_in_patient(
+                            &engine.source.db,
+                            &loaded,
+                            patient,
+                            &told.value,
+                        )
                     };
                     if allowed != Ok(true) {
-                        live.drop_query(&engine.db, query_id);
+                        live.drop_query(query_id);
                         let reason = allowed
                             .err()
                             .unwrap_or_else(|| "token is limited to a different patient".into());
-                        transition
-                            .push(query_failed(query_id, QueryError::new("forbidden", reason)));
+                        transition.push(failed(query_id, QueryError::new("forbidden", reason)));
                         continue;
                     }
                 }
-                transition.push(json!({
-                    "type": "QueryUpdated",
-                    "queryId": query_id,
-                    "value": value,
-                    "logLines": []
-                }));
+                transition.push(Item::Updated { query_id, told });
             }
-            Err(err) => {
-                // A failed query is over for the client: both shipped clients drop it on
-                // `QueryFailed`. The server lets it go too, or it would go on being run, and
-                // counted against `max_live_queries`, for a query nobody is listening to.
-                live.drop_query(&engine.db, query_id);
-                // A read answers "not found" for a resource that was deleted, as REST does. This
-                // one was accepted when it was added, so the resource was there then: if it is
-                // gone now, it was deleted, and a client should be told so.
-                let err = if err.code == "not-found" && path.ends_with("/read") {
-                    QueryError::new("deleted", err.message)
-                } else {
-                    err
-                };
-                transition.push(query_failed(query_id, err));
+            // A failed query is over for the client: both shipped clients drop it on
+            // `QueryFailed`. The socket lets it go too, so it is not counted against
+            // `max_live_queries`.
+            Some(Outcome::Failed(err)) => {
+                live.drop_query(query_id);
+                transition.push(failed(
+                    query_id,
+                    QueryError::new(&err.code, err.message.clone()),
+                ));
             }
+            None => {}
         }
     }
     if transition.is_empty() {
-        live.version = start;
         return Ok(());
     }
+    live.version += 1;
+    let end = live.version;
     tracing::debug!(
         target: ENGINE,
         start_version = start,
@@ -1147,55 +1126,56 @@ async fn push_updates(
         updates = transition.len(),
         "sync Transition (invalidation)"
     );
+    let text = transition_text(start, end, &transition);
     if let Some(scope) = scope {
-        scope.governance().record_push(scope, json_len(&transition));
+        scope.governance().record_push(scope, text.len());
     }
-    send_transition(sink, start, end, transition).await
+    send_text(sink, text).await
 }
 
-/// Run a live query once more.
-async fn rerun(
-    engine: &Engine,
-    query_id: u64,
-    query: &LiveQuery,
-) -> Result<(Value, Timestamp, Standing), QueryError> {
-    let Engine { db, inv_tx, .. } = engine;
-    let started = Instant::now();
-    let RunResult {
-        value, ts, reads, ..
-    } = execute_keyed(engine, &query.path, query.args.clone(), &query.key)
-        .await
-        .map_err(|err| QueryError::from_run(&err))?;
-    let standing = query
-        .standing
-        .renew(db, reads, ts, query_id, inv_tx, started);
-    tracing::debug!(
-        target: ENGINE,
-        query_id,
-        operation = query.path.as_str(),
-        snapshot_ts = ts.as_u64(),
-        overtaken = matches!(standing, Standing::Behind(_)),
-        "live query rerun"
+/// One item of a `Transition`.
+enum Item {
+    Json(Value),
+    /// A `QueryUpdated`, whose value is sent as the run made its text.
+    Updated {
+        query_id: u64,
+        told: Arc<Told>,
+    },
+}
+
+fn failed(query_id: u64, error: QueryError) -> Item {
+    Item::Json(query_failed(query_id, error))
+}
+
+fn transition_text(start: u64, end: u64, items: &[Item]) -> String {
+    let mut text = format!(
+        r#"{{"type":"Transition","startVersion":{start},"endVersion":{end},"modifications":["#
     );
-    Ok((value, ts, standing))
+    for (at, item) in items.iter().enumerate() {
+        if at > 0 {
+            text.push(',');
+        }
+        match item {
+            Item::Json(value) => text.push_str(&value.to_string()),
+            Item::Updated { query_id, told } => {
+                text.push_str(&format!(
+                    r#"{{"type":"QueryUpdated","queryId":{query_id},"value":{},"logLines":[]}}"#,
+                    told.text
+                ));
+            }
+        }
+    }
+    text.push_str("]}");
+    text
 }
 
 async fn send_transition(
     sink: &mut (impl SinkExt<Message, Error = axum::Error> + Unpin),
     start: u64,
     end: u64,
-    modifications: Vec<Value>,
+    items: Vec<Item>,
 ) -> Result<(), ()> {
-    send_json(
-        sink,
-        &json!({
-            "type": "Transition",
-            "startVersion": start,
-            "endVersion": end,
-            "modifications": modifications
-        }),
-    )
-    .await
+    send_text(sink, transition_text(start, end, &items)).await
 }
 
 /// Whether a socket read failed on a message or frame larger than the socket reads.
@@ -1278,9 +1258,14 @@ async fn send_json(
     sink: &mut (impl SinkExt<Message, Error = axum::Error> + Unpin),
     value: &Value,
 ) -> Result<(), ()> {
-    sink.send(Message::Text(value.to_string()))
-        .await
-        .map_err(|_| ())
+    send_text(sink, value.to_string()).await
+}
+
+async fn send_text(
+    sink: &mut (impl SinkExt<Message, Error = axum::Error> + Unpin),
+    text: String,
+) -> Result<(), ()> {
+    sink.send(Message::Text(text)).await.map_err(|_| ())
 }
 
 #[derive(Deserialize)]

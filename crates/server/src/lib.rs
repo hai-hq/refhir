@@ -162,6 +162,10 @@ mod subscription_tests;
 #[cfg(test)]
 mod sync_burst_tests;
 #[cfg(test)]
+mod sync_incremental_tests;
+#[cfg(test)]
+mod sync_shared_tests;
+#[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod trust_tests;

@@ -78,11 +78,13 @@ mod basis;
 mod bundle_if_match;
 mod bundle_reads;
 mod cached_rows;
+mod composite_search;
 mod criteria;
 mod date_search;
 mod driving_index;
 mod ingest_work;
 mod page_reads;
+mod reference_reads;
 
 fn patient(id: &str, active: bool, family: &str) -> Value {
     json!({
@@ -14281,9 +14283,12 @@ mod near_search {
             let (bundle, work) = narrowed(&harness, query);
             let want = reference(&harness, "Location", query).expect(label);
             assert_eq!(bundle, want, "{label}");
-            assert_eq!(
-                work.searched, 0,
-                "{label}: asked of the places, not of the whole type"
+            // With nothing else to narrow it, the search would ask every place. The network holds
+            // fewer affiliations than there are places, so it is searched first.
+            let searched = usize::from(label.starts_with("no near"));
+            assert!(
+                work.searched >= searched && (searched == 1 || work.searched == 0),
+                "{label}: asked of the places, not of the whole type: {work:?}"
             );
             asked += work.probed;
         }
