@@ -141,7 +141,9 @@ func (e Case) Run(ctx context.Context, c *fhir.Client) error {
 	kind, arg, _ := strings.Cut(e.Check, ":")
 	switch kind {
 	case "sorted":
-		return sorted(matches, arg, e.Path)
+		return sorted(matches, arg, e.Path, false)
+	case "sorted-desc":
+		return sorted(matches, arg, e.Path, true)
 	case "includes":
 		return includes(matches, included, strings.Split(arg, ","), e.Path)
 	case "revincludes":
@@ -165,13 +167,13 @@ func page(ctx context.Context, c *fhir.Client, address string) (*fhir.Bundle, er
 	return b, nil
 }
 
-func sorted(matches []json.RawMessage, element, path string) error {
+func sorted(matches []json.RawMessage, element, path string, descending bool) error {
 	last := ""
-	for _, m := range matches {
+	for i, m := range matches {
 		var r map[string]any
 		_ = json.Unmarshal(m, &r)
 		value, _ := r[element].(string)
-		if value < last {
+		if i > 0 && (value < last) != descending && value != last {
 			return wrong("%s %s comes after %s: %s", element, value, last, path)
 		}
 		last = value

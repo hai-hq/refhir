@@ -56,6 +56,9 @@ const OCC_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
 
 const ENGINE: &str = "refhir_engine";
 
+/// Target of the per-request work counts. Off unless `RUST_LOG` names it.
+const WORK: &str = "refhir_work";
+
 #[derive(Debug)]
 pub enum RunError {
     Fhir(FhirError),
@@ -144,6 +147,7 @@ fn run_in_transaction(
     path: &str,
     mut body: impl FnMut(&mut refhir_database::Transaction) -> Result<Value, FhirError>,
 ) -> Result<RunResult, RunError> {
+    let started = refhir_persistence::work::snapshot();
     for attempt in 0..=MAX_OCC_FAILURES {
         let mut tx = db.begin();
         let snapshot_ts = tx.begin_timestamp();
@@ -181,6 +185,7 @@ fn run_in_transaction(
             Ok(ts) => {
                 if wrote {
                     bundle::finalize(&mut value, &written, ts);
+                    log_work(path, attempt, &written, started);
                 }
                 tracing::debug!(
                     target: ENGINE,
@@ -221,6 +226,35 @@ fn run_in_transaction(
         }
     }
     unreachable!("OCC retry loop returns on every attempt");
+}
+
+fn log_work(
+    path: &str,
+    attempt: usize,
+    written: &[refhir_database::WrittenId],
+    started: refhir_persistence::work::Work,
+) {
+    if !tracing::enabled!(target: WORK, tracing::Level::DEBUG) {
+        return;
+    }
+    let work = refhir_persistence::work::snapshot() - started;
+    tracing::debug!(
+        target: WORK,
+        operation = path,
+        attempts = attempt + 1,
+        resources = written.len(),
+        calls = work.calls,
+        documents_read = work.documents_read,
+        index_rows_read = work.index_rows_read,
+        index_rows_counted = work.index_rows_counted,
+        documents_written = work.documents_written,
+        index_rows_written = work.index_rows_written,
+        read_intervals = work.read_intervals,
+        keys_checked = work.keys_checked,
+        pages_read = work.pages_read,
+        pages_written = work.pages_written,
+        "work"
+    );
 }
 
 pub fn stamp_stored_json(json: &mut String, ts: Timestamp) {

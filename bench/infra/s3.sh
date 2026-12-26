@@ -17,7 +17,8 @@ dir=${BENCH_DIR:-$here}
 # shellcheck source=/dev/null
 [ ! -e "$dir/machine.env" ] || . "$dir/machine.env"
 : "${BENCH_BUCKET:?no research bucket: run bench/infra/bucket.sh create, then aws.sh up}"
-export AWS_DEFAULT_REGION=${AWS_DEFAULT_REGION:-${BENCH_REGION:-us-east-1}} AWS_PAGER=""
+# The bucket may be in another region than the machines.
+export AWS_DEFAULT_REGION=${BENCH_BUCKET_REGION:-${AWS_DEFAULT_REGION:-${BENCH_REGION:-us-east-1}}} AWS_PAGER=""
 s3=s3://$BENCH_BUCKET
 build=$dir/build.sh
 [ -e "$build" ] || build=$here/../data/build.sh
@@ -25,6 +26,10 @@ build=$dir/build.sh
 prepared_files=(refhir.sqlite refhir.sqlite.packages refhir.dump refhir.dump.packages load-sqlite.json load-postgres.json manifest.sha256)
 
 die() { echo "s3.sh: $*" >&2; exit 1; }
+
+same_settings() { # file, JSON
+  [ "$(jq -S . "$1")" = "$(jq -S . <<< "$2")" ]
+}
 
 need_aws() {
   command -v aws > /dev/null && return
@@ -62,8 +67,13 @@ dataset() {
   run apt-get install -y -q openjdk-17-jre-headless docker.io jq > /dev/null
   run systemctl enable --now docker
   need_aws
-  run mkdir -p "$set"
   settings=$("$build" "$scale" --settings)
+  # A set of another scale or seed from an earlier setup is not reused.
+  if [ "$DRY_RUN" != 1 ] && [ -e "$set/settings.json" ] && ! same_settings "$set/settings.json" "$settings"; then
+    echo "$set holds another data set: removing it"
+    rm -rf "$set"
+  fi
+  run mkdir -p "$set"
   synthea=bench/datasets/synthea/$scale/$(jq -r '.synthea + "-seed-" + (.seed | tostring)' <<< "$settings")
   if complete "$synthea"; then
     echo "Synthea data from $s3/$synthea"
@@ -73,15 +83,16 @@ dataset() {
     if [ ! -e "$set/manifest.json" ]; then
       run env BENCH_SET_DIR="$set" BENCH_DATA_TOOL="$dir/data" "$build" "$scale" --no-prepare --jobs "$(nproc)"
     fi
+    [ "$DRY_RUN" = 1 ] || same_settings "$set/settings.json" "$settings" || die "$set was not made with the settings of $build $scale"
     sums "$set" SHA256SUMS prepared.sha256 "${prepared_files[@]}"
     for name in prepared.sha256 "${prepared_files[@]}"; do leave+=(--exclude "$name"); done
     run aws s3 sync "$set/" "$s3/$synthea/" --only-show-errors --exclude SHA256SUMS "${leave[@]}"
     run aws s3 cp "$set/SHA256SUMS" "$s3/$synthea/SHA256SUMS" --only-show-errors
     echo "Synthea data in $s3/$synthea"
   fi
-  if [ "$DRY_RUN" != 1 ] && [ "$(jq -S . "$set/settings.json")" != "$(jq -S . <<< "$settings")" ]; then
-    die "$s3/$synthea was made with other settings than $build"
-  fi
+  [ "$DRY_RUN" = 1 ] || same_settings "$set/settings.json" "$settings" || die "$s3/$synthea was made with other settings than $build"
+  # The cases of Suite D come from the Synthea output, so a key made before them gets them here.
+  [ -e "$set/manifest-d.json" ] || run "$dir/data" manifest-d --dir "$set"
 
   version=$(run_out 'refhir 0.2.1' "$dir/refhir" --version | awk '{print $NF}')
   [[ $version =~ ^[0-9A-Za-z.+-]+$ ]] || die "no version from $dir/refhir --version"
@@ -97,8 +108,22 @@ dataset() {
     [ "$DRY_RUN" = 1 ] || [ "$(cat "$set/manifest.sha256")" = "$manifest" ] ||
       die "$s3/$prepared was prepared from another manifest.json: remove that key to prepare it again"
   else
-    run rm -f "${prepared_files[@]/#/$set/}"
-    run "$dir/data" prepare --dir "$set" --backends sqlite,postgres --refhir-bin "$dir/refhir" --package-bundle "$dir/refhir-packages.bundle"
+    # A database that an earlier prepare finished is kept: its .packages file is written last.
+    local backend file todo=()
+    for backend in sqlite postgres; do
+      file=refhir.sqlite
+      [ "$backend" = sqlite ] || file=refhir.dump
+      if [ "$DRY_RUN" != 1 ] && [ "$set/$file.packages" -nt "$set/manifest.json" ] && [ "$(cat "$set/$file.packages")" = "$packages" ]; then
+        echo "$file from an earlier prepare"
+      else
+        run rm -f "$set/$file" "$set/$file.packages" "$set/load-$backend.json"
+        todo+=("$backend")
+      fi
+    done
+    run rm -f "$set/manifest.sha256" "$set/prepared.sha256"
+    if [ ${#todo[@]} -gt 0 ]; then
+      run "$dir/data" prepare --dir "$set" --backends "$(IFS=,; echo "${todo[*]}")" --refhir-bin "$dir/refhir" --package-bundle "$dir/refhir-packages.bundle"
+    fi
     if [ "$DRY_RUN" = 1 ]; then
       shown sha256sum "${prepared_files[@]}" ">" "$set/prepared.sha256"
     else

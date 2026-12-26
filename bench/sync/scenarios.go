@@ -24,6 +24,8 @@ type spec struct {
 	noWarmup bool
 	// adds is the rate of new live queries, for the churn scenario, which has no writer.
 	adds float64
+	// tenants runs one copy of the cell in each tenant of the server at once.
+	tenants bool
 }
 
 type grid struct {
@@ -128,6 +130,14 @@ func (g grid) specs(scenario string) ([]spec, error) {
 				return spec{clients: 100, params: map[string]any{"clients": 100, "commits_per_s": rate}, plan: hot(100, rate)}
 			})
 		}
+	case "12":
+		for _, clients := range pick(g.clients, []int{50}) {
+			for _, rate := range pick(g.rates, []float64{10}) {
+				each(nil, func(string) spec {
+					return spec{clients: clients, tenants: true, params: map[string]any{"clients": clients, "commits_per_s": rate}, plan: stream(min(clients, 100), 10, rate)}
+				})
+			}
+		}
 	default:
 		return nil, fmt.Errorf("no scenario %q", scenario)
 	}
@@ -166,6 +176,22 @@ func stream(lists, size int, rate float64) func(warmup, window time.Duration) *P
 		b := newBuilder(seed)
 		b.worklists(lists, size)
 		b.churn(0, warmup+window, rate, size, b.plan.Worklists)
+		return &b.plan
+	}
+}
+
+// renames is the stream of scenario 11: every write renames a patient on a worklist. Each one
+// changes a watched result, and every arm can see it, so the rate that an arm sustains is not
+// lowered by removals that it misses. Scenarios 1 and 6 measure those.
+func renames(lists, size int, rate float64) func(warmup, window time.Duration) *Plan {
+	return func(warmup, window time.Duration) *Plan {
+		b := newBuilder(seed)
+		b.worklists(lists, size)
+		for i := range int(rate * (warmup + window).Seconds()) {
+			members := b.lists[b.plan.Worklists[b.rng.IntN(len(b.plan.Worklists))]]
+			r := members[b.rng.IntN(len(members))]
+			b.step(time.Duration(float64(i)/rate*float64(time.Second)), "rename", b.with(r, func(f *Fields) { f.Sort = b.family() }))
+		}
 		return &b.plan
 	}
 }
@@ -218,13 +244,25 @@ func charts(queries int, share, rate float64) func(warmup, window time.Duration)
 
 const burstSize = 100
 
-// bursts is scenario 6: every five seconds, 100 patients join one worklist within 100 ms.
+// bursts is scenario 6: every five seconds, 100 commits within 100 ms on one worklist. The bursts
+// take turns: 100 patients join, and the next burst makes the same 100 leave. So the list stays far
+// below one page however long the window is.
 func bursts(_, window time.Duration) *Plan {
 	b := newBuilder(seed)
 	b.worklists(1, 10)
+	var joined []int
 	for from := time.Second; from < max(window, 2*time.Second); from += 5 * time.Second {
+		leaving := joined
+		joined = nil
 		for i := range burstSize {
-			b.step(from+time.Duration(i)*time.Millisecond, "create", b.patient(0))
+			at := from + time.Duration(i)*time.Millisecond
+			if leaving != nil {
+				b.step(at, "deactivate", b.with(leaving[i], func(f *Fields) { f.Active = false }))
+				continue
+			}
+			p := b.patient(0)
+			joined = append(joined, p.R)
+			b.step(at, "create", p)
 		}
 	}
 	return &b.plan

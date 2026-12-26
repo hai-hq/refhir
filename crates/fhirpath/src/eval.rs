@@ -32,6 +32,9 @@ struct Ctx<'c, 'a> {
     /// on an empty collection is `false` as an operand of a boolean operator, where normative
     /// FHIRPath answers empty.
     r4_invariant: bool,
+    /// `as()` applies to each item, as in an R4 invariant, and nothing else changes. R4 search
+    /// parameters need it: `Observation.component.value as Quantity` reads every component.
+    cast_each: bool,
 }
 
 pub fn evaluate_expr<'a>(
@@ -66,7 +69,19 @@ pub fn evaluate_at<'a>(
         model,
         host,
         false,
+        false,
     )
+}
+
+/// Like `evaluate_expr`, but `as()` keeps every item that casts, for a search parameter's
+/// expression.
+pub fn evaluate_search<'a>(
+    expr: &Expr,
+    root: &'a Json,
+    model: &Model,
+    host: &dyn Host,
+) -> Result<Vec<Value<'a>>, Error> {
+    evaluate_focused(expr, root, "", root, root, model, host, false, true)
 }
 
 /// Like `evaluate_at`, but the way R4 `ElementDefinition.constraint` expressions were written
@@ -91,6 +106,7 @@ pub fn evaluate_invariant<'a>(
         model,
         host,
         true,
+        true,
     )
 }
 
@@ -106,6 +122,7 @@ fn evaluate_focused<'a>(
     model: &Model,
     host: &dyn Host,
     r4_invariant: bool,
+    cast_each: bool,
 ) -> Result<Vec<Value<'a>>, Error> {
     let focus_node = node_from_json(
         Cow::Borrowed(focus),
@@ -123,6 +140,7 @@ fn evaluate_focused<'a>(
         index: None,
         total: None,
         r4_invariant,
+        cast_each,
     };
     let outcome = ctx.eval(expr, std::slice::from_ref(&focus_node), true)?;
     Ok(outcome.items)
@@ -398,7 +416,7 @@ impl<'c, 'a> Ctx<'c, 'a> {
     }
 
     fn cast(&self, items: &[Value<'a>], target: &str) -> Result<Vec<Value<'a>>, Error> {
-        if self.r4_invariant && items.len() > 1 {
+        if self.cast_each && items.len() > 1 {
             let mut kept = Vec::new();
             for item in items {
                 kept.extend(self.cast_one(item, target));
@@ -1002,6 +1020,7 @@ impl<'c, 'a> Ctx<'c, 'a> {
             index,
             total,
             r4_invariant: self.r4_invariant,
+            cast_each: self.cast_each,
         }
     }
 
