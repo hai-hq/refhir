@@ -97,9 +97,9 @@ impl Node {
             .timeout(Duration::from_secs(2))
             .call()
         {
-            Ok(response) => Some((200, response.into_json().ok()?)),
+            Ok(response) => Some((200, json_body(response)?)),
             Err(ureq::Error::Status(status, response)) => {
-                Some((status, response.into_json().unwrap_or(Value::Null)))
+                Some((status, json_body(response).unwrap_or(Value::Null)))
             }
             Err(_) => None,
         }
@@ -145,12 +145,12 @@ impl Node {
     }
 
     fn get(&self, path: &str) -> Value {
-        ureq::get(&format!("{}{path}", self.base()))
-            .call()
-            .unwrap()
-            .into_json()
-            .unwrap()
+        json_body(ureq::get(&format!("{}{path}", self.base())).call().unwrap()).unwrap()
     }
+}
+
+fn json_body(response: ureq::Response) -> Option<Value> {
+    serde_json::from_str(&response.into_string().ok()?).ok()
 }
 
 impl Drop for Node {
