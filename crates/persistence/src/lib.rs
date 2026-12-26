@@ -8,6 +8,7 @@ mod pool;
 mod version;
 
 pub mod migrate;
+pub mod work;
 
 pub use pool::{Pool, PoolGuard, PoolStats};
 pub use version::compare_versions;

@@ -12,6 +12,10 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
 
 ### Added
 
+- **Tests of quantity, `ap`, and composite searches on SQLite and Postgres.** Each search states the
+  ids it must find. See [Searching by a quantity](docs/fhir-api.md#searching-by-a-quantity) for how
+  a search with a unit treats a value stored in another unit.
+
 - **What a tenant takes on disk.** `GET /admin/tenants/{name}` answers `served.disk_bytes`, the disk
   the tenant's records take: every version of every resource (deleted ones included), attachments,
   search rows, and the tenant's share of the Postgres indexes on them. `served.audit_bytes` is the
@@ -37,11 +41,22 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   drop duplicates. A failed notification keeps its place, so each Subscription gets its
   notifications in commit order, and a failing endpoint does not hold up other Subscriptions. The
   new `[subscriptions]` section sets the retries. `/healthz?verbose=1` shows the delivery lag and
-  the failing Subscriptions. **Schema migration 6 (SQLite), 7 (Postgres), or 11 (shared tenant
+  the failing Subscriptions. **Schema migration 7 (SQLite), 8 (Postgres), or 12 (shared tenant
   layout) adds the table** ([Subscriptions](docs/fhir-api.md#subscriptions)).
 
 ### Changed
 
+- **A search in a UCUM unit finds the values stored in other units of the same dimension.**
+  `Observation?value-quantity=gt80|http://unitsofmeasure.org|kg` now finds 85000 g and 190 [lb_av],
+  and not only the values stored in kg. A value converts when its system is UCUM and the server
+  knows its unit. A composite search, and a unit with no system, do not convert
+  ([Searching by a quantity](docs/fhir-api.md#searching-by-a-quantity)). A quantity index now holds
+  each value whose code is a known UCUM unit in the canonical unit of its dimension, in place of
+  its own unit, so a write makes the same number of index rows as before. **Schema migration 6 (7 on Postgres, 11 in the
+  shared tenant layout) makes the first start after an upgrade rebuild each quantity index.** The
+  server runs these backfills as it starts, before it answers requests. The migration is
+  forward-only. Back up the database first, as for any migration
+  ([Schema migrations](docs/migrations.md)).
 - **A live sorted search changes only the entries that a commit wrote.** Before, each write that
   touched a live query ran the whole search again. Now the server keeps the last result of a plain
   sorted search whose page holds every match. It searches only the resources that the commits
@@ -69,9 +84,6 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
 - **A failed rest-hook notification is tried 8 times, with waits that double up to 60 seconds.**
   Before, the attempts were at least 1.5 seconds apart. Set the attempts and the waits in
   `[subscriptions]`.
-
-### Changed
-
 - **An empty tenant takes about 0.07 MB of the database, not 13 MB.** On a host that serves many
   tenants (`--all-tenants`), every tenant had its own copy of the search parameters and value set
   expansions of the packages that tenants share. Now a tenant reads them in place, and holds a row only
@@ -86,6 +98,15 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
 
 ### Fixed
 
+- **`component-value-quantity` finds a blood pressure.** On an `Observation` with two or more
+  components, the search found nothing. The expression `Observation.component.value as Quantity`
+  failed on more than one value. A search expression now applies `as` to each value. This also
+  applies to the other R4 parameters that use `as` on a repeated element.
+- **The pages of a search do not repeat or skip a resource when others write.** The `next` link
+  held only the position of the next page. A create or a delete between two pages moved the
+  resources, so a page repeated or skipped one. The `next` link now also holds the time of the
+  first page, and each page reads the resources as they were at that time. A `next` link made
+  before this change still works, and reads the latest data.
 - **A composite search of a code and a value reads the index rows that can match.** A search such as
   `Observation?code-value-quantity=http://loinc.org|72514-3$gt5.005` read every Observation with the
   code, and then compared the value of each one. On 1,000 patients it read 24,378 Observations for

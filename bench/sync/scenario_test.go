@@ -5,6 +5,8 @@ import (
 	"flag"
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"testing"
 	"time"
 
@@ -78,5 +80,74 @@ func TestScenario1(t *testing.T) {
 				t.Errorf("%v missed removals and %v unseen changes: %v", m["missed_removals"], m["unseen_changes"], c.Notes)
 			}
 		})
+	}
+}
+
+// Every result has to fit on one page, or a client and a checkpoint see only a part of it.
+func TestBurstsStayOnOnePage(t *testing.T) {
+	plan := bursts(0, 10*time.Minute)
+	limit, _ := strconv.Atoi(pageSize)
+	active := map[int]bool{}
+	for _, it := range plan.Setup {
+		active[it.R] = it.Set != nil && it.Set.Active
+	}
+	most := 0
+	for _, step := range plan.Steps {
+		for _, it := range step.Items {
+			active[it.R] = it.Set != nil && it.Set.Active
+		}
+		n := 0
+		for _, on := range active {
+			if on {
+				n++
+			}
+		}
+		most = max(most, n)
+	}
+	if most > limit {
+		t.Fatalf("the worklist reaches %d patients, more than one page of %d", most, limit)
+	}
+	if most < burstSize {
+		t.Fatalf("the worklist never holds a whole burst: at most %d patients", most)
+	}
+}
+
+// Scenario 11 measures speed, so each write must change a watched result in a way that every arm
+// can see: no patient joins or leaves a worklist.
+func TestRenamesKeepEveryList(t *testing.T) {
+	plan := renames(20, 10, 50)(10*time.Second, time.Minute)
+	gp := map[int][]int{}
+	for _, it := range plan.Setup {
+		if it.Set != nil {
+			gp[it.R] = it.Set.GP
+		}
+	}
+	if len(plan.Steps) != 50*70 {
+		t.Fatalf("%d writes, want %d", len(plan.Steps), 50*70)
+	}
+	for _, step := range plan.Steps {
+		if step.Op != "rename" || len(step.Items) != 1 {
+			t.Fatalf("step %d is %s with %d items", step.N, step.Op, len(step.Items))
+		}
+		it := step.Items[0]
+		was, ok := gp[it.R]
+		if !ok || it.Set == nil || !it.Set.Active || !slices.Equal(it.Set.GP, was) {
+			t.Fatalf("step %d moves patient %d on or off a worklist", step.N, it.R)
+		}
+	}
+}
+
+func TestManyTenantsScenario(t *testing.T) {
+	specs, err := grid{arms: []string{"live", "sub-ws"}}.specs("12")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(specs) != 2 {
+		t.Fatalf("one cell for each arm, got %d", len(specs))
+	}
+	for _, s := range specs {
+		if !s.tenants || s.clients != 50 || s.params["commits_per_s"] != 10.0 || s.name != "s12-"+s.arm+"-c50-r10" {
+			t.Fatalf("got %+v", s)
+		}
 	}
 }

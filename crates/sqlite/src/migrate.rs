@@ -42,8 +42,13 @@ pub(crate) static MIGRATIONS: &[Migration] = &[
     },
     Migration {
         version: 6,
+        name: "quantity_canonical",
+        sql: include_str!("../migrations/0006_quantity_canonical.sql"),
+    },
+    Migration {
+        version: 7,
         name: "feed_checkpoints",
-        sql: include_str!("../migrations/0006_feed_checkpoints.sql"),
+        sql: include_str!("../migrations/0007_feed_checkpoints.sql"),
     },
 ];
 
@@ -306,7 +311,7 @@ mod tests {
         }
         SqlitePersistence::open(&path).unwrap();
         let connection = Connection::open(&path).unwrap();
-        assert_eq!(versions(&connection), [1, 2, 3, 4, 5, 6]);
+        assert_eq!(versions(&connection), [1, 2, 3, 4, 5, 6, 7]);
         for table in [
             "usage_daily",
             "request_log",
@@ -334,7 +339,7 @@ mod tests {
         }
         let connection = Connection::open(&path).unwrap();
         let applied = read_applied(&connection).unwrap();
-        assert_eq!(applied.len(), 6);
+        assert_eq!(applied.len(), 7);
         assert_eq!(applied[0].version, 1);
         assert_eq!(applied[0].checksum, MIGRATIONS[0].checksum());
         assert_eq!(applied[1].checksum, MIGRATIONS[1].checksum());
@@ -348,7 +353,7 @@ mod tests {
         // Opening again is a read and changes nothing.
         let before = schema_version(&connection);
         SqlitePersistence::open(&path).unwrap();
-        assert_eq!(versions(&connection), [1, 2, 3, 4, 5, 6]);
+        assert_eq!(versions(&connection), [1, 2, 3, 4, 5, 6, 7]);
         assert_eq!(schema_version(&connection), before);
         remove_db(&path);
     }
@@ -380,7 +385,7 @@ mod tests {
         SqlitePersistence::open(&path).unwrap();
 
         let connection = Connection::open(&path).unwrap();
-        assert_eq!(versions(&connection), [1, 2, 3, 4, 5, 6]);
+        assert_eq!(versions(&connection), [1, 2, 3, 4, 5, 6, 7]);
         assert_eq!(
             read_applied(&connection).unwrap()[0].checksum,
             MIGRATIONS[0].checksum()
@@ -392,7 +397,7 @@ mod tests {
             before
                 + 1
                 + schema_changes_made_by(MIGRATIONS[1].sql)
-                + schema_changes_made_by(MIGRATIONS[5].sql)
+                + schema_changes_made_by(MIGRATIONS[6].sql)
         );
         let kept: String = connection
             .query_row(
@@ -434,7 +439,7 @@ mod tests {
         assert_eq!(migration_report(&path).unwrap().existing, Existing::Partial);
         SqlitePersistence::open(&path).unwrap();
         let connection = Connection::open(&path).unwrap();
-        assert_eq!(versions(&connection), [1, 2, 3, 4, 5, 6]);
+        assert_eq!(versions(&connection), [1, 2, 3, 4, 5, 6, 7]);
         assert_eq!(existing(&connection).unwrap(), Existing::Complete);
         let kept: (String, i64) = connection
             .query_row(
@@ -456,7 +461,7 @@ mod tests {
             let connection = Connection::open(&path).unwrap();
             connection
                 .execute(
-                    "INSERT INTO schema_migrations (version, checksum) VALUES (7, 'from-the-future')",
+                    "INSERT INTO schema_migrations (version, checksum) VALUES (8, 'from-the-future')",
                     [],
                 )
                 .unwrap();
@@ -465,13 +470,13 @@ mod tests {
             Ok(_) => panic!("a database from a newer version was opened"),
             Err(err) => err.to_string(),
         };
-        assert!(err.contains("schema version 7"), "{err}");
+        assert!(err.contains("schema version 8"), "{err}");
         assert!(err.contains("newer ReFHIR"), "{err}");
         let report = migration_report(&path).unwrap();
         assert!(!report.can_start());
         // Nothing was written to it.
         let connection = Connection::open(&path).unwrap();
-        assert_eq!(versions(&connection), [1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(versions(&connection), [1, 2, 3, 4, 5, 6, 7, 8]);
         remove_db(&path);
     }
 
@@ -493,7 +498,7 @@ mod tests {
         remove_db(&path);
     }
 
-    static FAILING: [Migration; 7] = [
+    static FAILING: [Migration; 8] = [
         Migration {
             version: 1,
             name: "baseline",
@@ -521,11 +526,16 @@ mod tests {
         },
         Migration {
             version: 6,
-            name: "feed_checkpoints",
-            sql: include_str!("../migrations/0006_feed_checkpoints.sql"),
+            name: "quantity_canonical",
+            sql: include_str!("../migrations/0006_quantity_canonical.sql"),
         },
         Migration {
             version: 7,
+            name: "feed_checkpoints",
+            sql: include_str!("../migrations/0007_feed_checkpoints.sql"),
+        },
+        Migration {
+            version: 8,
             name: "half_done",
             // The table is created, then the second statement fails.
             sql: "CREATE TABLE half_done (x INTEGER); INSERT INTO no_such_table VALUES (1);",
@@ -538,7 +548,7 @@ mod tests {
         // transaction, so there is no state in between.
         let mut fresh = Connection::open_in_memory().unwrap();
         let err = run(&mut fresh, &FAILING).unwrap_err().to_string();
-        assert!(err.contains("migration 7 (half_done) failed"), "{err}");
+        assert!(err.contains("migration 8 (half_done) failed"), "{err}");
         assert!(err.contains("no_such_table"), "{err}");
         assert!(!table_exists(&fresh, "half_done"));
         assert!(!table_exists(&fresh, "documents"));
@@ -549,12 +559,12 @@ mod tests {
         let mut at_one = Connection::open_in_memory().unwrap();
         run(&mut at_one, MIGRATIONS).unwrap();
         assert!(run(&mut at_one, &FAILING).is_err());
-        assert_eq!(versions(&at_one), [1, 2, 3, 4, 5, 6]);
+        assert_eq!(versions(&at_one), [1, 2, 3, 4, 5, 6, 7]);
         assert!(!table_exists(&at_one, "half_done"));
         assert!(table_exists(&at_one, "documents"));
     }
 
-    static WITH_SECOND: [Migration; 7] = [
+    static WITH_SECOND: [Migration; 8] = [
         Migration {
             version: 1,
             name: "baseline",
@@ -582,11 +592,16 @@ mod tests {
         },
         Migration {
             version: 6,
-            name: "feed_checkpoints",
-            sql: include_str!("../migrations/0006_feed_checkpoints.sql"),
+            name: "quantity_canonical",
+            sql: include_str!("../migrations/0006_quantity_canonical.sql"),
         },
         Migration {
             version: 7,
+            name: "feed_checkpoints",
+            sql: include_str!("../migrations/0007_feed_checkpoints.sql"),
+        },
+        Migration {
+            version: 8,
             name: "probe",
             // Not idempotent: a second run is an error.
             sql: "CREATE TABLE probe (n INTEGER); INSERT INTO probe VALUES (1);",
@@ -616,7 +631,7 @@ mod tests {
             handle.join().unwrap().expect("every opener gets through");
         }
         let connection = Connection::open(&path).unwrap();
-        assert_eq!(versions(&connection), [1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(versions(&connection), [1, 2, 3, 4, 5, 6, 7, 8]);
         let rows: i64 = connection
             .query_row("SELECT COUNT(*) FROM probe", [], |row| row.get(0))
             .unwrap();
@@ -629,7 +644,7 @@ mod tests {
         let mut connection = Connection::open_in_memory().unwrap();
         run(&mut connection, MIGRATIONS).unwrap();
         run(&mut connection, &WITH_SECOND).unwrap();
-        assert_eq!(versions(&connection), [1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(versions(&connection), [1, 2, 3, 4, 5, 6, 7, 8]);
         assert!(table_exists(&connection, "probe"));
     }
 
@@ -869,6 +884,50 @@ mod tests {
                     vec!["u/date".into()]
                 ),
             ]
+        );
+    }
+
+    #[test]
+    fn a_ready_quantity_parameter_goes_back_to_pending_with_a_backfill_for_its_type() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        run(&mut connection, &MIGRATIONS[..5]).unwrap();
+        connection
+            .execute_batch(
+                "INSERT INTO search_parameters \
+                 (package_id, url, base, code, param_type, expression, status, json) VALUES \
+                 (1, 'u/vq', 'Observation', 'value-quantity', 'quantity', NULL, 'ready', '{}'), \
+                 (1, 'u/cvq', 'Observation', 'component-value-quantity', 'quantity', NULL, 'ready', '{}'), \
+                 (1, 'u/sq', 'Substance', 'quantity', 'quantity', NULL, 'pending', '{}'), \
+                 (1, 'u/code', 'Observation', 'code-value-quantity', 'composite', NULL, 'ready', '{}'); \
+                 INSERT INTO documents (id, ts, table_id, json_value, deleted, prev_ts) \
+                 VALUES (x'6f31', 9, x'4f', '{}', 0, NULL);",
+            )
+            .unwrap();
+
+        run(&mut connection, MIGRATIONS).unwrap();
+
+        let status = |status: &str, url: &str| (status.to_string(), url.to_string());
+        assert_eq!(
+            statuses(&connection),
+            [
+                status("ready", "1 u/code"),
+                status("pending", "1 u/cvq"),
+                status("pending", "1 u/sq"),
+                status("pending", "1 u/vq"),
+            ]
+        );
+        assert_eq!(
+            backfills(&connection),
+            [(
+                1,
+                1,
+                9,
+                "Observation".into(),
+                None,
+                0,
+                None,
+                vec!["u/cvq".into(), "u/vq".into()]
+            )]
         );
     }
 

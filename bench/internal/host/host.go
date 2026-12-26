@@ -4,6 +4,7 @@
 package host
 
 import (
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -103,6 +104,21 @@ func SQLite(path string) *SQLiteFacts {
 		}
 	}
 	return f
+}
+
+// DirBytes is the size of the files under dir, or 0 when there is none.
+func DirBytes(dir string) int64 {
+	var total int64
+	_ = filepath.WalkDir(dir, func(_ string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if info, err := d.Info(); err == nil && d.Type().IsRegular() {
+			total += info.Size()
+		}
+		return nil
+	})
+	return total
 }
 
 // FileBytes is the size of a SQLite database with its write-ahead log.
