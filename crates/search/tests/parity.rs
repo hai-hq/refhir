@@ -444,6 +444,9 @@ impl SearchIndex for Fake {
     fn lag(&self, _snapshot: Timestamp) -> Option<Duration> {
         self.lag
     }
+    fn built_in(&self) -> Option<Duration> {
+        None
+    }
     fn wait_for(&self, ts: Timestamp, _timeout: Duration) -> bool {
         self.watermark >= ts
     }

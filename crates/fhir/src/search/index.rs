@@ -157,6 +157,8 @@ pub trait SearchIndex: Send + Sync {
     /// Whether this index can answer every clause and control of the plan.
     fn can_answer(&self, plan: &SearchPlan) -> bool;
     fn search(&self, plan: &SearchPlan) -> Result<IdPage, SearchIndexError>;
+    /// How long the index took from its start to first catch up. `None` until it has.
+    fn built_in(&self) -> Option<Duration>;
 }
 
 /// Which path answered a search.

@@ -12,6 +12,10 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
 
 ### Added
 
+- **`/healthz?verbose=1` shows the state of the search index.** With `backend = "tantivy"`, the
+  `search` part says whether the index is ready, its lag, the plain searches that the index and
+  the database answered, and how long the first build took
+  ([The state of the index](docs/configuration.md#the-state-of-the-index)).
 - **Bulk import.** `refhir import` loads transaction Bundles, single resources, and NDJSON files
   into an empty database. It validates, assigns ids, and indexes each resource with the code of the
   FHIR API, and writes many Bundles in one commit: `COPY` on Postgres, and large transactions on

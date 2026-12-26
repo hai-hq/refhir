@@ -2166,6 +2166,9 @@ async fn routed_search<T>(
         .scope(routing, async {
             let value = work.await;
             let answered = crate::search::ROUTING.with(|routing| routing.path.get());
+            if let Some(setup) = app.search.as_ref() {
+                setup.count(answered);
+            }
             (value, answered)
         })
         .await
