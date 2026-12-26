@@ -362,6 +362,62 @@ pub fn quantity_range(code: &str, start: Option<f64>, end_exclusive: Option<f64>
     }
 }
 
+/// What follows the token in a `pair_key`. A `token_key` has 0 there, so a token range never reads
+/// a pair key.
+const PAIR_MARK: u8 = 1;
+
+/// What follows the token in a `wide_pair_key`.
+const WIDE_PAIR_MARK: u8 = 2;
+
+fn pair_prefix(token: &str, mark: u8) -> Vec<u8> {
+    let mut key = exact_key(token);
+    key.push(mark);
+    key
+}
+
+/// Composite key: a token, then the key of a second value read with it (`number_key`,
+/// `string_key`). The keys of one token sort by that value.
+pub fn pair_key(token: &str, value_key: &[u8]) -> Vec<u8> {
+    let mut key = pair_prefix(token, PAIR_MARK);
+    key.extend_from_slice(value_key);
+    key
+}
+
+/// The pair keys of `token` whose value key is in `values`.
+pub fn pair_range(token: &str, values: &Interval) -> Interval {
+    let mut start = pair_prefix(token, PAIR_MARK);
+    start.extend_from_slice(&values.start);
+    let end = match &values.end {
+        Some(end) => {
+            let mut key = pair_prefix(token, PAIR_MARK);
+            key.extend_from_slice(end);
+            key
+        }
+        None => pair_prefix(token, PAIR_MARK + 1),
+    };
+    Interval {
+        start,
+        end: Some(end),
+    }
+}
+
+/// Composite key for a token read with a value that no single key can place: a range of
+/// quantities.
+pub fn wide_pair_key(token: &str, doc_id: &str) -> Vec<u8> {
+    let mut key = pair_prefix(token, WIDE_PAIR_MARK);
+    key.push(0);
+    key.extend_from_slice(doc_id.as_bytes());
+    key
+}
+
+/// Every `wide_pair_key` of `token`.
+pub fn wide_pair_interval(token: &str) -> Interval {
+    Interval {
+        start: pair_prefix(token, WIDE_PAIR_MARK),
+        end: Some(pair_prefix(token, WIDE_PAIR_MARK + 1)),
+    }
+}
+
 /// Unix milliseconds as an RFC 3339 UTC instant, to the millisecond.
 pub fn rfc3339(ms: u64) -> String {
     let secs = ms / 1000;
@@ -451,6 +507,30 @@ mod tests {
         assert!(interval.contains(&token_key("abc", "p1")));
         assert!(interval.contains(&token_key("abc", "p2")));
         assert!(!interval.contains(&token_key("abd", "p1")));
+    }
+
+    #[test]
+    fn pair_keys_sort_by_value_within_their_token_and_apart_from_token_keys() {
+        let pair = |value: f64, id: &str| pair_key("abc", &number_key(value, id));
+        let above = pair_range("abc", &number_range(Some(5.0), None));
+        assert!(above.contains(&pair(5.0, "o1")));
+        assert!(above.contains(&pair(f64::MAX, "o2")));
+        assert!(!above.contains(&pair(4.9, "o1")));
+        assert!(!above.contains(&pair_key("abd", &number_key(6.0, "o1"))));
+        assert!(!above.contains(&wide_pair_key("abc", "o1")));
+        let below = pair_range("abc", &number_range(None, Some(5.0)));
+        assert!(below.contains(&pair(-1.0, "o1")));
+        assert!(!below.contains(&pair(5.0, "o1")));
+        assert!(!below.contains(&token_key("abc", "o1")));
+
+        let token = token_interval("abc");
+        assert!(!token.contains(&pair(5.0, "o1")));
+        assert!(!token.contains(&wide_pair_key("abc", "o1")));
+        let wide = wide_pair_interval("abc");
+        assert!(wide.contains(&wide_pair_key("abc", "o1")));
+        assert!(!wide.contains(&pair(f64::MAX, "o1")));
+        assert!(!wide.contains(&token_key("abc", "o1")));
+        assert!(!wide.contains(&wide_pair_key("abcd", "o1")));
     }
 
     #[test]

@@ -1,0 +1,11 @@
+# On-demand Linux prices for aws.sh when the AWS Price List API gives none, and for report --prices.
+# Columns, tab-separated: instance type, region, USD per hour, source, date checked.
+m8id.xlarge	eu-north-1	0.2772	https://aws.amazon.com/ec2/pricing/on-demand/	2026-12-25
+m8id.2xlarge	eu-north-1	0.5544	https://aws.amazon.com/ec2/pricing/on-demand/	2026-12-25
+c6i.2xlarge	eu-north-1	0.364	https://aws.amazon.com/ec2/pricing/on-demand/	2026-12-25
+c6i.4xlarge	eu-north-1	0.728	https://aws.amazon.com/ec2/pricing/on-demand/	2026-12-25
+m6id.2xlarge	us-east-1	0.4746	https://aws.amazon.com/ec2/pricing/on-demand/	2026-12-25
+m8id.xlarge	us-east-1	0.26104	https://aws.amazon.com/ec2/pricing/on-demand/	2026-12-25
+m8id.2xlarge	us-east-1	0.52208	https://aws.amazon.com/ec2/pricing/on-demand/	2026-12-25
+c6i.2xlarge	us-east-1	0.34	https://aws.amazon.com/ec2/pricing/on-demand/	2026-12-25
+c6i.4xlarge	us-east-1	0.68	https://aws.amazon.com/ec2/pricing/on-demand/	2026-12-25
