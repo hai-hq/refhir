@@ -161,6 +161,9 @@ fn a_worklist_reads_its_own_patients_however_many_are_active() {
             // The five who match and the one who is not active.
             assert_eq!(work.rows, 6, "{page:?}");
             assert_eq!(reads.summary(), "1 index(es), 1 interval(s)");
+            // Sizing counts the wide range no further than the first limit.
+            assert!(work.sized <= 6 + 64, "{page:?}: sized {}", work.sized);
+            let work = Work { sized: 0, ..work };
             (bundle, work, reads)
         })
     };

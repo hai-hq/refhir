@@ -457,6 +457,20 @@ impl PersistenceReader for SqlitePersistence {
         Ok(live.finish())
     }
 
+    /// SQLite runs in this process, so the rows and the count are two statements.
+    fn index_scan_ids_counted(
+        &self,
+        index_id: &IndexId,
+        read_timestamp: Timestamp,
+        interval: &Interval,
+        limit: usize,
+    ) -> Result<Option<(Vec<IndexScanEntry>, usize)>, PersistError> {
+        let rows =
+            self.index_scan_ids(index_id, read_timestamp, interval, Order::Asc, Some(limit))?;
+        let total = self.index_count(index_id, read_timestamp, interval)?;
+        Ok(Some((rows, total)))
+    }
+
     fn get_persistence_global(
         &self,
         key: PersistenceGlobalKey,
@@ -546,6 +560,38 @@ impl PersistenceReader for SqlitePersistence {
 }
 
 impl SqlitePersistence {
+    /// For each key the row with the latest `ts` (SQLite takes the bare columns from the row of
+    /// `max(ts)`), then the documents of the keys whose latest row is not a tombstone.
+    fn index_count(
+        &self,
+        index_id: &IndexId,
+        read_timestamp: Timestamp,
+        interval: &Interval,
+    ) -> Result<usize, PersistError> {
+        let upper = if interval.end.is_some() {
+            " AND key < ?4"
+        } else {
+            ""
+        };
+        let sql = format!(
+            "SELECT count(DISTINCT document_id) FROM (SELECT document_id, deleted, max(ts) \
+             FROM indexes WHERE index_id = ?1 AND ts <= ?2 AND key >= ?3{upper} GROUP BY key) \
+             WHERE deleted = 0"
+        );
+        let guard = self.read()?;
+        let mut stmt = guard.connection.prepare_cached(&sql).map_err(definite)?;
+        let ts = i64_ts(read_timestamp)?;
+        let index_bytes = index_id.as_bytes();
+        let mut args: Vec<&dyn rusqlite::ToSql> = vec![&index_bytes, &ts, &interval.start];
+        if let Some(end) = &interval.end {
+            args.push(end);
+        }
+        let count: i64 = stmt
+            .query_row(args.as_slice(), |row| row.get(0))
+            .map_err(definite)?;
+        Ok(count as usize)
+    }
+
     fn one_document(
         &self,
         sql: &str,
@@ -916,6 +962,7 @@ mod tests {
         conformance::exercise_index_sizes(&persistence);
         conformance::exercise_index_scan_ranges(&persistence);
         conformance::exercise_older_snapshots(&persistence);
+        conformance::exercise_index_scan_ids_counted(&persistence);
     }
 
     fn temp_db(tag: &str) -> PathBuf {

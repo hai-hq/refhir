@@ -286,6 +286,8 @@ pub struct Work {
     pub sized: usize,
     /// Rows the index range returned.
     pub rows: usize,
+    /// Matches counted in storage for `total`, without listing them.
+    pub counted: usize,
     /// Documents decoded from JSON text.
     pub decoded: usize,
     /// Documents read by id, for the page. They are read together, in one request to storage.
@@ -315,6 +317,7 @@ impl Work {
         ranges: 0,
         sized: 0,
         rows: 0,
+        counted: 0,
         decoded: 0,
         fetched: 0,
         checked: 0,
@@ -333,6 +336,7 @@ impl Work {
             ranges: self.ranges + other.ranges,
             sized: self.sized + other.sized,
             rows: self.rows + other.rows,
+            counted: self.counted + other.counted,
             decoded: self.decoded + other.decoded,
             fetched: self.fetched + other.fetched,
             checked: self.checked + other.checked,
@@ -351,12 +355,13 @@ impl std::fmt::Display for Work {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "searches={} ranges={} sized={} rows={} decoded={} fetched={} checked={} dropped={} \
-             keyed={} retained={} probed={} searched={} index_pages={} checked_pages={}",
+            "searches={} ranges={} sized={} rows={} counted={} decoded={} fetched={} checked={} \
+             dropped={} keyed={} retained={} probed={} searched={} index_pages={} checked_pages={}",
             self.searches,
             self.ranges,
             self.sized,
             self.rows,
+            self.counted,
             self.decoded,
             self.fetched,
             self.checked,
@@ -595,22 +600,36 @@ fn page_from_index(
     // An exact total needs every row of the range counted. Without one, and with a page size, the
     // first rows past the page are enough (one more shows there is a next page), so the read stops
     // there instead of listing the whole range.
+    let mut work = Work::default();
     let (rows, total) = match controls.count {
         Some(count) if !controls.needs_total() => {
             let (rows, more) = scan.first(tx, offset.saturating_add(count))?;
             let total = rows.len() + usize::from(more);
+            work.rows = total;
             (rows, total)
+        }
+        // An exact total of one range is counted in storage, with the first rows of the page.
+        Some(count) if scan.intervals.len() == 1 => {
+            match scan.first_counted(tx, offset.saturating_add(count))? {
+                Some((rows, more, total)) => {
+                    work.rows = rows.len() + usize::from(more);
+                    work.counted = total;
+                    (rows, total)
+                }
+                None => {
+                    let rows = scan.entries(tx)?;
+                    work.rows = rows.len();
+                    let total = rows.len();
+                    (rows, total)
+                }
+            }
         }
         _ => {
             let rows = scan.entries(tx)?;
             let total = rows.len();
+            work.rows = total;
             (rows, total)
         }
-    };
-    // `total` is what the read listed: every row, or the page and the one that shows there is more.
-    let mut work = Work {
-        rows: total,
-        ..Work::default()
     };
     let start = offset.min(rows.len());
     let end = offset
@@ -1667,6 +1686,20 @@ impl Scan {
         more |= rows.len() > wanted;
         rows.truncate(wanted);
         Ok((rows, more))
+    }
+
+    /// `first`, and how many documents `entries` lists, counted in storage in the same request,
+    /// for a scan of one range. `None` when storage cannot count it (see
+    /// `Transaction::index_range_first_counted`).
+    fn first_counted(
+        &self,
+        tx: &mut Transaction,
+        wanted: usize,
+    ) -> Result<Option<(Vec<ScannedEntry>, bool, usize)>, FhirError> {
+        let [interval] = self.intervals.as_slice() else {
+            return Ok(None);
+        };
+        Ok(tx.index_range_first_counted(&self.index, interval.clone(), wanted)?)
     }
 
     /// The rows of the ranges, each with its document as JSON text, each document once, in the order

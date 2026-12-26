@@ -152,6 +152,7 @@ pub(crate) fn suite(p: &PostgresPersistence) {
     conformance::exercise_index_sizes(p);
     conformance::exercise_index_scan_ranges(p);
     conformance::exercise_older_snapshots(p);
+    conformance::exercise_index_scan_ids_counted(p);
 }
 
 /// Makes `tenant` a poison tenant: from now on, every row any other tenant inserts into any
@@ -902,7 +903,12 @@ fn the_hot_queries_read_an_index_range_not_the_table_with_many_tenants() {
         ),
         (
             "index_scan_ids",
-            crate::sql_index_scan_ids(scope, "", "ASC", " LIMIT 50"),
+            crate::sql_index_scan_ids(scope, "", "ASC", " LIMIT 50", false),
+            plan_args("bytea, bigint, bytea", &format!("{index_id}, 100, '\\x'")),
+        ),
+        (
+            "index_scan_ids_counted",
+            crate::sql_index_scan_ids(scope, "", "ASC", " LIMIT 50", true),
             plan_args("bytea, bigint, bytea", &format!("{index_id}, 100, '\\x'")),
         ),
         (

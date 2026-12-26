@@ -115,7 +115,7 @@ Look at the share of these frames in `search.svg`:
 |---|---|
 | `page_by_checking` and `row_matches` | Rows decoded and checked in memory |
 | `index_scan_ids` and `merge_scanned` | Index rows listed for a page or a total |
-| `index_count` | Matches counted in storage for `total` |
+| `index_scan_ids_counted` | The first rows of a page, and the matches counted in storage for `total` |
 | `entries_json` | Documents of the page read by id |
 | `include_entries` | Resources that `_include` and `_revinclude` add |
 | `serde_json` | JSON decode and encode |
