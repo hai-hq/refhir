@@ -18,7 +18,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::http::StatusCode;
 use refhir_database::Database;
@@ -26,7 +26,7 @@ use refhir_fhir::{Catalog, CatalogClock};
 use refhir_persistence::{AuthStore, ConformanceStore, Lease, Persistence};
 use refhir_postgres::{Created, PostgresPersistence, SharedConnections, SharedOptions, Tenant};
 use refhir_server::tenancy::{
-    tenant_secret, validate_public_url, AdminError, CreateTenant, DeleteTenant,
+    tenant_secret, validate_public_url, AdminError, CreateTenant, DeleteTenant, DiskBytes,
     HealthCardsSettings, HostConfig, Routing, TenantAdmin, TenantHost, TenantLimits,
     TenantSettings, TenantState, UpdateTenant,
 };
@@ -41,6 +41,9 @@ use crate::config::{release_from_plan, PackagePlan, ResolvedConfig, Role};
 const DEFAULT_HOST_POOL: usize = 16;
 /// How often the registry is read even when no change was announced.
 const REGISTRY_POLL: Duration = Duration::from_secs(5);
+/// How often tenants whose disk is due to be measured are looked for, when `[tenants]
+/// disk_check_interval` is set.
+const DISK_POLL: Duration = Duration::from_secs(60);
 /// How often deleted tenants past their grace period are looked for.
 const PURGE_EVERY: Duration = Duration::from_secs(60);
 /// How often a tenant whose lease another process holds asks for it again.
@@ -419,6 +422,20 @@ impl Manager {
                     manager.purge_due();
                 })
                 .expect("purge thread");
+            // A thread of its own, so that `storage_bytes`, which a limit rests on, never waits.
+            if let Some(every) = self.cfg.tenants.disk_check_interval {
+                let manager = self.clone();
+                std::thread::Builder::new()
+                    .name("refhir-disk".into())
+                    .spawn(move || {
+                        let mut measured = HashMap::new();
+                        loop {
+                            manager.measure_disks(every, &mut measured);
+                            std::thread::sleep(every.min(DISK_POLL));
+                        }
+                    })
+                    .expect("disk thread");
+            }
             let manager = self;
             std::thread::Builder::new()
                 .name("refhir-storage".into())
@@ -1164,19 +1181,49 @@ impl Manager {
         }
     }
 
-    fn measure_storage(&self) {
-        let opened: Vec<(String, Arc<Opened>)> = self
-            .entries
+    fn opened_tenants(&self) -> Vec<(String, Arc<Opened>)> {
+        self.entries
             .lock()
             .expect("entries")
             .iter()
             .filter_map(|(name, entry)| entry.opened.clone().map(|opened| (name.clone(), opened)))
-            .collect();
-        for (name, opened) in opened {
+            .collect()
+    }
+
+    fn measure_storage(&self) {
+        for (name, opened) in self.opened_tenants() {
             match opened.persistence.storage_usage() {
                 Ok(usage) => self.host.set_storage(&name, usage.bytes()),
                 Err(err) => tracing::warn!("cannot measure what tenant `{name}` stores: {err}"),
             }
+        }
+    }
+
+    /// Measures the disk of the open tenants that are not in `measured` within `every`. One that
+    /// could not be measured waits its turn again like the rest.
+    fn measure_disks(&self, every: Duration, measured: &mut HashMap<String, Instant>) {
+        measured.retain(|_, at| at.elapsed() < every);
+        for (name, opened) in self.opened_tenants() {
+            if measured.contains_key(&name) {
+                continue;
+            }
+            self.measure_disk(&name, &opened);
+            measured.insert(name, Instant::now());
+        }
+    }
+
+    /// Apart from `storage_usage`, whose figure a limit rests on: if this one cannot be had, that
+    /// one still is, and the last disk figures stand with their age.
+    fn measure_disk(&self, name: &str, opened: &Opened) {
+        match opened.persistence.disk_usage() {
+            Ok(usage) => self.host.set_disk(
+                name,
+                DiskBytes {
+                    records: usage.records(),
+                    audit: usage.audit,
+                },
+            ),
+            Err(err) => tracing::warn!("cannot measure the disk tenant `{name}` takes: {err}"),
         }
     }
 
@@ -1471,6 +1518,7 @@ impl TenantAdmin for Manager {
                     "bytes": usage.bytes(),
                 });
             }
+            self.measure_disk(name, &opened);
         }
         Ok(body)
     }

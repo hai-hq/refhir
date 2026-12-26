@@ -9,8 +9,9 @@ use std::collections::BTreeMap;
 
 use refhir_fhirpath::{days_in_month, Expr, Host, Model};
 use refhir_types::{
-    number_key, number_range, quantity_key, quantity_range, string_at_most, string_exact,
-    string_key, string_span, token_key, valid_id, IndexId, Interval,
+    number_key, number_range, pair_key, pair_range, quantity_key, quantity_range, string_at_most,
+    string_exact, string_interval, string_key, string_span, token_key, valid_id,
+    wide_pair_interval, wide_pair_key, IndexId, Interval,
 };
 use serde_json::Value;
 
@@ -88,6 +89,9 @@ pub enum Probe<'a> {
     Dates(Vec<Interval>),
     /// Inclusive start, exclusive end, over number or quantity keys.
     Range(Interval),
+    /// Ranges of the pair keys of a composite (`pair_keys`): one token, and the values of the
+    /// second component that can match.
+    Pairs(Vec<Interval>),
     /// The ranges of a position index that hold every place within a distance: more than the
     /// places within it, never fewer. `narrow` says the circle is small.
     Cells {
@@ -300,10 +304,13 @@ impl Extractor {
             return Probe::Tokens(tokens);
         }
         match &self.source {
-            Source::Composite { parts, .. } => {
-                let first = query.split('$').next().unwrap_or(query);
-                probe_kind(parts.first().map(|part| part.kind), first)
-            }
+            Source::Composite { parts, .. } => match pair_probe(parts, query) {
+                Some(intervals) => Probe::Pairs(intervals),
+                None => {
+                    let first = query.split('$').next().unwrap_or(query);
+                    probe_kind(parts.first().map(|part| part.kind), first)
+                }
+            },
             Source::Near => match Near::parse(query).and_then(|near| near.cells()) {
                 Some(cells) => Probe::Cells {
                     ranges: cells.ranges,
@@ -396,7 +403,22 @@ impl Extractor {
     ///
     /// A date is left out too. A period with no end that was stored by a release before `keys` gave
     /// it `OPEN_END_KEY` has only the key of its start until it is written again.
+    ///
+    /// A composite is complete for a query that its pair keys narrow (`pair_probe`). Schema
+    /// migration 5 (6 on Postgres) rebuilt each composite index when pair keys were added.
     pub fn index_is_complete(&self, base: &str, query: &str) -> bool {
+        if let Source::Composite { focus, parts } = &self.source {
+            return pair_probe(parts, query).is_some()
+                && parts.iter().all(|part| !part.expr.depends_on_host())
+                && focus
+                    .union_operands()
+                    .iter()
+                    .any(|operand| operand.root_name().is_none_or(|root| root == base))
+                && focus
+                    .union_operands()
+                    .iter()
+                    .all(|operand| !operand.depends_on_host());
+        }
         let kept = match self.kind {
             SearchKind::Token | SearchKind::Reference | SearchKind::Uri => true,
             SearchKind::String => !query.contains('\0'),
@@ -482,8 +504,13 @@ impl Extractor {
         let mut rows = match self.probe("") {
             Probe::Token(_) | Probe::Tokens(_) => token_rows(index, id, &values),
             Probe::Prefix(_) | Probe::Dates(_) => string_rows(index, id, &values),
-            Probe::Range(_) | Probe::Cells { .. } | Probe::Scan => Vec::new(),
+            Probe::Range(_) | Probe::Pairs(_) | Probe::Cells { .. } | Probe::Scan => Vec::new(),
         };
+        rows.extend(
+            self.pair_keys(resource, id, path_model, host)
+                .into_iter()
+                .map(|key| (index.clone(), key)),
+        );
         let open = self.open_period_texts(resource, path_model, host);
         if self.indexes_spans() {
             let texts = values
@@ -575,14 +602,83 @@ impl Extractor {
             }
             _ => return Vec::new(),
         };
-        let mut texts = Vec::new();
-        if ranges.iter().any(|range| range.0 == NO_START) {
-            texts.push(OPEN_START_KEY);
+        open_texts(&ranges)
+    }
+
+    /// The pair keys of a composite whose first component is a token and whose second is a number,
+    /// a quantity, or a date: for each item the focus reads, each token of it with each value of
+    /// the second component (`pair_key`). A search of both then reads the values that can match
+    /// within the token (`pair_probe`), not every resource with the token.
+    ///
+    /// A number and a quantity are keyed by their value (`number_key`), whatever the unit: a query
+    /// with a unit reads the values and the match checks the unit. A quantity that is a range has
+    /// a wide key in place of a value, which every probe of the token reads. A date is keyed as the
+    /// date index keys it (`string_key` of its text, and the keys of an open period).
+    fn pair_keys(
+        &self,
+        resource: &Value,
+        id: &str,
+        path_model: &Model,
+        host: &dyn Host,
+    ) -> Vec<Vec<u8>> {
+        let Source::Composite { focus, parts } = &self.source else {
+            return Vec::new();
+        };
+        let Some((first, second)) = pair_parts(parts) else {
+            return Vec::new();
+        };
+        let mut keys = Vec::new();
+        for node in focus_nodes(focus, resource, path_model, host) {
+            let tokens = path_strings(first.kind, &first.expr, &node, path_model, host);
+            if tokens.is_empty() {
+                continue;
+            }
+            let mut values = Vec::new();
+            let mut wide = false;
+            match second.kind {
+                SearchKind::Number => {
+                    let items = eval_items(&second.expr, &node, path_model, host);
+                    values.extend(
+                        numbers_of(&items)
+                            .into_iter()
+                            .filter(|value| value.is_finite())
+                            .map(|value| number_key(value, id)),
+                    );
+                }
+                SearchKind::Quantity => {
+                    let items = eval_items(&second.expr, &node, path_model, host);
+                    for span in quantities_of(&items) {
+                        if span.start == span.end && span.exact == span.start {
+                            if span.exact.is_finite() {
+                                values.push(number_key(span.exact, id));
+                            }
+                        } else {
+                            wide = true;
+                        }
+                    }
+                }
+                SearchKind::Date => {
+                    let ranges = date_ranges(&second.expr, &node, path_model, host);
+                    values.extend(
+                        path_strings(second.kind, &second.expr, &node, path_model, host)
+                            .iter()
+                            .map(String::as_str)
+                            .chain(open_texts(&ranges))
+                            .map(|text| string_key(text, id)),
+                    );
+                }
+                _ => {}
+            }
+            for token in &tokens {
+                keys.extend(values.iter().map(|value| pair_key(token, value)));
+                if wide {
+                    keys.push(wide_pair_key(token, id));
+                }
+            }
         }
-        if ranges.iter().any(|range| range.1 == NO_END) {
-            texts.push(OPEN_END_KEY);
-        }
-        texts
+        keys.sort();
+        keys.dedup();
+        keys
     }
 
     pub fn indexed(&self, resource: &Value, path_model: &Model, host: &dyn Host) -> Vec<String> {
@@ -980,6 +1076,63 @@ fn search_kind(param_type: &str) -> Option<SearchKind> {
     })
 }
 
+/// The first and second component of a composite that has pair keys (`Extractor::pair_keys`): a
+/// token, then a number, a quantity, or a date.
+fn pair_parts(parts: &[Part]) -> Option<(&Part, &Part)> {
+    match parts {
+        [first, second]
+            if first.kind == SearchKind::Token
+                && matches!(
+                    second.kind,
+                    SearchKind::Number | SearchKind::Quantity | SearchKind::Date
+                ) =>
+        {
+            Some((first, second))
+        }
+        _ => None,
+    }
+}
+
+/// The ranges of pair keys that hold every item that matches `query`, a token and a value: the
+/// probe of the value as its own kind would read it, within the token. A quantity reads the values
+/// whatever their unit, and the wide keys of the token. `None` when the composite has no pair keys,
+/// or the probe of the value cannot narrow (`ne`, a date `ap`).
+fn pair_probe(parts: &[Part], query: &str) -> Option<Vec<Interval>> {
+    let (first, second) = pair_parts(parts)?;
+    let (token, value) = query.split_once('$')?;
+    if value.contains('$') || probe_kind(Some(first.kind), token) != Probe::Token(token) {
+        return None;
+    }
+    let values = match second.kind {
+        SearchKind::Number => match number_probe(value) {
+            Probe::Range(interval) => vec![interval],
+            _ => return None,
+        },
+        SearchKind::Quantity => {
+            let (op, rest) = split_prefix(value);
+            let (span, _, _) = quantity_query(rest)?;
+            match bound_probe(op, &span, "") {
+                Probe::Range(interval) => vec![interval],
+                _ => return None,
+            }
+        }
+        SearchKind::Date => match date_probe(value) {
+            Probe::Dates(intervals) => intervals,
+            Probe::Prefix(text) => vec![string_interval(text)],
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let mut intervals: Vec<Interval> = values
+        .iter()
+        .map(|interval| pair_range(token, interval))
+        .collect();
+    if second.kind == SearchKind::Quantity {
+        intervals.push(wide_pair_interval(token));
+    }
+    Some(intervals)
+}
+
 fn probe_kind(kind: Option<SearchKind>, query: &str) -> Probe<'_> {
     match kind {
         Some(SearchKind::Token | SearchKind::Reference | SearchKind::Uri) => Probe::Token(query),
@@ -989,6 +1142,19 @@ fn probe_kind(kind: Option<SearchKind>, query: &str) -> Probe<'_> {
         Some(SearchKind::Quantity) => quantity_probe(query),
         _ => Probe::Scan,
     }
+}
+
+/// The open period keys (`OPEN_START_KEY`, `OPEN_END_KEY`) that dates read as `ranges` are also
+/// indexed under.
+fn open_texts(ranges: &[Range]) -> Vec<&'static str> {
+    let mut texts = Vec::new();
+    if ranges.iter().any(|range| range.0 == NO_START) {
+        texts.push(OPEN_START_KEY);
+    }
+    if ranges.iter().any(|range| range.1 == NO_END) {
+        texts.push(OPEN_END_KEY);
+    }
+    texts
 }
 
 /// The keys a period with no start, and a period with no end, are also indexed under: dates that
@@ -2744,6 +2910,206 @@ mod tests {
         });
         assert!(!extractor.matches(&resource, "a$2", &model, &host));
         assert!(extractor.matches(&resource, "b$2", &model, &host));
+    }
+
+    /// A composite of a token `code` and a `kind` read from `amount`, on each component.
+    fn pair_composite(kind: &str) -> super::Extractor {
+        let mut kinds = BTreeMap::new();
+        kinds.insert(
+            "http://example.org/sp/code".to_string(),
+            "token".to_string(),
+        );
+        kinds.insert("http://example.org/sp/amount".to_string(), kind.to_string());
+        compile_parameter(
+            &json!({
+                "code": "code-amount",
+                "type": "composite",
+                "expression": "Observation.component",
+                "component": [
+                    {"definition": "http://example.org/sp/code", "expression": "code"},
+                    {"definition": "http://example.org/sp/amount", "expression": "amount"}
+                ]
+            }),
+            &kinds,
+        )
+        .unwrap()
+    }
+
+    fn with_amounts(amounts: &[Value]) -> Value {
+        let component: Vec<Value> = amounts
+            .iter()
+            .map(|amount| {
+                json!({"code": {"coding": [{"system": "http://loinc.org", "code": "72514-3"}]},
+                    "amount": amount})
+            })
+            .collect();
+        json!({"resourceType": "Observation", "component": component})
+    }
+
+    /// Checks that every stored value a query matches has a key in the ranges its probe reads, and
+    /// that the probe reads pair ranges for each query in `narrowed`.
+    fn pair_probe_holds_every_match(kind: &str, stored: &[Value], queries: &[String]) {
+        let host = EmptyHost;
+        let model = Model::new();
+        let extractor = pair_composite(kind);
+        let index = IndexId::new("Observation/code-amount");
+        let mut matched = 0;
+        for amount in stored {
+            let resource = with_amounts(std::slice::from_ref(amount));
+            let keys: Vec<Vec<u8>> = extractor
+                .keys(&resource, "o1", &index, &model, &host)
+                .into_iter()
+                .map(|(_, key)| key)
+                .collect();
+            for query in queries {
+                let Probe::Pairs(ranges) = extractor.probe(query) else {
+                    panic!("{query} does not read pair keys");
+                };
+                if !extractor.matches(&resource, query, &model, &host) {
+                    continue;
+                }
+                matched += 1;
+                assert!(
+                    keys.iter()
+                        .any(|key| ranges.iter().any(|range| range.contains(key))),
+                    "{query} matches {amount} but reads none of its keys"
+                );
+            }
+        }
+        assert!(
+            matched > queries.len(),
+            "too few matches to test: {matched}"
+        );
+    }
+
+    fn pair_queries(values: &[&str], ops: &[&str], tokens: &[&str], units: &[&str]) -> Vec<String> {
+        let mut queries = Vec::new();
+        for token in tokens {
+            for op in ops {
+                for value in values {
+                    for unit in units {
+                        queries.push(format!("{token}${op}{value}{unit}"));
+                    }
+                }
+            }
+        }
+        queries
+    }
+
+    const PAIR_OPS: [&str; 9] = ["", "eq", "gt", "lt", "ge", "le", "sa", "eb", "ap"];
+    const PAIR_TOKENS: [&str; 2] = ["http://loinc.org|72514-3", "72514-3"];
+
+    #[test]
+    fn a_quantity_pair_probe_reads_every_value_that_matches() {
+        let point = |value: f64, unit: &str| json!({"value": value, "unit": unit, "system": "http://unitsofmeasure.org", "code": unit});
+        let mut stored = Vec::new();
+        for value in [
+            -3.0, 0.0, 0.5, 4.0, 4.99, 5.0, 5.004, 5.005, 5.0051, 5.01, 5.5, 6.0, 10.0, 100.0,
+        ] {
+            stored.push(point(value, "{score}"));
+            stored.push(point(value, "mg"));
+        }
+        stored.push(json!({"value": 5.005}));
+        stored.push(json!({"low": point(2.0, "mg"), "high": point(8.0, "mg")}));
+        stored.push(json!({"low": point(6.0, "mg")}));
+        stored.push(json!({"high": point(1.0, "mg")}));
+        let queries = pair_queries(
+            &["5", "5.0", "5.005", "-3", "0", "100", "4.995"],
+            &PAIR_OPS,
+            &PAIR_TOKENS,
+            &["", "|mg", "|http://unitsofmeasure.org|mg", "||mg"],
+        );
+        pair_probe_holds_every_match("quantity", &stored, &queries);
+    }
+
+    #[test]
+    fn a_number_pair_probe_reads_every_value_that_matches() {
+        let stored: Vec<Value> = [-3.0, 0.0, 0.5, 4.99, 5.0, 5.004, 5.005, 5.01, 6.0, 100.0]
+            .iter()
+            .map(|value| json!(value))
+            .chain([json!(5), json!(-3)])
+            .collect();
+        let queries = pair_queries(
+            &["5", "5.0", "5.005", "-3", "0", "100"],
+            &PAIR_OPS,
+            &PAIR_TOKENS,
+            &[""],
+        );
+        pair_probe_holds_every_match("number", &stored, &queries);
+    }
+
+    #[test]
+    fn a_date_pair_probe_reads_every_value_that_matches() {
+        let stored = vec![
+            json!("2019"),
+            json!("2019-10"),
+            json!("2019-10-03"),
+            json!("2019-10-03T23:30:00-05:00"),
+            json!("2019-10-03T00:30:00+14:00"),
+            json!("2019-10-04T00:00:00Z"),
+            json!("2020-01-01"),
+            json!({"start": "2019-10-01", "end": "2019-10-10"}),
+            json!({"start": "2019-10-05"}),
+            json!({"end": "2019-10-02"}),
+            json!({"start": "2010", "end": "2030"}),
+        ];
+        let ops: Vec<&str> = PAIR_OPS.into_iter().filter(|op| *op != "ap").collect();
+        let queries = pair_queries(
+            &[
+                "2019-10-03",
+                "2019-10",
+                "2019",
+                "2019-10-03T12:00:00Z",
+                "2020",
+            ],
+            &ops,
+            &PAIR_TOKENS,
+            &[""],
+        );
+        pair_probe_holds_every_match("date", &stored, &queries);
+    }
+
+    #[test]
+    fn a_pair_probe_reads_one_token_and_falls_back_when_it_cannot_narrow() {
+        let host = EmptyHost;
+        let model = Model::new();
+        let extractor = pair_composite("quantity");
+        let index = IndexId::new("Observation/code-amount");
+        let resource = with_amounts(&[json!({"value": 6.0, "code": "mg"})]);
+        let keys: Vec<Vec<u8>> = extractor
+            .keys(&resource, "o1", &index, &model, &host)
+            .into_iter()
+            .map(|(_, key)| key)
+            .collect();
+        let Probe::Pairs(other) = extractor.probe("http://loinc.org|8867-4$gt5") else {
+            panic!("no pair probe");
+        };
+        assert!(!keys
+            .iter()
+            .any(|key| other.iter().any(|range| range.contains(key))));
+        // The token keys stay, for a search of the token alone.
+        assert!(keys
+            .iter()
+            .any(|key| token_interval("72514-3").contains(key)));
+        for query in ["72514-3$ne5", "72514-3$gt5$1", "72514-3"] {
+            assert!(
+                !matches!(extractor.probe(query), Probe::Pairs(_)),
+                "{query}"
+            );
+        }
+        let concept = {
+            let mut kinds = BTreeMap::new();
+            kinds.insert("u/code".to_string(), "token".to_string());
+            kinds.insert("u/value".to_string(), "token".to_string());
+            compile_parameter(
+                &json!({"code": "code-value", "type": "composite", "expression": "Observation",
+                    "component": [{"definition": "u/code", "expression": "code"},
+                        {"definition": "u/value", "expression": "value"}]}),
+                &kinds,
+            )
+            .unwrap()
+        };
+        assert_eq!(concept.probe("a$b"), Probe::Token("a"));
     }
 
     #[test]

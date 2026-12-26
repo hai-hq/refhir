@@ -65,6 +65,7 @@ pub struct TenantsSection {
     pub export_on_delete: Option<bool>,
     pub delete_hook: Option<String>,
     pub storage_check_interval: Option<String>,
+    pub disk_check_interval: Option<String>,
     pub limits: Option<refhir_server::tenancy::TenantLimits>,
     pub allow_row_security_bypass: Option<bool>,
 }
@@ -98,6 +99,9 @@ pub struct TenantsConfig {
     pub delete_hook: Option<String>,
     /// How often each tenant's storage is measured.
     pub storage_check_interval: std::time::Duration,
+    /// How often each tenant's disk is measured in the background. `None`: only when a tenant is
+    /// asked for (`GET /admin/tenants/{name}`).
+    pub disk_check_interval: Option<std::time::Duration>,
     /// The limits of a tenant that sets none of its own.
     pub limits: refhir_server::tenancy::TenantLimits,
     /// Whether to serve every tenant as a role that row-level security does not bind (a
@@ -120,6 +124,7 @@ impl Default for TenantsConfig {
             export_on_delete: true,
             delete_hook: None,
             storage_check_interval: std::time::Duration::from_secs(300),
+            disk_check_interval: None,
             limits: Default::default(),
             allow_row_security_bypass: false,
         }
@@ -177,6 +182,18 @@ impl TenantsConfig {
                 return Err("tenants.storage_check_interval must be longer than 0".into());
             }
             self.storage_check_interval = every;
+        }
+        if let Some(every) = &file.disk_check_interval {
+            let every = parse_duration(every)
+                .map_err(|err| format!("tenants.disk_check_interval: {err}"))?;
+            if every.is_zero() {
+                return Err(
+                    "tenants.disk_check_interval must be longer than 0: leave it out to measure a \
+                     tenant's disk only when it is asked for"
+                        .into(),
+                );
+            }
+            self.disk_check_interval = Some(every);
         }
         if let Some(limits) = &file.limits {
             limits

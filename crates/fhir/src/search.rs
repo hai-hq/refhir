@@ -1616,6 +1616,8 @@ fn probe_ranges(probe: Probe<'_>) -> Option<(u8, Vec<Interval>)> {
             TOKEN_RANK,
             tokens.iter().map(|text| token_interval(text)).collect(),
         ),
+        // A part of the range of one token.
+        Probe::Pairs(intervals) => (TOKEN_RANK, intervals),
         Probe::Prefix(text) => (2, vec![string_interval(text)]),
         Probe::Dates(intervals) => (DATE_RANK, intervals),
         Probe::Range(interval) => (3, vec![interval]),
@@ -1744,10 +1746,16 @@ fn candidates(model: &ResourceModel, clauses: &[Clause]) -> Vec<Candidate> {
         let Some(param) = model.ready_param(name) else {
             continue;
         };
-        // Every alternative needs a range, or the clause cannot narrow the read at all.
-        let Some(ranges) = values
+        let probes: Vec<Probe<'_>> = values
             .iter()
-            .map(|value| probe_ranges(param.extractor.probe(value)))
+            .map(|value| param.extractor.probe(value))
+            .collect();
+        // The keys of a pair range differ in the value too, not in the id only.
+        let pairs = probes.iter().any(|probe| matches!(probe, Probe::Pairs(_)));
+        // Every alternative needs a range, or the clause cannot narrow the read at all.
+        let Some(ranges) = probes
+            .into_iter()
+            .map(probe_ranges)
             .collect::<Option<Vec<_>>>()
         else {
             continue;
@@ -1775,7 +1783,7 @@ fn candidates(model: &ResourceModel, clauses: &[Clause]) -> Vec<Candidate> {
                     .all(|value| param.extractor.index_proves(value)),
             complete: complete_index(model, param, values),
             reference: param.extractor.kind() == SearchKind::Reference,
-            one_token: widest == TOKEN_RANK && intervals.len() == 1,
+            one_token: widest == TOKEN_RANK && intervals.len() == 1 && !pairs,
             intervals,
         });
     }

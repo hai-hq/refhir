@@ -78,6 +78,7 @@ mod basis;
 mod bundle_if_match;
 mod bundle_reads;
 mod cached_rows;
+mod composite_search;
 mod criteria;
 mod date_search;
 mod driving_index;

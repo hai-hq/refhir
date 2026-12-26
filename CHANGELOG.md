@@ -10,8 +10,39 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
 
 ## [Unreleased]
 
+### Added
+
+- **What a tenant takes on disk.** `GET /admin/tenants/{name}` answers `served.disk_bytes`, the disk
+  the tenant's records take: every version of every resource (deleted ones included), attachments,
+  search rows, and the tenant's share of the Postgres indexes on them. `served.audit_bytes` is the
+  same for its audit trail, and is not part of `disk_bytes`. Installed packages are in neither. Both
+  are estimates, since tenants share tables, and `served.disk_measured_seconds_ago` is their age.
+  They are measured when that tenant is asked for. The list of tenants and `GET /admin/metrics`
+  (`refhir_tenant_disk_bytes`, `refhir_tenant_audit_bytes`, `refhir_tenant_disk_measured_seconds_ago`)
+  show the last figures and measure nothing. The new `[tenants] disk_check_interval`, off by default,
+  also measures every tenant in the background that often.
+  `storage_bytes` and the limit on it do not change. See
+  [What a tenant takes on disk](docs/clustering.md#what-a-tenant-takes-on-disk).
+
 ### Fixed
 
+- **A composite search of a code and a value reads the index rows that can match.** A search such as
+  `Observation?code-value-quantity=http://loinc.org|72514-3$gt5.005` read every Observation with the
+  code, and then compared the value of each one. On 1,000 patients it read 24,378 Observations for
+  1,848 matches. Now it reads 1,848 index rows. The matches do not change. Without `_sort`, they now
+  come in the order of the value. A composite index now holds a pair key for each code and value,
+  when the first component is a token and the second is a number, a quantity, or a date. **Schema
+  migration 5 (6 on Postgres, 9 in the shared tenant layout) makes the first start after an upgrade
+  rebuild each composite index.** On 1,000 patients, this grew the database from 8.35 GB to 8.95 GB.
+  The server runs these backfills as it starts, before it answers requests. The migration is
+  forward-only. After the upgrade, a 0.2.1 binary refuses to start on the database. Back up the
+  database first, as for any migration ([Schema migrations](docs/migrations.md)).
+- **A backfill writes only the keys that change.** A backfill wrote every key of each changed
+  resource again, and each one became a second row. It also read each stored key with its whole
+  document. Now it reads the keys alone, keeps the rows of the keys that do not change, and writes
+  the new keys. On 1,000 patients, the old way grew the database to 11.05 GB in place of 8.95 GB,
+  and used more than 4 GB of memory before it wrote the first resource. On the XS data set, the
+  first start after this upgrade grows the database from 168 MB to 178 MB, in place of 212 MB.
 - **A compartment search reads the resources of its compartment.** `GET /Patient/{id}/Condition`
   read every Condition and kept those of the patient. Now it reads the Conditions that the index of
   each compartment parameter lists for the patient. A search by a token that is limited to one
@@ -801,7 +832,6 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   shape of the terminology operations over `/sync` (flat names) and of instance-level operations such
   as `ChargeItemDefinition/$apply` (`{id, resource}`).
 
-
 ## [0.0.4] - 2026-10-27
 
 ### Added
@@ -1117,7 +1147,6 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   `--references fhir` stays lenient. A resource that already holds a dangling reference of this
   kind is not changed, but a later update that keeps it is refused. See
   [FHIR API](docs/fhir-api.md#reference-checking).
-
 
 ## [0.0.2] - 2026-10-19
 

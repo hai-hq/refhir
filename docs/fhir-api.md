@@ -241,6 +241,12 @@ resource gets its time the next time it is written.
   leave to be read, so a parameter whose index decides the match (`status`, `schedule`) keeps a
   search small, and one that has to be checked against each document (a date range) costs a little
   for every Slot it is checked against.
+- **A composite search of a code and a value reads the values that can match.**
+  `Observation?code-value-quantity=http://loinc.org|72514-3$gt5` reads the index rows of that code
+  whose value is above 5. It does not read every Observation with the code. This applies when the
+  first component is a token and the second is a number, a quantity, or a date. The index holds a
+  quantity by its value. When the search names a unit, the match checks the unit. Without `_sort`,
+  the matches come in the order of the value.
 - **`near` finds places by distance** (`Location?near=6.45|3.40|10|km`: latitude, longitude, then
   the distance and its units). The units are kilometres when they are left out (`mi` is miles),
   and a search that names no distance reaches 10. A place is found when it is no farther from the

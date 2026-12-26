@@ -98,7 +98,9 @@ fn postgres_reads_the_narrowest_index_and_answers_as_sqlite_does() {
             server.import(&json!({
                 "resourceType": "Observation", "id": format!("o{n:03}"), "status": "final",
                 "code": {"coding": [{"system": "http://loinc.org", "code": "8867-4"}]},
-                "subject": {"reference": if n % 25 == 0 { "Patient/p001" } else { "Patient/p002" }}
+                "subject": {"reference": if n % 25 == 0 { "Patient/p001" } else { "Patient/p002" }},
+                "valueQuantity": {"value": f64::from(n % 50) / 5.0, "unit": "{score}",
+                    "system": "http://unitsofmeasure.org", "code": "{score}"}
             }));
         }
     }
@@ -125,6 +127,12 @@ fn postgres_reads_the_narrowest_index_and_answers_as_sqlite_does() {
             "Observation",
             json!({"code": "http://loinc.org|8867-4", "patient": "Patient/p001"}),
             "Observation/subject",
+        ),
+        // The values of one code above a bound: a range of the composite index, in value order.
+        (
+            "Observation",
+            json!({"code-value-quantity": "http://loinc.org|8867-4$gt8.5"}),
+            "Observation/code-value-quantity",
         ),
     ];
     for (type_name, query, index) in &queries {
