@@ -65,6 +65,7 @@ func write(out string, draft bool, table string, folders []string) error {
 			return err
 		}
 		addPrices(r, added)
+		runDirs[r.ID] = folder
 		// The rules are checked again here, from the data: the list in the file is for the reader.
 		for _, problem := range r.Check() {
 			reasons = append(reasons, r.ID+": "+problem)
@@ -104,7 +105,12 @@ func build(runs []*run.Run, reasons []string) *report {
 	r.line("Each number is the median of the repeats, with the range of the repeats in brackets.\n")
 	r.setup(runs)
 	by := map[string][]*run.Run{}
+	var suiteD []*run.Run
 	for _, each := range runs {
+		if isSuiteD(each) {
+			suiteD = append(suiteD, each)
+			continue
+		}
 		by[each.Suite] = append(by[each.Suite], each)
 	}
 	if rest := by["rest"]; len(rest) > 0 {
@@ -118,6 +124,9 @@ func build(runs []*run.Run, reasons []string) *report {
 	}
 	if replay := by["replay"]; len(replay) > 0 {
 		r.replay(replay)
+	}
+	if len(suiteD) > 0 {
+		r.suiteD(suiteD)
 	}
 	return r
 }

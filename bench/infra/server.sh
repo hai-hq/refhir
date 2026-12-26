@@ -4,6 +4,8 @@
 # can read.
 #   server.sh stop
 #   server.sh start
+#   server.sh restart soft|hard   stops it (SIGTERM, or SIGKILL when hard) and starts it again on
+#                                 the same database, with the settings of the last start
 #   server.sh running      fails when the server has ended
 set -euo pipefail
 dir=${BENCH_DIR:-/opt/refhir-bench}
@@ -13,6 +15,7 @@ pidfile=$data/refhir.pid
 stop() {
   [ -e "$pidfile" ] || return 0
   pid=$(cat "$pidfile")
+  [ "${1:-soft}" != hard ] || kill -KILL "$pid" 2> /dev/null || true
   if kill -TERM "$pid" 2> /dev/null; then
     for _ in $(seq 1 300); do kill -0 "$pid" 2> /dev/null || break; sleep 0.1; done
     kill -KILL "$pid" 2> /dev/null || true
@@ -23,22 +26,34 @@ stop() {
 case "$1" in
   stop) stop ;;
   running) grep -q . "/proc/$(cat "$pidfile")/cmdline" ;; # a process that ended has none
+  restart)
+    [ -e "$data/start.env" ] || { echo "server.sh: no earlier start to repeat" >&2; exit 1; }
+    stop "${2:-soft}"
+    sed 's/^BENCH_STATE=.*/BENCH_STATE=keep/' "$data/start.env" | "$0" start
+    ;;
   start)
     umask 077
     mkdir -p "$data"
+    cat > "$data/start.env.new"
+    mv "$data/start.env.new" "$data/start.env"
     set -a
     # shellcheck source=/dev/null
-    . /dev/stdin
+    . "$data/start.env"
     set +a
     stop
     # The config comes in base64: it has lines and quotes of its own.
-    { echo "$BENCH_CONFIG_B64" | base64 -d; printf '\n[conformance]\npackage_bundle = "%s/refhir-packages.bundle"\n' "$dir"; } > "$data/refhir.toml"
+    { echo "$BENCH_CONFIG_B64" | base64 -d | sed "s#{data}#$data#g"; printf '\n[conformance]\npackage_bundle = "%s/refhir-packages.bundle"\n' "$dir"; } > "$data/refhir.toml"
     flags=(--config "$data/refhir.toml" --bind "0.0.0.0:8080" --export-dir "$data/export")
+    if [ "$BENCH_STATE" != keep ]; then rm -rf "$data/search"; fi # a search index of the last start
     if [ "$BENCH_BACKEND" = sqlite ]; then
-      rm -f "$data"/refhir.sqlite*
-      [ "$BENCH_STATE" = empty ] || cp --reflink=auto "$dir/refhir.sqlite" "$data/refhir.sqlite"
+      if [ "$BENCH_STATE" != keep ]; then
+        rm -f "$data"/refhir.sqlite*
+        [ "$BENCH_STATE" = empty ] || cp --reflink=auto "$dir/refhir.sqlite" "$data/refhir.sqlite"
+      fi
       flags+=(--sqlite "$data/refhir.sqlite")
     fi # else REFHIR_POSTGRES_URL is in the environment
+    # A Postgres database of many tenants. REFHIR_ADMIN_TOKEN is in the environment.
+    [ "${BENCH_TENANTS:-0}" = 0 ] || flags+=(--all-tenants)
     [ "$BENCH_ROLE" = server ] || flags+=(--role replica --primary-url "$BENCH_PRIMARY_URL")
     if [ "${BENCH_SMART:-0}" = 1 ]; then # its two secrets are in the environment too
       # SMART needs a login to be configured. The harness never uses it: it signs in as a client of
@@ -54,5 +69,5 @@ case "$1" in
     nohup setsid "$dir/refhir" "${flags[@]}" > "$data/refhir.log" 2>&1 < /dev/null &
     echo $! > "$pidfile"
     ;;
-  *) echo "server.sh: start, stop or running" >&2; exit 2 ;;
+  *) echo "server.sh: start, stop, restart or running" >&2; exit 2 ;;
 esac

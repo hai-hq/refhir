@@ -1,7 +1,8 @@
 // hostd runs on each machine of a benchmark and tells the harness about it: the hardware, the clock
-// offset, how ReFHIR was started, and the CPU and memory its processes have used.
+// offset, how ReFHIR was started, the CPU and memory its processes have used, and the size of
+// the folders it is given.
 //
-//	hostd --listen 10.0.0.2:9180 --role server --process refhir --sqlite /data/refhir.sqlite
+//	hostd --listen 10.0.0.2:9180 --role server --process refhir --sqlite /data/refhir.sqlite --disk search=/data/run/search
 //
 // It answers anyone who can reach it, with passwords and tokens removed. Bind it to the private
 // network of the benchmark.
@@ -10,6 +11,7 @@ package main
 import (
 	"encoding/json"
 	"flag"
+	"fmt"
 	"log"
 	"net/http"
 	"strings"
@@ -23,6 +25,15 @@ func main() {
 	role := flag.String("role", "", "server, replica, database or load")
 	processes := flag.String("process", "", "names of the processes to report, separated by commas")
 	sqlite := flag.String("sqlite", "", "SQLite database file to report on")
+	disks := map[string]string{}
+	flag.Func("disk", "name=folder whose size to report at /disks; give it again for more", func(s string) error {
+		name, dir, ok := strings.Cut(s, "=")
+		if !ok || name == "" || dir == "" {
+			return fmt.Errorf("want name=folder")
+		}
+		disks[name] = dir
+		return nil
+	})
 	flag.Parse()
 	if *role == "" {
 		log.Fatal("hostd: --role is needed")
@@ -46,6 +57,13 @@ func main() {
 			if p, ok := host.ByName(name); ok {
 				out[name] = p
 			}
+		}
+		reply(w, out)
+	})
+	http.HandleFunc("GET /disks", func(w http.ResponseWriter, _ *http.Request) {
+		out := map[string]int64{}
+		for name, dir := range disks {
+			out[name] = host.DirBytes(dir)
 		}
 		reply(w, out)
 	})

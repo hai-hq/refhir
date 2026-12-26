@@ -36,7 +36,7 @@ if { [ -n "$dataset" ] && [ -n "$scale" ]; } || { [ -z "$dataset" ] && [ -z "$sc
   exit 2
 fi
 case "$backend" in sqlite | postgres | postgres-replicas) ;; *) echo "no backend $backend" >&2; exit 2 ;; esac
-case "$scale" in '' | XS | S | M | L) ;; *) echo "no scale $scale" >&2; exit 2 ;; esac
+case "$scale" in '' | XS | S | M1 | M | L) ;; *) echo "no scale $scale" >&2; exit 2 ;; esac
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -53,7 +53,7 @@ ssh_to() { run ssh -i "$BENCH_SSH_KEY" -o StrictHostKeyChecking=accept-new -o Se
 copy_to() { run rsync -az -e "ssh -i $BENCH_SSH_KEY -o StrictHostKeyChecking=accept-new" "${@:2}" "$BENCH_SSH_USER@$1:$remote/"; }
 var() { local name; name=$(echo "$1" | tr '[:lower:]' '[:upper:]')_$2; echo "${!name:-}"; }
 
-(cd "$bench" && for tool in rest sync replay data infra/hostd; do
+(cd "$bench" && for tool in rest sync replay feed data infra/hostd; do
   if [ "$DRY_RUN" = 1 ]; then touch "$work/$(basename "$tool")"; continue; fi
   [ -d "$tool" ] && GOOS=linux GOARCH=$arch CGO_ENABLED=0 go build -o "$work/$(basename "$tool")" "./$tool"
 done)
@@ -62,7 +62,7 @@ cp "$packages" "$work/refhir-packages.bundle"
 
 # One set of secrets for every process, made once.
 if ! grep -q '^BENCH_DB_PASSWORD=' "$hosts"; then
-  for name in BENCH_DB_PASSWORD BENCH_DCR_TOKEN BENCH_SMART_SECRET; do
+  for name in BENCH_DB_PASSWORD BENCH_DCR_TOKEN BENCH_SMART_SECRET BENCH_ADMIN_TOKEN; do
     echo "$name=$(openssl rand -hex 24)" >> "$hosts"
   done
   # shellcheck source=/dev/null
@@ -71,13 +71,20 @@ fi
 sed -i.bak '/^BENCH_BACKEND=/d' "$hosts" && rm -f "$hosts.bak"
 echo "BENCH_BACKEND=$backend" >> "$hosts"
 
-# A data set from the bucket is made on the load machine first.
+grep -q '^BENCH_ADMIN_TOKEN=' "$hosts" || echo "BENCH_ADMIN_TOKEN=$(openssl rand -hex 24)" >> "$hosts"
+
+# A data set from the bucket is made on the load machine first. The m1-build setup has only the
+# load machine: it builds the data set and stores it in the bucket.
 roles=(server load) prepared=''
 [ -z "$scale" ] || roles=(load server)
-[ "$backend" = sqlite ] || roles+=(database)
+if [ -z "${SERVER_PUBLIC:-}" ]; then
+  [ -n "$scale" ] || { echo "setup.sh: $hosts has no server machine, so give --build-dataset" >&2; exit 2; }
+  roles=(load)
+fi
+[ "$backend" = sqlite ] || [ -z "${SERVER_PUBLIC:-}" ] || roles+=(database)
 if [ "$backend" = postgres-replicas ]; then
-  [ "${BENCH_REPLICAS:-0}" -ge 2 ] || { echo "postgres-replicas needs two replica machines" >&2; exit 1; }
-  roles+=(replica1 replica2)
+  [ "${BENCH_REPLICAS:-0}" -ge 1 ] || { echo "postgres-replicas needs a replica machine (REPLICAS=1 or SETUP=medium-two)" >&2; exit 1; }
+  for n in $(seq 1 "$BENCH_REPLICAS"); do roles+=("replica$n"); done
 fi
 for role in "${roles[@]}"; do
   host=$(var "$role" PUBLIC)
@@ -94,13 +101,15 @@ for role in "${roles[@]}"; do
     echo "BENCH_REFHIR_COMMIT=$commit"
     echo "BENCH_LISTEN=$(var "$role" PRIVATE)"
     echo "BENCH_BUCKET=${BENCH_BUCKET:-}"
+    echo "BENCH_BUCKET_REGION=${BENCH_BUCKET_REGION:-us-east-1}"
+    echo "BENCH_SETUP=${BENCH_SETUP:-}"
     echo "AWS_DEFAULT_REGION=$BENCH_REGION"
   } > "$work/machine.env"
   files=("$work/machine.env" "$work/hostd" "$here/setup-host.sh" "$here/server.sh" "$here/postgres.sh" "$here/postgres.conf" "$here/lib.sh" "$here/s3.sh" "$here/detach.sh")
   case "$role" in
     server | replica*) files+=("$work/refhir" "$work/refhir-packages.bundle") ;;
     load)
-      files+=("$work"/rest "$work"/data "$here/reset.sh") ; for t in sync replay; do [ -e "$work/$t" ] && files+=("$work/$t"); done
+      files+=("$work"/rest "$work"/data "$here/reset.sh" "$here/restart.sh" "$here/garage.sh") ; for t in sync replay feed; do [ -e "$work/$t" ] && files+=("$work/$t"); done
       [ -z "$scale" ] || files+=("$work/refhir" "$work/refhir-packages.bundle" "$bench/data/build.sh" "$bench/data/synthea.properties")
       ;;
   esac
@@ -146,6 +155,8 @@ A run that takes hours keeps going after the ssh connection stops when it runs a
 
   systemd-run --user --unit=suite-a --working-directory=$remote \\
     bash -c 'set -a && . ./hosts.env && set +a && exec ./rest --targets targets.json --reset ./reset.sh --dataset dataset > suite-a.log 2>&1'
+
+For the sub-suites of Suite D, see bench/SUITE-D.md. They also take --restart ./restart.sh.
 TEXT
 if [ -n "${BENCH_BUCKET:-}" ]; then
   echo "  ./s3.sh results results/<folder>    # to s3://$BENCH_BUCKET/bench/results/<folder>/"
