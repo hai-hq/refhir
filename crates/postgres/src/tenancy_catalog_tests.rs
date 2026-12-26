@@ -393,21 +393,17 @@ fn tenants_share_one_copy_of_a_package_and_the_second_never_reads_it() {
         );
     }
     assert_eq!(definitions(&a), definitions(&b));
-    // The parts that change per tenant are the tenant's own.
-    assert_eq!(
-        count(
-            &url,
-            "SELECT count(*) FROM search_parameters WHERE instance_id <> 0"
-        ),
-        6
-    );
-    assert_eq!(
-        count(
-            &url,
-            "SELECT count(*) FROM value_set_expansion WHERE instance_id <> 0"
-        ),
-        4
-    );
+    // Neither stores a row of the package: both read the one copy.
+    assert_eq!(own_rows(&url), (0, 0, 0));
+}
+
+/// How many search parameters, expansions and listed backfill parameters tenants store themselves.
+fn own_rows(url: &str) -> (i64, i64, i64) {
+    (
+        count(url, "SELECT count(*) FROM search_parameters"),
+        count(url, "SELECT count(*) FROM value_set_expansion"),
+        count(url, "SELECT count(*) FROM backfill_parameter"),
+    )
 }
 
 #[test]
@@ -463,6 +459,39 @@ fn a_tenants_own_terminology_changes_only_its_own_expansions() {
         base_before,
         "the shared copy changed"
     );
+
+    // One row of the tenant's own holds the change. Taking the expansion away, giving back what
+    // the package has, and replacing them all, each change what tenant a reads and nothing else.
+    assert_eq!(own_rows(&url), (0, 1, 0));
+    let (id, vs) = (installed.package_id, &package.expansions[0]);
+    let change = |json: Option<&str>| {
+        a.apply_expansions(&[ExpansionChange {
+            package_id: id,
+            url: vs.url.clone(),
+            json: json.map(str::to_string),
+        }])
+        .unwrap();
+        a.load_expansion_json(id, &vs.url).unwrap()
+    };
+    assert_eq!(change(None), None);
+    assert_eq!(a.load_expansions().unwrap().len(), 1);
+    assert_eq!(change(Some("{}")).as_deref(), Some("{}"));
+    assert_eq!(change(Some(&vs.json)).as_deref(), Some(vs.json.as_str()));
+    assert_eq!(own_rows(&url), (0, 0, 0), "what is shared is not stored");
+    a.replace_expansions(id, &package.expansions[1..]).unwrap();
+    assert_eq!(a.load_expansion_json(id, &vs.url).unwrap(), None);
+    let mut paged = Vec::new();
+    a.visit_expansions(&mut |rows| {
+        paged.extend(rows);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(paged, a.load_expansions().unwrap());
+    assert_eq!(paged.len(), 1);
+    a.replace_expansions(id, &package.expansions).unwrap();
+    assert_eq!(a.load_expansions().unwrap(), before_b.0);
+    assert_eq!(b.load_expansions().unwrap(), before_b.0);
+    assert_eq!(own_rows(&url), (0, 0, 0));
 
     // Tenant a has the shared package's terminology and then its own, in the order it got them.
     let order: Vec<i64> = terminology(&a).into_iter().map(|(id, _)| id).collect();
@@ -778,9 +807,9 @@ fn a_package_for_another_release_is_refused_as_it_is_without_tenants() {
     assert_eq!(a.load_packages().unwrap().len(), 1);
 }
 
-/// Two tenants given the same shared package, so each holds its own copy of the package's search
-/// parameters under one package id. A statement that is keyed by package, url and base and forgets
-/// the tenant would change both copies at once.
+/// Two tenants given the same shared package, so both have the package's search parameters under
+/// one package id. A statement that is keyed by package, url and base and forgets the tenant would
+/// change what both have.
 struct SamePackage {
     url: String,
     a: PostgresPersistence,
@@ -806,7 +835,7 @@ fn same_package(tag: &str) -> Option<SamePackage> {
     })
 }
 
-/// (url, status, json) of the tenant's copy of the package's search parameters, by url.
+/// (url, status, json) of the package's search parameters as the tenant has them, by url.
 fn parameters(store: &PostgresPersistence, package_id: i64) -> Vec<(String, String, String)> {
     let mut rows: Vec<_> = store
         .load_search_parameters_of(package_id)
@@ -842,8 +871,12 @@ fn a_tenant_changing_a_shared_packages_parameter_leaves_the_other_tenants_copy_a
     // Both tenants hold the third parameter as unsupported, as indexing can leave it.
     client(&url)
         .batch_execute(&format!(
-            "UPDATE search_parameters SET status = 'unsupported' \
-             WHERE instance_id <> 0 AND url = '{unsupported}'"
+            "INSERT INTO search_parameters (instance_id, package_id, url, base, code, param_type, \
+                 expression, status, json) \
+             SELECT t.id, b.package_id, b.url, b.base, b.code, b.param_type, b.expression, \
+                 'unsupported', b.json \
+             FROM refhir_tenants t, base_search_parameters b \
+             WHERE t.id > 0 AND b.url = '{unsupported}'"
         ))
         .unwrap();
     let before = digests(&url, "b");
@@ -878,6 +911,16 @@ fn a_tenant_changing_a_shared_packages_parameter_leaves_the_other_tenants_copy_a
     assert_eq!(parameters(&a, package_id).len(), 2);
     assert_eq!(parameters(&b, package_id).len(), 3);
     assert_eq!(digests(&url, "b"), before);
+
+    // It stays dropped when the rest is indexed, and can be stored again.
+    a.mark_base_ready(package_id, "Patient").unwrap();
+    assert_eq!(statuses(&parameters(&a, package_id)), ["ready", "ready"]);
+    assert!(a.upsert_search_parameter(package_id, dropped).unwrap());
+    assert_eq!(
+        statuses(&parameters(&a, package_id)),
+        ["pending", "ready", "ready"]
+    );
+    assert_eq!(digests(&url, "b"), before);
 }
 
 #[test]
@@ -892,21 +935,11 @@ fn backfills_of_tenants_on_one_package_snapshot_and_finish_apart() {
         package_id,
         ..
     } = same;
-    // Each tenant's job snapshots the parameters waiting in its own copy, three each.
+    // Each tenant's job covers the shared parameters that wait for it, and lists none of them.
     let b_job = b.insert_backfill(package_id, 5, "Patient", &[]).unwrap();
     let a_job = a.insert_backfill(package_id, 5, "Patient", &[]).unwrap();
     assert_ne!(a_job, b_job);
-    for tenant in ["a", "b"] {
-        let id = crate::tenancy_tests::tenant_id(&url, tenant);
-        assert_eq!(
-            count(
-                &url,
-                &format!("SELECT count(*) FROM backfill_parameter WHERE instance_id = {id}")
-            ),
-            3,
-            "tenant {tenant}'s snapshot"
-        );
-    }
+    assert_eq!(own_rows(&url), (0, 0, 0));
     let before = digests(&url, "b");
 
     // One tenant finishing its job makes its parameters ready, and not the other's.
@@ -930,6 +963,45 @@ fn backfills_of_tenants_on_one_package_snapshot_and_finish_apart() {
     assert_eq!(
         statuses(&parameters(&a, package_id)),
         ["ready", "ready", "ready"]
+    );
+    assert_eq!(
+        own_rows(&url),
+        (0, 0, 0),
+        "an indexed package stores nothing"
+    );
+}
+
+/// A job that lists one parameter finishes that one. The others of its type were shared rows that
+/// waited together, and still wait, for the job that covers them.
+#[test]
+fn a_job_for_one_shared_parameter_leaves_the_others_waiting() {
+    let Some(same) = same_package("tsameone") else {
+        return;
+    };
+    let SamePackage {
+        url,
+        a,
+        b,
+        package_id,
+        package,
+    } = same;
+    let one = [package.search_parameters[1].url.clone()];
+    let job = a.insert_backfill(package_id, 5, "Patient", &one).unwrap();
+    a.complete_backfill(job, package_id, "Patient").unwrap();
+    assert_eq!(
+        statuses(&parameters(&a, package_id)),
+        ["pending", "ready", "pending"]
+    );
+    let rest = a.insert_backfill(package_id, 5, "Patient", &[]).unwrap();
+    a.complete_backfill(rest, package_id, "Patient").unwrap();
+    assert_eq!(
+        statuses(&parameters(&a, package_id)),
+        ["ready", "ready", "ready"]
+    );
+    assert_eq!(count(&url, "SELECT count(*) FROM search_parameters"), 0);
+    assert_eq!(
+        statuses(&parameters(&b, package_id)),
+        ["pending", "pending", "pending"]
     );
 }
 

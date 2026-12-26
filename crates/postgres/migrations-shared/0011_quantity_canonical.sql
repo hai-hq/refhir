@@ -1,8 +1,13 @@
--- Version 10: a quantity index holds a value whose code is a UCUM unit in the canonical unit of
+-- Version 11: a quantity index holds a value whose code is a UCUM unit in the canonical unit of
 -- its dimension. The same change as version 6 of the SQLite schema (see
--- `crates/sqlite/migrations/0006_quantity_canonical.sql`), made for each tenant in turn as in
--- version 9 of this layout: each `quantity` parameter goes back to `pending`, and a backfill is
+-- `crates/sqlite/migrations/0006_quantity_canonical.sql`), made for each tenant in turn: each
+-- `quantity` parameter that the tenant has indexed goes back to `pending`, and a backfill is
 -- queued for the type that holds it.
+--
+-- Since version 10, a tenant reads the parameters of a shared package in place. A shared
+-- `quantity` parameter that the tenant has indexed gets a `pending` row of the tenant's own, which
+-- its backfill lists. When the backfill is done, that row is the same as the shared one again, and
+-- the server removes it.
 --
 -- FROZEN once released: add a new numbered migration instead of editing this file.
 
@@ -14,7 +19,21 @@ BEGIN
         PERFORM set_config('refhir.tenant', tenant::text, true);
 
         UPDATE search_parameters SET status = 'reindexing'
-        WHERE instance_id = tenant AND param_type = 'quantity' AND status = 'ready';
+        WHERE instance_id = tenant AND param_type = 'quantity' AND status = 'ready'
+          AND NOT removed;
+
+        INSERT INTO search_parameters
+            (instance_id, package_id, url, base, code, param_type, expression, status, json)
+        SELECT tenant, b.package_id, b.url, b.base, b.code, b.param_type, b.expression,
+            'reindexing', b.json
+        FROM tenant_packages t
+        JOIN base_search_parameters b ON b.package_id = t.package_id
+        WHERE t.instance_id = tenant AND t.owner = 0 AND b.param_type = 'quantity'
+          AND (b.status = 'ready' OR (b.status = 'pending' AND b.base <> ALL (t.waiting)))
+          AND NOT EXISTS (
+              SELECT 1 FROM search_parameters own
+              WHERE own.instance_id = tenant AND own.package_id = b.package_id
+                AND own.url = b.url AND own.base = b.base);
 
         INSERT INTO index_backfills
             (instance_id, package_id, watermark_ts, tablet, cursor_id, done, claimed_epoch)

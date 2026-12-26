@@ -99,8 +99,13 @@ pub(crate) static SHARED_MIGRATIONS: &[Migration] = &[
     },
     Migration {
         version: 10,
+        name: "shared_rows_in_place",
+        sql: include_str!("../migrations-shared/0010_shared_rows_in_place.sql"),
+    },
+    Migration {
+        version: 11,
         name: "quantity_canonical",
-        sql: include_str!("../migrations-shared/0010_quantity_canonical.sql"),
+        sql: include_str!("../migrations-shared/0011_quantity_canonical.sql"),
     },
 ];
 
@@ -1150,6 +1155,251 @@ mod tests {
             .unwrap()
             .get(0);
         assert_eq!(left, "");
+    }
+
+    /// Two tenants as version 9 left them, each with a copy of a shared package's rows, and one
+    /// with a package of its own. Version 9 has just queued their composite parameter again. The migration keeps what differs from the shared copy, says what
+    /// a tenant lacks, and leaves nothing of what is the same.
+    #[test]
+    fn the_shared_rows_migration_keeps_only_what_a_tenant_has_of_its_own() {
+        let Some(admin) = test_url("postgres migrations: shared rows in place") else {
+            return;
+        };
+        crate::test_support::ensure_ordinary_role(&admin);
+        let url = fresh_database(&admin, "msharedrows");
+        let mut operator = connect(&url);
+        operator
+            .batch_execute(&format!(
+                "ALTER DATABASE {} OWNER TO {}",
+                crate::test_support::database_name(&url),
+                crate::test_support::ORDINARY_ROLE
+            ))
+            .unwrap();
+        let mut app = connect(&crate::test_support::as_ordinary_role(&url));
+        run(&mut app, &SHARED_MIGRATIONS[..8]).unwrap();
+        // Package 1 is shared: `twice` is defined two times in it. Package 2 is tenant b's own.
+        operator
+            .batch_execute(
+                "SET refhir.shared_writer = 'on'; \
+                 INSERT INTO refhir_tenants (name) VALUES ('a'), ('b'); \
+                 INSERT INTO packages (instance_id, name, version, fhir_version, digest) VALUES \
+                     (0, 'shared', '1', '4.0.1', 'd'), (2, 'own', '1', '4.0.1', NULL); \
+                 INSERT INTO tenant_packages (instance_id, package_id, owner) VALUES \
+                     (1, 1, 0), (2, 1, 0), (2, 2, 2); \
+                 INSERT INTO base_search_parameters \
+                     (package_id, ord, url, base, code, param_type, expression, status, json) \
+                 VALUES (1, 0, 'u/same', 'Patient', 'same', 'token', 'x', 'pending', '{}'), \
+                        (1, 1, 'u/waits', 'Patient', 'waits', 'token', NULL, 'pending', '{}'), \
+                        (1, 2, 'u/lost', 'Patient', 'lost', 'token', NULL, 'pending', '{}'), \
+                        (1, 3, 'u/twice', 'Patient', 'twice', 'token', NULL, 'pending', '1'), \
+                        (1, 4, 'u/twice', 'Patient', 'twice', 'token', NULL, 'pending', '2'), \
+                        (1, 5, 'u/pair', 'Observation', 'pair', 'composite', NULL, 'pending', '{}'); \
+                 INSERT INTO base_expansions (package_id, url, json) VALUES \
+                     (1, 'v/same', '1'), (1, 'v/other', '1'), (1, 'v/lost', '1'); \
+                 INSERT INTO search_parameters (instance_id, package_id, url, base, code, \
+                     param_type, expression, status, json) \
+                 VALUES (1, 1, 'u/same', 'Patient', 'same', 'token', 'x', 'ready', '{}'), \
+                        (1, 1, 'u/waits', 'Patient', 'waits', 'token', NULL, 'pending', '{}'), \
+                        (1, 1, 'u/twice', 'Patient', 'twice', 'token', NULL, 'ready', '2'), \
+                        (1, 1, 'u/pair', 'Observation', 'pair', 'composite', NULL, 'ready', '{}'), \
+                        (2, 1, 'u/pair', 'Observation', 'pair', 'composite', NULL, 'ready', '{}'), \
+                        (2, 1, 'u/same', 'Patient', 'same', 'token', 'x', 'ready', '{}'), \
+                        (2, 1, 'u/waits', 'Patient', 'waits', 'token', NULL, 'ready', '{}'), \
+                        (2, 1, 'u/lost', 'Patient', 'lost', 'token', NULL, 'ready', '{}'), \
+                        (2, 1, 'u/twice', 'Patient', 'twice', 'token', NULL, 'ready', '1'), \
+                        (2, 2, 'u/same', 'Patient', 'own', 'token', NULL, 'ready', '{}'); \
+                 INSERT INTO value_set_expansion (instance_id, package_id, url, json) VALUES \
+                     (1, 1, 'v/same', '1'), (1, 1, 'v/other', '2'), \
+                     (2, 1, 'v/same', '1'), (2, 1, 'v/other', '1'), (2, 1, 'v/lost', '1'), \
+                     (2, 2, 'v/same', '1'); \
+                 INSERT INTO index_backfills \
+                     (instance_id, package_id, watermark_ts, tablet, done) VALUES \
+                     (1, 1, 5, 'Patient', 0), (2, 1, 5, 'Patient', 1); \
+                 INSERT INTO backfill_parameter (instance_id, backfill_id, url) VALUES \
+                     (1, 1, 'u/waits'), (2, 2, 'u/waits'); \
+                 RESET refhir.shared_writer",
+            )
+            .unwrap();
+        run(&mut app, &SHARED_MIGRATIONS[..9]).unwrap();
+        // What each tenant has: the plain rows before, and what the store reads after.
+        let has = |client: &mut Client, from: &dyn Fn(i32) -> (String, String)| -> Vec<String> {
+            let mut lines = Vec::new();
+            for tenant in [1, 2] {
+                let (parameters, expansions) = from(tenant);
+                for sql in [
+                    format!(
+                        "SELECT concat_ws(' ', {tenant}, package_id, url, base, code, param_type, \
+                             expression, status, json) FROM {parameters} ORDER BY 1"
+                    ),
+                    format!(
+                        "SELECT concat_ws(' ', {tenant}, package_id, url, json) \
+                         FROM {expansions} ORDER BY 1"
+                    ),
+                ] {
+                    let rows = client.query(&sql, &[]).unwrap();
+                    lines.extend(rows.iter().map(|row| row.get::<_, String>(0)));
+                }
+            }
+            lines
+        };
+        let before = has(&mut operator, &|tenant| {
+            (
+                format!("search_parameters WHERE instance_id = {tenant}"),
+                format!("value_set_expansion WHERE instance_id = {tenant}"),
+            )
+        });
+        assert_eq!(before.len(), 16);
+
+        run(&mut app, SHARED_MIGRATIONS).unwrap();
+
+        let after = has(&mut operator, &|tenant| {
+            let scope = crate::Scope::Tenant(tenant);
+            (
+                crate::overlay::parameters(scope, "p"),
+                crate::overlay::expansions(scope, "e"),
+            )
+        });
+        assert_eq!(after, before);
+        let stored = |client: &mut Client, sql: &str| -> Vec<String> {
+            let rows = client.query(sql, &[]).unwrap();
+            rows.iter().map(|row| row.get(0)).collect()
+        };
+        assert_eq!(
+            stored(
+                &mut operator,
+                "SELECT concat_ws(' ', instance_id, package_id, url, status, removed) \
+                 FROM search_parameters ORDER BY 1"
+            ),
+            [
+                "1 1 u/lost ready t",
+                "1 1 u/pair pending f",
+                "1 1 u/twice ready f",
+                "1 1 u/waits pending f",
+                "2 1 u/pair pending f",
+                "2 1 u/twice ready f",
+                "2 2 u/same ready f",
+            ]
+        );
+        assert_eq!(
+            stored(
+                &mut operator,
+                "SELECT concat_ws(' ', instance_id, package_id, url, removed) \
+                 FROM value_set_expansion ORDER BY 1"
+            ),
+            ["1 1 v/lost t", "1 1 v/other f", "2 2 v/same f"]
+        );
+        // The jobs that are not finished still list what they index.
+        assert_eq!(
+            stored(
+                &mut operator,
+                "SELECT concat_ws(' ', instance_id, backfill_id, url) \
+                 FROM backfill_parameter ORDER BY 1"
+            ),
+            ["1 1 u/waits", "1 3 u/pair", "2 4 u/pair"]
+        );
+
+        // Once its job is done, a tenant has the shared parameter again, and no row for it.
+        let mut tx = operator.transaction().unwrap();
+        crate::overlay::finish_jobs(&mut tx, 1, &[(3, 1, "Observation")]).unwrap();
+        tx.commit().unwrap();
+        for tenant in [1, 2] {
+            let pair = format!(
+                "SELECT status || ' ' || shared FROM {} WHERE url = 'u/pair'",
+                crate::overlay::parameters(crate::Scope::Tenant(tenant), "p")
+            );
+            let wanted = ["ready true", "pending false"][tenant as usize - 1];
+            assert_eq!(stored(&mut operator, &pair), [wanted]);
+        }
+    }
+
+    /// Two tenants of a shared package with a `quantity` parameter: tenant a has indexed it, and
+    /// tenant b still waits for it. Tenant a also has a quantity parameter in a package of its own,
+    /// and does not have a second shared one. Only what tenant a has indexed is queued again.
+    #[test]
+    fn the_quantity_migration_queues_again_what_each_tenant_has_indexed() {
+        let Some(admin) = test_url("postgres migrations: shared quantity") else {
+            return;
+        };
+        crate::test_support::ensure_ordinary_role(&admin);
+        let url = fresh_database(&admin, "msharedqty");
+        let mut operator = connect(&url);
+        operator
+            .batch_execute(&format!(
+                "ALTER DATABASE {} OWNER TO {}",
+                crate::test_support::database_name(&url),
+                crate::test_support::ORDINARY_ROLE
+            ))
+            .unwrap();
+        let mut app = connect(&crate::test_support::as_ordinary_role(&url));
+        run(&mut app, &SHARED_MIGRATIONS[..10]).unwrap();
+        operator
+            .batch_execute(
+                "SET refhir.shared_writer = 'on'; \
+                 INSERT INTO refhir_tenants (name) VALUES ('a'), ('b'); \
+                 INSERT INTO packages (instance_id, name, version, fhir_version, digest) VALUES \
+                     (0, 'shared', '1', '4.0.1', 'd'), (1, 'own', '1', '4.0.1', NULL); \
+                 INSERT INTO tenant_packages (instance_id, package_id, owner, waiting) VALUES \
+                     (1, 1, 0, '{}'), (2, 1, 0, '{Observation}'), (1, 2, 1, '{}'); \
+                 INSERT INTO base_search_parameters \
+                     (package_id, ord, url, base, code, param_type, expression, status, json) \
+                 VALUES (1, 0, 'u/vq', 'Observation', 'value-quantity', 'quantity', 'x', 'pending', '{}'), \
+                        (1, 1, 'u/gone', 'Observation', 'gone', 'quantity', NULL, 'pending', '{}'), \
+                        (1, 2, 'u/code', 'Observation', 'code', 'token', NULL, 'pending', '{}'); \
+                 INSERT INTO search_parameters (instance_id, package_id, url, base, code, \
+                     param_type, expression, status, json, removed) \
+                 VALUES (1, 1, 'u/gone', 'Observation', 'gone', 'quantity', NULL, 'ready', '', true), \
+                        (1, 2, 'u/own', 'Observation', 'own', 'quantity', NULL, 'ready', '{}', false); \
+                 RESET refhir.shared_writer",
+            )
+            .unwrap();
+
+        run(&mut app, SHARED_MIGRATIONS).unwrap();
+
+        let stored = |client: &mut Client, sql: &str| -> Vec<String> {
+            let rows = client.query(sql, &[]).unwrap();
+            rows.iter().map(|row| row.get(0)).collect()
+        };
+        assert_eq!(
+            stored(
+                &mut operator,
+                "SELECT concat_ws(' ', instance_id, package_id, url, status, removed) \
+                 FROM search_parameters ORDER BY 1"
+            ),
+            [
+                "1 1 u/gone ready t",
+                "1 1 u/vq pending f",
+                "1 2 u/own pending f"
+            ]
+        );
+        assert_eq!(
+            stored(
+                &mut operator,
+                "SELECT concat_ws(' ', b.instance_id, b.package_id, b.tablet, b.done, l.url) \
+                 FROM index_backfills b JOIN backfill_parameter l \
+                     ON l.instance_id = b.instance_id AND l.backfill_id = b.id ORDER BY 1"
+            ),
+            ["1 1 Observation 0 u/vq", "1 2 Observation 0 u/own"]
+        );
+
+        // Once its job is done, tenant a has the shared parameter again, and no row for it.
+        let job: i64 = operator
+            .query_one(
+                "SELECT id FROM index_backfills WHERE instance_id = 1 AND package_id = 1",
+                &[],
+            )
+            .unwrap()
+            .get(0);
+        let mut tx = operator.transaction().unwrap();
+        crate::overlay::finish_jobs(&mut tx, 1, &[(job, 1, "Observation")]).unwrap();
+        tx.commit().unwrap();
+        for tenant in [1, 2] {
+            let quantity = format!(
+                "SELECT status || ' ' || shared FROM {} WHERE url = 'u/vq'",
+                crate::overlay::parameters(crate::Scope::Tenant(tenant), "p")
+            );
+            let wanted = ["ready true", "pending true"][tenant as usize - 1];
+            assert_eq!(stored(&mut operator, &quantity), [wanted]);
+        }
     }
 
     /// The composite-pair tests' rows: two composites that are ready for one type, one that is

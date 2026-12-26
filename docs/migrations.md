@@ -107,5 +107,15 @@ A replica on a database that a previous release's primary still owns waits for t
 apply the migrations this build knows, as it would for any later one: it never runs DDL itself.
 A database that holds [tenants](clustering.md) in one shared layout is numbered on its own (row-level
 security is its version 3), and its version 4 is `near_index`, which does for each tenant what
-version 3 does above. Its version 8 is `date_spans`, its version 9 is `composite_pairs`, and its
-version 10 is `quantity_canonical`. Each does the same for each tenant.
+version 3 does above. Its version 8 is `date_spans`, and its version 9 is `composite_pairs`. Each
+does the same for each tenant.
+Its version 10 is `shared_rows_in_place`. A tenant no longer holds a copy of the search parameters and
+value set expansions of the packages that tenants share, only the rows that differ. The migration
+compares what each tenant holds with the shared copy, keeps the differences, and gives the space back
+to the disk at once (13 MB for each tenant with the packages of R4). It changes no answer and queues no
+backfill. It takes about 0.6 seconds for each tenant, in one transaction as the server starts, so
+allow about ten minutes for a thousand tenants. It holds a lock on those tables while it runs, and
+needs room in the database's temporary space for the rows it keeps.
+Its version 11 is `quantity_canonical`, which does for each tenant what version 6 (SQLite) does
+above. A shared `quantity` parameter that a tenant has indexed gets a pending row of the tenant's
+own until its backfill is done.
