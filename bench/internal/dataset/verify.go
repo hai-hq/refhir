@@ -259,9 +259,7 @@ func (e Case) everything(ctx context.Context, c *fhir.Client) error {
 				got[r.Type]++
 			}
 		}
-		if address = b.Next(); address != "" && !strings.Contains(address, "://") {
-			address = base + "/" + strings.TrimPrefix(address, "/")
-		}
+		address = b.NextFrom(base)
 	}
 	for resource, want := range e.Counts {
 		if got[resource] != want {

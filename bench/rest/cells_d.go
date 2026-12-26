@@ -138,7 +138,7 @@ func (b *bench) allIDs(ctx context.Context, path string, each func(time.Duration
 			return nil, err
 		}
 		ids = append(ids, matchIDs(page)...)
-		address = page.Next()
+		address = page.NextFrom(b.c.ReadBase())
 	}
 	return ids, nil
 }
@@ -366,7 +366,7 @@ func (b *bench) paging(ctx context.Context) error {
 			break
 		}
 		seen = append(seen, matchIDs(bundle)...)
-		address = bundle.Next()
+		address = bundle.NextFrom(b.c.ReadBase())
 		if page == half && address != "" && !held {
 			held = true
 			select {

@@ -570,7 +570,7 @@ func (b *bench) consumeHooks(ctx context.Context, c *consumer, from string) {
 				}
 			}
 			c.add(keys, time.Now(), len(resp.Body))
-			next = page.Next()
+			next = page.NextFrom(b.c.Primary)
 		}
 	}
 }
