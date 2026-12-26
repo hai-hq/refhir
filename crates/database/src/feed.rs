@@ -12,7 +12,7 @@
 use std::collections::BTreeMap;
 
 use refhir_persistence::{DocumentLogEntry, PersistError, TimestampRange};
-use refhir_types::{IndexId, Order, Timestamp};
+use refhir_types::{DocumentId, IndexId, Order, Timestamp};
 
 use crate::Database;
 
@@ -29,8 +29,10 @@ pub struct Change {
     pub prev_ts: Timestamp,
     /// In the order the log holds them: by resource type, then id.
     pub documents: Vec<DocumentLogEntry>,
-    /// Empty unless [`ReadLimits::index_writes`] asked for them.
-    pub index_writes: Vec<(IndexId, Vec<u8>)>,
+    /// Each index row the commit wrote: the index, the key, and the document the key now points
+    /// to, or `None` where the key stopped applying. Empty unless [`ReadLimits::index_writes`]
+    /// asked for them.
+    pub index_writes: Vec<(IndexId, Vec<u8>, Option<DocumentId>)>,
 }
 
 /// What one read returned.
@@ -154,7 +156,7 @@ fn with_index_writes(
                 index_writes: Vec::new(),
             })
             .index_writes
-            .push((row.index_id, row.key));
+            .push((row.index_id, row.key, row.value));
     }
     Ok(by_ts.into_values().collect())
 }
@@ -269,12 +271,19 @@ mod tests {
         )
         .unwrap();
         assert_eq!(batch.changes.len(), 2);
-        assert_eq!(batch.changes[0].index_writes.len(), 1);
+        assert_eq!(
+            batch.changes[0].index_writes,
+            [(
+                IndexId::new("Patient/by_id"),
+                exact_key("a"),
+                Some(DocumentId::new(TabletId::new("Patient"), "a"))
+            )]
+        );
         assert_eq!(batch.changes[1].ts, deleted);
         assert!(batch.changes[1].documents[0].deleted());
         assert_eq!(
             batch.changes[1].index_writes,
-            [(IndexId::new("Patient/by_id"), exact_key("a"))]
+            [(IndexId::new("Patient/by_id"), exact_key("a"), None)]
         );
     }
 }
