@@ -1,12 +1,13 @@
 # bench: the benchmark harness
 
-This folder measures ReFHIR for published results. It has three suites:
+This folder measures ReFHIR for published results. It has three suites, and a fourth is planned:
 
 | Suite | Question | Program |
 | --- | --- | --- |
 | A | How fast is ReFHIR on a standard FHIR workload? | [`rest/`](rest) |
 | B | How fresh and how correct is a view from a live query, an R4 Subscription, or polling, and what does each cost? | [`sync/`](sync) |
 | C | What does an AI agent do when the data changes while it works? | [`agents/`](agents), [`replay/`](replay) |
+| D | What does a small and a medium deployment need, and which options pay off? Planned, not built. | [`SUITE-D.md`](SUITE-D.md) |
 
 It compares **patterns** that ReFHIR serves side by side. It does not run another FHIR server.
 
