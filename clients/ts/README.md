@@ -174,6 +174,50 @@ A `signal` passed to `mutate` or `watch` gives up the call: one that has not bee
 
 Batching and protocol details match the Go client (see [clients/go/README.md](../go/README.md)); the reconnect backoff differs. The protocol side of reconnecting is in [Reconnect and recovery](../../docs/sync-protocol.md#reconnect-and-recovery), and of tokens in [Renewing a token](../../docs/sync-protocol.md#renewing-a-token).
 
+## Forms (SDC)
+
+Structured Data Capture helpers are exported from the package root. The designer helpers save the resources a form is built from; the filler helpers run a form for a subject and store its response.
+
+| Function | Purpose |
+|----------|---------|
+| `saveQuestionnaire(client, questionnaire)` | Create or update a `Questionnaire` (`POST`, or `PUT` when it has an `id`) |
+| `saveValueSet(client, valueSet)` | Create or update a `ValueSet` the same way |
+| `saveCodeSystem(client, codeSystem)` | Create or update a `CodeSystem` the same way |
+| `saveLibrary(client, library)` | Create or update a `Library` the same way |
+| `saveStructureMap(client, map)` | Create or update a `StructureMap` the same way |
+| `publishForm(client, questionnaire)` | Assemble a modular questionnaire into the form a filler can render (`$assemble`) |
+| `assemble(client, questionnaire)` | Run `$assemble` on a `Questionnaire` |
+| `populate(client, questionnaire, subject?)` | Pre-fill a response from the subject's data (`$populate`); `subject` is a reference such as "Patient/ada" |
+| `extract(client, response)` | Turn a completed response into the resources its templates name (`$extract`) |
+| `nextQuestion(client, response)` | Ask for the next question in an adaptive form (`$next-question`) |
+| `behavior(client, questionnaire, response)` | Work out which items are enabled (`$behavior`, or the installed wasm engine) |
+| `useBehaviorEngine(engine)` | Install the wasm `behavior_json` export for `behavior`; pass `null` to go back to the server |
+| `renderItems(view)` | The enabled, visible items of a questionnaire (or a `{ questionnaire, enabled, candidates }` view), as `RenderedItem[]` |
+| `saveResponse(client, response)` | Create or update a `QuestionnaireResponse` (`POST`, or `PUT` when it has an `id`) |
+| `submitResponse(client, response)` | Save the response with `status: "completed"` |
+| `fulfillTask(client, task, response)` | Complete an SDC `Task` with the response and post it to the task's `responseEndpoint`, when it has one |
+| `taskOutput(response)` | The `Task` output entry that carries a response |
+| `responseEndpoint(task)` | The `responseEndpoint` a `Task` names, or "" when it has none |
+| `responseTarget(endpoint)` | A task `responseEndpoint` as a path or absolute URL |
+
+`BehaviorEngine` is the type of the engine `useBehaviorEngine` takes, and `RenderedItem` is what `renderItems` returns.
+
+Populate a questionnaire for a patient, render its items, and submit the answers:
+
+```ts
+import { dial, populate, renderItems, submitResponse } from "@haihq/refhir";
+
+const client = await dial("http://127.0.0.1:8080");
+const questionnaire = await client.query("Questionnaire/read", { id: "intake" });
+
+const response = await populate(client, questionnaire, "Patient/ada");
+const items = renderItems(questionnaire);
+console.log(items.map((item) => item.linkId));
+
+// ... add the answers to response.item ...
+await submitResponse(client, response);
+```
+
 ## Mock data
 
 Seed JSON from `fixtures/mock-fhir/library` while the server is running. The data names its own ids, so each resource is sent as `PUT [type]/[id]`, which needs a server started with `--update-as-create`:
