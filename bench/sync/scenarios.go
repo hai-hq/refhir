@@ -170,6 +170,22 @@ func stream(lists, size int, rate float64) func(warmup, window time.Duration) *P
 	}
 }
 
+// renames is the stream of scenario 11: every write renames a patient on a worklist. Each one
+// changes a watched result, and every arm can see it, so the rate that an arm sustains is not
+// lowered by removals that it misses. Scenarios 1 and 6 measure those.
+func renames(lists, size int, rate float64) func(warmup, window time.Duration) *Plan {
+	return func(warmup, window time.Duration) *Plan {
+		b := newBuilder(seed)
+		b.worklists(lists, size)
+		for i := range int(rate * (warmup + window).Seconds()) {
+			members := b.lists[b.plan.Worklists[b.rng.IntN(len(b.plan.Worklists))]]
+			r := members[b.rng.IntN(len(members))]
+			b.step(time.Duration(float64(i)/rate*float64(time.Second)), "rename", b.with(r, func(f *Fields) { f.Sort = b.family() }))
+		}
+		return &b.plan
+	}
+}
+
 // charts is scenario 4: each query is about its own patient, and the writes go to a share of them.
 // With a share of 0 they go to patients that nobody watches.
 func charts(queries int, share, rate float64) func(warmup, window time.Duration) *Plan {
@@ -218,13 +234,25 @@ func charts(queries int, share, rate float64) func(warmup, window time.Duration)
 
 const burstSize = 100
 
-// bursts is scenario 6: every five seconds, 100 patients join one worklist within 100 ms.
+// bursts is scenario 6: every five seconds, 100 commits within 100 ms on one worklist. The bursts
+// take turns: 100 patients join, and the next burst makes the same 100 leave. So the list stays far
+// below one page however long the window is.
 func bursts(_, window time.Duration) *Plan {
 	b := newBuilder(seed)
 	b.worklists(1, 10)
+	var joined []int
 	for from := time.Second; from < max(window, 2*time.Second); from += 5 * time.Second {
+		leaving := joined
+		joined = nil
 		for i := range burstSize {
-			b.step(from+time.Duration(i)*time.Millisecond, "create", b.patient(0))
+			at := from + time.Duration(i)*time.Millisecond
+			if leaving != nil {
+				b.step(at, "deactivate", b.with(leaving[i], func(f *Fields) { f.Active = false }))
+				continue
+			}
+			p := b.patient(0)
+			joined = append(joined, p.R)
+			b.step(at, "create", p)
 		}
 	}
 	return &b.plan

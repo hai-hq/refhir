@@ -3,6 +3,7 @@
 #
 #   bench/infra/aws.sh up            server, database and load machines
 #   REPLICAS=2 bench/infra/aws.sh up and two replica machines
+#   DATABASE=0 bench/infra/aws.sh up no database machine, for SQLite runs
 #   bench/infra/aws.sh down          removes everything `up` made
 #
 # This costs money for as long as the machines run. It uses your own AWS sign-in (the aws command
@@ -20,6 +21,7 @@ SERVER_TYPE=${SERVER_TYPE:-m6id.2xlarge} # 8 vCPU, 32 GB, local NVMe
 LOAD_TYPE=${LOAD_TYPE:-c6i.4xlarge}      # 16 vCPU
 LOAD_DISK=${LOAD_DISK:-200}              # GB, with room to build a data set
 REPLICAS=${REPLICAS:-0}
+DATABASE=${DATABASE:-1}
 here=$(cd "$(dirname "$0")" && pwd)
 hosts=${BENCH_HOSTS:-$here/hosts.env}
 prices=${BENCH_PRICES:-$here/prices.tsv}
@@ -87,7 +89,8 @@ up() {
     echo "BENCH_REPLICAS=$REPLICAS"
     echo "BENCH_BUCKET=$bucket"
   } > "$hosts"
-  local roles=(server database load) role type disk cost
+  local roles=(server load) role type disk cost
+  [ "$DATABASE" = 0 ] || roles+=(database)
   for n in $(seq 1 "$REPLICAS"); do roles+=("replica$n"); done
   for role in "${roles[@]}"; do
     type=$SERVER_TYPE disk=100 cost=$server_price
@@ -130,5 +133,5 @@ down() {
 case "${1:-}" in
   up) up ;;
   down) down ;;
-  *) sed -n '2,13p' "$0" | cut -c3- >&2; exit 2 ;;
+  *) sed -n '2,14p' "$0" | cut -c3- >&2; exit 2 ;;
 esac
