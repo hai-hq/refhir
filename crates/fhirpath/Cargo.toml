@@ -14,4 +14,4 @@ rust_decimal = "1"
 serde_json = { workspace = true }
 
 [dev-dependencies]
-roxmltree = "0.20"
+roxmltree = "0.21"
