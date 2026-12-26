@@ -133,6 +133,23 @@ impl Replica {
     }
 }
 
+/// A counter goes up just after the commit it counts becomes visible.
+async fn settle(
+    what: &str,
+    read: impl Fn() -> serde_json::Value,
+    done: impl Fn(&serde_json::Value) -> bool,
+) -> serde_json::Value {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let value = read();
+        if done(&value) {
+            return value;
+        }
+        assert!(Instant::now() < deadline, "never {what}: {value}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 fn drain(receiver: &mut tokio::sync::mpsc::UnboundedReceiver<Invalidation>) -> Vec<Timestamp> {
     let mut seen = Vec::new();
     while let Ok(event) = receiver.try_recv() {
@@ -172,14 +189,24 @@ async fn a_replica_applies_notes_from_the_socket_without_reading_the_log() {
         before,
         "notes covered every commit"
     );
-    let status = replica.db.commit_stream_status().unwrap();
+    let status = settle(
+        "applied 20 notes",
+        || replica.db.commit_stream_status().unwrap(),
+        |s| s["notes_applied"].as_u64() >= Some(applied_before + 20),
+    )
+    .await;
     assert_eq!(
         status["notes_applied"].as_u64().unwrap() - applied_before,
         20,
         "{status}"
     );
     assert_eq!(status["source"]["state"], "streaming", "{status}");
-    let sent = primary.db.commit_stream_status().unwrap();
+    let sent = settle(
+        "sent 21 notes",
+        || primary.db.commit_stream_status().unwrap(),
+        |s| s["notes_sent"].as_u64() >= Some(21),
+    )
+    .await;
     assert_eq!(sent["notes_sent"], 21, "{sent}");
     assert_eq!(sent["followers"], 1, "{sent}");
     assert_eq!(sent["announcing"], false, "{sent}");
