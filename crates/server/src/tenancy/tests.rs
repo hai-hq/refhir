@@ -421,6 +421,93 @@ async fn sync_on_one_tenant_hears_only_its_own_writes() {
 }
 
 #[tokio::test]
+async fn a_full_tenant_refuses_what_a_socket_writes_until_it_has_room() {
+    let host = two_tenants();
+    let router = host.router();
+    seed(&router).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    {
+        let router = router.clone();
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    }
+    // Opened while the tenant has no limit: what holds is what is so when a message arrives.
+    let (mut socket, _) = connect(&format!("ws://{addr}/t/a/sync")).await;
+    let (mut other, _) = connect(&format!("ws://{addr}/t/b/sync")).await;
+    async fn mutate(
+        socket: &mut (impl SinkExt<Message, Error = tokio_tungstenite::tungstenite::Error>
+                  + StreamExt<Item = Result<Message, tokio_tungstenite::tungstenite::Error>>
+                  + Unpin),
+        path: &str,
+        args: Value,
+    ) -> Value {
+        let message = json!({"type": "Mutation", "requestId": 7, "udfPath": path, "args": args});
+        socket
+            .send(Message::Text(message.to_string()))
+            .await
+            .unwrap();
+        let reply = tokio::time::timeout(Duration::from_secs(10), socket.next()).await;
+        let reply = reply.expect("no answer").unwrap().unwrap();
+        serde_json::from_str(reply.to_text().unwrap()).unwrap()
+    }
+    let patient = |id: &str| json!({"resourceType": "Patient", "id": id, "active": true});
+    let update = |id: &str| json!({"id": id, "resource": patient(id)});
+    let bundle =
+        |kind: &str| json!({"resource": {"resourceType": "Bundle", "type": kind, "entry": []}});
+    let limit = |bytes| TenantLimits {
+        storage_bytes: Some(bytes),
+        ..TenantLimits::default()
+    };
+    let made = mutate(&mut socket, "Patient/update", update("p2")).await;
+    assert_eq!(made["success"], true, "{made}");
+
+    host.set_storage("a", 11);
+    host.set_limits("a", limit(10));
+    for (path, args) in [
+        ("Patient/create", json!({"resource": patient("x")})),
+        ("Patient/update", update("p1")),
+        ("Bundle/transaction", bundle("transaction")),
+        ("Bundle/batch", bundle("batch")),
+    ] {
+        let refused = mutate(&mut socket, path, args).await;
+        assert_eq!(refused["type"], "MutationResponse", "{path}: {refused}");
+        assert_eq!(refused["requestId"], 7, "{path}: {refused}");
+        assert_eq!(refused["success"], false, "{path}: {refused}");
+        let issue = &refused["result"]["issue"][0];
+        assert_eq!(issue["code"], "too-costly", "{path}: {refused}");
+        assert!(issue["diagnostics"].as_str().unwrap().contains("10 bytes"));
+    }
+    let counted = || host.counters("a").unwrap().json()["refused_storage"].clone();
+    assert_eq!(counted(), 4);
+    // It can still read, and delete its way back; the other tenant has room of its own.
+    let read = mutate(&mut socket, "Patient/read", json!({"id": "p1"})).await;
+    assert_eq!(read["result"]["name"][0]["family"], "Ann", "{read}");
+    let deleted = mutate(&mut socket, "Patient/delete", json!({"id": "p2"})).await;
+    assert_eq!(deleted["success"], true, "{deleted}");
+    let made = mutate(&mut other, "Patient/update", update("p2")).await;
+    assert_eq!(made["success"], true, "{made}");
+
+    // A higher limit is felt by the socket that is open, and so is a lower measurement.
+    host.set_limits("a", limit(20));
+    let made = mutate(&mut socket, "Patient/update", update("p3")).await;
+    assert_eq!(made["success"], true, "{made}");
+    host.set_limits("a", limit(10));
+    let refused = mutate(&mut socket, "Patient/update", update("p4")).await;
+    assert_eq!(refused["success"], false, "{refused}");
+    host.set_storage("a", 9);
+    let made = mutate(&mut socket, "Patient/update", update("p4")).await;
+    assert_eq!(made["success"], true, "{made}");
+    assert_eq!(counted(), 5);
+
+    // A replica does not judge by what it once measured: its primary, which writes, does.
+    host.set_storage("a", 11);
+    host.set_role("replica");
+    assert!(host.refuse_if_full("a").is_none());
+    host.set_role("primary");
+    assert!(host.refuse_if_full("a").is_some());
+}
+
+#[tokio::test]
 async fn a_subscription_is_told_only_of_its_own_tenants_commits() {
     let host = two_tenants();
     let router = host.router();
@@ -1323,6 +1410,30 @@ fn only_requests_that_can_store_resources_count_against_the_storage_limit() {
         (Method::GET, "/Patient", false),
     ] {
         assert_eq!(stores_more(&method, path), stores, "{method} {path}");
+    }
+    // The same ones, as `/sync` names them.
+    for (operation, stores) in [
+        ("Patient/create", true),
+        ("Patient/update", true),
+        ("Patient/patch", true),
+        ("Patient/conditional-create", true),
+        ("Patient/conditional-update", true),
+        ("Bundle/transaction", true),
+        ("Bundle/batch", true),
+        ("ImplementationGuide/$install", true),
+        ("QuestionnaireResponse/$extract", true),
+        ("PlanDefinition/$apply", true),
+        ("Claim/$submit", true),
+        ("Patient/read", false),
+        ("Patient/search", false),
+        ("Patient/delete", false),
+        ("Patient/conditional-delete", false),
+        ("Patient/$match", false),
+        ("Patient/$validate", false),
+        ("Patient/$health-cards-issue", false),
+        ("ValueSet/$expand", false),
+    ] {
+        assert_eq!(operation_stores_more(operation), stores, "{operation}");
     }
 }
 

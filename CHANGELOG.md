@@ -149,6 +149,14 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
 
 ### Fixed
 
+- **A full tenant refuses writes over `/sync` too.** A tenant over its `storage_bytes` limit refused
+  REST writes with `507`, but took every write a `/sync` socket sent. Now such a mutation fails with
+  a `too-costly` outcome, also on a socket that was open before. Reads and deletes go on. See
+  [Connections and limits per tenant](docs/clustering.md#connections-and-limits-per-tenant).
+- **A replica does not go on refusing writes for a tenant that has room again.** After
+  `GET /admin/tenants/{name}` on a replica, the replica compared the limit with the size it had
+  measured then, and never measured again. Now only the primary, which writes, holds a tenant to
+  its `storage_bytes`.
 - **A UCUM unit with a denominator or an exponent converts with the right factor.** The parser
   multiplied by each prefix and base, also in a denominator, and did not apply an exponent. So
   `mg/dL` converted as 0.0001 g/l, not 0.01 g/l, and `cm2` as 0.01 m2, not 0.0001 m2. FHIRPath

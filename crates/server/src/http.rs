@@ -1403,6 +1403,7 @@ async fn sync_ws(
     headers: HeaderMap,
     RawQuery(query): RawQuery,
     session: Option<Extension<crate::auth::SyncSession>>,
+    storage: Option<Extension<crate::tenancy::StorageLimit>>,
 ) -> Response {
     if let Some(refusal) = crate::cluster::tenant_mismatch(&app, &headers) {
         return refusal;
@@ -1460,6 +1461,7 @@ async fn sync_ws(
                         cards,
                         max_message: app.config.max_request_bytes,
                         max_assumptions: app.config.max_assumptions,
+                        storage: storage.map(|Extension(storage)| storage),
                     },
                     session,
                     scope,

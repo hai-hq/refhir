@@ -1092,6 +1092,17 @@ fn issue_card(host: &Host, tenant: &str) -> String {
 
 /// The `MutationResponse` to `Patient/$health-cards-issue` for p1, sent over `tenant`'s `/sync`.
 fn issue_over_sync(host: &Host, tenant: &str) -> Value {
+    mutate_over_sync(
+        host,
+        tenant,
+        "Patient/$health-cards-issue",
+        json!({"id": "p1", "resource": {"resourceType": "Parameters",
+            "parameter": [{"name": "credentialType", "valueUri": "Immunization"}]}}),
+    )
+}
+
+/// The `MutationResponse` to one operation, on a socket of its own.
+fn mutate_over_sync(host: &Host, tenant: &str, path: &str, args: Value) -> Value {
     let url = format!(
         "{}/t/{tenant}/sync",
         host.base().replacen("http://", "ws://", 1)
@@ -1099,10 +1110,7 @@ fn issue_over_sync(host: &Host, tenant: &str) -> Value {
     let (mut socket, _) = tungstenite::connect(url).expect("open /sync");
     socket
         .send(tungstenite::Message::Text(
-            json!({"type": "Mutation", "requestId": 1, "udfPath": "Patient/$health-cards-issue",
-                "args": {"id": "p1", "resource": {"resourceType": "Parameters",
-                    "parameter": [{"name": "credentialType", "valueUri": "Immunization"}]}}})
-            .to_string(),
+            json!({"type": "Mutation", "requestId": 1, "udfPath": path, "args": args}).to_string(),
         ))
         .unwrap();
     loop {
@@ -2087,6 +2095,21 @@ fn a_tenants_limits_change_while_it_is_served_on_every_process_and_after_a_resta
     assert_eq!(body["served"]["limits"], own, "{body}");
     assert!(body["served"]["storage_bytes"].as_u64().unwrap() > 1);
     assert_eq!(put_patient(&host, "sandbox", "p3", "Cat"), 507);
+    // Over `/sync` as well, where a replica hands the write to the primary and its refusal back.
+    let sync = |host: &Host, id: &str| {
+        let resource = json!({"resourceType": "Patient", "id": id, "active": true});
+        let args = json!({"id": id, "resource": resource});
+        mutate_over_sync(host, "sandbox", "Patient/update", args)
+    };
+    for through in [&host, &replica] {
+        let refused = sync(through, "s1");
+        assert_eq!(refused["success"], false, "{refused}");
+        let code = &refused["result"]["issue"][0]["code"];
+        assert_eq!(code, "too-costly", "{refused}");
+    }
+    // Asked for the tenant, the replica measures it too. It does not go on refusing by that.
+    let (_, seen) = replica.admin("GET", "/admin/tenants/sandbox", None);
+    assert!(seen["served"]["storage_bytes"].as_u64().unwrap() > 1);
     assert_eq!(family(&host, "sandbox", "p1"), (200, json!("Ann")));
     let url = format!("{}/t/sandbox/Patient/p2", host.base());
     assert!(matches!(call("DELETE", &url, &[], None).0, 200 | 204));
@@ -2109,6 +2132,10 @@ fn a_tenants_limits_change_while_it_is_served_on_every_process_and_after_a_resta
     let (status, body) = patch(&replica, json!({"storage_bytes": 200000000}));
     assert_eq!(status, 200, "{body}");
     assert_eq!(put_patient(&host, "sandbox", "p3", "Cat"), 201);
+    for (through, id) in [(&host, "s1"), (&replica, "s2")] {
+        let made = sync(through, id);
+        assert_eq!(made["success"], true, "{made}");
+    }
     let own = json!({"storage_bytes": 200000000, "connections": 2});
     assert_eq!(body["settings"]["limits"], own, "{body}");
 

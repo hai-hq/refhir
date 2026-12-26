@@ -520,6 +520,24 @@ impl TenantHost {
             .map(|(bytes, at)| (*bytes, at.elapsed()))
     }
 
+    /// Why tenant `name` may not store more now, when it stores more than its limit; counted as a
+    /// refusal. A replica leaves it to the primary, which writes: what a replica measured is not
+    /// kept up to date.
+    fn refuse_if_full(&self, name: &str) -> Option<String> {
+        let slots = self.slots.read().expect("slots");
+        let slot = slots.get(name)?;
+        let limit = slot.limits.storage_bytes?;
+        let (bytes, _) = self.storage(name)?;
+        if bytes <= limit || *self.role.read().expect("role") == "replica" {
+            return None;
+        }
+        slot.counters.refused_storage();
+        Some(format!(
+            "tenant `{name}` stores more than its limit of {limit} bytes: delete something, or ask \
+             for a higher limit"
+        ))
+    }
+
     /// Records what tenant `name` was measured to take on disk.
     pub fn set_disk(&self, name: &str, bytes: DiskBytes) {
         self.disk
@@ -546,6 +564,27 @@ impl TenantHost {
     /// Only the admin API and the probes, for a listener of their own.
     pub fn admin_router(self: &Arc<Self>) -> Router {
         own_routes(true).with_state(self.clone())
+    }
+}
+
+/// The storage limit of the tenant a `/sync` socket is on. The host sees the socket's opening
+/// request and none of its messages, so the socket asks this before each one that writes, and is
+/// told by the limit and the measurement of that moment.
+#[derive(Clone)]
+pub(crate) struct StorageLimit {
+    host: Arc<TenantHost>,
+    tenant: String,
+}
+
+impl StorageLimit {
+    /// Why operation `path` (`Patient/create`) may not run now: it can store more, and the tenant
+    /// is over its limit.
+    pub(crate) fn refuse(&self, path: &str) -> Option<String> {
+        if operation_stores_more(path) {
+            self.host.refuse_if_full(&self.tenant)
+        } else {
+            None
+        }
     }
 }
 
@@ -641,26 +680,22 @@ async fn dispatch(State(host): State<Arc<TenantHost>>, request: Request<Body>) -
             );
         }
     }
-    if let Some(limit) = limits.storage_bytes {
-        let seen_path = path
-            .as_ref()
-            .map_or_else(|| request.uri().path(), |uri| uri.path());
-        if stores_more(request.method(), seen_path)
-            && host.storage(&name).is_some_and(|(bytes, _)| bytes > limit)
-        {
-            counters.refused_storage();
-            return refusal(
-                StatusCode::INSUFFICIENT_STORAGE,
-                "too-costly",
-                &format!(
-                    "tenant `{name}` stores more than its limit of {limit} bytes: delete \
-                     something, or ask for a higher limit"
-                ),
-                None,
-            );
+    let seen_path = path
+        .as_ref()
+        .map_or_else(|| request.uri().path(), |uri| uri.path());
+    let opens_socket = seen_path == "/sync";
+    if stores_more(request.method(), seen_path) {
+        if let Some(why) = host.refuse_if_full(&name) {
+            return refusal(StatusCode::INSUFFICIENT_STORAGE, "too-costly", &why, None);
         }
     }
     let mut request = request;
+    if opens_socket {
+        request.extensions_mut().insert(StorageLimit {
+            host: host.clone(),
+            tenant: name.clone(),
+        });
+    }
     if let Some(path) = path {
         *request.uri_mut() = path;
     }
@@ -690,6 +725,27 @@ fn stores_more(method: &Method, path: &str) -> bool {
         }
         _ => false,
     }
+}
+
+/// [`stores_more`] for an operation as `/sync` names it: the same ones.
+fn operation_stores_more(path: &str) -> bool {
+    let operation = path
+        .split_once('/')
+        .map_or(path, |(_, operation)| operation);
+    matches!(
+        operation,
+        "create"
+            | "update"
+            | "patch"
+            | "conditional-create"
+            | "conditional-update"
+            | "transaction"
+            | "batch"
+            | "$install"
+            | "$extract"
+            | "$apply"
+            | "$submit"
+    )
 }
 
 fn refusal(

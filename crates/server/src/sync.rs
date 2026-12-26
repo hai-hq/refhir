@@ -19,6 +19,7 @@ use tokio::time::{Duration, Instant};
 use crate::auth::SyncSession;
 use crate::governance::{classify_operation, json_len, Class, RequestScope, SyncMessage};
 use crate::http::{self, execute, OperationError};
+use crate::tenancy::StorageLimit;
 
 pub(crate) mod incremental;
 mod resume;
@@ -370,6 +371,7 @@ struct Engine {
     source: Source,
     cards: Cards,
     max_assumptions: usize,
+    storage: Option<StorageLimit>,
 }
 
 /// One socket's live queries, and the version it is at.
@@ -518,6 +520,8 @@ pub struct Served {
     pub max_message: usize,
     /// The most assumptions one `Mutation` may carry ([`crate::ServerConfig::max_assumptions`]).
     pub max_assumptions: usize,
+    /// The storage limit of the tenant, on a process that serves many.
+    pub(crate) storage: Option<StorageLimit>,
 }
 
 pub async fn handle_socket(
@@ -534,6 +538,7 @@ pub async fn handle_socket(
         cards,
         max_message,
         max_assumptions,
+        storage,
     } = served;
     let (mut sink, mut stream) = socket.split();
     let (notice_tx, mut notice_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -541,6 +546,7 @@ pub async fn handle_socket(
         source: Source { db, catalog, store },
         cards,
         max_assumptions,
+        storage,
     };
     let mut live = Live::new(notice_tx);
     let mut watch = TokenWatch::new(session.as_ref());
@@ -655,6 +661,7 @@ async fn handle_text(
         source: Source { db, catalog, store },
         cards,
         max_assumptions,
+        storage,
     } = engine;
     match message {
         ClientMessage::ModifyQuerySet {
@@ -788,6 +795,21 @@ async fn handle_text(
                     .await;
                 }
             };
+            // As the host refuses a REST write, but once the caller is known to be allowed it.
+            if let Some(why) = storage
+                .as_ref()
+                .and_then(|storage| storage.refuse(&udf_path))
+            {
+                let response = json!({
+                    "type": "MutationResponse",
+                    "requestId": request_id,
+                    "success": false,
+                    "result": http::outcome_json("too-costly", &why),
+                    "ts": Value::Null
+                });
+                message.done(507, || json_len(&response));
+                return send_json(sink, &response).await;
+            }
             // Only a replica that can reach a primary may need the arguments again, to forward.
             let replay = upstream.map(|_| args.clone());
             // A batch has no commit of its own to be refused: each entry commits, or fails, by
