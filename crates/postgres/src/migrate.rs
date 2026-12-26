@@ -432,7 +432,7 @@ mod tests {
         assert!(!exists(&mut client, "audit_log"));
 
         PostgresPersistence::connect(&url).unwrap();
-        assert_eq!(versions(&mut client), [1, 2, 3, 4, 5, 6]);
+        assert_eq!(versions(&mut client), [1, 2, 3, 4, 5, 6, 7]);
         for table in [
             "usage_daily",
             "request_log",
@@ -460,7 +460,7 @@ mod tests {
         PostgresPersistence::connect(&url).unwrap();
         let mut client = connect(&url);
         let applied = read_applied(&mut client).unwrap();
-        assert_eq!(applied.len(), 6);
+        assert_eq!(applied.len(), 7);
         assert_eq!(applied[0].version, 1);
         assert_eq!(applied[0].checksum, MIGRATIONS[0].checksum());
         assert!(
@@ -474,7 +474,7 @@ mod tests {
         assert!(index_is_valid(&mut client));
         // Connecting again changes nothing.
         PostgresPersistence::connect(&url).unwrap();
-        assert_eq!(versions(&mut client), [1, 2, 3, 4, 5, 6]);
+        assert_eq!(versions(&mut client), [1, 2, 3, 4, 5, 6, 7]);
     }
 
     #[test]
@@ -518,7 +518,7 @@ mod tests {
             .unwrap();
         client.batch_execute("COMMIT").unwrap();
 
-        assert_eq!(versions(&mut client), [1, 2, 3, 4, 5, 6]);
+        assert_eq!(versions(&mut client), [1, 2, 3, 4, 5, 6, 7]);
         assert_eq!(
             read_applied(&mut client).unwrap()[0].checksum,
             MIGRATIONS[0].checksum()
@@ -557,7 +557,7 @@ mod tests {
             .unwrap();
         assert_eq!(migration_report(&url).unwrap().existing, Existing::Partial);
         PostgresPersistence::connect(&url).unwrap();
-        assert_eq!(versions(&mut client), [1, 2, 3, 4, 5, 6]);
+        assert_eq!(versions(&mut client), [1, 2, 3, 4, 5, 6, 7]);
         assert_eq!(existing(&mut client).unwrap(), Existing::Complete);
         let cursor: String = client
             .query_one("SELECT cursor_id FROM index_backfills", &[])
@@ -590,7 +590,7 @@ mod tests {
         assert_eq!(existing(&mut client).unwrap(), Existing::Partial);
         PostgresPersistence::connect(&url).unwrap();
         assert!(index_is_valid(&mut client));
-        assert_eq!(versions(&mut client), [1, 2, 3, 4, 5, 6]);
+        assert_eq!(versions(&mut client), [1, 2, 3, 4, 5, 6, 7]);
     }
 
     #[test]
@@ -603,7 +603,7 @@ mod tests {
         let mut client = connect(&url);
         client
             .execute(
-                "INSERT INTO schema_migrations (version, checksum) VALUES (7, 'from-the-future')",
+                "INSERT INTO schema_migrations (version, checksum) VALUES (8, 'from-the-future')",
                 &[],
             )
             .unwrap();
@@ -612,7 +612,7 @@ mod tests {
             Ok(_) => panic!("a database from a newer version was opened"),
             Err(err) => err.to_string(),
         };
-        assert!(err.contains("schema version 7"), "{err}");
+        assert!(err.contains("schema version 8"), "{err}");
         assert!(err.contains("newer ReFHIR"), "{err}");
 
         // A replica refuses at once too, instead of waiting for a primary that cannot help.
@@ -628,7 +628,7 @@ mod tests {
         assert!(!migration_report(&url).unwrap().can_start());
         assert_eq!(
             versions(&mut client),
-            [1, 2, 3, 4, 5, 6, 7],
+            [1, 2, 3, 4, 5, 6, 7, 8],
             "nothing was written"
         );
     }
@@ -650,7 +650,7 @@ mod tests {
         assert!(err.contains("checksum"), "{err}");
     }
 
-    static FAILING: [Migration; 7] = [
+    static FAILING: [Migration; 8] = [
         Migration {
             version: 1,
             name: "baseline",
@@ -683,6 +683,11 @@ mod tests {
         },
         Migration {
             version: 7,
+            name: "feed_checkpoints",
+            sql: include_str!("../migrations/0007_feed_checkpoints.sql"),
+        },
+        Migration {
+            version: 8,
             name: "half_done",
             // The table is created, then the second statement fails.
             sql: "CREATE TABLE half_done (x INTEGER); INSERT INTO no_such_table VALUES (1);",
@@ -699,7 +704,7 @@ mod tests {
         let url = fresh_database(&admin, "mfail");
         let mut client = connect(&url);
         let err = run(&mut client, &FAILING).unwrap_err().to_string();
-        assert!(err.contains("migration 7 (half_done) failed"), "{err}");
+        assert!(err.contains("migration 8 (half_done) failed"), "{err}");
         assert!(err.contains("no_such_table"), "{err}");
         assert!(!exists(&mut client, "half_done"));
         assert!(!exists(&mut client, "documents"));
@@ -708,14 +713,14 @@ mod tests {
         // On a database already at version 1 the earlier work is kept and the failed one is not.
         run(&mut client, MIGRATIONS).unwrap();
         assert!(run(&mut client, &FAILING).is_err());
-        assert_eq!(versions(&mut client), [1, 2, 3, 4, 5, 6]);
+        assert_eq!(versions(&mut client), [1, 2, 3, 4, 5, 6, 7]);
         assert!(!exists(&mut client, "half_done"));
         assert!(exists(&mut client, "documents"));
         // And the connection is usable afterwards: the failed transaction did not wedge it.
-        assert_eq!(versions(&mut client), [1, 2, 3, 4, 5, 6]);
+        assert_eq!(versions(&mut client), [1, 2, 3, 4, 5, 6, 7]);
     }
 
-    static WITH_SECOND: [Migration; 7] = [
+    static WITH_SECOND: [Migration; 8] = [
         Migration {
             version: 1,
             name: "baseline",
@@ -748,6 +753,11 @@ mod tests {
         },
         Migration {
             version: 7,
+            name: "feed_checkpoints",
+            sql: include_str!("../migrations/0007_feed_checkpoints.sql"),
+        },
+        Migration {
+            version: 8,
             name: "probe",
             // Not idempotent: a second run is an error.
             sql: "CREATE TABLE probe (n INTEGER); INSERT INTO probe VALUES (1);",
@@ -781,7 +791,7 @@ mod tests {
             result.expect("every process gets through");
         }
         let mut client = connect(&url);
-        assert_eq!(versions(&mut client), [1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(versions(&mut client), [1, 2, 3, 4, 5, 6, 7, 8]);
         let rows: i64 = client
             .query_one("SELECT COUNT(*) FROM probe", &[])
             .unwrap()
@@ -801,7 +811,7 @@ mod tests {
         for result in run_together(&url, 8) {
             result.expect("every process gets through");
         }
-        assert_eq!(versions(&mut client), [1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(versions(&mut client), [1, 2, 3, 4, 5, 6, 7, 8]);
         let rows: i64 = client
             .query_one("SELECT COUNT(*) FROM probe", &[])
             .unwrap()
@@ -835,7 +845,7 @@ mod tests {
         );
         holder.batch_execute("COMMIT").unwrap();
         waiter.join().unwrap().unwrap();
-        assert_eq!(versions(&mut holder), [1, 2, 3, 4, 5, 6]);
+        assert_eq!(versions(&mut holder), [1, 2, 3, 4, 5, 6, 7]);
     }
 
     #[test]
@@ -1010,7 +1020,7 @@ mod tests {
                 "job 3 package 2 Location watermark 12 cursor - done 0 epoch - urls u/near",
             ]
         );
-        assert_eq!(versions(&mut client), [1, 2, 3, 4, 5, 6]);
+        assert_eq!(versions(&mut client), [1, 2, 3, 4, 5, 6, 7]);
     }
 
     #[test]

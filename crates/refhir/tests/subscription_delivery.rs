@@ -438,7 +438,7 @@ fn a_failing_endpoint_does_not_hold_up_a_healthy_one_and_ends_in_error() {
             written.len(),
             "{label}: no failure, so no repeat"
         );
-        assert_in_order(&good, &label);
+        assert_in_order(&good, label);
         assert_stable_events(&good);
 
         // Three attempts at each notification, and no more.

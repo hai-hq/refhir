@@ -1,4 +1,4 @@
--- Version 5: where each follower of the change log has got to. A follower reads the commits after
+-- Version 6: where each follower of the change log has got to. A follower reads the commits after
 -- its checkpoint, up to the published watermark, and stores its new checkpoint here. R4
 -- Subscription delivery is the first follower.
 --
