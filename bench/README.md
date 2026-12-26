@@ -1,13 +1,13 @@
 # bench: the benchmark harness
 
-This folder measures ReFHIR for published results. It has three suites, and a fourth is planned:
+This folder measures ReFHIR for published results. It has four suites:
 
 | Suite | Question | Program |
 | --- | --- | --- |
 | A | How fast is ReFHIR on a standard FHIR workload? | [`rest/`](rest) |
 | B | How fresh and how correct is a view from a live query, an R4 Subscription, or polling, and what does each cost? | [`sync/`](sync) |
 | C | What does an AI agent do when the data changes while it works? | [`agents/`](agents), [`replay/`](replay) |
-| D | What does a small and a medium deployment need, and which options pay off? Planned, not built. | [`SUITE-D.md`](SUITE-D.md) |
+| D | What does each deployment size need, and which options of ReFHIR v1 pay off? | [`rest/`](rest), [`sync/`](sync), [`feed/`](feed). See [`SUITE-D.md`](SUITE-D.md). |
 
 It compares **patterns** that ReFHIR serves side by side. It does not run another FHIR server.
 
@@ -58,11 +58,14 @@ data/build.sh S
 | XS | 10 | development, and the CI job |
 | S | 1,000 | |
 | M | 100,000 | |
+| M1 | 100,000 | Suite D: one year of history, and eight tenants |
 | L | 1,000,000 | optional |
 
 The data comes from [Synthea](https://github.com/synthetichealth/synthea) at a fixed version, seed, date and time zone, so the same script gives the same data everywhere. [`data/synthea.properties`](data/synthea.properties) holds the settings. The script writes these files to `data/sets/<scale>/`:
 
 - `manifest.json`: the number of resources of each type, the size, and every benchmark search with its number of matches. The matches are counted in the files, not asked of the server.
+- `manifest-d.json`: the searches of Suite D, with their numbers of matches. It is a separate file, so `manifest.json` and the keys of the data sets in S3 stay the same. To add it to an existing data set, run `go run ./data manifest-d --dir data/sets/<scale>`.
+- `tenants.json`, at M1 only: the shards of each tenant. M1 has three tenants of 30,000 patients and five of 2,000. `tenants/<name>/` holds the manifests of each tenant.
 - `refhir.sqlite` and `refhir.dump`: a prepared database for each backend, checked against the manifest. A `.packages` file beside each one names the FHIR packages it holds. A run has to use the same packages.
 - `load-<backend>.json`: how the load went, with every Bundle the server refused and why. ReFHIR refuses none.
 
@@ -78,11 +81,21 @@ bench/infra/setup.sh --refhir ./refhir --refhir-commit abc1234 \
     --packages refhir-packages.bundle --dataset bench/data/sets/S --backend postgres
 ```
 
-`refhir` is a Linux build, and `refhir package-bundle --out refhir-packages.bundle` makes the packages file. A release image holds both. For replicas, use `REPLICAS=2` with `aws.sh up` and `--backend postgres-replicas`.
+`refhir` is a Linux build, and `refhir package-bundle --out refhir-packages.bundle` makes the packages file. A release image holds both. For replicas, use `REPLICAS=2` with `aws.sh up` and `--backend postgres-replicas`. For a SQLite run, `DATABASE=0` with `aws.sh up` makes no database machine.
 
 `aws.sh up` writes the on-demand Linux price of each machine to `infra/hosts.env`, for the cost column. It asks the AWS Price List API first. The API needs `jq` and the permission `pricing:GetProducts` in `us-east-1`. If the API gives no price, `aws.sh` uses [`infra/prices.tsv`](infra/prices.tsv). If neither has a price for an instance type, `aws.sh up` stops before it makes a machine. To add a type, add a row to `prices.tsv` from the [on-demand prices](https://aws.amazon.com/ec2/pricing/on-demand/), with the date that you checked it.
 
 The default is 8 vCPU and 32 GB with a local NVMe disk for the server and for Postgres 17, and 16 vCPU for the load machine. [`infra/postgres.conf`](infra/postgres.conf) holds the Postgres settings. On another provider, write `hosts.env` yourself: `aws.sh` shows its lines.
+
+For Suite D, `SETUP=` chooses the machines of a setup in `eu-north-1`. Each setup fits in a quota of 16 vCPU, and `aws.sh` refuses a set of machines above `QUOTA`:
+
+| `SETUP` | Machines |
+| --- | --- |
+| `small-sqlite` | m8id.xlarge server, c7i.xlarge load |
+| `small-postgres` | m8id.xlarge server, i4i.xlarge Postgres, c7i.xlarge load |
+| `medium-one` | m8id.2xlarge server, i4i.xlarge Postgres, c7i.xlarge load |
+| `medium-two` | m8id.xlarge primary and replica, i4i.xlarge Postgres, c7i.xlarge load |
+| `m1-build` | one c6i.4xlarge with an 800 GB disk, to build M1 with nothing else running |
 
 `setup.sh` ends with the commands to run on the load machine. `--reset ./reset.sh` lets a suite put the prepared database back and change the server's configuration between cells.
 
@@ -224,12 +237,12 @@ Every arm watches the same query:
 | 3 | 1 to 50,000 clients on one query |
 | 4 | 1,000 to 100,000 different queries, with writes that touch 0 to 100% of them |
 | 5 | Results of 10, 100 and 900 entries. A page holds at most 1,000. |
-| 6 | 100 commits in 100 ms |
+| 6 | 100 commits in 100 ms, every 5 seconds: 100 patients join, and the next burst makes them leave |
 | 7 | Every connection cut every 5 seconds |
 | 8.2, 8.3, 8.4 | Scenarios 2, 3 and 4 with the clients on two Postgres replicas |
 | 9 | 10 to 1,000 new live queries each second |
 | 10 | 100 clients on one resource that is written again and again |
-| 11 | The highest rate that each arm sustains |
+| 11 | The highest rate that each arm sustains, with writes that only rename patients on worklists |
 
 `--clients`, `--rates`, `--queries`, `--sizes`, `--touched` and `--churn-rates` replace the values of a scenario. Above about 30,000 clients, give the load machine more addresses and name them with `--local-addrs`.
 
@@ -243,7 +256,7 @@ Every arm watches the same query:
 
 After the last write, a cell waits until every client is right, or until nothing has moved for a while (at most a minute). A client that is only slow then counts as slow and not as wrong.
 
-**A rate is sustained** when no write failed or was given up, the p95 from the send is at most 1 second (plus the interval for a polling arm), and the last quarter of the window is not much slower than the first half (a median of at most twice as long, or 100 ms). Without the limit of 1 second, an arm that coalesces would sustain any rate, with views that grow old.
+**A rate is sustained** when no write failed or was given up, the p95 from the send is at most 1 second (plus the interval for a polling arm), and the last quarter of the window is not much slower than the first half (a median of at most twice as long, or 100 ms). Without the limit of 1 second, an arm that coalesces would sustain any rate, with views that grow old. The writes rename patients and never move one on or off a worklist. A missed removal makes a view old until a later write heals it, so with removals a Subscription arm would sustain no rate at all. Scenarios 1 and 6 measure removals.
 
 A live query can end with a transient error, and then the client asks again, as the [protocol](../docs/sync-protocol.md) says. `lost_live_queries` counts these. The run's folder has three files for each cell, `<cell>-plan`, `-writes` and `-views.ndjson.gz`: what was to be written, what was written, and what each client showed.
 
@@ -362,6 +375,19 @@ Each agent gets a copy of the task's data, opens the live queries of its transcr
 
 ReFHIR refuses a stale write with an issue of the code `conflict`. Over MCP there is no HTTP status, so the replay tells the two kinds apart by the reason. Agents of the Subscription arm replay their calls, and not their Subscriptions.
 
+## Suite D: what each deployment size needs
+
+Suite D measures plain ReFHIR at a small and a medium tier, and compares each option of ReFHIR v1 with it. An **arm** is a server configuration. `--arms` runs the workloads once for each arm, on a server of its own.
+
+```bash
+go run ./rest --targets targets.json --reset ./reset.sh --dataset data/sets/M1 --tier medium \
+    --arms database,text-rows,tantivy --workloads search-d,search-knee,parity,search-writes,paging,saturation
+go run ./sync --targets targets.json --reset ./reset.sh --tier medium --scenarios 12 --server-arm commit-stream
+go run ./feed --targets targets.json --reset ./reset.sh --restart ./restart.sh --tier medium --server-arm feed
+```
+
+An arm turns an option on with configuration only. If the server does not have the option, the arm does not run. The run then writes a `run.json` with the arm's `status` set to `not run` and the reason, and the program goes on. [`SUITE-D.md`](SUITE-D.md) says how to run each sub-suite, and which arms wait for which option.
+
 ## Tests
 
 ```bash
@@ -388,6 +414,8 @@ Each run makes a folder `results/<date>-<suite>-<commit>/`. The folder is not co
 | `dataset` | The scale, seed and checksum of the manifest, and the number of resources of each type |
 | `machines` | For each role: type, cores, memory, disk, kernel, region, zone, `price_per_hour`, and `clock_offset_start_s` and `clock_offset_end_s`. `price_source` is `api` (the AWS Price List API) or `table` (`infra/prices.tsv`), and `price_date` is the day of the lookup or the day the row was checked. |
 | `settings` | The options of the suite |
+| `tier`, `setup` | Suite D: the tier (`small` or `medium`) and the machines (`SETUP` of `aws.sh`) |
+| `arm` | Suite D: the arm's `name`, its `options` with the config and version of each, its `status` (`ran` or `not run`), and the `reason` when it did not run |
 | `cells` | The measurements. A cell that ran five times is five items with one `name` and a different `repeat`. |
 
 In a cell:
@@ -402,7 +430,7 @@ In a cell:
 | `ops.<name>.errors`, `wrong` | Requests with no correct answer, and the part of them that claimed success |
 | `ops.<name>.latency` | The latency of correct answers. `hdr_v2` is the HdrHistogram in microseconds (V2 compressed, base64), and the percentiles beside it are in milliseconds. |
 | `metrics` | Single numbers, each with its unit in its name |
-| `samples` | The monitors, every 5 seconds: `/healthz?verbose=1` of each server, the CPU and memory of each process, the node exporter, and `pg_stat_database` with the totals of `pg_stat_statements` |
+| `samples` | The monitors, every 5 seconds: `/healthz?verbose=1` of each server, the CPU and memory of each process, the node exporter, `pg_stat_database` with the totals of `pg_stat_statements`, and `disks`: the bytes of the database and the search index folders of each machine |
 | `notes` | Anything a reader should know |
 
 ### Add prices to a finished run

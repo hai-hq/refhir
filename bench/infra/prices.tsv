@@ -9,3 +9,5 @@ m8id.xlarge	us-east-1	0.26104	https://aws.amazon.com/ec2/pricing/on-demand/	2026
 m8id.2xlarge	us-east-1	0.52208	https://aws.amazon.com/ec2/pricing/on-demand/	2026-12-25
 c6i.2xlarge	us-east-1	0.34	https://aws.amazon.com/ec2/pricing/on-demand/	2026-12-25
 c6i.4xlarge	us-east-1	0.68	https://aws.amazon.com/ec2/pricing/on-demand/	2026-12-25
+i4i.xlarge	eu-north-1	0.359	https://aws.amazon.com/ec2/pricing/on-demand/	2026-12-25
+c7i.xlarge	eu-north-1	0.1911	https://aws.amazon.com/ec2/pricing/on-demand/	2026-12-25

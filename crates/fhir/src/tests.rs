@@ -82,6 +82,7 @@ mod composite_search;
 mod criteria;
 mod date_search;
 mod driving_index;
+mod ingest_work;
 mod page_reads;
 mod quantity_units;
 mod reference_reads;

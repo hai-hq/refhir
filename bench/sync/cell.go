@@ -425,8 +425,8 @@ func (b *bench) sustained(ctx context.Context) error {
 		for _, arm := range b.grid.arms {
 			held, failed := 0.0, 0.0
 			step := func(rate float64) (bool, error) {
-				s := spec{scenario: "11", name: fmt.Sprintf("s11-%s-c%d-step", arm, clients), arm: arm, clients: clients, perConn: 1,
-					params: map[string]any{"scenario": "11", "arm": arm, "clients": clients, "commits_per_s": rate}, plan: stream(min(clients, 100), 10, rate)}
+				s := spec{scenario: "11", name: fmt.Sprintf("s11-%s-c%d-r%g", arm, clients, rate), arm: arm, clients: clients, perConn: 1,
+					params: map[string]any{"scenario": "11", "arm": arm, "clients": clients, "commits_per_s": rate}, plan: renames(min(clients, 100), 10, rate)}
 				c, err := b.cell(ctx, s)
 				if err != nil {
 					return false, err
