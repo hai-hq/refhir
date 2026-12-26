@@ -4593,6 +4593,45 @@ async fn rest_hook_sends_the_channel_headers() {
 }
 
 #[tokio::test]
+async fn rest_hook_without_a_payload_sends_an_empty_body_with_an_event_id() {
+    let (port, requests) = hook_receiver("204 No Content");
+    let app = subscription_app();
+    let created = put(
+        &app,
+        json!({
+            "resourceType": "Subscription",
+            "id": "sub-bare",
+            "status": "active",
+            "criteria": "Patient?active=true",
+            "channel": {"type": "rest-hook", "endpoint": format!("http://127.0.0.1:{port}/hook")}
+        }),
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    let patient = put(&app, patient("bare1")).await;
+    assert_eq!(patient.status, StatusCode::CREATED, "{}", patient.body);
+    let request =
+        tokio::task::spawn_blocking(move || requests.recv_timeout(Duration::from_secs(8)))
+            .await
+            .unwrap()
+            .expect("rest-hook");
+    let (head, body) = request.split_once("\r\n\r\n").expect("a request");
+    assert_eq!(body, "", "{request}");
+    let lines: Vec<String> = head.lines().map(str::to_ascii_lowercase).collect();
+    assert!(
+        !lines.iter().any(|line| line.starts_with("content-type:")),
+        "{request}"
+    );
+    let event = lines
+        .iter()
+        .find_map(|line| line.strip_prefix("x-refhir-event-id: "))
+        .expect("an event id");
+    let (commit, rest) = event.split_once('/').unwrap();
+    assert!(commit.parse::<u64>().is_ok(), "{event}");
+    assert_eq!(rest, "patient/bare1/_history/1", "{event}");
+}
+
+#[tokio::test]
 async fn a_channel_header_replaces_the_default_content_type_whatever_its_case() {
     let (port, requests) = hook_receiver("204 No Content");
     let app = subscription_app();
