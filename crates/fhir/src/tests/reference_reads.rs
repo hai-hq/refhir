@@ -132,7 +132,7 @@ fn a_compartment_search_reads_the_resources_of_its_patient() {
                     .chain(page)
                     .copied()
                     .collect();
-                let (bundle, work, reads, _) = search(&harness, "Condition", &query);
+                let (mut bundle, work, reads, _) = search(&harness, "Condition", &query);
                 assert_eq!(bundle["total"], 3, "{query:?}");
                 assert_eq!(work.rows, 3, "{query:?}: {work:?}");
                 assert!(!read_by_id(&harness, &reads, "Condition", "p008-a"));
@@ -141,6 +141,8 @@ fn a_compartment_search_reads_the_resources_of_its_patient() {
                     reference(&harness, "Condition", &query),
                     "{query:?}"
                 );
+                // A `next` link holds the snapshot, which the writes below move.
+                bundle.as_object_mut().unwrap().remove("link");
                 (bundle, work)
             })
         };
