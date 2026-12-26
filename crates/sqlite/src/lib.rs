@@ -17,6 +17,7 @@ use rusqlite::{
 };
 use serde_json::Value as JsonValue;
 
+mod bulk;
 mod lease;
 mod migrate;
 
@@ -61,7 +62,7 @@ pub struct SqlitePersistence {
     lease: Arc<lease::LeaseState>,
     path: Option<Arc<PathBuf>>,
     /// The writer's `synchronous` and `cache_size` before a bulk load changed them.
-    bulk: Arc<std::sync::Mutex<Option<(i64, i64)>>>,
+    bulk: Arc<std::sync::Mutex<Option<bulk::Saved>>>,
 }
 
 impl SqlitePersistence {
@@ -632,26 +633,10 @@ impl Persistence for SqlitePersistence {
             .map_err(definite)
     }
 
-    /// A crash during the load may lose its last commits, or on a power loss damage the file:
-    /// the import is started again on a new file in that case.
     fn begin_bulk_load(&self) -> Result<(), PersistError> {
         let guard = self.inner.lock()?;
-        let pragma = |name: &str| -> Result<i64, PersistError> {
-            guard
-                .connection
-                .query_row(&format!("PRAGMA {name}"), [], |row| row.get(0))
-                .map_err(definite)
-        };
-        let saved = (pragma("synchronous")?, pragma("cache_size")?);
-        guard
-            .connection
-            .execute_batch(
-                "PRAGMA synchronous = OFF; PRAGMA cache_size = -262144; \
-                 PRAGMA temp_store = MEMORY;",
-            )
-            .map_err(definite)?;
-        let mut bulk = self.bulk.lock().expect("bulk");
-        bulk.get_or_insert(saved);
+        let saved = bulk::begin(&guard.connection)?;
+        self.bulk.lock().expect("bulk").get_or_insert(saved);
         Ok(())
     }
 
@@ -673,19 +658,11 @@ impl Persistence for SqlitePersistence {
     }
 
     fn end_bulk_load(&self) -> Result<(), PersistError> {
-        let Some((synchronous, cache_size)) = self.bulk.lock().expect("bulk").take() else {
+        let Some(saved) = self.bulk.lock().expect("bulk").take() else {
             return Ok(());
         };
         let guard = self.inner.lock()?;
-        // `FULL` syncs the log on this checkpoint, and with it every commit of the load.
-        guard
-            .connection
-            .execute_batch(&format!(
-                "PRAGMA synchronous = FULL; PRAGMA wal_checkpoint(TRUNCATE); \
-                 PRAGMA synchronous = {synchronous}; PRAGMA cache_size = {cache_size}; \
-                 PRAGMA temp_store = DEFAULT;"
-            ))
-            .map_err(definite)
+        bulk::end(&guard.connection, saved)
     }
 
     fn discard_after(&self, ts: Timestamp) -> Result<(), PersistError> {
