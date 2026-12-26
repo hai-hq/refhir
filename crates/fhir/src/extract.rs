@@ -1590,7 +1590,7 @@ fn eval_items<'a>(
     path_model: &Model,
     host: &dyn Host,
 ) -> Vec<refhir_fhirpath::Value<'a>> {
-    refhir_fhirpath::evaluate(expr, resource, path_model, host).unwrap_or_default()
+    refhir_fhirpath::evaluate_search(expr, resource, path_model, host).unwrap_or_default()
 }
 
 fn focus_nodes(expr: &Expr, resource: &Value, path_model: &Model, host: &dyn Host) -> Vec<Value> {

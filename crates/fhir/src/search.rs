@@ -176,6 +176,8 @@ fn or_values(text: &str) -> Result<Vec<String>, FhirError> {
 struct Controls {
     count: Option<usize>,
     offset: usize,
+    /// The snapshot a `_cursor` reads, so that every page of a search reads the same one.
+    at: Option<Timestamp>,
     sort: Vec<(String, bool)>,
     summary: Option<String>,
     elements: Vec<String>,
@@ -368,6 +370,9 @@ pub(crate) fn search_counted(
     let ran = without_ignored(params, &ignored);
     let mut controls = controls_from(&ran)?;
     controls.near = near;
+    if let Some(at) = controls.at {
+        tx.rewind(at);
+    }
     let chain_ids = chain_sets(tx, catalog, model, &clauses)?;
     let scan = choose_index(tx, model, &clauses, true)?;
     let (scan, has_first) =
@@ -686,7 +691,7 @@ fn assemble(
         "resourceType": "Bundle",
         "type": "searchset",
         "entry": entries,
-        "link": links(model, params, controls, page_len(&entries), total)
+        "link": links(model, params, controls, page_len(&entries), total, tx.begin_timestamp())
     });
     if controls.summary.as_deref() != Some("count") && controls.total != "none" {
         bundle["total"] = json!(total);
@@ -822,7 +827,7 @@ fn controls_from(params: &BTreeMap<String, String>) -> Result<Controls, FhirErro
         .get("_count")
         .map(|text| parse_usize(text, "_count"))
         .transpose()?;
-    let offset = page_offset(params)?;
+    let (offset, at) = page_offset(params)?;
     let sort = params
         .get("_sort")
         .map(|text| {
@@ -882,6 +887,7 @@ fn controls_from(params: &BTreeMap<String, String>) -> Result<Controls, FhirErro
     Ok(Controls {
         count,
         offset,
+        at,
         sort,
         summary,
         elements,
@@ -3766,9 +3772,10 @@ fn push_reverse(
     Ok(())
 }
 
-fn page_offset(params: &BTreeMap<String, String>) -> Result<usize, FhirError> {
+/// Where the page starts, and the snapshot a `_cursor` reads.
+fn page_offset(params: &BTreeMap<String, String>) -> Result<(usize, Option<Timestamp>), FhirError> {
     if let Some(token) = params.get("_cursor") {
-        let Some((offset, canonical)) = decode_cursor(token) else {
+        let Some((offset, at, canonical)) = decode_cursor(token) else {
             return Err(FhirError::Invalid("invalid _cursor".into()));
         };
         if canonical != cursor_canonical(params) {
@@ -3776,13 +3783,13 @@ fn page_offset(params: &BTreeMap<String, String>) -> Result<usize, FhirError> {
                 "cursor does not match this search".into(),
             ));
         }
-        return Ok(offset);
+        return Ok((offset, at));
     }
     params
         .get("_offset")
         .map(|text| parse_usize(text, "_offset"))
         .transpose()
-        .map(|offset| offset.unwrap_or(0))
+        .map(|offset| (offset.unwrap_or(0), None))
 }
 
 fn cursor_canonical(params: &BTreeMap<String, String>) -> String {
@@ -3799,15 +3806,22 @@ fn cursor_canonical(params: &BTreeMap<String, String>) -> String {
     canonical
 }
 
-fn encode_cursor(offset: usize, params: &BTreeMap<String, String>) -> String {
-    base64url(format!("{offset}\n{}", cursor_canonical(params)).as_bytes())
+/// `offset@snapshot`, then the search. A cursor made before the snapshot was added has no `@`, and
+/// reads the latest snapshot.
+fn encode_cursor(offset: usize, at: Timestamp, params: &BTreeMap<String, String>) -> String {
+    let canonical = cursor_canonical(params);
+    base64url(format!("{offset}@{}\n{canonical}", at.as_u64()).as_bytes())
 }
 
-fn decode_cursor(token: &str) -> Option<(usize, String)> {
+fn decode_cursor(token: &str) -> Option<(usize, Option<Timestamp>, String)> {
     let bytes = base64url_decode(token)?;
     let text = String::from_utf8(bytes).ok()?;
-    let (offset, canonical) = text.split_once('\n')?;
-    Some((offset.parse().ok()?, canonical.to_string()))
+    let (position, canonical) = text.split_once('\n')?;
+    let (offset, at) = match position.split_once('@') {
+        Some((offset, at)) => (offset, Some(Timestamp::from_u64(at.parse().ok()?).ok()?)),
+        None => (position, None),
+    };
+    Some((offset.parse().ok()?, at, canonical.to_string()))
 }
 
 fn base64url(bytes: &[u8]) -> String {
@@ -3868,11 +3882,12 @@ fn links(
     controls: &Controls,
     page_len: usize,
     total: usize,
+    at: Timestamp,
 ) -> Value {
     let mut self_params = params.clone();
     self_params.remove("_offset");
     self_params.remove("_cursor");
-    let self_url = query_url(&model.name, &self_params, controls.offset);
+    let self_url = query_url(&model.name, &self_params, controls.offset, at);
     let mut links = vec![json!({"relation": "self", "url": self_url})];
     if let Some(count) = controls.count {
         let filled = count > 0 && page_len == count;
@@ -3880,14 +3895,19 @@ fn links(
         if filled && more {
             links.push(json!({
                 "relation": "next",
-                "url": query_url(&model.name, params, controls.offset + count)
+                "url": query_url(&model.name, params, controls.offset + count, at)
             }));
         }
     }
     json!(links)
 }
 
-fn query_url(type_name: &str, params: &BTreeMap<String, String>, offset: usize) -> String {
+fn query_url(
+    type_name: &str,
+    params: &BTreeMap<String, String>,
+    offset: usize,
+    at: Timestamp,
+) -> String {
     let mut parts = Vec::new();
     for (key, value) in params {
         if key == "_offset" || key == "_cursor" || is_compartment_param(key) {
@@ -3899,7 +3919,7 @@ fn query_url(type_name: &str, params: &BTreeMap<String, String>, offset: usize) 
         }
     }
     if offset > 0 {
-        parts.push(format!("_cursor={}", encode_cursor(offset, params)));
+        parts.push(format!("_cursor={}", encode_cursor(offset, at, params)));
     }
     if parts.is_empty() {
         type_name.to_string()
