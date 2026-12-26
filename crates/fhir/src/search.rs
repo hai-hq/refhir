@@ -16,8 +16,14 @@ use crate::resolve::TxHost;
 use crate::spatial::Near;
 
 mod criteria;
+mod index;
 mod text_scan;
 pub use criteria::Criteria;
+pub use index::{
+    compartment_term, derived_terms, id_term_prefix, is_key_term, key_term, key_term_range,
+    sort_term_prefix, with_route, AccessFilter, IdPage, KeyRanges, Route, RouteCounters, RouteKind,
+    RoutePolicy, SearchIndex, SearchIndexError, SearchPath, SearchPlan,
+};
 
 /// The extension FHIR defines for the distance between a place found by `near` and the point
 /// searched from. It goes on the entry's `search`.
@@ -460,6 +466,18 @@ pub(crate) fn search_counted(
     let ran = without_ignored(params, &ignored);
     let mut controls = controls_from(&ran)?;
     controls.near = near;
+    if let Some(route) = index::take_route() {
+        if let Some((bundle, work)) = index::answer(
+            &route, tx, catalog, model, &ran, &clauses, &controls, &ignored,
+        ) {
+            let work = Work {
+                searches: 1,
+                ..work
+            };
+            SPENT.set(SPENT.get().plus(&work));
+            return Ok((bundle, work));
+        }
+    }
     if let Some(at) = controls.at {
         tx.rewind(at);
     }

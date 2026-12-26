@@ -320,14 +320,6 @@ pub struct FhirSection {
     pub version: Option<String>,
 }
 
-/// How search reads the index.
-#[derive(Debug, Clone, Deserialize, Default)]
-#[serde(deny_unknown_fields)]
-pub struct SearchSection {
-    /// Write word and trigram rows, and read them for `_text`, `_content`, and `:contains`.
-    pub text_rows: Option<bool>,
-}
-
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct ConformanceSection {
     /// Optional implementation guides for `[fhir].version`, installed after release defaults.
@@ -438,6 +430,25 @@ pub struct EventsSection {
     pub feed_endpoint: Option<bool>,
     pub sink: Option<String>,
     pub view: Option<String>,
+}
+
+/// How search reads the index, and where searches are answered. See `refhir_server::SearchConfig`.
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct SearchSection {
+    /// Write word and trigram rows, and read them for `_text`, `_content`, and `:contains`.
+    pub text_rows: Option<bool>,
+    pub backend: Option<String>,
+    pub route: Option<Vec<String>>,
+    pub max_lag: Option<String>,
+    pub tantivy: Option<TantivySection>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct TantivySection {
+    pub dir: Option<String>,
+    pub serve: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -636,6 +647,7 @@ pub struct ResolvedConfig {
     pub mcp: refhir_server::McpConfig,
     /// The change feed at `GET /$changes`.
     pub events: refhir_server::EventsConfig,
+    pub search: refhir_server::SearchConfig,
 }
 
 impl ResolvedConfig {
@@ -682,6 +694,7 @@ impl ResolvedConfig {
             deidentify: None,
             mcp: refhir_server::McpConfig::default(),
             events: refhir_server::EventsConfig::default(),
+            search: refhir_server::SearchConfig::default(),
         }
     }
 
@@ -913,6 +926,7 @@ impl ResolvedConfig {
         }
         self.apply_mcp(&file.mcp)?;
         self.apply_events(&file.events)?;
+        self.apply_search(&file.search)?;
         self.apply_governance(file)
     }
 
@@ -931,6 +945,46 @@ impl ResolvedConfig {
                  the change feed at GET /$changes"
             )),
         }
+    }
+
+    fn apply_search(&mut self, section: &SearchSection) -> Result<(), String> {
+        use refhir_fhir::search_index::RouteKind;
+        let search = &mut self.search;
+        if let Some(backend) = &section.backend {
+            search.backend = refhir_server::SearchBackend::parse(backend)?;
+        }
+        if let Some(route) = &section.route {
+            search.route = route
+                .iter()
+                .map(|name| {
+                    RouteKind::parse(name).ok_or_else(|| {
+                        let known: Vec<&str> =
+                            RouteKind::ALL.iter().map(|kind| kind.name()).collect();
+                        format!(
+                            "search.route has no kind \"{name}\": use {}",
+                            known.join(", ")
+                        )
+                    })
+                })
+                .collect::<Result<_, _>>()?;
+        }
+        if let Some(lag) = &section.max_lag {
+            search.max_lag = parse_lag(lag)?;
+        }
+        if let Some(tantivy) = &section.tantivy {
+            if let Some(dir) = &tantivy.dir {
+                search.tantivy_dir = dir.into();
+            }
+            match tantivy.serve.as_deref() {
+                None | Some("each") => {}
+                Some(other) => {
+                    return Err(format!(
+                        "search.tantivy.serve is \"each\", not \"{other}\": each process holds its own copy"
+                    ))
+                }
+            }
+        }
+        Ok(())
     }
 
     fn apply_mcp(&mut self, section: &McpSection) -> Result<(), String> {
@@ -1403,6 +1457,19 @@ pub fn discover_config_path(cli_path: Option<&Path>) -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// A duration such as `2s` or `500ms`.
+fn parse_lag(text: &str) -> Result<std::time::Duration, String> {
+    let text = text.trim();
+    let invalid = || format!("search.max_lag `{text}` is not a duration: use 2s or 500ms");
+    if let Some(ms) = text.strip_suffix("ms") {
+        return ms
+            .parse::<u64>()
+            .map(std::time::Duration::from_millis)
+            .map_err(|_| invalid());
+    }
+    refhir_server::tenancy::admin::parse_duration(text).map_err(|_| invalid())
 }
 
 pub fn load_file(path: &Path) -> Result<FileConfig, Box<dyn std::error::Error>> {
@@ -2001,6 +2068,34 @@ mod tests {
             Some("feed-key-0123456789")
         );
         assert!(!format!("{cfg:?}").contains("feed-key-0123456789"));
+    }
+
+    #[test]
+    fn search_is_configured_in_its_section() {
+        let cfg = resolved("");
+        assert_eq!(cfg.search.backend, refhir_server::SearchBackend::Database);
+        assert_eq!(cfg.search.max_lag, std::time::Duration::from_secs(2));
+        let cfg = resolved(
+            "[search]\nbackend = \"tantivy\"\nroute = [\"token\", \"total\"]\nmax_lag = \"500ms\"\n\
+             [search.tantivy]\ndir = \"/var/lib/refhir/search\"\nserve = \"each\"\n",
+        );
+        assert_eq!(cfg.search.backend, refhir_server::SearchBackend::Tantivy);
+        assert_eq!(cfg.search.route.len(), 2);
+        assert_eq!(cfg.search.max_lag, std::time::Duration::from_millis(500));
+        assert_eq!(
+            cfg.search.tantivy_dir,
+            std::path::PathBuf::from("/var/lib/refhir/search")
+        );
+        for bad in [
+            "[search]\nbackend = \"opensearch\"\n",
+            "[search]\nroute = [\"text\"]\n",
+            "[search]\nmax_lag = \"soon\"\n",
+            "[search.tantivy]\nserve = \"role\"\n",
+        ] {
+            let file: FileConfig = toml::from_str(bad).unwrap();
+            let mut cfg = ResolvedConfig::defaults();
+            assert!(cfg.apply_file(&file).is_err(), "{bad}");
+        }
     }
 
     #[test]

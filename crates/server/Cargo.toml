@@ -11,6 +11,7 @@ description = "HTTP, SMART on FHIR and /sync WebSocket server for ReFHIR"
 [dependencies]
 refhir-database = { path = "../database" }
 refhir-fhir = { path = "../fhir" }
+refhir-search = { path = "../search" }
 axum = { workspace = true }
 futures-util = { workspace = true }
 serde = { workspace = true }

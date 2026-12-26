@@ -11,6 +11,7 @@ mod health_cards;
 mod http;
 mod jobs;
 mod mcp;
+mod search;
 mod sync;
 pub mod tenancy;
 mod view;
@@ -41,6 +42,7 @@ pub use http::{
 };
 pub use jobs::{export_everything, HookRetry, SharedJobStore, EVENT_HEADER};
 pub use mcp::McpConfig;
+pub use search::{tenant_dir as search_tenant_dir, SearchBackend, SearchConfig};
 
 /// How long the rows still buffered are given to reach the database once the server is told to
 /// stop. Under the ten seconds `deploy/production.md` asks a pod's termination grace to be.
