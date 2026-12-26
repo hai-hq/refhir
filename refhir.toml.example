@@ -210,6 +210,16 @@ text_rows = false
 # Local NDJSON output for $export jobs.
 dir = "/data/export"
 
+# Export files and large Binary content in any S3-compatible store (docs/configuration.md).
+# Keys come only from REFHIR_S3_ACCESS_KEY_ID and REFHIR_S3_SECRET_ACCESS_KEY.
+# [objects]
+# backend = "s3"                            # default "local"
+# endpoint = "https://objects.example.net"  # unset means AWS S3
+# region = "auto"
+# bucket = "refhir-prod"
+# prefix = "{tenant}/"
+# binary_inline_limit = "256KiB"
+
 [terminology]
 # Optional HTTP pull into the internal terminology index (not per-request TX).
 urls = []

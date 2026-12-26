@@ -823,6 +823,10 @@ fn batch_failure(err: &crate::run::RunError) -> Value {
                 "OCC retries exhausted under write contention. Retry the request.",
             ),
         ),
+        crate::run::RunError::Commit(refhir_database::CommitError::Unavailable(message)) => (
+            "503 Service Unavailable",
+            operation_outcome("transient", message),
+        ),
         crate::run::RunError::Commit(other) => (
             "500 Internal Server Error",
             operation_outcome("exception", &other.to_string()),
@@ -843,6 +847,7 @@ fn entry_status(err: &FhirError) -> &'static str {
         FhirError::Conflict(_) => "409 Conflict",
         FhirError::Precondition(_) => "412 Precondition Failed",
         FhirError::Storage(_) => "500 Internal Server Error",
+        FhirError::Unavailable(_) => "503 Service Unavailable",
         FhirError::Forbidden(_) => "403 Forbidden",
         FhirError::Unprocessable(_) => "422 Unprocessable Entity",
         FhirError::MethodNotAllowed(_) => "405 Method Not Allowed",
@@ -1049,5 +1054,6 @@ fn annotate(index: usize, err: FhirError) -> FhirError {
         FhirError::Unprocessable(value) => FhirError::Unprocessable(prefix_outcome(index, value)),
         FhirError::MethodNotAllowed(_) => FhirError::MethodNotAllowed(message),
         FhirError::Storage(_) => FhirError::Storage(message),
+        FhirError::Unavailable(_) => FhirError::Unavailable(message),
     }
 }

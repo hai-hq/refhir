@@ -38,6 +38,7 @@ tower = { workspace = true }
 
 [dev-dependencies]
 refhir-database = { path = "../database", features = ["test-util"] }
+refhir-fhir = { path = "../fhir", features = ["fake-s3"] }
 refhir-sqlite = { path = "../sqlite" }
 refhir-postgres = { path = "../postgres" }
 postgres = { workspace = true }

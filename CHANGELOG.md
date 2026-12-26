@@ -37,6 +37,15 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
 - **Tests of quantity, `ap`, and composite searches on SQLite and Postgres.** Each search states the
   ids it must find. See [Searching by a quantity](docs/fhir-api.md#searching-by-a-quantity) for how
   a search with a unit treats a value stored in another unit.
+- **Object storage for `$export` files and large `Binary` content.** The new `[objects]` section
+  sets `backend = "s3"` to use any store with the S3 API and SigV4 signatures. A `Binary` larger
+  than `binary_inline_limit` goes to the store under its SHA-256 before the write commits. FHIR
+  reads put the content back in `data`. A raw file read can redirect to a signed URL after the
+  usual scope and `securityContext` checks. Export files go to the store, and the job status lists
+  signed URLs. When the store is down, a write that needs it answers `503` and commits nothing.
+  `refhir import` stores large `Binary` content too. `backend = "local"` is the default and
+  changes nothing. See
+  [Object storage](docs/configuration.md#object-storage-objects).
 - **What a tenant takes on disk.** `GET /admin/tenants/{name}` answers `served.disk_bytes`, the disk
   the tenant's records take: every version of every resource (deleted ones included), attachments,
   search rows, and the tenant's share of the Postgres indexes on them. `served.audit_bytes` is the

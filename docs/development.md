@@ -85,6 +85,35 @@ service, and sets `REFHIR_REQUIRE_POSTGRES=1` so that a missing database fails t
   `scripts/postgres-tls-test.sh down`. Without those variables the TLS tests are skipped, unless
   `REFHIR_REQUIRE_POSTGRES_TLS` is set.
 
+## Tests that need an object store
+
+The object storage tests in `crates/fhir/src/objects.rs` and `crates/server/src/objects_tests.rs`
+use a small S3-compatible server in the process (`refhir_fhir::fake_s3`, behind the `fake-s3`
+feature). They need nothing else.
+
+One test, `a_real_store_accepts_every_operation`, runs against a real store. It skips itself
+unless `REFHIR_TEST_S3_ENDPOINT` and `REFHIR_TEST_S3_BUCKET` are set. To run it against MinIO in
+Docker:
+
+```bash
+docker run -d --rm --name refhir-minio -p 127.0.0.1:9000:9000 -e MINIO_ROOT_USER=refhir -e MINIO_ROOT_PASSWORD=refhir-secret quay.io/minio/minio server /data
+```
+
+```bash
+docker exec refhir-minio mkdir -p /data/refhir-test
+```
+
+```bash
+REFHIR_TEST_S3_ENDPOINT=http://127.0.0.1:9000 REFHIR_TEST_S3_BUCKET=refhir-test REFHIR_S3_ACCESS_KEY_ID=refhir REFHIR_S3_SECRET_ACCESS_KEY=refhir-secret cargo test -p refhir-fhir a_real_store
+```
+
+```bash
+docker stop refhir-minio
+```
+
+Any other S3-compatible store works the same way. Set `REFHIR_TEST_S3_REGION` if it needs a
+region other than `us-east-1`.
+
 The workflow that runs all of this is [.github/workflows/ci.yml](../.github/workflows/ci.yml).
 Which jobs run where: a pull request runs formatting, clippy, build and test, `cargo deny`, the
 Helm chart and the docs links. The jobs marked "main only" there (Postgres tests, the release

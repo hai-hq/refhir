@@ -15,12 +15,15 @@ mod deidentify;
 mod document;
 mod error;
 mod extract;
+#[cfg(any(test, feature = "fake-s3"))]
+pub mod fake_s3;
 mod history;
 mod instant;
 mod lazy;
 mod memory;
 mod meta;
 mod npm;
+mod objects;
 mod ops;
 mod package;
 mod patch;
@@ -62,6 +65,11 @@ pub use npm::{
     check_install, check_with, install_guard, install_package, install_packages, install_with,
     package_downloads_allowed, packages_installed, parse_package_spec, unexpandable_value_sets,
     NpmRegistry, PackageCheck, PackageFetcher, PackageSpec, DOWNLOAD_VARIABLE,
+};
+pub use objects::{
+    binary_reference, with_object_references, BlobError, BlobKey, BlobStore, Listed,
+    LocalBlobStore, Objects, ObjectsOptions, OffloadBinaries, S3BlobStore, Swept, BINARY_URL_TTL,
+    OBJECT_EXTENSION, UNAVAILABLE,
 };
 pub use package::{
     cards_dir, collect_superseded, cross_version_dir, default_r4_registry_specs,

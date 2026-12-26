@@ -265,14 +265,17 @@ fn read_log(
     db: &Database,
     after: Timestamp,
 ) -> Result<(Vec<Commit>, Timestamp, bool), refhir_persistence::PersistError> {
-    let batch = refhir_database::feed::read(
-        db,
-        after,
-        refhir_database::feed::ReadLimits {
-            max_documents: BATCH_DOCUMENTS,
-            index_writes: true,
-        },
-    )?;
+    // Stored `Binary` content has no search terms, so the index reads the reference.
+    let batch = refhir_fhir::with_object_references(|| {
+        refhir_database::feed::read(
+            db,
+            after,
+            refhir_database::feed::ReadLimits {
+                max_documents: BATCH_DOCUMENTS,
+                index_writes: true,
+            },
+        )
+    })?;
     let caught_up = batch.caught_up();
     let commits = batch
         .changes

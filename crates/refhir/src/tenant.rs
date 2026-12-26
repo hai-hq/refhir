@@ -384,7 +384,7 @@ fn execute(parsed: Parsed) -> Result<(), Box<dyn std::error::Error>> {
         Command::Delete(name) => {
             let grace = grace.unwrap_or(cfg.tenants.delete_grace);
             if let Some(dir) = &export {
-                let file = export_tenant(&url, &name, dir)?;
+                let file = export_tenant(&url, &name, dir, cfg.objects.as_ref())?;
                 println!("wrote the resources of tenant {name} to {}", file.display());
             }
             if grace.is_zero() {
@@ -432,6 +432,7 @@ fn export_tenant(
     url: &str,
     name: &str,
     dir: &std::path::Path,
+    objects: Option<&crate::config::ObjectsConfig>,
 ) -> Result<PathBuf, Box<dyn std::error::Error>> {
     use std::sync::{Arc, RwLock};
     let persistence = Arc::new(refhir_postgres::PostgresPersistence::connect_with(
@@ -442,7 +443,12 @@ fn export_tenant(
             ..refhir_postgres::ConnectOptions::default()
         },
     )?);
-    let db = refhir_database::Database::open_read_only(persistence.clone())?;
+    // `Binary` content in the object store is read back into the file.
+    let reads: Arc<dyn refhir_persistence::Persistence> = match objects {
+        Some(objects) => objects.for_tenant(Some(name))?.wrap(persistence.clone()),
+        None => persistence.clone(),
+    };
+    let db = refhir_database::Database::open_read_only(reads)?;
     let (catalog, _) = refhir_fhir::Catalog::open_consistent(
         persistence.as_ref(),
         refhir_fhir::CatalogClock::Stable,

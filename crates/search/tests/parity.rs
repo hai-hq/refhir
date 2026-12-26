@@ -646,3 +646,37 @@ fn each_tenant_has_its_own_index() {
     let _ = std::fs::remove_dir_all(dir_one);
     let _ = std::fs::remove_dir_all(dir_two);
 }
+
+/// With `Binary` content in an object store, the index keeps up while the store is down, and a
+/// search the route answers gives the content back.
+#[test]
+fn stored_binary_content_is_not_read_to_index_it() {
+    use refhir_fhir::{Objects, ObjectsOptions, OffloadBinaries};
+    let fake = refhir_fhir::fake_s3::FakeS3::start();
+    let options = ObjectsOptions {
+        binary_inline_limit: 64,
+        ..ObjectsOptions::default()
+    };
+    let objects = Arc::new(Objects::new(Arc::new(fake.store()), &options, "default"));
+    let raw = SqlitePersistence::open_in_memory().unwrap();
+    let db = Arc::new(Database::open(objects.wrap(Arc::new(raw.clone()))).unwrap());
+    db.set_before_commit(Arc::new(OffloadBinaries(objects)));
+    let catalog = Arc::new(RwLock::new(Catalog::empty()));
+    install_package_dir(&raw, &db, &catalog, r4_dir()).unwrap();
+    let server = Server { db, catalog };
+    let data = "QUJD".repeat(100);
+    server.import(&json!({"resourceType": "Binary", "id": "large",
+                          "contentType": "text/plain", "data": data}));
+    assert_eq!(fake.keys().len(), 1);
+
+    fake.set_down(true);
+    let dir = scratch();
+    let index = server.index(&dir);
+    server.wait_for(&index);
+    fake.set_down(false);
+
+    let route = server.route(index);
+    let (database, routed, _) = server.both(&route, "Binary", &json!({"_id": "large"}));
+    assert_eq!(database["entry"][0]["resource"]["data"], data);
+    assert_eq!(routed["entry"][0]["resource"]["data"], data);
+}

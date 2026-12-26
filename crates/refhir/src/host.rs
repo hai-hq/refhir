@@ -810,6 +810,14 @@ impl Manager {
         let store: Arc<dyn ConformanceStore> = Arc::new(persistence.clone());
         let auth_store: Arc<dyn AuthStore> = Arc::new(persistence.clone());
         let as_persistence: Arc<dyn Persistence> = Arc::new(persistence.clone());
+        let objects = match &self.cfg.objects {
+            Some(objects) => Some(objects.for_tenant(Some(name))?),
+            None => None,
+        };
+        let as_persistence = match &objects {
+            Some(objects) => objects.wrap(as_persistence),
+            None => as_persistence,
+        };
         let replica = self.cfg.role == Role::Replica;
         let mut watcher = None;
         let mut lease_guard = ReleaseLease(None);
@@ -975,6 +983,9 @@ impl Manager {
             }
             (db, catalog)
         };
+        if let Some(objects) = &objects {
+            db.set_before_commit(Arc::new(refhir_fhir::OffloadBinaries(objects.clone())));
+        }
         let policy = refhir_fhir::ReferencePolicy::parse(&self.cfg.references)
             .ok_or_else(|| "--references must be strict or fhir".to_string())?;
         {
@@ -1051,6 +1062,7 @@ impl Manager {
             jobs: Some(refhir_server::SharedJobStore::new(Arc::new(
                 persistence.clone(),
             ))),
+            objects,
             governance: self.cfg.governance.clone(),
             governance_store: Some(refhir_server::SharedGovernanceStore::new(Arc::new(
                 persistence.clone(),
@@ -1418,7 +1430,7 @@ fn check_package_specs(specs: &[String]) -> Result<(), AdminError> {
 /// `422`; the database or the registry failing is a `503`, worth asking again.
 fn install_error(context: String, err: refhir_fhir::FhirError) -> AdminError {
     match err {
-        refhir_fhir::FhirError::Storage(_) => {
+        refhir_fhir::FhirError::Storage(_) | refhir_fhir::FhirError::Unavailable(_) => {
             AdminError::new(StatusCode::SERVICE_UNAVAILABLE, format!("{context}: {err}"))
         }
         _ => AdminError::invalid(format!("{context}: {err}")),

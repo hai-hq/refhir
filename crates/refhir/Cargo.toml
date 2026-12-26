@@ -27,6 +27,7 @@ serde_json = { workspace = true }
 ureq = { workspace = true }
 
 [dev-dependencies]
+refhir-fhir = { path = "../fhir", features = ["fake-s3"] }
 postgres = { workspace = true }
 ureq = { workspace = true }
 tungstenite = "0.24"

@@ -139,6 +139,20 @@ A `Binary` can be sent and fetched as the file itself, as well as as a resource:
 Over [`/sync`](sync-protocol.md) a `Binary` is a resource like any other, with its content in `data`
 as base64.
 
+**Large content can live in an object store.** With
+[`[objects]`](configuration.md#object-storage-objects) set to an S3-compatible store, content larger
+than `binary_inline_limit` (256 KiB by default) goes to the store, and the database keeps a
+reference. Clients see no change:
+
+- A read of the resource (JSON, XML, a search, history, `/sync`, or `$export`) has the content in
+  `data`. ReFHIR may write the base64 in its standard form, with padding and no line breaks.
+- A read of the file (`Accept: application/pdf`) is a `307 Temporary Redirect` to a signed URL of
+  the store, which works for 5 minutes. ReFHIR checks the scopes and the `securityContext` first,
+  as for any read. With `redirect = false`, or a store that cannot sign URLs, ReFHIR sends the
+  bytes itself.
+- If the store does not answer, a write of large content fails with `503` (`transient`), and
+  nothing is written. A read of such content also fails with `503`.
+
 **`securityContext` decides who reaches a `Binary`** (R4 binary.html#security). With SMART, a
 `Binary` whose `securityContext` names a resource here is read (`read`, `vread`, history) only by a
 token that may read that resource, and created, changed or deleted only by one that may update it,
@@ -493,7 +507,7 @@ Index rows:
 |-----------|-------|-------|
 | `$everything` | `Patient/[id]` | Holds only the kinds of resource the caller's scopes let them read |
 | `$changes` | system | `GET`. Every committed change after a checkpoint, as NDJSON. Off by default. See [Change feed](#change-feed) |
-| `$export` | system, type, instance | Asynchronous (`202`, then `GET /export/{job}` and `GET /export/{job}/file`). Jobs are durable; see [Operations](operations.md#export-jobs) |
+| `$export` | system, type, instance | Asynchronous (`202`, then `GET /export/{job}` and `GET /export/{job}/file`). Jobs are durable. With an object store, the status lists the file as a signed URL. See [Operations](operations.md#export-jobs) |
 | `$validate` | type, instance | Validates against the installed StructureDefinitions |
 | `$match` | `Patient`, `RelatedPerson` | Finds the Patients that may be the person a Patient resource describes, or the RelatedPersons that may be the person a RelatedPerson resource describes. See [Finding a patient](#finding-a-patient-patientmatch) and [Finding a carer or parent](#finding-a-carer-or-parent-relatedpersonmatch) |
 | `$meta`, `$meta-add`, `$meta-delete` | instance | |

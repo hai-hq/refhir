@@ -220,6 +220,7 @@ fn name_assumption(number: usize, described: &str, err: FhirError) -> FhirError 
         FhirError::UnknownResource(message) => FhirError::UnknownResource(prefix(message)),
         FhirError::Unsupported(message) => FhirError::Unsupported(prefix(message)),
         FhirError::Storage(message) => FhirError::Storage(prefix(message)),
+        FhirError::Unavailable(message) => FhirError::Unavailable(prefix(message)),
         FhirError::Forbidden(message) => FhirError::Forbidden(prefix(message)),
         FhirError::MethodNotAllowed(message) => FhirError::MethodNotAllowed(prefix(message)),
         other @ (FhirError::Outcome(_) | FhirError::Unprocessable(_)) => other,

@@ -732,6 +732,18 @@ impl Transaction {
         Ok(())
     }
 
+    /// The JSON of each document this transaction writes in `tablet`, to change before it
+    /// commits. Index rows are not changed.
+    pub fn documents_mut<'a>(
+        &'a mut self,
+        tablet: &'a str,
+    ) -> impl Iterator<Item = &'a mut String> {
+        self.writes
+            .values_mut()
+            .filter(move |write| !write.index_only && write.tablet.as_str() == tablet)
+            .filter_map(|write| write.new_json.as_mut())
+    }
+
     pub(crate) fn stamp_new_json(
         &mut self,
         ts: Timestamp,

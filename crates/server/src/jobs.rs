@@ -377,6 +377,7 @@ pub(crate) fn start(
             db: db.clone(),
             catalog: catalog.clone(),
             dir: PathBuf::from(&config.export_dir),
+            objects: config.objects.clone(),
         }),
     );
     let runner = Arc::new(runner);
@@ -384,8 +385,44 @@ pub(crate) fn start(
     // replica keeps no files of its own and hands every job request to the primary.
     if !db.is_read_only() {
         runner.recover();
+        if let Some(objects) = &config.objects {
+            start_object_sweep(objects);
+        }
     }
     runner
+}
+
+/// Deletes orphaned `Binary` objects every `sweep_interval`, until the tenant's objects are let go.
+fn start_object_sweep(objects: &Arc<refhir_fhir::Objects>) {
+    let Some((every, grace)) = objects.sweep_schedule() else {
+        return;
+    };
+    let objects = Arc::downgrade(objects);
+    let spawned = std::thread::Builder::new()
+        .name("refhir-object-sweep".into())
+        .spawn(move || loop {
+            std::thread::sleep(every);
+            let Some(objects) = objects.upgrade() else {
+                return;
+            };
+            match objects.sweep(grace) {
+                Ok(swept) if swept.deleted > 0 => tracing::info!(
+                    prefix = objects.prefix(),
+                    deleted = swept.deleted,
+                    listed = swept.listed,
+                    "deleted orphaned Binary objects"
+                ),
+                Ok(_) => {}
+                Err(err) => tracing::warn!(
+                    prefix = objects.prefix(),
+                    error = %err,
+                    "the orphaned Binary object sweep failed; it runs again later"
+                ),
+            }
+        });
+    if let Err(err) = spawned {
+        tracing::error!("could not start the object sweep: {err}");
+    }
 }
 
 /// Runs what follows a commit (hooks, Subscription deliveries, terminology fetches) for one
@@ -593,8 +630,21 @@ pub async fn accept_export(
         );
         return response;
     }
-    let dir = PathBuf::from(&app.config.export_dir);
-    let _ = tokio::task::spawn_blocking(move || remove_old_exports(&dir, EXPORT_RETENTION)).await;
+    match app.config.objects.clone() {
+        None => {
+            let dir = PathBuf::from(&app.config.export_dir);
+            let _ = tokio::task::spawn_blocking(move || remove_old_exports(&dir, EXPORT_RETENTION))
+                .await;
+        }
+        Some(objects) => {
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Err(err) = objects.remove_old_exports(EXPORT_RETENTION) {
+                    tracing::warn!(error = %err, "could not remove old export files from the store");
+                }
+            })
+            .await;
+        }
+    }
     // The job is in the database before the 202 goes out, so the id always resolves later. It
     // records who asked and what they may read, so that it holds only that, and only they see it.
     let request = json!({
@@ -686,7 +736,11 @@ pub async fn status(app: &AppState, caller: &ExportCaller, job: &str) -> Respons
         return crate::cluster::read_only_response(crate::cluster::READ_ONLY_MESSAGE);
     }
     match export_job(app, caller, job).await {
-        Ok(job) => (StatusCode::OK, Json(status_body(&job))).into_response(),
+        Ok(job) => (
+            StatusCode::OK,
+            Json(status_body(&job, app.config.objects.as_deref())),
+        )
+            .into_response(),
         Err(response) => response,
     }
 }
@@ -711,6 +765,16 @@ pub async fn file(app: &AppState, caller: &ExportCaller, job: &str) -> Response 
     else {
         return StatusCode::NOT_FOUND.into_response();
     };
+    if let Some(objects) = &app.config.objects {
+        if let Some(key) = job
+            .result
+            .as_ref()
+            .and_then(|result| result.get("object"))
+            .and_then(Value::as_str)
+        {
+            return stored_file(objects.clone(), refhir_fhir::BlobKey::new(key)).await;
+        }
+    }
     let path = PathBuf::from(&app.config.export_dir).join(name);
     // Sent as it is read, so a large export is not held in memory whole.
     let Ok(file) = tokio::fs::File::open(path).await else {
@@ -736,6 +800,73 @@ pub async fn file(app: &AppState, caller: &ExportCaller, job: &str) -> Response 
         axum::body::Body::from_stream(chunks),
     )
         .into_response()
+}
+
+/// An export file in the store: a redirect to a signed URL, or the bytes when the store cannot
+/// sign one.
+async fn stored_file(objects: Arc<refhir_fhir::Objects>, key: refhir_fhir::BlobKey) -> Response {
+    let opened = tokio::task::spawn_blocking(move || {
+        match objects.store().signed_url(&key, EXPORT_RETENTION) {
+            Some(url) => Ok(Err(url)),
+            None => objects.store().get(&key).map(Ok),
+        }
+    })
+    .await;
+    let reader = match opened {
+        Ok(Ok(Ok(reader))) => reader,
+        Ok(Ok(Err(url))) => return redirect(&url),
+        Ok(Err(refhir_fhir::BlobError::NotFound)) => return StatusCode::NOT_FOUND.into_response(),
+        Ok(Err(err)) => {
+            tracing::warn!(error = %err, "could not read an export file from the store");
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    };
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/fhir+ndjson")],
+        axum::body::Body::from_stream(read_stream(reader)),
+    )
+        .into_response()
+}
+
+/// A `307` to `url`, which holds its own credentials and so is not cached.
+pub(crate) fn redirect(url: &str) -> Response {
+    let Ok(location) = axum::http::HeaderValue::from_str(url) else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let mut response = StatusCode::TEMPORARY_REDIRECT.into_response();
+    response.headers_mut().insert(header::LOCATION, location);
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    response
+}
+
+/// A blocking reader as a body stream, 64 KiB at a time, read on blocking threads.
+pub(crate) fn read_stream(
+    reader: Box<dyn std::io::Read + Send>,
+) -> impl futures_util::Stream<Item = Result<axum::body::Bytes, std::io::Error>> {
+    futures_util::stream::unfold(Some(reader), |reader| async move {
+        let mut reader = reader?;
+        let read = tokio::task::spawn_blocking(move || {
+            use std::io::Read as _;
+            let mut buffer = vec![0_u8; 64 * 1024];
+            let read = reader.read(&mut buffer);
+            (reader, buffer, read)
+        })
+        .await;
+        match read {
+            Ok((_, _, Ok(0))) => None,
+            Ok((reader, mut buffer, Ok(read))) => {
+                buffer.truncate(read);
+                Some((Ok(axum::body::Bytes::from(buffer)), Some(reader)))
+            }
+            Ok((_, _, Err(err))) => Some((Err(err), None)),
+            Err(err) => Some((Err(std::io::Error::other(err.to_string())), None)),
+        }
+    })
 }
 
 /// The export job with this id, or the response to send when there is none. A job someone else
@@ -775,19 +906,44 @@ async fn export_job(
 
 /// `status` is `accepted`, `running`, `completed` or `error`. The table calls a failed job
 /// `failed`; the API keeps the word it has always used for it.
-fn status_body(job: &StoredJob) -> Value {
+///
+/// A completed export in a store that signs URLs also lists its file as a signed URL, which
+/// needs no access token (`requiresAccessToken: false` in the bulk data specification).
+fn status_body(job: &StoredJob, objects: Option<&refhir_fhir::Objects>) -> Value {
     let status = match job.status {
         JobStatus::Failed => "error",
         other => other.as_str(),
     };
-    json!({
+    let mut body = json!({
         "id": job.id,
         "status": status,
         "error": job.error,
         "kind": job.kind,
         "createdAt": rfc3339(job.created_ms),
         "completedAt": job.completed_ms.map(rfc3339),
-    })
+    });
+    if let Some(objects) = objects {
+        let signed = job
+            .result
+            .as_ref()
+            .filter(|_| job.status == JobStatus::Completed)
+            .and_then(|result| result.get("object"))
+            .and_then(Value::as_str)
+            .and_then(|key| {
+                objects
+                    .store()
+                    .signed_url(&refhir_fhir::BlobKey::new(key), EXPORT_RETENTION)
+            });
+        if let Some(url) = signed {
+            let mut file = json!({"url": url});
+            if let Some(type_name) = job.request.get("type").and_then(Value::as_str) {
+                file["type"] = json!(type_name);
+            }
+            body["requiresAccessToken"] = json!(false);
+            body["output"] = json!([file]);
+        }
+    }
+    body
 }
 
 /// Writes `{job id}.ndjson` under the export directory. It rewrites the file from scratch, so
@@ -796,6 +952,8 @@ struct ExportHandler {
     db: Arc<Database>,
     catalog: Arc<std::sync::RwLock<Catalog>>,
     dir: PathBuf,
+    /// When set, the finished file goes to the store instead of `dir`.
+    objects: Option<Arc<refhir_fhir::Objects>>,
 }
 
 impl JobHandler for ExportHandler {
@@ -825,14 +983,56 @@ impl JobHandler for ExportHandler {
             id,
             scopes.as_deref(),
             &part,
-        )
-        .and_then(|()| fs::rename(&part, self.dir.join(&file)).map_err(|err| err.to_string()));
-        if written.is_err() {
+        );
+        let placed = match &self.objects {
+            None => written
+                .and_then(|()| {
+                    fs::rename(&part, self.dir.join(&file)).map_err(|err| err.to_string())
+                })
+                .map(|()| None),
+            Some(objects) => written.and_then(|()| store_export(objects, &part, &file)),
+        };
+        if placed.is_err() {
             let _ = fs::remove_file(&part);
         }
-        written?;
-        Ok(json!({"file": file}))
+        match placed? {
+            None => Ok(json!({"file": file})),
+            Some(key) => Ok(json!({"file": file, "object": key})),
+        }
     }
+}
+
+/// How many times an export file is sent to the store before the job fails, and how long it waits
+/// first. The job keeps its lease while it waits.
+const STORE_ATTEMPTS: u32 = 5;
+const STORE_BACKOFF: Duration = Duration::from_secs(1);
+
+/// Sends the finished file at `part` to the store as `file`. The job is completed only after this
+/// returns. Returns the object's key.
+fn store_export(
+    objects: &refhir_fhir::Objects,
+    part: &Path,
+    file: &str,
+) -> Result<Option<String>, String> {
+    let key = objects.export_key(file);
+    let mut wait = STORE_BACKOFF;
+    for attempt in 1..=STORE_ATTEMPTS {
+        match objects.put_file(&key, part, "application/fhir+ndjson") {
+            Ok(()) => {
+                let _ = fs::remove_file(part);
+                return Ok(Some(key.as_str().to_string()));
+            }
+            Err(err) if attempt == STORE_ATTEMPTS => {
+                return Err(format!("the export file could not be stored: {err}"))
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, attempt, "could not store an export file; trying again");
+                std::thread::sleep(wait);
+                wait *= 2;
+            }
+        }
+    }
+    unreachable!("the last attempt returns")
 }
 
 /// Writes every resource `db` holds now, its current version, one per line, to `path`: what a

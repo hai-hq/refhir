@@ -491,6 +491,14 @@ fn serve(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
         cfg.db_pool.unwrap_or(DEFAULT_DB_POOL),
         role != Role::Replica,
     )?;
+    let objects = match &cfg.objects {
+        Some(objects) => Some(objects.for_tenant(cfg.tenant.as_deref())?),
+        None => None,
+    };
+    let persistence = match &objects {
+        Some(objects) => objects.wrap(persistence),
+        None => persistence,
+    };
 
     // A standby loads the catalog now, while it waits, and keeps it current. Loading the full
     // R4 catalog takes seconds, and doing that only after the lease is won would leave the
@@ -572,6 +580,9 @@ fn serve(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
         );
         (db, catalog, auth_store)
     };
+    if let Some(objects) = &objects {
+        db.set_before_commit(Arc::new(refhir_fhir::OffloadBinaries(objects.clone())));
+    }
     let unexpandable = refhir_fhir::unexpandable_value_sets(&catalog);
     if !unexpandable.is_empty() {
         tracing::info!(
@@ -658,6 +669,7 @@ fn serve(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
         smart_trust: None,
         // Export jobs are rows in the same database, so they outlive a restart.
         jobs: Some(refhir_server::SharedJobStore::new(job_store)),
+        objects,
         // So are usage, the request log and the audit trail.
         governance: cfg.governance,
         governance_store: Some(refhir_server::SharedGovernanceStore::new(governance_store)),
@@ -839,6 +851,16 @@ fn check_tenant(cfg: &ResolvedConfig) -> Result<(), Box<dyn std::error::Error>> 
         if cfg.postgres.is_none() {
             return Err(
                 "--all-tenants needs --postgres: tenants share one Postgres database".into(),
+            );
+        }
+        if cfg
+            .objects
+            .as_ref()
+            .is_some_and(|objects| !objects.options.prefix.contains("{tenant}"))
+        {
+            return Err(
+                "--all-tenants needs {tenant} in objects.prefix, so tenants keep apart objects"
+                    .into(),
             );
         }
         return Ok(());

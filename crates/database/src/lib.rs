@@ -76,6 +76,8 @@ pub enum CommitError {
     Occ(OccConflict),
     Persist(String),
     Invalid(String),
+    /// A service the commit needs first, such as the object store, did not answer.
+    Unavailable(String),
     /// This database is a reader in a multi-process deployment. The write belongs on the
     /// primary.
     ReadOnly,
@@ -97,6 +99,7 @@ impl std::fmt::Display for CommitError {
             ),
             CommitError::Persist(message) => write!(f, "{message}"),
             CommitError::Invalid(message) => write!(f, "{message}"),
+            CommitError::Unavailable(message) => write!(f, "{message}"),
             CommitError::ReadOnly => {
                 write!(
                     f,
@@ -377,6 +380,14 @@ pub struct Database {
     /// Reader side: what `start_follower` follows, and what it did.
     follow: OnceLock<Arc<dyn CommitSource>>,
     follow_counters: FollowCounters,
+    /// Runs before each commit takes a timestamp. See [`BeforeCommit`].
+    before_commit: OnceLock<Arc<dyn BeforeCommit>>,
+}
+
+/// Work a commit needs before it takes a timestamp, outside every lock: for example, moving large
+/// content to an object store. What it returns is held until the commit is persisted or fails.
+pub trait BeforeCommit: Send + Sync {
+    fn before_commit(&self, tx: &mut Transaction) -> Result<Box<dyn Send + '_>, CommitError>;
 }
 
 /// What a reader did with what its [`CommitSource`] gave it. Cumulative since start.
@@ -437,6 +448,7 @@ impl Database {
             bus: OnceLock::new(),
             follow: OnceLock::new(),
             follow_counters: FollowCounters::default(),
+            before_commit: OnceLock::new(),
         }
     }
 
@@ -631,6 +643,10 @@ impl Database {
         if self.mode == Mode::Reader {
             return Err(CommitError::ReadOnly);
         }
+        let _prepared = match self.before_commit.get() {
+            Some(hook) => Some(hook.before_commit(&mut tx)?),
+            None => None,
+        };
         let keys = tx.occ_keys();
         let begin_ts = tx.begin_timestamp();
         let read_intervals = tx.read_set().interval_count() as u64;
@@ -1131,6 +1147,11 @@ impl Database {
             .expect("committer")
             .subscriptions
             .remove(token);
+    }
+
+    /// Sets the work each commit does before it takes a timestamp. Only the first call counts.
+    pub fn set_before_commit(&self, hook: Arc<dyn BeforeCommit>) {
+        let _ = self.before_commit.set(hook);
     }
 
     #[cfg(any(test, feature = "test-util"))]
