@@ -79,6 +79,14 @@ function transition(start: number, end: number, ids: number[], kinds: string[]):
   });
 }
 
+/** Adds a session id to a Transition. */
+function withSession(text: string, session: string, resumed = false): string {
+  const msg = JSON.parse(text) as Record<string, unknown>;
+  msg.session = session;
+  if (resumed) msg.resumed = true;
+  return JSON.stringify(msg);
+}
+
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 describe("sync gaps", () => {
@@ -125,6 +133,76 @@ describe("sync gaps", () => {
     }
     // The third change is based on the version after the push and the answer.
     expect(s.bases.slice(0, 3)).toEqual([0, 1, 3]);
+  }, 10_000);
+
+  /** Answers the first change with a session, pushes once, and drops the socket. */
+  function firstConnection(s: ScriptedSync, ws: WebSocket): void {
+    ws.once("message", (data) => {
+      const { ids, kinds } = s.query(data.toString());
+      ws.send(withSession(transition(0, 1, ids, kinds), "s1"));
+      ws.send(transition(1, 2, ids, kinds));
+      setTimeout(() => ws.terminate(), 50);
+    });
+  }
+
+  it("resumes from the last version it saw", async () => {
+    const s = await scripted();
+    const resumes: { session: string; version: number; queries: { udfPath: string }[] }[] = [];
+    s.serve = (ws, n) => {
+      if (n === 1) return firstConnection(s, ws);
+      let version = 0;
+      ws.on("message", (data) => {
+        const msg = JSON.parse(data.toString()) as { type: string; version: number };
+        if (msg.type === "Resume") {
+          resumes.push(msg as never);
+          version = msg.version + 1;
+          // Nothing changed: the answer holds no result.
+          ws.send(withSession(transition(msg.version, version, [], []), "s2", true));
+          return;
+        }
+        const { ids, kinds } = s.query(data.toString());
+        ws.send(transition(version, version + 1, ids, kinds));
+        version += 1;
+      });
+    };
+    const client = await dial(s.url);
+    try {
+      const watch = await client.watch("Patient/search", {});
+      await watch.next();
+      for (let i = 0; i < 100 && resumes.length === 0; i++) await sleep(20);
+      expect(resumes).toHaveLength(1);
+      expect(resumes[0]).toMatchObject({ session: "s1", version: 2, queries: [{ udfPath: "Patient/search" }] });
+      // A change after the resume is based on the resumed version.
+      await client.watch("Patient/read", { id: "a" });
+      expect(s.bases.at(-1)).toBe(3);
+    } finally {
+      await client.close();
+    }
+  }, 10_000);
+
+  it("starts afresh when the server cannot resume", async () => {
+    const s = await scripted();
+    s.serve = (ws, n) => {
+      if (n === 1) return firstConnection(s, ws);
+      ws.on("message", (data) => {
+        const msg = JSON.parse(data.toString()) as { type: string };
+        if (msg.type === "Resume") {
+          ws.send(JSON.stringify({ type: "ResumeFailed", reason: "too-old" }));
+          return;
+        }
+        const { ids, kinds } = s.query(data.toString());
+        ws.send(transition(0, 1, ids, kinds));
+      });
+    };
+    const client = await dial(s.url);
+    try {
+      const watch = await client.watch("Patient/search", {});
+      await watch.next();
+      await watch.next();
+      expect(s.bases).toEqual([0, 0]);
+    } finally {
+      await client.close();
+    }
   }, 10_000);
 
   it("ends the session when the server refuses the token, instead of retrying", async () => {

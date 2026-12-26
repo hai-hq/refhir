@@ -1210,7 +1210,7 @@ async fn a_websocket_does_not_get_around_the_limits_the_audit_or_the_meter() {
             .send(Message::Text(mutation.to_string()))
             .await
             .unwrap();
-        // The live query is re-run by each write, so its updates arrive between the answers.
+        // Each write re-runs the live query, so its updates can arrive between the answers.
         loop {
             let message = next_json(&mut socket).await;
             if message["type"] == "Transition" {
@@ -1228,7 +1228,12 @@ async fn a_websocket_does_not_get_around_the_limits_the_audit_or_the_meter() {
     assert_eq!(results[2]["success"], false);
     assert_eq!(results[2]["result"]["issue"][0]["code"], "throttled");
     assert!(results[2]["retryAfterSeconds"].as_u64().unwrap() >= 1);
-    assert!(pushes >= 1, "a write overlapped the live query");
+    // A push can arrive after a later write's answer.
+    while pushes == 0 {
+        if next_json(&mut socket).await["type"] == "Transition" {
+            pushes += 1;
+        }
+    }
 
     if today() != started {
         return;
