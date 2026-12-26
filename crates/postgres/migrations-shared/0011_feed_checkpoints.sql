@@ -1,4 +1,4 @@
--- Version 10: where each follower of the change log has got to, for each tenant. The same table as
+-- Version 11: where each follower of the change log has got to, for each tenant. The same table as
 -- version 7 of the classic layout, with `instance_id` and the row-level security of version 3.
 --
 -- FROZEN once released: add a new numbered migration instead of editing this file.
