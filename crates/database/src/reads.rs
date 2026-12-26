@@ -38,6 +38,10 @@ impl ReadSet {
         None
     }
 
+    pub fn interval_count(&self) -> usize {
+        self.indexed.values().map(Vec::len).sum()
+    }
+
     /// The indexes it reads.
     pub fn indexes(&self) -> impl Iterator<Item = &IndexId> {
         self.indexed.keys()
@@ -53,7 +57,7 @@ impl ReadSet {
     /// Short summary for reactive-engine tracing.
     pub fn summary(&self) -> String {
         let indexes = self.indexed.len();
-        let intervals = self.indexed.values().map(|v| v.len()).sum::<usize>();
+        let intervals = self.interval_count();
         format!("{indexes} index(es), {intervals} interval(s)")
     }
 }

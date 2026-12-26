@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use refhir_persistence::{
-    document_from_parts, index_target, spread_rows, ConflictStrategy, DocumentLogEntry,
+    document_from_parts, index_target, spread_rows, work, ConflictStrategy, DocumentLogEntry,
     IndexScanEntry, IndexScanRow, LatestDocument, Lease, LiveEntries, PersistError, Persistence,
     PersistenceGlobalKey, PersistenceIndexEntry, PersistenceReader, Pool, PoolGuard, PoolStats,
     TimestampRange, RANGES_PER_STATEMENT,
@@ -121,12 +121,76 @@ impl SqlitePersistence {
 
     /// A connection for a read. Reads use a reader when the database has them, so they do not
     /// queue behind a commit; otherwise they share the writer.
-    fn read(&self) -> Result<PoolGuard<'_, Inner>, PersistError> {
-        match &self.readers {
+    fn read(&self) -> Result<Counted<'_>, PersistError> {
+        let guard = match &self.readers {
             Some(readers) => readers.get(),
             None => self.inner.get(),
-        }
+        }?;
+        Ok(Counted::new(guard))
     }
+}
+
+/// A connection that adds the pages it read and wrote, while it was held, to the work counters.
+struct Counted<'a> {
+    guard: PoolGuard<'a, Inner>,
+    start: (i32, i32),
+}
+
+impl<'a> Counted<'a> {
+    fn new(guard: PoolGuard<'a, Inner>) -> Self {
+        let start = page_counts(&guard.connection);
+        Self { guard, start }
+    }
+}
+
+impl std::ops::Deref for Counted<'_> {
+    type Target = Inner;
+    fn deref(&self) -> &Inner {
+        &self.guard
+    }
+}
+
+impl std::ops::DerefMut for Counted<'_> {
+    fn deref_mut(&mut self) -> &mut Inner {
+        &mut self.guard
+    }
+}
+
+impl Drop for Counted<'_> {
+    fn drop(&mut self) {
+        let (read, written) = page_counts(&self.guard.connection);
+        let read = read.wrapping_sub(self.start.0) as u32 as u64;
+        let written = written.wrapping_sub(self.start.1) as u32 as u64;
+        work::add(|work| {
+            work.pages_read += read;
+            work.pages_written += written;
+        });
+    }
+}
+
+/// The pages `connection` has read from outside its cache, and written, since it opened.
+fn page_counts(connection: &Connection) -> (i32, i32) {
+    let (mut read, mut written, mut high) = (0, 0, 0);
+    // SAFETY: the handle is open for as long as `connection` is borrowed, and
+    // `sqlite3_db_status` only reads its counters.
+    unsafe {
+        let handle = connection.handle();
+        rusqlite::ffi::sqlite3_db_status(
+            handle,
+            rusqlite::ffi::SQLITE_DBSTATUS_CACHE_MISS,
+            &mut read,
+            &mut high,
+            0,
+        );
+        rusqlite::ffi::sqlite3_db_status(
+            handle,
+            rusqlite::ffi::SQLITE_DBSTATUS_CACHE_WRITE,
+            &mut written,
+            &mut high,
+            0,
+        );
+    }
+    (read, written)
 }
 
 fn open_reader(path: &Path) -> Result<Inner, PersistError> {
@@ -592,7 +656,7 @@ impl Persistence for SqlitePersistence {
         indexes: &[PersistenceIndexEntry],
         conflict_strategy: ConflictStrategy,
     ) -> Result<(), PersistError> {
-        let mut guard = self.inner.lock()?;
+        let mut guard = Counted::new(self.inner.lock()?);
         let epoch = self.lease.epoch();
         // With a lease, take the write lock first so the epoch check and the writes see one
         // state; without one the transaction stays deferred as before.
