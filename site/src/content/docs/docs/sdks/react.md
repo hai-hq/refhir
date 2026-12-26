@@ -87,7 +87,7 @@ dialed that client itself. A client that finishes connecting after unmount is cl
 - **A different query.** The hook resubscribes when the query, the base URL, the token or the
   runtime changes. `data` goes back to `null` while the new query loads.
 - **A reconnect.** The client reconnects on its own with backoff and resubscribes, and the hook does
-  nothing special. `data` keeps its last value until the fresh result arrives, and neither
+  nothing special. `data` keeps its last value until a changed result arrives, and neither
   `loading` nor `error` changes. The component is not told that it missed changes in between.
 - **A refused sign-in.** A `401` or `403` when connecting ends the session for good, so `error` is
   set. Get a new token and render the hook with it.

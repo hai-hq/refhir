@@ -77,8 +77,9 @@ subscriber can see a batch half applied.
 - There is **no per-query sequence number**. Apply transitions in the order they arrive.
 - Items in one `Transition` are re-run separately, so they do not all share a snapshot. If a commit
   lands in between, it triggers another push.
-- After a **reconnect**, the shipped clients resubscribe and the first result for each query is the
-  current full result.
+- After a **reconnect**, the shipped clients resume the connection. The server sends the current
+  full result of each query that changed while the client was away. When the server cannot resume,
+  the clients resubscribe and get the current full result of every query.
 
 If you need to know which version of a resource you are looking at, every resource carries
 `meta.versionId`, the commit timestamp of the write that produced it, and an `If-Match` that no

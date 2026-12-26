@@ -23,6 +23,63 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   also measures every tenant in the background that often.
   `storage_bytes` and the limit on it do not change. See
   [What a tenant takes on disk](docs/clustering.md#what-a-tenant-takes-on-disk).
+- **A client that dials again resumes its connection.** Before, a client added every live query
+  again after a dropped socket, and the server sent every result in full. Now a client asks for a
+  `session` id with `"resumable": true`. After a drop, it sends `Resume` with that id and the last
+  version it saw. The server sends only the results that changed. When the server cannot resume,
+  it sends `ResumeFailed`, and the client does the full start. The Go and TypeScript clients do
+  this on their own. A client that does not ask gets the same protocol as before
+  ([Resume](docs/sync-protocol.md#resume)).
+
+### Changed
+
+- **A live sorted search changes only the entries that a commit wrote.** Before, each write that
+  touched a live query ran the whole search again. Now the server keeps the last result of a plain
+  sorted search whose page holds every match. It searches only the resources that the commits
+  changed, and puts them in place. The client gets the same `Transition` as before. Other searches
+  run in full, as before ([Updates without a full run](docs/sync-protocol.md#updates-without-a-full-run)).
+- **Connections that watch the same live query share one run.** Before, each connection ran its
+  own copy of each query after each commit. Now the server runs a query once for every connection
+  with the same arguments and the same access, and sends each connection its own `Transition`.
+  Callers with different scopes or a different patient never share a result
+  ([Shared runs](docs/sync-protocol.md#shared-runs)).
+
+### Fixed
+
+- **A composite search of a code and a value reads the index rows that can match.** A search such as
+  `Observation?code-value-quantity=http://loinc.org|72514-3$gt5.005` read every Observation with the
+  code, and then compared the value of each one. On 1,000 patients it read 24,378 Observations for
+  1,848 matches. Now it reads 1,848 index rows. The matches do not change. Without `_sort`, they now
+  come in the order of the value. A composite index now holds a pair key for each code and value,
+  when the first component is a token and the second is a number, a quantity, or a date. **Schema
+  migration 5 (6 on Postgres, 9 in the shared tenant layout) makes the first start after an upgrade
+  rebuild each composite index.** On 1,000 patients, this grew the database from 8.35 GB to 8.95 GB.
+  The server runs these backfills as it starts, before it answers requests. The migration is
+  forward-only. After the upgrade, a 0.2.1 binary refuses to start on the database. Back up the
+  database first, as for any migration ([Schema migrations](docs/migrations.md)).
+- **A backfill writes only the keys that change.** A backfill wrote every key of each changed
+  resource again, and each one became a second row. It also read each stored key with its whole
+  document. Now it reads the keys alone, keeps the rows of the keys that do not change, and writes
+  the new keys. On 1,000 patients, the old way grew the database to 11.05 GB in place of 8.95 GB,
+  and used more than 4 GB of memory before it wrote the first resource. On the XS data set, the
+  first start after this upgrade grows the database from 168 MB to 178 MB, in place of 212 MB.
+- **A compartment search reads the resources of its compartment.** `GET /Patient/{id}/Condition`
+  read every Condition and kept those of the patient. Now it reads the Conditions that the index of
+  each compartment parameter lists for the patient. A search by a token that is limited to one
+  patient is read in the same way. On the S benchmark data set (1,000 patients, 954,000 resources),
+  a patient's 14 Conditions took 4.2 s and now take 1.5 ms. A patient's 1,631 Observations took
+  67 s and now take 51 ms. A live query of a compartment now runs again only for a write to the
+  resources of that patient.
+- **`_has` searches the other type first when that type holds less.**
+  `Patient?_has:Condition:patient:code=http://hl7.org/fhir/sid/icd-10|C00.0` asked each Patient
+  which Conditions refer to it. Now it finds the one Condition with that code, and then reads its
+  Patient. On the S data set it took 4.1 s and now takes 4.7 ms.
+- **A chain reads the resources that refer to what it found.**
+  `Observation?subject:Patient.family=Abbott774&code=http://loinc.org|72514-3` decoded all 24,378
+  Observations with the code. Now it reads the Observations of the patients that the chain finds.
+  On the S data set it took 590 ms and now takes 14 ms.
+- **A chain compares the type of a reference, not only its id.** A chain that found `Patient/1` also
+  matched a reference to `Group/1`. Now it matches `Patient/1` only.
 
 ### Changed
 
@@ -808,7 +865,6 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   shape of the terminology operations over `/sync` (flat names) and of instance-level operations such
   as `ChargeItemDefinition/$apply` (`{id, resource}`).
 
-
 ## [0.0.4] - 2026-10-27
 
 ### Added
@@ -1124,7 +1180,6 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   `--references fhir` stays lenient. A resource that already holds a dangling reference of this
   kind is not changed, but a later update that keeps it is refused. See
   [FHIR API](docs/fhir-api.md#reference-checking).
-
 
 ## [0.0.2] - 2026-10-19
 

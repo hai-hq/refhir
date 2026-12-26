@@ -99,6 +99,10 @@ type Machine struct {
 	OS           string  `json:"os"`
 	Kernel       string  `json:"kernel"`
 	PricePerHour float64 `json:"price_per_hour,omitempty"`
+	// PriceSource is api (the AWS Price List API) or table (bench/infra/prices.tsv). PriceDate is
+	// the day of the lookup, or the day the table row was checked.
+	PriceSource string `json:"price_source,omitempty"`
+	PriceDate   string `json:"price_date,omitempty"`
 	// ClockStart and ClockEnd are the offsets from the time source, in seconds, or null if unknown.
 	ClockStart *float64 `json:"clock_offset_start_s"`
 	ClockEnd   *float64 `json:"clock_offset_end_s"`
@@ -270,6 +274,9 @@ func (r *Run) Check() []string {
 		}
 		if m.Type == "" {
 			add("the machine type of the %s machine is unknown", m.Role)
+		}
+		if r.Suite == "rest" && m.Role != "load" && m.PricePerHour <= 0 {
+			add("the hourly price of the %s machine is unknown, so the run has no cost", m.Role)
 		}
 		if other, shared := hosts[m.Hostname]; shared && !r.Local {
 			add("the %s and the %s ran on one machine (%s)", other, m.Role, m.Hostname)

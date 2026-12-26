@@ -89,6 +89,8 @@ for role in "${roles[@]}"; do
     echo "BENCH_REGION=$BENCH_REGION"
     echo "BENCH_ZONE=$BENCH_ZONE"
     echo "BENCH_PRICE_PER_HOUR=$(var "$role" PRICE_PER_HOUR)"
+    echo "BENCH_PRICE_SOURCE=$(var "$role" PRICE_SOURCE)"
+    echo "BENCH_PRICE_DATE=$(var "$role" PRICE_DATE)"
     echo "BENCH_REFHIR_COMMIT=$commit"
     echo "BENCH_LISTEN=$(var "$role" PRIVATE)"
     echo "BENCH_BUCKET=${BENCH_BUCKET:-}"

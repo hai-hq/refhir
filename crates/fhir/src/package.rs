@@ -1144,15 +1144,23 @@ pub(crate) fn live_ids(db: &Database, type_name: &str) -> Result<Vec<String>, Fh
     Ok(ids)
 }
 
-fn same_keys(left: &[(IndexId, Vec<u8>)], right: &[(IndexId, Vec<u8>)]) -> bool {
-    let left: BTreeSet<_> = left.iter().cloned().collect();
-    let right: BTreeSet<_> = right.iter().cloned().collect();
-    left == right
+/// The keys in `new` and not in `old`, and the keys in `old` and not in `new`.
+fn changed_keys(new: &[(IndexId, Vec<u8>)], old: &[(IndexId, Vec<u8>)]) -> IndexKeyChanges {
+    let new: BTreeSet<_> = new.iter().cloned().collect();
+    let old: BTreeSet<_> = old.iter().cloned().collect();
+    (
+        new.difference(&old).cloned().collect(),
+        old.difference(&new).cloned().collect(),
+    )
 }
+
+type IndexKeyChanges = (Vec<(IndexId, Vec<u8>)>, Vec<(IndexId, Vec<u8>)>);
 
 /// The index keys of each document of one type, by document id.
 type KeysByDocument = HashMap<String, Vec<(IndexId, Vec<u8>)>>;
 
+/// The stored keys of the pending parameters of `type_name`, read without the documents: a type
+/// of hundreds of thousands of resources has millions of rows here.
 fn index_keys_for_pending(
     db: &Database,
     catalog: &RwLock<Catalog>,
@@ -1165,11 +1173,15 @@ fn index_keys_for_pending(
     let mut map: HashMap<String, Vec<(IndexId, Vec<u8>)>> = HashMap::new();
     for param in model.pending_params() {
         let index = model.search_index(&param.name);
-        let rows = db
-            .reader()
-            .index_scan(&index, db.latest_ts(), &Interval::all(), Order::Asc)?;
+        let rows = db.reader().index_scan_ids(
+            &index,
+            db.latest_ts(),
+            &Interval::all(),
+            Order::Asc,
+            None,
+        )?;
         for row in rows {
-            let Some(id) = row.document.id.id_str() else {
+            let Some(id) = row.id.id_str() else {
                 continue;
             };
             map.entry(id.to_string())
@@ -1212,14 +1224,16 @@ fn backfill_batch(
         if ts > watermark && old_keys.is_empty() {
             continue;
         }
-        if same_keys(&keys, &old_keys) {
+        let (added, removed) = changed_keys(&keys, &old_keys);
+        if added.is_empty() && removed.is_empty() {
             continue;
         }
+        // A key the resource keeps keeps its row. Written again, it would be a second row.
         tx.stage_index(IndexPut {
             tablet: model.tablet(),
             id: id.clone(),
-            keys,
-            old_keys,
+            keys: added,
+            old_keys: removed,
         })
         .map_err(|err| CommitError::Invalid(err.to_string()))?;
         staged = true;
