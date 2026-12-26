@@ -5,7 +5,7 @@ use uuid::Uuid;
 
 use refhir_validate::validate;
 
-use crate::catalog::{index_keys, Catalog, ReferencePolicy, ResourceModel};
+use crate::catalog::{document_keys, Catalog, ReferencePolicy, ResourceModel};
 use crate::error::FhirError;
 use crate::resolve::TxHost;
 
@@ -64,7 +64,7 @@ pub(crate) fn create_with(
     check_instance(tx, catalog, &resource)?;
     let keys = {
         let host = TxHost::new(tx, catalog);
-        index_keys(catalog.path_model(), model, &resource, &host)?
+        document_keys(catalog, model, &resource, &host)?
     };
     tx.stage_put(Put {
         tablet: model.tablet(),
@@ -167,8 +167,8 @@ pub fn update_status(
     let (old_keys, new_keys) = {
         let host = TxHost::new(tx, catalog);
         (
-            index_keys(catalog.path_model(), model, &current.json, &host)?,
-            index_keys(catalog.path_model(), model, &resource, &host)?,
+            document_keys(catalog, model, &current.json, &host)?,
+            document_keys(catalog, model, &resource, &host)?,
         )
     };
     tx.stage_put(Put {
@@ -195,7 +195,7 @@ pub fn delete(
     check_version(current.ts, if_match, &Value::Null)?;
     let old_keys = {
         let host = TxHost::new(tx, catalog);
-        index_keys(catalog.path_model(), model, &current.json, &host)?
+        document_keys(catalog, model, &current.json, &host)?
     };
     let prev_ts = current.ts.unwrap_or(Timestamp::ZERO);
     tx.stage_delete(Delete {

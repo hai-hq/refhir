@@ -43,6 +43,40 @@ feed_endpoint = true
 view = "full"
 ```
 
+## Search (`[search]`)
+
+| Setting | Default | Meaning |
+|---------|---------|---------|
+| `text_rows` | `false` | Write word and trigram rows, and read them for `_text` and `:contains` |
+
+```toml
+[search]
+text_rows = true
+```
+
+With `text_rows = true`:
+
+- Each write adds index rows for the words of the narrative and the trigrams of each string
+  parameter value. They are in the same commit as the other index rows.
+- `_text` and `:contains` read these rows, also in a live query. `_content` writes no rows and
+  checks each resource. All three ignore case and accents. See
+  [Searching text](fhir-api.md#searching-text).
+- The primary builds the rows of all stored resources when it starts, before it serves requests.
+  It builds them again only when the rows are not complete, or when a new release changes how
+  they are made.
+- A SearchParameter that you add or change gets its trigram rows in the same backfill as its
+  other rows.
+
+With `text_rows = false`, the server writes no text rows, and these searches check each resource.
+A primary that starts with `false` records that the rows are not kept. When you set `true` again,
+the next start builds the rows again.
+
+Set the same value on every process of a deployment. A replica reads the rows only if the primary
+built them before the replica started.
+
+The rows make the index log larger. Each word, trigram, or overflow row has the same cost as any
+other index row. On the XS benchmark data set, the rows add 16% to the rows of the index log.
+
 ## Upgrading a package
 
 Start the server with a newer version of a package it already holds (`--package ./ig-0.2.0`, `name@0.2.0`, or `[conformance].packages`) and it serves what that version defines. The newest version of a package is the one in force, so the same `--package` can stay on every start and moving to a new release is a change to it.

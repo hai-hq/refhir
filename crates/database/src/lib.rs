@@ -537,6 +537,28 @@ impl Database {
         state.changes.changed(tablet, from, to)
     }
 
+    /// A value the database keeps besides the logs.
+    pub fn global(
+        &self,
+        key: PersistenceGlobalKey,
+    ) -> Result<Option<serde_json::Value>, PersistError> {
+        self.persistence.get_persistence_global(key)
+    }
+
+    /// Stores a value the database keeps besides the logs. A read-only database refuses.
+    pub fn set_global(
+        &self,
+        key: PersistenceGlobalKey,
+        value: &serde_json::Value,
+    ) -> Result<(), PersistError> {
+        if self.mode == Mode::Reader {
+            return Err(PersistError::Definite(
+                "a read-only database keeps no values".into(),
+            ));
+        }
+        self.persistence.write_persistence_global(key, value)
+    }
+
     pub fn reader(&self) -> Arc<dyn PersistenceReader> {
         self.reader.clone()
     }

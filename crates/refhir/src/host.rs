@@ -981,6 +981,8 @@ impl Manager {
             current.set_reference_policy(policy);
             current.set_update_create(settings.update_as_create || self.cfg.update_as_create);
         }
+        refhir_fhir::start_text_rows(&db, &catalog, self.cfg.text_rows, !replica)
+            .map_err(|err| format!("tenant `{name}` could not set up text rows: {err}"))?;
         let dcr = tenant_secret(&self.dcr_secret, name, "smart-dcr-token");
         let confidential = tenant_secret(&self.confidential_secret, name, "smart-confidential");
         let smart = if settings.smart {

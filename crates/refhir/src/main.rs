@@ -639,6 +639,7 @@ fn serve(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
         current.set_reference_policy(policy);
         current.set_update_create(cfg.update_as_create);
     }
+    refhir_fhir::start_text_rows(&db, &catalog, cfg.text_rows, role != Role::Replica)?;
 
     let mut smart_dcr_token = cfg.smart_dcr_token;
     let mut smart_confidential_secret = cfg.smart_confidential_secret;

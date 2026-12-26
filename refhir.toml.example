@@ -192,6 +192,10 @@ approval = true
 # [deidentify.types.Observation]
 # free_text = "keep"
 
+[search]
+# Word and trigram rows for _text and :contains. See docs/configuration.md.
+text_rows = false
+
 [export]
 # Local NDJSON output for $export jobs.
 dir = "/data/export"
