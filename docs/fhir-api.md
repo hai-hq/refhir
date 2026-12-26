@@ -188,6 +188,16 @@ resource gets its time the next time it is written.
   leaves a great many resources (a few thousand or more) asks the type once for everything that
   matches instead, and so does a server that takes references as URLs (`--references fhir`); the
   answer is the same either way.
+- **`_has` searches the other type first when that type holds fewer index rows than the search
+  would read.** `Patient?_has:Condition:patient:code=http://hl7.org/fhir/sid/icd-10|C00.0` finds
+  the Conditions with that code, and then reads only the Patients they refer to.
+- **A compartment search and a chain read the resources that refer to what they name.**
+  `GET /Patient/123/Condition` reads the Conditions whose compartment parameters refer to
+  `Patient/123`, not every Condition. A token that is limited to one patient narrows each search in
+  the same way. `Observation?subject:Patient.family=Abbott&code=…` reads the Observations of the
+  patients that the chain finds. When another parameter of the search holds few rows, the search
+  reads only the rows that are in both. A server that takes references as URLs
+  (`--references fhir`) reads these searches as before, and the answer is the same either way.
 - A reference parameter takes `Type/id` or just the id: `Observation?patient=Patient/123` and
   `Observation?patient=123` return the same resources. A bare id is looked up as a reference to
   each type the parameter can point at in that resource: the types its `SearchParameter` lists as
