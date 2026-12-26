@@ -109,3 +109,92 @@ set per tenant [over the admin API](health-cards.md#a-tenants-issuer-and-keys), 
 `issuer` and `extra_keys_file` are not read), and what `--smart`, `--update-as-create`
 and `--package` say are the defaults and the packages for every tenant, to which a tenant's own
 settings add.
+
+## Object storage (`[objects]`)
+
+By default, `$export` writes its files to `[export].dir` and a `Binary` keeps its content in the
+database. To keep export files and large `Binary` content in an object store instead, set
+`backend = "s3"`.
+
+ReFHIR does not depend on AWS. It speaks the S3 API, signed with AWS Signature V4, through its own
+signer. Any store that accepts that API works. Examples are AWS S3, Cloudflare R2, Backblaze B2,
+Wasabi, Garage, SeaweedFS, MinIO, and Ceph.
+
+```toml
+[objects]
+backend = "s3"                            # default "local"
+endpoint = "https://objects.example.net"  # unset means AWS S3
+region = "auto"                           # part of the signature
+bucket = "refhir-prod"
+prefix = "{tenant}/"
+binary_inline_limit = "256KiB"
+```
+
+| Setting | Default | Meaning |
+|---------|---------|---------|
+| `backend` | `"local"` | `"local"` keeps export files in `[export].dir` and `Binary` content in the database. `"s3"` uses an S3-compatible store |
+| `endpoint` | none | The URL of the store, with `http://` or `https://`. Requests then use path-style addresses (`https://host/bucket/key`). Without an endpoint, ReFHIR uses AWS S3 with virtual-hosted addresses |
+| `region` | `"us-east-1"` | The region in the signature. Some stores need a set value, such as `"auto"` for R2 |
+| `bucket` | none | The bucket. Required with `backend = "s3"` |
+| `prefix` | `"{tenant}/"` | Put before every key. `{tenant}` becomes the tenant's name, or `default` for a server with no tenants. With `--all-tenants`, the prefix must hold `{tenant}` |
+| `binary_inline_limit` | `"256KiB"` | `Binary` content larger than this goes to the store. Use a number of bytes, or `KiB`, `MiB`, or `GiB` |
+| `redirect` | `true` | A read of a `Binary` file is a `307` redirect to a signed URL. With `false`, ReFHIR sends the bytes itself |
+| `sweep_interval` | `"24h"` | How often the primary deletes orphaned `Binary` objects. `"0s"` turns the sweep off |
+| `sweep_grace` | `"1h"` | How old an orphaned object must be before the sweep deletes it |
+
+The other `[objects]` settings are refused with `backend = "local"`, so that a missing `backend`
+line does not go unseen.
+
+**Keys come only from the environment.** Set `REFHIR_S3_ACCESS_KEY_ID` and
+`REFHIR_S3_SECRET_ACCESS_KEY`, and `REFHIR_S3_SESSION_TOKEN` for temporary keys. The `AWS_*` names
+also work. Do not put keys in the configuration file.
+
+`REFHIR_S3_ENDPOINT` and `REFHIR_S3_REGION` override `endpoint` and `region`. The file overrides
+`AWS_ENDPOINT_URL_S3`, `AWS_ENDPOINT_URL`, `AWS_REGION`, and `AWS_DEFAULT_REGION`. The same
+variables set the store for an `s3://` package registry.
+
+### What a store must support
+
+A store works with ReFHIR if it accepts these S3 operations with AWS Signature V4:
+
+- `PutObject` and multipart upload (`CreateMultipartUpload`, `UploadPart`,
+  `CompleteMultipartUpload`, and `AbortMultipartUpload`), for large export files. Parts are 8 MiB.
+- `GetObject` and `DeleteObject`.
+- `ListObjectsV2`, for the sweep and for the removal of old export files.
+- Presigned `GET` URLs (Signature V4 in the query string). This one is optional. Without it, set
+  `redirect = false`. ReFHIR then sends the bytes itself, and the export status lists no URLs.
+
+The key needs these permissions on the bucket: `s3:PutObject`, `s3:GetObject`, `s3:DeleteObject`,
+`s3:ListBucket`, and `s3:AbortMultipartUpload`. Use a bucket policy and server-side encryption for
+each deployment.
+
+### Object keys
+
+| Object | Key |
+|--------|-----|
+| `Binary` content | `{prefix}binary/{SHA-256 of the content}` |
+| Export file | `{prefix}export/{job}.ndjson` |
+
+`Binary` content is stored under its SHA-256, so the same content is stored once. A stored `Binary`
+holds the hash in an extension on `data`
+(`https://refhir.dev/StructureDefinition/object-sha256`) instead of the content. Clients never see
+this extension: every read puts the content back. To change `prefix`, move the objects to the new
+keys first.
+
+### Consistency
+
+- **Export.** The job writes the file to the local `[export].dir` first, sends it to the store, and
+  then marks the job complete. If the store does not answer, the job sends the file again, up to
+  five attempts over about 15 seconds. Then the job fails.
+- **`Binary`.** ReFHIR stores the content first, and then commits the `Binary`. If the store does
+  not answer, the write fails with `503`, and nothing is committed. A reader never sees a reference
+  to an object that does not exist.
+- **Sweep.** An object that no version of any `Binary` refers to is an orphan, for example after a
+  commit that failed. The primary deletes orphans older than `sweep_grace`. It reads every `Binary`
+  version in the database to find the references, so keep `sweep_interval` long on a large
+  database.
+
+### Replicas
+
+A replica reads `Binary` content from the store too, so give it the same `[objects]` settings and
+keys as the primary.

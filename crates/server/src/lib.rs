@@ -156,6 +156,8 @@ mod mcp_tests;
 #[cfg(test)]
 mod near_tests;
 #[cfg(test)]
+mod objects_tests;
+#[cfg(test)]
 mod related_person_match_tests;
 #[cfg(test)]
 mod subscription_tests;

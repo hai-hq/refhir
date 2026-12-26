@@ -70,6 +70,8 @@ pub enum CommitError {
     Occ(OccConflict),
     Persist(String),
     Invalid(String),
+    /// A service the commit needs first, such as the object store, did not answer.
+    Unavailable(String),
     /// This database is a reader in a multi-process deployment. The write belongs on the
     /// primary.
     ReadOnly,
@@ -91,6 +93,7 @@ impl std::fmt::Display for CommitError {
             ),
             CommitError::Persist(message) => write!(f, "{message}"),
             CommitError::Invalid(message) => write!(f, "{message}"),
+            CommitError::Unavailable(message) => write!(f, "{message}"),
             CommitError::ReadOnly => {
                 write!(
                     f,
@@ -359,6 +362,14 @@ pub struct Database {
     advanced: (Mutex<()>, Condvar),
     /// When a reader last confirmed it was in step with the writer's watermark.
     refreshed_at: Mutex<Option<Instant>>,
+    /// Runs before each commit takes a timestamp. See [`BeforeCommit`].
+    before_commit: std::sync::OnceLock<Arc<dyn BeforeCommit>>,
+}
+
+/// Work a commit needs before it takes a timestamp, outside every lock: for example, moving large
+/// content to an object store. What it returns is held until the commit is persisted or fails.
+pub trait BeforeCommit: Send + Sync {
+    fn before_commit(&self, tx: &mut Transaction) -> Result<Box<dyn Send + '_>, CommitError>;
 }
 
 impl Database {
@@ -403,6 +414,7 @@ impl Database {
             refresh_lock: Mutex::new(()),
             advanced: (Mutex::new(()), Condvar::new()),
             refreshed_at: Mutex::new((mode == Mode::Reader).then(Instant::now)),
+            before_commit: std::sync::OnceLock::new(),
         }
     }
 
@@ -526,6 +538,10 @@ impl Database {
         if self.mode == Mode::Reader {
             return Err(CommitError::ReadOnly);
         }
+        let _prepared = match self.before_commit.get() {
+            Some(hook) => Some(hook.before_commit(&mut tx)?),
+            None => None,
+        };
         let keys = tx.occ_keys();
         let begin_ts = tx.begin_timestamp();
         let validating = Instant::now();
@@ -898,6 +914,11 @@ impl Database {
     }
 
     #[cfg(any(test, feature = "test-util"))]
+    /// Sets the work each commit does before it takes a timestamp. Only the first call counts.
+    pub fn set_before_commit(&self, hook: Arc<dyn BeforeCommit>) {
+        let _ = self.before_commit.set(hook);
+    }
+
     pub fn testing_fail_next_commits(&self, n: usize) {
         self.state.lock().expect("committer").occ_faults = n;
     }

@@ -12,6 +12,8 @@ pub enum FhirError {
     UnknownResource(String),
     Unsupported(String),
     Storage(String),
+    /// A service the server depends on, such as the object store, did not answer (HTTP 503).
+    Unavailable(String),
     /// The caller is not allowed to perform the interaction.
     Forbidden(String),
     /// The request is well formed but the server cannot act on it (HTTP 422). The value is the
@@ -32,6 +34,7 @@ impl std::fmt::Display for FhirError {
             | FhirError::UnknownResource(message)
             | FhirError::Unsupported(message)
             | FhirError::Storage(message)
+            | FhirError::Unavailable(message)
             | FhirError::Forbidden(message)
             | FhirError::MethodNotAllowed(message) => write!(f, "{message}"),
             FhirError::Outcome(value) | FhirError::Unprocessable(value) => {
@@ -49,7 +52,11 @@ impl std::error::Error for FhirError {}
 
 impl From<PersistError> for FhirError {
     fn from(err: PersistError) -> Self {
-        FhirError::Storage(err.to_string())
+        let message = err.to_string();
+        if message.starts_with(crate::objects::UNAVAILABLE) {
+            return FhirError::Unavailable(message);
+        }
+        FhirError::Storage(message)
     }
 }
 
@@ -60,6 +67,7 @@ pub fn outcome_code(err: &FhirError) -> &'static str {
         FhirError::Conflict(_) | FhirError::Precondition(_) => "conflict",
         FhirError::Invalid(_) | FhirError::Outcome(_) | FhirError::Unsupported(_) => "invalid",
         FhirError::Storage(_) => "exception",
+        FhirError::Unavailable(_) => "transient",
         FhirError::Forbidden(_) => "forbidden",
         FhirError::Unprocessable(_) => "not-supported",
         FhirError::MethodNotAllowed(_) => "not-supported",

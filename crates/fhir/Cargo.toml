@@ -19,6 +19,7 @@ serde = { workspace = true }
 rust_decimal = "1"
 serde_json = { workspace = true }
 uuid = { workspace = true }
+base64 = { workspace = true }
 tracing = { workspace = true }
 ureq = { workspace = true }
 flate2 = { workspace = true }
@@ -26,6 +27,10 @@ tar = { workspace = true }
 sha2 = { workspace = true }
 hmac = { workspace = true }
 unicode-normalization = { workspace = true }
+
+[features]
+# An S3-compatible server in the process, for the tests of crates that use object storage.
+fake-s3 = []
 
 [target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
 libc = { workspace = true }

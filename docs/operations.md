@@ -67,4 +67,17 @@ refhir --postgres 'postgresql://refhir:...@db.example.com:5432/refhir?sslmode=ve
 
 **An export is its caller's.** With SMART, an export holds only the types the token may read in full, and the job remembers the client and user that started it: anyone else polling it or fetching its file gets `404`. One caller may start 20 exports an hour (`429` beyond that), and finished files older than a day are removed when the next export is asked for.
 
-**Several servers can share the job table.** A job is worked on by one server at a time. If that server stops, another takes the job over once its 30-second lease runs out, and a job that has been started three times without finishing is marked failed rather than run forever. Exports write to the local `[export].dir`, so use a directory that every server serving `/export` can reach.
+**Several servers can share the job table.** A job is worked on by one server at a time. If that server stops, another takes the job over once its 30-second lease runs out, and a job that has been started three times without finishing is marked failed rather than run forever. Exports write to the local `[export].dir`, so use a directory that every server serving `/export` can reach, or an object store.
+
+**Export files can live in an object store.** With [`[objects]`](configuration.md#object-storage-objects) set to an S3-compatible store, the job writes the file to `[export].dir`, sends it to the store as `{prefix}export/{job}.ndjson`, and deletes the local copy. The job is complete only after the file is in the store. The status response of a completed job then also lists the file as a signed URL, as the bulk data specification allows:
+
+```json
+{
+  "id": "…",
+  "status": "completed",
+  "requiresAccessToken": false,
+  "output": [{"type": "Patient", "url": "https://objects.example.net/refhir-prod/default/export/….ndjson?X-Amz-Signature=…"}]
+}
+```
+
+The URL works for 24 hours, the time the file is kept. `type` is there only for an export of one type. `GET /export/{job}/file` is a `307` redirect to the same URL, or the bytes when the store cannot sign one. Files older than a day are removed from the store when the next export is asked for.

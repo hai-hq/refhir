@@ -69,6 +69,9 @@ pub struct ServerConfig {
     /// Table of background jobs such as `$export`. `refhir` passes the database's own, so jobs
     /// outlive a restart. Without one they live in memory and end with the process.
     pub jobs: Option<crate::jobs::SharedJobStore>,
+    /// `[objects]`: the store for export files and large `Binary` content. `None` keeps export
+    /// files in `export_dir` and `Binary` content in the database.
+    pub objects: Option<Arc<refhir_fhir::Objects>>,
     /// Rate limits, metering, request logs, quotas and the audit trail. All off by default.
     pub governance: crate::governance::GovernanceConfig,
     /// Where usage, the request log and the audit trail are written. `refhir` passes the
@@ -168,6 +171,7 @@ impl Default for ServerConfig {
             min_ts_wait: std::time::Duration::from_millis(250),
             sync_token_recheck: std::time::Duration::from_secs(30),
             jobs: None,
+            objects: None,
             governance: crate::governance::GovernanceConfig::default(),
             governance_store: None,
             default_page_size: DEFAULT_PAGE_SIZE,
@@ -603,6 +607,26 @@ pub async fn execute(
     path: &str,
     args: Value,
 ) -> Result<RunResult, RunError> {
+    execute_reading(db, catalog, store, path, args, Reads::Content).await
+}
+
+/// How the reads of an operation treat `Binary` content that is in the object store.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reads {
+    /// The content is put back in `data`, as for every client.
+    Content,
+    /// The reference is left in place of `data`, for a read that redirects to the store.
+    References,
+}
+
+async fn execute_reading(
+    db: &Arc<Database>,
+    catalog: &Arc<RwLock<Catalog>>,
+    store: &Arc<dyn ConformanceStore>,
+    path: &str,
+    args: Value,
+    reads: Reads,
+) -> Result<RunResult, RunError> {
     // The engine's half of a card is the record unsigned. Only `issue_health_cards` holds the key
     // that makes it a card, so asked for by name anywhere else it is refused, not answered bare.
     if path
@@ -631,7 +655,7 @@ pub async fn execute(
     if let Some(object) = args.as_object_mut() {
         object.remove(refhir_fhir::ASSUMPTIONS);
     }
-    run_engine(db, catalog, store, path, args).await
+    run_engine(db, catalog, store, path, args, reads).await
 }
 
 /// Run an operation that rests on `assumptions`: the queries a client read and the fingerprints of
@@ -672,7 +696,7 @@ pub async fn execute_assuming(
         return invalid("operation arguments must be an object".into());
     };
     object.insert(refhir_fhir::ASSUMPTIONS.into(), Value::Array(list));
-    let outcome = run_engine(db, catalog, store, path, args).await;
+    let outcome = run_engine(db, catalog, store, path, args, Reads::Content).await;
     // A replica runs the queries and then cannot commit; the primary it hands the write to runs
     // them again and counts them there.
     if count > 0 && !matches!(outcome, Err(RunError::Commit(CommitError::ReadOnly))) {
@@ -753,6 +777,7 @@ async fn run_engine(
     store: &Arc<dyn ConformanceStore>,
     path: &str,
     args: Value,
+    reads: Reads,
 ) -> Result<RunResult, RunError> {
     // A request made with a token runs only what the token allows: the engine checks each
     // interaction against these, whatever the request said it would do. What the client put
@@ -773,7 +798,11 @@ async fn run_engine(
     let store = store.clone();
     let path = path.to_string();
     let outcome = match tokio::task::spawn_blocking(move || {
-        refhir_fhir::commit_operation(store.as_ref(), &db, &catalog, &path, &args)
+        let run = || refhir_fhir::commit_operation(store.as_ref(), &db, &catalog, &path, &args);
+        match reads {
+            Reads::Content => run(),
+            Reads::References => refhir_fhir::with_object_references(run),
+        }
     })
     .await
     {
@@ -1873,6 +1902,12 @@ async fn read(
     if let Some(response) = archiver_read(&app, &resource_type) {
         return response;
     }
+    if let Some(objects) = &app.config.objects {
+        if wants_binary_content(&resource_type, &headers, &params) {
+            let path = format!("{resource_type}/read");
+            return binary_file(&app, objects, &path, json!({"id": id})).await;
+        }
+    }
     match execute(
         &app.db,
         &app.catalog,
@@ -2040,6 +2075,13 @@ async fn vread(
 ) -> Response {
     if let Some(response) = archiver_read(&app, &resource_type) {
         return response;
+    }
+    if let Some(objects) = &app.config.objects {
+        if wants_binary_content(&resource_type, &headers, &params) {
+            let path = format!("{resource_type}/vread");
+            let args = json!({"id": id, "versionId": vid});
+            return binary_file(&app, objects, &path, args).await;
+        }
     }
     match execute(
         &app.db,
@@ -2541,9 +2583,16 @@ pub(crate) async fn issue_health_cards(
     args: Value,
 ) -> Result<RunResult, OperationError> {
     let key = cards_refusal(key, resource_type)?;
-    let mut result = run_engine(db, catalog, store, "Patient/$health-cards-issue", args)
-        .await
-        .map_err(OperationError::Run)?;
+    let mut result = run_engine(
+        db,
+        catalog,
+        store,
+        "Patient/$health-cards-issue",
+        args,
+        Reads::Content,
+    )
+    .await
+    .map_err(OperationError::Run)?;
     result.value =
         issued_cards(key, base, &result.value).map_err(|message| OperationError::Refused {
             status: StatusCode::INTERNAL_SERVER_ERROR,
@@ -3187,12 +3236,75 @@ fn binary_content(value: Value) -> Response {
              the resource (Accept: application/fhir+json) instead",
         );
     };
+    binary_response(&value, axum::body::Body::from(bytes))
+}
+
+/// A read of a `Binary`'s file where an object store is set. The read runs as any read does, with
+/// its scope and `securityContext` checks, but leaves content in the store where it is. Content
+/// in the store is then a redirect to a signed URL, or the bytes when the store cannot sign one
+/// or redirects are off.
+async fn binary_file(
+    app: &AppState,
+    objects: &Arc<refhir_fhir::Objects>,
+    path: &str,
+    args: Value,
+) -> Response {
+    let read = execute_reading(
+        &app.db,
+        &app.catalog,
+        &app.store,
+        path,
+        args,
+        Reads::References,
+    )
+    .await;
+    let value = match read {
+        Ok(result) => result.value,
+        Err(err) => return error_response(err),
+    };
+    let Some(sha256) = refhir_fhir::binary_reference(&value) else {
+        return binary_content(value);
+    };
+    let key = objects.binary_key(&sha256);
+    let store = objects.clone();
+    let redirect = objects.redirects();
+    let opened = tokio::task::spawn_blocking(move || {
+        let signed = redirect
+            .then(|| store.store().signed_url(&key, refhir_fhir::BINARY_URL_TTL))
+            .flatten();
+        match signed {
+            Some(url) => Ok(Err(url)),
+            None => store.store().get(&key).map(Ok),
+        }
+    })
+    .await;
+    match opened {
+        Ok(Ok(Err(url))) => crate::jobs::redirect(&url),
+        Ok(Ok(Ok(reader))) => binary_response(
+            &value,
+            axum::body::Body::from_stream(crate::jobs::read_stream(reader)),
+        ),
+        Ok(Err(err)) => outcome(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "transient",
+            &format!("{}: {err}", refhir_fhir::UNAVAILABLE),
+        ),
+        Err(_) => outcome(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "exception",
+            "the read worker stopped",
+        ),
+    }
+}
+
+/// The response for a `Binary`'s content, sent as `body`.
+fn binary_response(value: &Value, body: axum::body::Body) -> Response {
     let content_type = value
         .get("contentType")
         .and_then(Value::as_str)
         .and_then(|text| axum::http::HeaderValue::from_str(text).ok())
         .unwrap_or_else(|| axum::http::HeaderValue::from_static("application/octet-stream"));
-    let mut response = (StatusCode::OK, bytes).into_response();
+    let mut response = (StatusCode::OK, body).into_response();
     let headers = response.headers_mut();
     // Whoever may write a Binary chooses its bytes and its type. Served from this origin, an
     // HTML or SVG Binary would run its script with the reader's session, so content is never
@@ -3336,6 +3448,11 @@ pub(crate) fn error_response(err: RunError) -> Response {
         return response;
     }
     let (status, code, diagnostics) = match &err {
+        RunError::Commit(CommitError::Unavailable(message))
+        | RunError::Fhir(FhirError::Unavailable(message)) => {
+            tracing::warn!(status = 503, code = "transient", diagnostics = %message, "fhir operation failed");
+            return overloaded_response(message);
+        }
         RunError::Fhir(fhir) => (fhir_status(fhir), outcome_code(fhir), fhir.to_string()),
         RunError::Commit(CommitError::Occ(_)) => {
             tracing::warn!(
@@ -3368,9 +3485,9 @@ pub(crate) fn error_response(err: RunError) -> Response {
 pub(crate) fn run_error_status(err: &RunError) -> StatusCode {
     match err {
         RunError::Fhir(fhir) => fhir_status(fhir),
-        RunError::Commit(CommitError::Occ(_) | CommitError::ReadOnly) => {
-            StatusCode::SERVICE_UNAVAILABLE
-        }
+        RunError::Commit(
+            CommitError::Occ(_) | CommitError::ReadOnly | CommitError::Unavailable(_),
+        ) => StatusCode::SERVICE_UNAVAILABLE,
         RunError::Commit(_) => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }
@@ -3404,6 +3521,7 @@ pub(crate) fn outcome_value(err: &RunError) -> Value {
         RunError::Fhir(fhir) => (outcome_code(fhir), fhir.to_string()),
         RunError::Commit(CommitError::Occ(_)) => ("transient", OCC_EXHAUSTED.into()),
         RunError::Commit(CommitError::ReadOnly) => ("transient", other_read_only()),
+        RunError::Commit(CommitError::Unavailable(message)) => ("transient", message.clone()),
         RunError::Commit(other) => ("exception", other.to_string()),
     };
     outcome_json(code, &diagnostics)
@@ -3432,6 +3550,7 @@ fn fhir_status(err: &FhirError) -> StatusCode {
         FhirError::Conflict(_) => StatusCode::CONFLICT,
         FhirError::Precondition(_) => StatusCode::PRECONDITION_FAILED,
         FhirError::Storage(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        FhirError::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
         FhirError::Forbidden(_) => StatusCode::FORBIDDEN,
         FhirError::Unprocessable(_) => StatusCode::UNPROCESSABLE_ENTITY,
         FhirError::MethodNotAllowed(_) => StatusCode::METHOD_NOT_ALLOWED,

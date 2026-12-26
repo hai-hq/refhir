@@ -25,6 +25,8 @@ pub struct FileConfig {
     #[serde(default)]
     pub export: ExportSection,
     #[serde(default)]
+    pub objects: ObjectsSection,
+    #[serde(default)]
     pub terminology: TerminologySection,
     #[serde(default)]
     pub features: FeaturesSection,
@@ -373,6 +375,167 @@ pub struct ExportSection {
     pub dir: Option<String>,
 }
 
+/// Object storage for export files and large `Binary` content. See `refhir_fhir::Objects`.
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct ObjectsSection {
+    /// `local` (default) or `s3`, which is any S3-compatible store.
+    pub backend: Option<String>,
+    pub endpoint: Option<String>,
+    pub region: Option<String>,
+    pub bucket: Option<String>,
+    pub prefix: Option<String>,
+    /// `256KiB`, `1MiB`, or a number of bytes.
+    pub binary_inline_limit: Option<ByteSize>,
+    pub redirect: Option<bool>,
+    pub sweep_interval: Option<String>,
+    pub sweep_grace: Option<String>,
+}
+
+/// A size as a number of bytes or as text with a unit.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum ByteSize {
+    Bytes(u64),
+    Text(String),
+}
+
+impl ByteSize {
+    pub fn bytes(&self) -> Result<u64, String> {
+        match self {
+            ByteSize::Bytes(bytes) => Ok(*bytes),
+            ByteSize::Text(text) => parse_size(text),
+        }
+    }
+}
+
+/// `512`, `256KiB`, `4MiB` or `1GiB`.
+pub fn parse_size(text: &str) -> Result<u64, String> {
+    let text = text.trim();
+    let at = text
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(text.len());
+    let (number, unit) = text.split_at(at);
+    let invalid = || format!("`{text}` is not a size: use a number of bytes, KiB, MiB or GiB");
+    let value: u64 = number.parse().map_err(|_| invalid())?;
+    let scale: u64 = match unit.trim() {
+        "" | "B" => 1,
+        "KiB" => 1 << 10,
+        "MiB" => 1 << 20,
+        "GiB" => 1 << 30,
+        _ => return Err(invalid()),
+    };
+    value.checked_mul(scale).ok_or_else(invalid)
+}
+
+/// `[objects]` with `backend = "s3"`, resolved.
+#[derive(Debug, Clone)]
+pub struct ObjectsConfig {
+    pub endpoint: Option<String>,
+    pub region: Option<String>,
+    pub bucket: String,
+    pub options: refhir_fhir::ObjectsOptions,
+}
+
+/// The tenant name in object keys of a deployment that has no tenants.
+pub const DEFAULT_OBJECTS_TENANT: &str = "default";
+
+impl ObjectsConfig {
+    /// The tenant's objects. `None` is a deployment with no tenants.
+    pub fn for_tenant(
+        &self,
+        tenant: Option<&str>,
+    ) -> Result<std::sync::Arc<refhir_fhir::Objects>, String> {
+        Ok(std::sync::Arc::new(refhir_fhir::Objects::new(
+            self.store()?,
+            &self.options,
+            tenant.unwrap_or(DEFAULT_OBJECTS_TENANT),
+        )))
+    }
+
+    /// The store, with the keys from the environment.
+    pub fn store(&self) -> Result<std::sync::Arc<dyn refhir_fhir::BlobStore>, String> {
+        let store = refhir_fhir::S3BlobStore::from_env(
+            &self.bucket,
+            self.endpoint.as_deref(),
+            self.region.as_deref(),
+        )
+        .map_err(|err| format!("[objects]: {err}"))?;
+        Ok(std::sync::Arc::new(store))
+    }
+}
+
+fn resolve_objects(section: &ObjectsSection) -> Result<Option<ObjectsConfig>, String> {
+    let backend = section.backend.as_deref().unwrap_or("local");
+    match backend {
+        "local" => {
+            let s3_only = [
+                section.endpoint.is_some(),
+                section.region.is_some(),
+                section.bucket.is_some(),
+                section.prefix.is_some(),
+                section.binary_inline_limit.is_some(),
+                section.redirect.is_some(),
+                section.sweep_interval.is_some(),
+                section.sweep_grace.is_some(),
+            ];
+            if s3_only.contains(&true) {
+                return Err(
+                    "[objects] has settings for a store, but backend is \"local\": set \
+                     backend = \"s3\""
+                        .into(),
+                );
+            }
+            Ok(None)
+        }
+        "s3" => {
+            let bucket = section
+                .bucket
+                .clone()
+                .filter(|bucket| !bucket.is_empty())
+                .ok_or("[objects] backend = \"s3\" needs a bucket")?;
+            let mut options = refhir_fhir::ObjectsOptions::default();
+            if let Some(prefix) = &section.prefix {
+                options.prefix = prefix.clone();
+            }
+            if let Some(limit) = &section.binary_inline_limit {
+                let bytes = limit
+                    .bytes()
+                    .map_err(|err| format!("objects.binary_inline_limit: {err}"))?;
+                options.binary_inline_limit = usize::try_from(bytes)
+                    .map_err(|_| "objects.binary_inline_limit is too large".to_string())?;
+            }
+            if let Some(redirect) = section.redirect {
+                options.redirect = redirect;
+            }
+            let duration = |name: &str, text: &str| {
+                refhir_server::tenancy::admin::parse_duration(text)
+                    .map_err(|err| format!("objects.{name}: {err}"))
+            };
+            if let Some((every, grace)) = options.sweep.as_mut() {
+                if let Some(text) = &section.sweep_interval {
+                    *every = duration("sweep_interval", text)?;
+                }
+                if let Some(text) = &section.sweep_grace {
+                    *grace = duration("sweep_grace", text)?;
+                }
+            }
+            if options.sweep.is_some_and(|(every, _)| every.is_zero()) {
+                options.sweep = None;
+            }
+            Ok(Some(ObjectsConfig {
+                endpoint: section.endpoint.clone(),
+                region: section.region.clone(),
+                bucket,
+                options,
+            }))
+        }
+        other => Err(format!(
+            "objects.backend `{other}` is not one ReFHIR knows: use \"local\" or \"s3\""
+        )),
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct TerminologySection {
     pub urls: Option<Vec<String>>,
@@ -542,6 +705,8 @@ pub struct ResolvedConfig {
     pub health_cards_extra_keys_file: Option<String>,
     pub oidc: Option<refhir_server::OidcConfig>,
     pub export_dir: String,
+    /// `[objects]` with an S3-compatible store; `None` is the local directory and inline `Binary`.
+    pub objects: Option<ObjectsConfig>,
     pub terminology_urls: Vec<String>,
     pub trace_engine: bool,
     pub sdc_archiver: bool,
@@ -596,6 +761,7 @@ impl ResolvedConfig {
             health_cards_extra_keys_file: None,
             oidc: None,
             export_dir: "export".to_string(),
+            objects: None,
             terminology_urls: Vec::new(),
             trace_engine: false,
             sdc_archiver: false,
@@ -804,6 +970,7 @@ impl ResolvedConfig {
         if let Some(v) = &file.export.dir {
             self.export_dir = v.clone();
         }
+        self.objects = resolve_objects(&file.objects)?;
         if let Some(urls) = &file.terminology.urls {
             self.terminology_urls = urls.clone();
         }
@@ -1941,5 +2108,77 @@ mod tests {
             ..FileConfig::default()
         };
         assert!(package_plan_from_file(&file.fhir, &file.conformance).is_err());
+    }
+
+    fn objects_of(text: &str) -> Result<Option<ObjectsConfig>, String> {
+        let file: FileConfig = toml::from_str(text).map_err(|err| err.to_string())?;
+        assert!(file.unknown.is_empty());
+        let mut cfg = ResolvedConfig::defaults();
+        cfg.apply_file(&file)?;
+        Ok(cfg.objects)
+    }
+
+    #[test]
+    fn objects_are_local_unless_a_store_is_set() {
+        assert!(objects_of("").unwrap().is_none());
+        assert!(objects_of("[objects]\nbackend = \"local\"\n")
+            .unwrap()
+            .is_none());
+        let stray = objects_of("[objects]\nbucket = \"b\"\n").unwrap_err();
+        assert!(stray.contains("backend = \"s3\""), "{stray}");
+        let s3 = objects_of(
+            "[objects]\nbackend = \"s3\"\nendpoint = \"http://127.0.0.1:9000\"\n\
+             region = \"auto\"\nbucket = \"b\"\nbinary_inline_limit = \"1MiB\"\n\
+             redirect = false\nsweep_interval = \"0s\"\n",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(s3.bucket, "b");
+        assert_eq!(s3.endpoint.as_deref(), Some("http://127.0.0.1:9000"));
+        assert_eq!(s3.region.as_deref(), Some("auto"));
+        assert_eq!(s3.options.binary_inline_limit, 1 << 20);
+        assert!(!s3.options.redirect);
+        assert_eq!(s3.options.sweep, None);
+        assert_eq!(s3.options.prefix, "{tenant}/");
+        let defaults = objects_of("[objects]\nbackend = \"s3\"\nbucket = \"b\"\n")
+            .unwrap()
+            .unwrap();
+        assert_eq!(defaults.options.binary_inline_limit, 256 * 1024);
+        assert!(defaults.options.redirect);
+        assert_eq!(
+            defaults.options.sweep,
+            Some((
+                std::time::Duration::from_secs(86_400),
+                std::time::Duration::from_secs(3_600)
+            ))
+        );
+        let bytes =
+            objects_of("[objects]\nbackend = \"s3\"\nbucket = \"b\"\nbinary_inline_limit = 1024\n")
+                .unwrap()
+                .unwrap();
+        assert_eq!(bytes.options.binary_inline_limit, 1024);
+        assert!(objects_of("[objects]\nbackend = \"s3\"\n")
+            .unwrap_err()
+            .contains("bucket"));
+        assert!(objects_of("[objects]\nbackend = \"gcs\"\n").is_err());
+        assert!(objects_of(
+            "[objects]\nbackend = \"s3\"\nbucket = \"b\"\nbinary_inline_limit = \"1MB\"\n"
+        )
+        .is_err());
+        assert!(
+            objects_of("[objects]\nbackend = \"s3\"\nbucket = \"b\"\naccess_key = \"x\"\n")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn sizes_take_binary_units() {
+        assert_eq!(parse_size("512"), Ok(512));
+        assert_eq!(parse_size("256KiB"), Ok(262_144));
+        assert_eq!(parse_size("4MiB"), Ok(4 << 20));
+        assert_eq!(parse_size("1GiB"), Ok(1 << 30));
+        assert!(parse_size("1.5MiB").is_err());
+        assert!(parse_size("1kb").is_err());
+        assert!(parse_size("99999999999999GiB").is_err());
     }
 }
