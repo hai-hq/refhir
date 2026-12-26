@@ -50,6 +50,15 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   `refhir import` stores large `Binary` content too. `backend = "local"` is the default and
   changes nothing. See
   [Object storage](docs/configuration.md#object-storage-objects).
+- **Files in the object store count towards a tenant's storage limit.** `served.storage_bytes` and
+  `limits.storage_bytes` include the `Binary` content that a tenant keeps in the object store, so a
+  tenant over its limit by its files is refused new data with `507`. An object counts once, however
+  many resources or versions refer to it, until the sweep deletes it. `$export` files do not count.
+  The new `served.object_bytes` and `refhir_tenant_object_bytes` show that part alone, and
+  `served.disk_bytes` stays the disk of the database. Content that an earlier build stored is counted
+  from the first start. **Schema migration 8 (SQLite), 9 (Postgres), or 13 (shared tenant layout)
+  adds the `binary_objects` table**, which holds the sizes. With `backend = "local"`, no figure changes.
+  See [Files in the object store](docs/clustering.md#files-in-the-object-store).
 - **A tenant's limits can be changed after it is made.** `PATCH /admin/tenants/{name}` takes
   `limits`: `requests_per_second`, `burst`, `storage_bytes`, and `connections`. A limit left out
   stays as it is, and `null` goes back to the host's default. Every process applies the change with
@@ -66,7 +75,7 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   (`refhir_tenant_disk_bytes`, `refhir_tenant_audit_bytes`, `refhir_tenant_disk_measured_seconds_ago`)
   show the last figures and measure nothing. The new `[tenants] disk_check_interval`, off by default,
   also measures every tenant in the background that often.
-  `storage_bytes` and the limit on it do not change. See
+  See
   [What a tenant takes on disk](docs/clustering.md#what-a-tenant-takes-on-disk).
 - **A client that dials again resumes its connection.** Before, a client added every live query
   again after a dropped socket, and the server sent every result in full. Now a client asks for a

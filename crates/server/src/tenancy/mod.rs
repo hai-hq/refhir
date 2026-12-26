@@ -333,6 +333,25 @@ pub struct HostConfig {
     pub admin_separate: bool,
 }
 
+/// What a tenant stores: what `limits.storage_bytes` is compared with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StoredBytes {
+    /// All of it: the rows of the document log and the search index, and `objects`.
+    pub total: u64,
+    /// `Binary` content in the object store; `None` when the tenant keeps none there.
+    pub objects: Option<u64>,
+}
+
+impl From<u64> for StoredBytes {
+    /// A tenant with everything in the database.
+    fn from(total: u64) -> Self {
+        Self {
+            total,
+            objects: None,
+        }
+    }
+}
+
 /// The disk a tenant takes, indexes included: an estimate, since tenants share tables.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DiskBytes {
@@ -347,8 +366,8 @@ pub struct TenantHost {
     config: HostConfig,
     slots: RwLock<HashMap<String, Slot>>,
     limiter: Limiter,
-    /// What the process measured each tenant to store, in bytes, and when.
-    storage: RwLock<HashMap<String, (u64, Instant)>>,
+    /// What the process measured each tenant to store, and when.
+    storage: RwLock<HashMap<String, (StoredBytes, Instant)>>,
     /// What the process measured each tenant to take on disk, and when.
     disk: RwLock<HashMap<String, (DiskBytes, Instant)>>,
     /// Whether the process has loaded the registry and opened what it serves.
@@ -504,15 +523,15 @@ impl TenantHost {
     }
 
     /// Records what tenant `name` was measured to store.
-    pub fn set_storage(&self, name: &str, bytes: u64) {
+    pub fn set_storage(&self, name: &str, bytes: impl Into<StoredBytes>) {
         self.storage
             .write()
             .expect("storage")
-            .insert(name.to_string(), (bytes, Instant::now()));
+            .insert(name.to_string(), (bytes.into(), Instant::now()));
     }
 
     /// What tenant `name` was last measured to store, and how long ago.
-    pub fn storage(&self, name: &str) -> Option<(u64, Duration)> {
+    pub fn storage(&self, name: &str) -> Option<(StoredBytes, Duration)> {
         self.storage
             .read()
             .expect("storage")
@@ -528,7 +547,7 @@ impl TenantHost {
         let slot = slots.get(name)?;
         let limit = slot.limits.storage_bytes?;
         let (bytes, _) = self.storage(name)?;
-        if bytes <= limit || *self.role.read().expect("role") == "replica" {
+        if bytes.total <= limit || *self.role.read().expect("role") == "replica" {
             return None;
         }
         slot.counters.refused_storage();

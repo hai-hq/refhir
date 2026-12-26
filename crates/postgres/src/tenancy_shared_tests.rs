@@ -771,8 +771,26 @@ fn storage_is_measured_per_tenant() {
     small
         .write(&[doc("p", 1, "y")], &[], ConflictStrategy::Error)
         .unwrap();
+    // The same content in both tenants' stores is an object in each.
+    let (one, two) = ("1".repeat(64), "2".repeat(64));
+    big.write_binary_objects(&[(one.clone(), 5_000_000), (two.clone(), 7)], &[])
+        .unwrap();
+    small
+        .write_binary_objects(&[(one.clone(), 9)], &[])
+        .unwrap();
+    let before = big.storage_usage().unwrap();
+    assert_eq!((before.objects, before.object_bytes), (2, 5_000_007));
+    assert_eq!(
+        before.bytes(),
+        before.document_bytes + before.index_bytes + 5_000_007
+    );
+    big.write_binary_objects(&[], &[one, two]).unwrap();
+    let kept = small.storage_usage().unwrap();
+    assert_eq!((kept.objects, kept.object_bytes), (1, 9));
+
     let big = big.storage_usage().unwrap();
     let small = small.storage_usage().unwrap();
+    assert_eq!((big.objects, big.object_bytes), (0, 0));
     assert_eq!((big.documents, small.documents), (20, 1));
     assert!(big.bytes() > 20 * 1_000, "{big:?}");
     assert!(small.bytes() < 1_000, "{small:?}");

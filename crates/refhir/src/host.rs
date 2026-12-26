@@ -24,10 +24,12 @@ use axum::http::StatusCode;
 use refhir_database::Database;
 use refhir_fhir::{Catalog, CatalogClock};
 use refhir_persistence::{AuthStore, ConformanceStore, Lease, Persistence};
-use refhir_postgres::{Created, PostgresPersistence, SharedConnections, SharedOptions, Tenant};
+use refhir_postgres::{
+    Created, PostgresPersistence, SharedConnections, SharedOptions, StorageUsage, Tenant,
+};
 use refhir_server::tenancy::{
     tenant_secret, validate_public_url, AdminError, CreateTenant, DeleteTenant, DiskBytes,
-    HealthCardsSettings, HostConfig, Routing, TenantAdmin, TenantHost, TenantLimits,
+    HealthCardsSettings, HostConfig, Routing, StoredBytes, TenantAdmin, TenantHost, TenantLimits,
     TenantSettings, TenantState, UpdateTenant,
 };
 use refhir_server::TenantApp;
@@ -1308,8 +1310,17 @@ impl Manager {
 
     fn measure_tenant_storage(&self, name: &str, opened: &Opened) {
         match opened.persistence.storage_usage() {
-            Ok(usage) => self.host.set_storage(name, usage.bytes()),
+            Ok(usage) => self.host.set_storage(name, self.stored_bytes(&usage)),
             Err(err) => tracing::warn!("cannot measure what tenant `{name}` stores: {err}"),
+        }
+    }
+
+    fn stored_bytes(&self, usage: &StorageUsage) -> StoredBytes {
+        StoredBytes {
+            total: usage.bytes(),
+            // A host that went back to `backend = "local"` still says what it left in the store.
+            objects: (self.cfg.objects.is_some() || usage.objects > 0)
+                .then_some(usage.object_bytes),
         }
     }
 
@@ -1623,7 +1634,8 @@ impl TenantAdmin for Manager {
         let mut body = self.describe(&tenant);
         if let Some(opened) = self.opened(name) {
             if let Ok(usage) = opened.persistence.storage_usage() {
-                self.host.set_storage(name, usage.bytes());
+                let stored = self.stored_bytes(&usage);
+                self.host.set_storage(name, stored);
                 body["size"] = json!({
                     "documents": usage.documents,
                     "document_bytes": usage.document_bytes,
@@ -1631,6 +1643,10 @@ impl TenantAdmin for Manager {
                     "index_bytes": usage.index_bytes,
                     "bytes": usage.bytes(),
                 });
+                if stored.objects.is_some() {
+                    body["size"]["objects"] = json!(usage.objects);
+                    body["size"]["object_bytes"] = json!(usage.object_bytes);
+                }
             }
             self.measure_disk(name, &opened);
         }

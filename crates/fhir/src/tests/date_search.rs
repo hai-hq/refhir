@@ -1413,7 +1413,7 @@ fn a_database_made_before_span_keys_has_them_built_when_the_new_release_starts()
             .execute_batch(
                 "DELETE FROM schema_migrations WHERE version >= 4; \
                  DELETE FROM index_backfills; DELETE FROM backfill_parameter; \
-                 DROP TABLE feed_checkpoints;",
+                 DROP TABLE feed_checkpoints; DROP TABLE binary_objects;",
             )
             .unwrap();
     }

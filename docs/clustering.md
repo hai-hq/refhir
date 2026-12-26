@@ -337,7 +337,7 @@ and in its own `limits`, when it is created or [later](#a-tenants-limits):
 | Limit | Effect |
 |-------|--------|
 | `requests_per_second`, `burst` | Past it, a request is refused with `429` and `Retry-After`. Each process counts its own, so a deployment of several allows up to that many times the rate. A tenant's own [rate limits and quotas](operations.md) (`[rate_limit]`, `[quota]`) apply as well, on top |
-| `storage_bytes` | The rows of the tenant's document log and search index, measured every `storage_check_interval` (5 minutes). Past it, requests that could store more are refused with `507` until it is under again; reads and deletes are not. A `/sync` mutation that could store more is refused the same way, on a socket that is already open too, with a `too-costly` outcome. So is a create or an update by an [MCP](mcp.md#writes) tool |
+| `storage_bytes` | The rows of the tenant's document log and search index, and [the files it keeps in the object store](#files-in-the-object-store), measured every `storage_check_interval` (5 minutes). Past it, requests that could store more are refused with `507` until it is under again; reads and deletes are not. A `/sync` mutation that could store more is refused the same way, on a socket that is already open too, with a `too-costly` outcome. So is a create or an update by an [MCP](mcp.md#writes) tool |
 | `connections` | The tenant's share of the pool, above |
 
 Counters for each tenant (responses by class, throttled and refused requests, requests in flight,
@@ -404,19 +404,20 @@ are described under [a tenant's issuer and keys](health-cards.md#a-tenants-issue
 
 #### What a tenant takes on disk
 
-`GET /admin/tenants/{name}` answers three sizes under `served`, each a whole number of bytes:
+`GET /admin/tenants/{name}` answers these sizes under `served`, each a whole number of bytes:
 
 | Field | Metric | What it is |
 |-------|--------|------------|
-| `storage_bytes` | `refhir_tenant_storage_bytes` | The rows of the document log and the search index, without the Postgres indexes on them. This is what `limits.storage_bytes` is compared with |
-| `disk_bytes` | `refhir_tenant_disk_bytes` | The disk the tenant's records take: those rows as they lie on disk, and their share of the tables' Postgres indexes. For ordinary records it is about twice `storage_bytes` |
+| `storage_bytes` | `refhir_tenant_storage_bytes` | The rows of the document log and the search index, without the Postgres indexes on them, and `object_bytes`. This is what `limits.storage_bytes` is compared with |
+| `object_bytes` | `refhir_tenant_object_bytes` | The part of `storage_bytes` that is in the [object store](#files-in-the-object-store). Only with `[objects] backend = "s3"` |
+| `disk_bytes` | `refhir_tenant_disk_bytes` | The database disk the tenant's records take: those rows as they lie on disk, and their share of the tables' Postgres indexes. For ordinary records it is about twice `storage_bytes` |
 | `audit_bytes` | `refhir_tenant_audit_bytes` | The disk the tenant's audit trail (`audit_log`) takes, with its share of that table's indexes. It is never part of `disk_bytes` |
 
-`storage_measured_seconds_ago` is the age of the first, and `disk_measured_seconds_ago` the age of
+`storage_measured_seconds_ago` is the age of the first two, and `disk_measured_seconds_ago` the age of
 the other two (`refhir_tenant_disk_measured_seconds_ago` in the metrics). A field is absent until its
 first measurement.
 
-Asking for one tenant measures all three then. In between, the process measures `storage_bytes` every
+Asking for one tenant measures them all then. In between, the process measures `storage_bytes` every
 `storage_check_interval`, since a limit rests on it, and **the disk not at all**: `GET /admin/tenants` and
 `/admin/metrics` show the figures of the last time the tenant was asked for, and never measure. To have
 the disk of every tenant measured in the background too, set how often:
@@ -432,7 +433,8 @@ Each process keeps its own figures, and starts without any. A replica measures n
 
 - **every version of every resource**, deleted resources included. A delete adds a version and keeps
   the ones before it, so deleting a resource does not make the figure smaller;
-- **attachments**, such as the content of a `Binary`, as Postgres stores them. Postgres compresses
+- **attachments**, such as the content of a `Binary`, as Postgres stores them. Content in the object
+  store takes no database disk and is not counted here: `object_bytes` has it. Postgres compresses
   what it can, and `storage_bytes` counts a large value before compression, so a tenant whose
   records are mostly large values that compress well can have a `disk_bytes` below its
   `storage_bytes`;
@@ -464,6 +466,28 @@ of the rows themselves, so its time grows with the tenant and not with the table
 164,000 resource versions and 3.2 million search rows (1.4 GB) it took about a second, and up to 5 seconds
 when the rows were not in memory, on a laptop. It holds one of the tenant's connections meanwhile, and
 gives up after 30 seconds: the last figures then stay, with their age.
+
+#### Files in the object store
+
+With [`[objects]`](configuration.md#object-storage-objects) set to an S3-compatible store, large
+`Binary` content is in the store and not in the database. It counts towards the tenant's
+`storage_bytes`, and so towards its limit, by its size as a file. `object_bytes` is that part alone.
+It is exact, and it is read from the database: a measurement does not ask the store.
+
+- **An object counts once**, however many resources or versions refer to it. The same content in two
+  tenants is an object in each, and counts in each.
+- **It counts while it is in the store.** An update or a delete keeps the versions before it, so their
+  files count too. An object that no version refers to, such as one whose write failed after the
+  upload, counts until [the sweep](configuration.md#consistency) deletes it.
+- **Content up to `binary_inline_limit`** is in the database and counts there, with the rows.
+- **Content that was in the store before ReFHIR recorded sizes** is counted from the tenant's first
+  start on this version. The primary lists the tenant's objects once, in the background, and records
+  their sizes. If the store does not answer, it asks again every minute.
+- **`$export` files do not count.** They are copies that are [kept for a day](operations.md#export-jobs),
+  and an export must not fill the tenant that asks for it.
+
+`disk_bytes` stays the disk of the database. To know what a tenant takes in all, add `object_bytes` to
+it.
 
 #### A tenant's packages
 

@@ -156,6 +156,9 @@ impl Host {
                 "test-confidential-secret",
             )
             .env("REFHIR_PACKAGE_CACHE", dir.join("packages"))
+            // For a host whose configuration names an object store.
+            .env("REFHIR_S3_ACCESS_KEY_ID", "TESTKEY")
+            .env("REFHIR_S3_SECRET_ACCESS_KEY", "testsecret")
             .stdout(Stdio::from(file.try_clone().unwrap()))
             .stderr(Stdio::from(file))
             .spawn()
@@ -2039,6 +2042,104 @@ fn a_tenant_trusts_an_authorization_server_set_and_taken_away_without_a_restart(
     );
     assert_eq!(status, 400, "{body}");
     assert_eq!(discovery()["jwks_uri"], trust["jwks_uri"]);
+}
+
+/// The rows of a tenant are not all it keeps: files in the object store count towards its limit,
+/// each once, until the store has let go of them.
+#[test]
+fn files_in_the_object_store_count_towards_a_tenants_limit() {
+    use base64::Engine as _;
+    let Some(admin) = admin_url("tenants host: object bytes") else {
+        return;
+    };
+    let (_database, app) = database_of_an_ordinary_role(&admin, "hostobjects");
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../fhir/fixtures");
+    let package = types_package("files");
+    for entry in std::fs::read_dir(fixtures.join("minir4")).unwrap() {
+        let path = entry.unwrap().path();
+        std::fs::copy(&path, package.join(path.file_name().unwrap())).unwrap();
+    }
+    let binary = "StructureDefinition-Binary.json";
+    std::fs::copy(fixtures.join("r4").join(binary), package.join(binary)).unwrap();
+    let fake = refhir_fhir::fake_s3::FakeS3::start();
+    let config = package.join("objects.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "[tenants]\nstorage_check_interval = \"1h\"\n[objects]\nbackend = \"s3\"\n\
+             endpoint = \"{}\"\nbucket = \"{}\"\nbinary_inline_limit = 1000\n\
+             sweep_interval = \"1s\"\nsweep_grace = \"1h\"\n",
+            fake.endpoint, fake.bucket
+        ),
+    )
+    .unwrap();
+    // Files of a tenant of that name, as an earlier release left them in the store.
+    let (old, other) = ("a".repeat(64), "b".repeat(64));
+    fake.insert(&format!("acme/binary/{old}"), &[1; 50_000]);
+    fake.insert(&format!("other/binary/{other}"), &[1; 9_000]);
+    let args = ["--config", config.to_str().unwrap()];
+    let mut host = Host::start_with_package("objects", &app, &args, &package);
+    host.wait_ready();
+    let (status, body) = host.admin("POST", "/admin/tenants", Some(create_body("acme")));
+    assert_eq!(status, 201, "{body}");
+
+    let show = || host.admin("GET", "/admin/tenants/acme", None).1;
+    let wait_for = |objects: u64| {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let shown = show();
+            if shown["served"]["object_bytes"] == objects {
+                return shown;
+            }
+            assert!(Instant::now() < deadline, "not {objects}: {shown}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+    wait_for(50_000);
+    let put_file = |id: &str, bytes: usize, seed: u8| {
+        let content: Vec<u8> = (0..bytes).map(|at| (at % 251) as u8 ^ seed).collect();
+        let data = base64::engine::general_purpose::STANDARD.encode(content);
+        let url = format!("{}/t/acme/Binary/{id}", host.base());
+        let file = json!({"resourceType": "Binary", "id": id,
+            "contentType": "application/pdf", "data": data});
+        call("PUT", &url, &[], Some(&file)).0
+    };
+    // One file in two resources is one object, and a small one stays in the database.
+    assert_eq!(put_file("f1", 300_000, 1), 201);
+    assert_eq!(put_file("f2", 300_000, 1), 201);
+    assert_eq!(put_file("small", 900, 2), 201);
+    let shown = show();
+    let (served, size) = (&shown["served"], &shown["size"]);
+    assert_eq!(served["object_bytes"], 350_000, "{shown}");
+    assert_eq!(size["objects"], 2, "{shown}");
+    assert_eq!(size["object_bytes"], 350_000, "{shown}");
+    assert_eq!(served["storage_bytes"], size["bytes"], "{shown}");
+    let part = |name: &str| size[name].as_u64().unwrap();
+    let database = part("document_bytes") + part("index_bytes");
+    assert_eq!(part("bytes"), database + 350_000, "{shown}");
+    assert!(database < 100_000, "{shown}");
+    let line = "refhir_tenant_object_bytes{tenant=\"acme\"} 350000";
+    let (_, metrics) = host.admin("GET", "/admin/metrics", None);
+    assert!(metrics.as_str().unwrap().contains(line), "{metrics}");
+
+    // Over the limit by its files alone, the tenant takes nothing more, and can be read.
+    let limit = |bytes: u64| {
+        let limits = json!({"limits": {"storage_bytes": bytes}});
+        host.admin("PATCH", "/admin/tenants/acme", Some(limits)).0
+    };
+    assert_eq!(limit(330_000), 200);
+    assert_eq!(put_patient(&host, "acme", "p1", "Ann"), 507);
+    assert_eq!(put_file("f3", 2_000, 3), 507);
+    assert_eq!(fake.keys().len(), 3, "{:?}", fake.keys());
+    let url = format!("{}/t/acme/Binary/f1", host.base());
+    let (status, file) = call("GET", &url, &[("accept", "application/fhir+json")], None);
+    assert_eq!(status, 200, "{file}");
+    assert_eq!(file["data"].as_str().unwrap().len(), 400_000);
+
+    // What no resource refers to is deleted from the store by the sweep, and then makes room.
+    fake.age(&format!("acme/binary/{old}"), 7_200);
+    wait_for(300_000);
+    assert_eq!(put_patient(&host, "acme", "p1", "Ann"), 201);
 }
 
 #[test]

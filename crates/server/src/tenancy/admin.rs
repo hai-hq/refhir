@@ -828,8 +828,20 @@ async fn metrics(State(host): State<Arc<TenantHost>>, headers: HeaderMap) -> Res
                 "refhir_tenant_storage_bytes",
                 "gauge",
                 "What the tenant stores, as last measured",
-                format!("refhir_tenant_storage_bytes{{tenant=\"{name}\"}} {bytes}"),
+                format!(
+                    "refhir_tenant_storage_bytes{{tenant=\"{name}\"}} {}",
+                    bytes.total
+                ),
             );
+            if let Some(objects) = bytes.objects {
+                add(
+                    "refhir_tenant_object_bytes",
+                    "gauge",
+                    "Binary content the tenant keeps in the object store, a part of \
+                     refhir_tenant_storage_bytes",
+                    format!("refhir_tenant_object_bytes{{tenant=\"{name}\"}} {objects}"),
+                );
+            }
         }
         if let Some((disk, age)) = host.disk(name) {
             add(
@@ -930,7 +942,10 @@ fn with_served(host: &TenantHost, mut tenant: Value) -> Value {
         served["metrics"] = counters.json();
     }
     if let Some((bytes, age)) = host.storage(&name) {
-        served["storage_bytes"] = json!(bytes);
+        served["storage_bytes"] = json!(bytes.total);
+        if let Some(objects) = bytes.objects {
+            served["object_bytes"] = json!(objects);
+        }
         served["storage_measured_seconds_ago"] = json!(age.as_secs());
     }
     if let Some((disk, age)) = host.disk(&name) {

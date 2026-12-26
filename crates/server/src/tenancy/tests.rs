@@ -1049,6 +1049,7 @@ async fn the_admin_api_refuses_requests_without_the_admin_token() {
     let show = || call(&router, "GET", "/admin/tenants/a", &signed, None);
     let served = show().await.body["served"].clone();
     assert_eq!(served["storage_bytes"], 100, "{served}");
+    assert_eq!(served["object_bytes"], Value::Null, "{served}");
     assert_eq!(served["disk_bytes"], Value::Null, "{served}");
     host.set_disk(
         "a",
@@ -1072,6 +1073,7 @@ async fn the_admin_api_refuses_requests_without_the_admin_token() {
     )
     .await;
     let text = metrics.body.as_str().unwrap().to_string();
+    assert!(!text.contains("refhir_tenant_object_bytes"), "{text}");
     assert!(text.contains("refhir_tenant_up{tenant=\"a\"} 1"), "{text}");
     for line in [
         "refhir_tenant_storage_bytes{tenant=\"a\"} 100",
@@ -1081,6 +1083,21 @@ async fn the_admin_api_refuses_requests_without_the_admin_token() {
     ] {
         assert!(text.contains(line), "{line}: {text}");
     }
+    // What a tenant keeps in an object store is a part of what it stores.
+    host.set_storage(
+        "a",
+        StoredBytes {
+            total: 100,
+            objects: Some(60),
+        },
+    );
+    let served = show().await.body["served"].clone();
+    assert_eq!(served["storage_bytes"], 100, "{served}");
+    assert_eq!(served["object_bytes"], 60, "{served}");
+    let metrics = call(&router, "GET", "/admin/metrics", &signed, None).await;
+    let shown = metrics.body.as_str().unwrap().to_string();
+    let line = "refhir_tenant_object_bytes{tenant=\"a\"} 60";
+    assert!(shown.contains(line), "{shown}");
     assert!(
         text.contains("# TYPE refhir_tenant_responses_total counter"),
         "{text}"

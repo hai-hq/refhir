@@ -392,32 +392,55 @@ pub(crate) fn start(
     runner
 }
 
-/// Deletes orphaned `Binary` objects every `sweep_interval`, until the tenant's objects are let go.
+/// How long to wait before the store is asked again for the objects that were in it already.
+const RECORD_RETRY: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Records the size of each `Binary` object that was in the store before sizes were recorded, once.
+/// Then deletes orphaned objects every `sweep_interval`, until the tenant's objects are let go.
 fn start_object_sweep(objects: &Arc<refhir_fhir::Objects>) {
-    let Some((every, grace)) = objects.sweep_schedule() else {
-        return;
-    };
+    let schedule = objects.sweep_schedule();
     let objects = Arc::downgrade(objects);
     let spawned = std::thread::Builder::new()
         .name("refhir-object-sweep".into())
-        .spawn(move || loop {
-            std::thread::sleep(every);
-            let Some(objects) = objects.upgrade() else {
-                return;
-            };
-            match objects.sweep(grace) {
-                Ok(swept) if swept.deleted > 0 => tracing::info!(
-                    prefix = objects.prefix(),
-                    deleted = swept.deleted,
-                    listed = swept.listed,
-                    "deleted orphaned Binary objects"
-                ),
-                Ok(_) => {}
-                Err(err) => tracing::warn!(
+        .spawn(move || {
+            loop {
+                let Some(objects) = objects.upgrade() else {
+                    return;
+                };
+                let Err(err) = objects.record_existing() else {
+                    break;
+                };
+                tracing::warn!(
                     prefix = objects.prefix(),
                     error = %err,
-                    "the orphaned Binary object sweep failed; it runs again later"
-                ),
+                    "the size of the Binary objects in the store is not known yet; asking again \
+                     later"
+                );
+                drop(objects);
+                std::thread::sleep(RECORD_RETRY);
+            }
+            let Some((every, grace)) = schedule else {
+                return;
+            };
+            loop {
+                std::thread::sleep(every);
+                let Some(objects) = objects.upgrade() else {
+                    return;
+                };
+                match objects.sweep(grace) {
+                    Ok(swept) if swept.deleted > 0 => tracing::info!(
+                        prefix = objects.prefix(),
+                        deleted = swept.deleted,
+                        listed = swept.listed,
+                        "deleted orphaned Binary objects"
+                    ),
+                    Ok(_) => {}
+                    Err(err) => tracing::warn!(
+                        prefix = objects.prefix(),
+                        error = %err,
+                        "the orphaned Binary object sweep failed; it runs again later"
+                    ),
+                }
             }
         });
     if let Err(err) = spawned {

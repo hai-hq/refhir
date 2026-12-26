@@ -300,6 +300,9 @@ impl PostgresPersistence {
 /// Rows up to which [`PostgresPersistence::storage_usage`] adds up every row's size.
 pub const EXACT_SIZE_ROWS: u64 = 20_000;
 
+/// Rows of `binary_objects` that one statement writes.
+const OBJECTS_PER_WRITE: usize = 10_000;
+
 /// What [`PostgresPersistence::storage_usage`] measured.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StorageUsage {
@@ -309,11 +312,17 @@ pub struct StorageUsage {
     /// Rows of the search index.
     pub index_rows: u64,
     pub index_bytes: u64,
+    /// `Binary` content in the object store, each object once.
+    pub objects: u64,
+    pub object_bytes: u64,
 }
 
 impl StorageUsage {
+    /// All of it: the rows, and the content in the object store.
     pub fn bytes(&self) -> u64 {
-        self.document_bytes.saturating_add(self.index_bytes)
+        self.document_bytes
+            .saturating_add(self.index_bytes)
+            .saturating_add(self.object_bytes)
     }
 }
 
@@ -430,7 +439,9 @@ impl PostgresPersistence {
     /// Postgres stores them, before indexes and free space. The rows are counted exactly (from the
     /// index that leads with the tenant, so without reading the table); the size is exact up to
     /// [`EXACT_SIZE_ROWS`] rows and otherwise the average of a 1% sample of the table's pages times
-    /// the rows, so the cost does not grow with the tenant. It gives up after 30 seconds.
+    /// the rows, so the cost does not grow with the tenant. The content in the object store is added up
+    /// from `binary_objects`, which has a row for each object; the store is not asked. It gives up
+    /// after 30 seconds.
     pub fn storage_usage(&self) -> Result<StorageUsage, PersistError> {
         crate::off_runtime(|| {
             let mut guard = self.inner.lock()?;
@@ -474,12 +485,24 @@ impl PostgresPersistence {
             };
             let (documents, document_bytes) = measure("documents", "d")?;
             let (index_rows, index_bytes) = measure("indexes", "i")?;
+            let row = tx
+                .query_one(
+                    &format!(
+                        "SELECT count(*), COALESCE(sum(bytes), 0)::bigint FROM binary_objects{}",
+                        self.scope.where_only()
+                    ),
+                    &[],
+                )
+                .map_err(definite)?;
+            let (objects, object_bytes): (i64, i64) = (row.get(0), row.get(1));
             tx.rollback().map_err(definite)?;
             Ok(StorageUsage {
                 documents,
                 document_bytes,
                 index_rows,
                 index_bytes,
+                objects: objects.max(0) as u64,
+                object_bytes: object_bytes.max(0) as u64,
             })
         })
     }
@@ -1384,6 +1407,66 @@ impl Persistence for PostgresPersistence {
             tx.commit().map_err(definite)
         })
     }
+
+    fn load_binary_objects(&self) -> Result<Vec<(String, u64)>, PersistError> {
+        crate::off_runtime(|| {
+            let mut guard = self.inner.lock()?;
+            let rows = guard
+                .client
+                .query(
+                    &format!(
+                        "SELECT sha256, bytes FROM binary_objects{}",
+                        self.scope.where_only()
+                    ),
+                    &[],
+                )
+                .map_err(definite)?;
+            Ok(rows
+                .iter()
+                .map(|row| (row.get(0), row.get::<_, i64>(1).max(0) as u64))
+                .collect())
+        })
+    }
+
+    fn write_binary_objects(
+        &self,
+        set: &[(String, u64)],
+        remove: &[String],
+    ) -> Result<(), PersistError> {
+        if set.is_empty() && remove.is_empty() {
+            return Ok(());
+        }
+        crate::off_runtime(|| {
+            let mut guard = self.inner.lock()?;
+            let mut tx = guard.client.transaction().map_err(definite)?;
+            if let Some(epoch) = self.lease.epoch() {
+                lease::check_epoch(&mut tx, self.scope, epoch)?;
+            }
+            // Content that is stored again has its row already, which is then left alone.
+            let upsert = format!(
+                "INSERT INTO binary_objects ({}sha256, bytes) \
+                 SELECT {}sha256, bytes FROM unnest($1::text[], $2::bigint[]) AS o (sha256, bytes) \
+                 ON CONFLICT {} DO UPDATE SET bytes = EXCLUDED.bytes \
+                 WHERE binary_objects.bytes <> EXCLUDED.bytes",
+                self.scope.cols(),
+                self.scope.vals(),
+                self.scope.conflict("sha256")
+            );
+            for chunk in set.chunks(OBJECTS_PER_WRITE) {
+                let hashes: Vec<&str> = chunk.iter().map(|(sha256, _)| sha256.as_str()).collect();
+                let sizes: Vec<i64> = chunk.iter().map(|(_, bytes)| *bytes as i64).collect();
+                tx.execute(&upsert, &[&hashes, &sizes]).map_err(definite)?;
+            }
+            if !remove.is_empty() {
+                let delete = format!(
+                    "DELETE FROM binary_objects WHERE {}sha256 = ANY($1)",
+                    self.scope.and()
+                );
+                tx.execute(&delete, &[&remove]).map_err(definite)?;
+            }
+            tx.commit().map_err(definite)
+        })
+    }
 }
 
 /// The rows of one bulk commit, sent with `COPY` in binary, each table in primary-key order so
@@ -2184,7 +2267,8 @@ mod tests {
             guard
                 .client
                 .batch_execute(
-                    "DELETE FROM indexes; DELETE FROM documents; DELETE FROM persistence_globals;",
+                    "DELETE FROM indexes; DELETE FROM documents; DELETE FROM persistence_globals; \
+                     DELETE FROM binary_objects;",
                 )
                 .expect("clean");
         }

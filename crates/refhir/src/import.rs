@@ -1078,4 +1078,16 @@ impl Persistence for BulkLoad {
     ) -> Result<(), PersistError> {
         self.inner.write_feed_checkpoints(set, remove)
     }
+
+    fn load_binary_objects(&self) -> Result<Vec<(String, u64)>, PersistError> {
+        self.inner.load_binary_objects()
+    }
+
+    fn write_binary_objects(
+        &self,
+        set: &[(String, u64)],
+        remove: &[String],
+    ) -> Result<(), PersistError> {
+        self.inner.write_binary_objects(set, remove)
+    }
 }
