@@ -20,6 +20,8 @@ use crate::auth::SyncSession;
 use crate::governance::{classify_operation, json_len, Class, RequestScope, SyncMessage};
 use crate::http::{self, execute, OperationError};
 
+pub(crate) mod incremental;
+
 const ENGINE: &str = "refhir_engine";
 
 /// Where a replica sends the mutations it cannot commit itself.
@@ -182,6 +184,9 @@ struct LiveQuery {
     /// What its de-identified answers make pseudonyms with: the same on every push, so a client
     /// can follow a value from one push to the next, and another watch's differs.
     key: String,
+    /// How its result may be kept and changed in place. `None` runs it in full each time.
+    plan: Option<incremental::Plan>,
+    kept: Option<incremental::Kept>,
 }
 
 /// How the server learns that a live query, or a resource watched over MCP, has to be run again.
@@ -750,11 +755,23 @@ async fn handle_text(
                             }
                         };
                         let key = refhir_fhir::new_pseudonym_key();
+                        let plan = incremental::Plan::new(
+                            &catalog.read().expect("catalog"),
+                            &udf_path,
+                            &args,
+                        );
                         let added = message
-                            .run(add_query(engine, query_id, &udf_path, &args, &key))
+                            .run(add_query(
+                                engine,
+                                query_id,
+                                &udf_path,
+                                &args,
+                                &key,
+                                plan.as_ref(),
+                            ))
                             .await;
                         match added {
-                            Ok((value, shown, standing)) => {
+                            Ok((value, shown, standing, kept)) => {
                                 message.done(200, || json_len(&value));
                                 live.queries.insert(
                                     query_id,
@@ -764,6 +781,8 @@ async fn handle_text(
                                         path: udf_path,
                                         args,
                                         key,
+                                        plan,
+                                        kept,
                                     },
                                 );
                                 transition.push(json!({
@@ -1040,7 +1059,8 @@ async fn add_query(
     path: &str,
     args: &Value,
     key: &str,
-) -> Result<(Value, Timestamp, Standing), QueryError> {
+    plan: Option<&incremental::Plan>,
+) -> Result<(Value, Timestamp, Standing, Option<incremental::Kept>), QueryError> {
     let result = execute_keyed(engine, path, args.clone(), key)
         .await
         .map_err(|err| QueryError::from_run(&err))?;
@@ -1050,6 +1070,15 @@ async fn add_query(
             format!("{path} writes and cannot be subscribed"),
         ));
     }
+    let kept = plan.and_then(|plan| {
+        incremental::Kept::from_run(
+            plan,
+            &engine.catalog,
+            &result.value,
+            result.ts,
+            &result.reads,
+        )
+    });
     let standing = Standing::first(
         &engine.db,
         result.reads,
@@ -1065,7 +1094,7 @@ async fn add_query(
         overtaken = matches!(standing, Standing::Behind(_)),
         "live query added"
     );
-    Ok((result.value, result.ts, standing))
+    Ok((result.value, result.ts, standing, kept))
 }
 
 async fn push_updates(
@@ -1081,7 +1110,7 @@ async fn push_updates(
     let end = live.version;
     let mut transition = Vec::new();
     for query_id in ids {
-        let Some(query) = live.queries.get(&query_id) else {
+        let Some(query) = live.queries.get_mut(&query_id) else {
             continue;
         };
         let path = query.path.clone();
@@ -1153,19 +1182,38 @@ async fn push_updates(
     send_transition(sink, start, end, transition).await
 }
 
-/// Run a live query once more.
+/// Bring a live query up to date: apply what changed to the result it keeps, or run it in full.
 async fn rerun(
     engine: &Engine,
     query_id: u64,
-    query: &LiveQuery,
+    query: &mut LiveQuery,
 ) -> Result<(Value, Timestamp, Standing), QueryError> {
     let Engine { db, inv_tx, .. } = engine;
     let started = Instant::now();
-    let RunResult {
-        value, ts, reads, ..
-    } = execute_keyed(engine, &query.path, query.args.clone(), &query.key)
-        .await
-        .map_err(|err| QueryError::from_run(&err))?;
+    let stepped = match (query.plan.as_ref(), query.kept.as_mut()) {
+        (Some(plan), Some(kept)) => {
+            incremental::step(engine, plan, kept, &query.path, &query.args, &query.key).await
+        }
+        _ => None,
+    };
+    let incremental = stepped.is_some();
+    let (value, ts, reads) = match stepped {
+        Some(step) => (step.value, step.ts, step.reads),
+        None => {
+            let RunResult {
+                value, ts, reads, ..
+            } = execute_keyed(engine, &query.path, query.args.clone(), &query.key)
+                .await
+                .map_err(|err| {
+                    query.kept = None;
+                    QueryError::from_run(&err)
+                })?;
+            query.kept = query.plan.as_ref().and_then(|plan| {
+                incremental::Kept::from_run(plan, &engine.catalog, &value, ts, &reads)
+            });
+            (value, ts, reads)
+        }
+    };
     let standing = query
         .standing
         .renew(db, reads, ts, query_id, inv_tx, started);
@@ -1174,6 +1222,7 @@ async fn rerun(
         query_id,
         operation = query.path.as_str(),
         snapshot_ts = ts.as_u64(),
+        incremental,
         overtaken = matches!(standing, Standing::Behind(_)),
         "live query rerun"
     );

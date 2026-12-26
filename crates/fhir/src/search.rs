@@ -3051,17 +3051,95 @@ struct Ranked {
 }
 
 impl Ranked {
-    /// The order the keys give, each ascending or descending, and the id for a tie.
     fn compare(&self, other: &Self, descending: &[bool]) -> std::cmp::Ordering {
-        for (desc, (left, right)) in descending.iter().zip(self.keys.iter().zip(&other.keys)) {
-            let ordering = left.cmp(right);
-            let ordering = if *desc { ordering.reverse() } else { ordering };
-            if ordering != std::cmp::Ordering::Equal {
-                return ordering;
-            }
-        }
-        self.id.cmp(&other.id)
+        compare_ranked((&self.keys, &self.id), (&other.keys, &other.id), descending)
     }
+}
+
+/// The order the keys give, each ascending or descending, and the id for a tie.
+fn compare_ranked(
+    (left_keys, left_id): (&[Vec<u8>], &str),
+    (right_keys, right_id): (&[Vec<u8>], &str),
+    descending: &[bool],
+) -> std::cmp::Ordering {
+    for (desc, (left, right)) in descending.iter().zip(left_keys.iter().zip(right_keys)) {
+        let ordering = left.cmp(right);
+        let ordering = if *desc { ordering.reverse() } else { ordering };
+        if ordering != std::cmp::Ordering::Equal {
+            return ordering;
+        }
+    }
+    left_id.cmp(right_id)
+}
+
+/// The order a search with `_sort` gives its matches, for a live query that keeps its result and
+/// puts each resource a commit changed in its place.
+pub struct SortOrder {
+    terms: Vec<(String, bool)>,
+    descending: Vec<bool>,
+}
+
+impl SortOrder {
+    /// The order `_sort` asks for. `None` for an empty one, and for one that sorts by `near`, whose
+    /// key is not the resource's alone.
+    pub fn parse(catalog: &Catalog, type_name: &str, text: &str) -> Option<Self> {
+        let terms = controls_from(&BTreeMap::from([("_sort".to_string(), text.to_string())]))
+            .ok()?
+            .sort;
+        if terms.is_empty() {
+            return None;
+        }
+        let model = catalog.get(type_name).ok()?;
+        let near = terms.iter().any(|(name, _)| {
+            model
+                .ready_param(name)
+                .is_some_and(|param| param.extractor.is_near())
+        });
+        if near {
+            return None;
+        }
+        let descending = terms.iter().map(|(_, desc)| *desc).collect();
+        Some(Self { terms, descending })
+    }
+
+    /// The keys `resource` sorts by, as the search works them out.
+    pub fn keys(
+        &self,
+        catalog: &Catalog,
+        type_name: &str,
+        resource: &Value,
+    ) -> Option<Vec<Vec<u8>>> {
+        let model = catalog.get(type_name).ok()?;
+        Some(sort_keys(catalog, model, resource, &self.terms, None))
+    }
+
+    /// The order of two matches, each given as its keys and its id.
+    pub fn compare(
+        &self,
+        left: (&[Vec<u8>], &str),
+        right: (&[Vec<u8>], &str),
+    ) -> std::cmp::Ordering {
+        compare_ranked(left, right, &self.descending)
+    }
+}
+
+/// What a search of `type_name` with the parameters `names` reads from the definitions: it is the
+/// same text as long as none of them changes.
+pub fn definitions_stamp(catalog: &Catalog, type_name: &str, names: &[&str]) -> String {
+    let mut stamp = format!("{:?}", catalog.reference_policy());
+    let Ok(model) = catalog.get(type_name) else {
+        return stamp;
+    };
+    for name in names {
+        let (name, _) = split_modifier(name);
+        for param in model.params.iter().filter(|param| param.name == name) {
+            stamp.push_str(&format!(
+                "|{}:{:?}:{:?}:{:?}",
+                param.name, param.kind, param.status, param.extractor
+            ));
+        }
+    }
+    stamp
 }
 
 /// Drop what cannot be on the page: all but the `wanted` that sort first, once twice that many are
