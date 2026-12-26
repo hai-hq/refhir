@@ -54,6 +54,20 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
 - **The REST benchmark report counts shed requests.** The table for each kind of request has a
   **Shed (503)** column, apart from **Wrong content**.
 
+### Changed
+
+- **An empty tenant takes about 0.07 MB of the database, not 13 MB.** On a host that serves many
+  tenants (`--all-tenants`), every tenant had its own copy of the search parameters and value set
+  expansions of the packages that tenants share. Now a tenant reads them in place, and holds a row only
+  where it differs: a parameter still to be indexed, or an expansion that its own packages or
+  code systems change. Answers do not change, and neither do `served.disk_bytes` and
+  `served.storage_bytes`, which never counted these rows. **Schema migration 10 of the shared tenant
+  layout does this for the tenants that exist, and gives the space back to the disk.** It takes about
+  0.6 seconds for each tenant, as the server starts and before it answers requests. The migration is
+  forward-only. After the upgrade, a 0.2.1 binary refuses to start on the database. Back up the
+  database first ([Schema migrations](docs/migrations.md)). Databases that hold one tenant do not
+  change.
+
 ### Fixed
 
 - **A composite search of a code and a value reads the index rows that can match.** A search such as
