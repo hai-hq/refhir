@@ -1,8 +1,9 @@
-//! Text and trigram rows: index rows that let `_text`, `_content`, and `:contains` read an index
-//! range, on SQLite and Postgres alike, and so keep a live query on them live.
+//! Text and trigram rows: index rows that let `_text` and `:contains` read an index range, on
+//! SQLite and Postgres alike, and so keep a live query on them live. `_content` matches folded
+//! words too, but writes no rows and checks each resource.
 //!
-//! Text is folded first ([`fold`]). `_text` and `_content` write one row for each word of the
-//! narrative or of the whole resource. A string parameter writes one row for each three-character
+//! Text is folded first ([`fold`]). `_text` writes one row for each word of the narrative. A
+//! string parameter writes one row for each three-character
 //! sequence (trigram) of each value, in an index of its own (`Type/name:contains`). A key is the
 //! term, a 0 byte, and the resource id. A resource with more than [`MAX_TERMS`] terms for one
 //! index writes only an overflow row (a 0 byte and the id), and every search reads those rows too.
@@ -137,11 +138,13 @@ pub(crate) fn trigram_index(model: &ResourceModel, name: &str) -> IndexId {
     IndexId::new(format!("{}/{name}:contains", model.name))
 }
 
-/// The index that holds `param`'s text rows.
+/// The index that holds `param`'s text rows. `_content` has none: a row for each word of every
+/// string grew the XS index log by 244%.
 pub(crate) fn text_index(model: &ResourceModel, param: &SearchParam) -> Option<IndexId> {
     match param.extractor.text_source()? {
         TextSource::Trigrams => Some(trigram_index(model, &param.name)),
-        TextSource::Narrative | TextSource::Content => Some(param.index.clone()),
+        TextSource::Narrative => Some(param.index.clone()),
+        TextSource::Content => None,
     }
 }
 
@@ -278,7 +281,7 @@ pub(crate) fn probe(
 ) -> Option<TextProbe> {
     let source = param.extractor.text_source()?;
     let alternatives = match (source, modifier) {
-        (TextSource::Narrative | TextSource::Content, None) => values
+        (TextSource::Narrative, None) => values
             .iter()
             .map(|value| {
                 query_words(value)

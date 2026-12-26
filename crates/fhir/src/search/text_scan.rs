@@ -1,4 +1,4 @@
-//! Where a search with `_text`, `_content`, or `:contains` reads when text rows are ready.
+//! Where a search with `_text` or `:contains` reads when text rows are ready.
 //!
 //! Each such clause gives the ranges of its terms (`crate::text::probe`). The search reads the text
 //! ranges when they hold fewer rows than the narrowest range of the other parameters. It then
@@ -11,7 +11,7 @@
 use std::collections::BTreeSet;
 
 use refhir_database::Transaction;
-use refhir_types::{exact_key, IndexId, Interval};
+use refhir_types::{IndexId, Interval};
 
 use super::{choose_index, Clause, RowOrder, Scan};
 use crate::catalog::ResourceModel;
@@ -50,6 +50,7 @@ pub(super) fn choose_with_text(
         return Ok(scan);
     }
     scan.order = RowOrder::ById;
+    scan.by_id_order = RowOrder::ById;
     let mut best: Option<(usize, &TextProbe)> = None;
     for text in &probes {
         let size = estimate(tx, text)?;
@@ -60,23 +61,16 @@ pub(super) fn choose_with_text(
     let Some((size, text)) = best else {
         return Ok(scan);
     };
-    if !reads_whole_type(model, &scan) && regular_size(tx, &scan, size)? <= size {
+    if !scan.reads_whole_type(model) && regular_size(tx, &scan, size)? <= size {
         return Ok(scan);
     }
     let ids = candidates(tx, text)?;
-    Ok(Scan {
-        index: model.by_id(),
-        intervals: ids
-            .iter()
-            .map(|id| Interval::point(exact_key(id)))
-            .collect(),
-        proven: None,
-        order: RowOrder::ById,
-    })
-}
-
-fn reads_whole_type(model: &ResourceModel, scan: &Scan) -> bool {
-    scan.index == model.by_id() && scan.intervals == [Interval::all()]
+    Ok(Scan::by_id(
+        model,
+        ids.into_iter().collect(),
+        RowOrder::ById,
+        false,
+    ))
 }
 
 /// How many rows the other parameters' range holds, counted no further than `limit + 1`.

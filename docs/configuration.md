@@ -24,7 +24,7 @@ Configuration file search order: `./refhir.toml`, `/etc/refhir/refhir.toml`, or 
 
 | Setting | Default | Meaning |
 |---------|---------|---------|
-| `text_rows` | `false` | Write word and trigram rows, and read them for `_text`, `_content`, and `:contains` |
+| `text_rows` | `false` | Write word and trigram rows, and read them for `_text` and `:contains` |
 
 ```toml
 [search]
@@ -33,11 +33,11 @@ text_rows = true
 
 With `text_rows = true`:
 
-- Each write adds index rows for the words of the narrative, the words of the whole resource, and
-  the trigrams of each string parameter value. They are in the same commit as the other index
-  rows.
-- `_text`, `_content`, and `:contains` read these rows, also in a live query. Matching ignores
-  case and accents. See [Searching text](fhir-api.md#searching-text).
+- Each write adds index rows for the words of the narrative and the trigrams of each string
+  parameter value. They are in the same commit as the other index rows.
+- `_text` and `:contains` read these rows, also in a live query. `_content` writes no rows and
+  checks each resource. All three ignore case and accents. See
+  [Searching text](fhir-api.md#searching-text).
 - The primary builds the rows of all stored resources when it starts, before it serves requests.
   It builds them again only when the rows are not complete, or when a new release changes how
   they are made.
@@ -52,7 +52,7 @@ Set the same value on every process of a deployment. A replica reads the rows on
 built them before the replica started.
 
 The rows make the index log larger. Each word, trigram, or overflow row has the same cost as any
-other index row.
+other index row. On the XS benchmark data set, the rows add 16% to the rows of the index log.
 
 ## Upgrading a package
 

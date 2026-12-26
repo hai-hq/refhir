@@ -1,7 +1,7 @@
-//! Text and trigram rows: `_text`, `_content`, and `:contains` read an index range, answer what a
-//! check of every resource answers, and keep a live query live. The same scenario runs on SQLite
-//! and, when `REFHIR_TEST_POSTGRES_URL` is set, on Postgres. `REFHIR_REQUIRE_POSTGRES` makes a
-//! missing Postgres a failure.
+//! Text and trigram rows: `_text` and `:contains` read an index range, `_content` checks every
+//! resource, all three answer what a check of every resource answers, and a live query stays
+//! live. The same scenario runs on SQLite and, when `REFHIR_TEST_POSTGRES_URL` is set, on Postgres.
+//! `REFHIR_REQUIRE_POSTGRES` makes a missing Postgres a failure.
 
 use std::collections::BTreeSet;
 use std::sync::{Arc, RwLock};
@@ -287,6 +287,7 @@ fn scenario(server: &Server) {
     let state = server.db.global(PersistenceGlobalKey::TextRows).unwrap();
     assert_eq!(state.unwrap()["built"], true, "{name}");
     assert_eq!(server.row_count("Patient/_text"), 35, "{name}");
+    assert_eq!(server.row_count("Patient/_content"), 0, "{name}");
     assert_eq!(
         server.rows("Patient/name:contains", trigram("mul")),
         BTreeSet::from(["p-jose".to_string(), "p-jose2".to_string()]),
@@ -344,6 +345,9 @@ fn scenario(server: &Server) {
     assert!(!reads.overlaps(&by_id, &exact_key("p-x01")), "{name}");
     let (_, _, reads, _) = server.search("Patient", &json!({"name:contains": "smith"}));
     assert!(!reads.overlaps(&by_id, &exact_key("p-x01")), "{name}");
+    // `_content` has no rows: the whole type.
+    let (_, _, reads, _) = server.search("Patient", &json!({"_content": "lagos"}));
+    assert!(reads.overlaps(&by_id, &exact_key("p-x01")), "{name}");
     // Too short for a trigram: the whole type.
     let (_, _, reads, _) = server.search("Patient", &json!({"name:contains": "sm"}));
     assert!(reads.overlaps(&by_id, &exact_key("p-x01")), "{name}");

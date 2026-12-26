@@ -415,18 +415,21 @@ With `text_rows = true`:
 - `:contains` finds a resource with a folded value that holds the folded search value.
 - `_text:not` finds the resources that `_text` does not find. The same is true for `_content:not`.
 - A comma between values is OR, and a parameter given twice is AND, as for every parameter.
-- The server reads the index rows of the words and trigrams, so it reads only the resources that
-  can match. It then checks each of them, so the answer is exact.
+- For `_text` and `:contains`, the server reads the index rows of the words and trigrams, so it
+  reads only the resources that can match. It then checks each of them, so the answer is exact.
+- `_content` has no index rows. The server checks each resource that the other parameters leave.
 - A `:contains` value with fewer than three characters after folding reads no trigram rows. The
   server checks each resource that the other parameters leave, as with `text_rows = false`.
 - Without `_sort`, the matches come in id order, so a page does not repeat or skip a match.
-- A [live query](sync-protocol.md) on these searches stays live. A write that makes a resource
-  match, or stop matching, runs the query again. A write to a resource that cannot match does not.
+- A [live query](sync-protocol.md) on `_text` or `:contains` stays live. A write that makes a
+  resource match, or stop matching, runs the query again. A write to a resource that cannot match
+  does not.
 
 Index rows:
 
-- `_text` writes one row for each word of the narrative. `_content` writes one row for each word of
-  the resource. A word is indexed by its first 40 characters.
+- `_text` writes one row for each word of the narrative. A word is indexed by its first 40
+  characters. `_content` writes no rows, because a row for each word of the whole resource makes
+  the index log more than three times as large.
 - `:contains` uses one row for each trigram (three-character sequence) of each value of a string
   parameter. Each string parameter has an index of its own.
 - A resource with more than 1,000 distinct words or trigrams for one parameter writes one overflow

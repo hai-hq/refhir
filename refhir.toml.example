@@ -183,7 +183,7 @@ approval = true
 # free_text = "keep"
 
 [search]
-# Word and trigram rows for _text, _content, and :contains. See docs/configuration.md.
+# Word and trigram rows for _text and :contains. See docs/configuration.md.
 text_rows = false
 
 [export]
