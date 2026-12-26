@@ -31,7 +31,8 @@ refhir --postgres $URL --role replica --primary-url http://primary:8080 # reads
   when a primary starts or a standby takes over.
 - **Load balancers.** `GET /healthz` is 200 when a process can take traffic and 503 when it
   cannot: a standby, a process still starting, or a replica that has stopped following the
-  primary. `?verbose=1` adds connection pool and commit timing counters.
+  primary. `?verbose=1` adds connection pool and commit timing counters, and the state of the
+  [commit stream](#the-commit-stream).
 - **Reading your own writes.** Write responses carry `X-Refhir-Commit-Ts` (reads carry the
   snapshot they ran at). Send the largest value you have seen as `X-Refhir-Min-Ts` and a replica
   waits briefly for its snapshot to reach it, then asks the primary. A replica that has no
@@ -46,6 +47,65 @@ refhir --postgres $URL --role replica --primary-url http://primary:8080 # reads
 
 Running it: [deploy/cluster](../deploy/cluster/README.md) (Docker Compose with HAProxy) and the Helm
 chart's `cluster.enabled`.
+
+### The commit stream
+
+A replica must learn of each commit to update its `/sync` live queries. By default
+(`commit_bus = "database"`), the primary sends a Postgres `NOTIFY`, and each replica then reads the
+commit's index rows from the database. With many replicas, the database answers one read for each
+replica and each commit. Each `NOTIFY` also waits for a lock that the whole Postgres cluster shares.
+
+With `commit_bus = "primary"`, the primary sends a note for each commit to its replicas:
+
+1. Set the same secret in `REFHIR_CLUSTER_SECRET` on every process.
+2. Set `commit_bus = "primary"` under `[cluster]` on every process, or `REFHIR_COMMIT_BUS=primary`.
+3. Start each replica with `--primary-url`, as before.
+
+```toml
+[cluster]
+commit_bus = "primary"            # default "database"
+```
+
+Each replica opens one WebSocket to `/cluster/commits` on its `--primary-url`. A process with
+`--all-tenants` gets the notes of every tenant on that one connection. The primary accepts only a
+connection that sends the cluster secret, and refuses any other with `401`. A note holds the commit
+timestamp, the timestamp of the commit before it, and the index keys that the commit wrote. A note
+never holds a resource.
+
+The stream changes how fast a replica sees a commit. It never changes what the replica shows:
+
+- A replica uses a note only to know which live queries to run again. It reads the results from the
+  database at the commit's snapshot, as before.
+- A replica applies a note only if the note follows the last commit that it applied. If a note is
+  missing or out of order, the replica reads the log from the database instead. If a note is for a
+  commit that the replica already has, the replica ignores it.
+- A replica also reads the published watermark on a timer. If a note is lost, the replica reads
+  the log within two timer ticks (one second).
+- The primary sends a note only after it records the published watermark that covers the commit.
+  So a replica never shows a commit that is not published.
+
+While every replica it knows of a tenant is connected, the primary sends no `NOTIFY` for that
+tenant. A replica that loses the connection waits on `NOTIFY` and its timer again, and connects
+again after 100 ms, then after a longer wait each time, up to 5 seconds. The primary sends `NOTIFY`
+again while that replica is away. A replica that stays away for more than 5 minutes is forgotten.
+The primary then stops `NOTIFY` again if its other replicas are connected.
+
+To see the state of the stream, open `GET /healthz?verbose=1`:
+
+| Field | Process | Meaning |
+|-------|---------|---------|
+| `commit_stream.followers` | Primary | Replicas that are connected now |
+| `commit_stream.notes_sent` | Primary | Notes sent since start |
+| `commit_stream.announcing` | Primary | Whether the primary sends `NOTIFY` now |
+| `commit_stream.notes_applied` | Replica | Notes applied since start |
+| `commit_stream.notes_refused` | Replica | Notes that did not follow the last commit, so the replica read the log |
+| `commit_stream.notes_skipped` | Replica | Notes for commits the replica already read from the log, for example during the catch-up after it connects |
+| `commit_stream.source.state` | Replica | `streaming`, or `fallback` while the replica uses `NOTIFY` and its timer |
+| `commit_stream.source.lag_ms` | Replica | Time from when the primary sent the last note to when the replica got it. It includes the difference between the two clocks. |
+| `log_reads` | Replica | Reads of the commit log from the database since start |
+
+On a process with `--all-tenants`, each tenant's `/healthz?verbose=1` shows that tenant's state.
+The process's `/healthz?verbose=1`, with the admin token, shows the state of the connection.
 
 ## Tenants on one database
 

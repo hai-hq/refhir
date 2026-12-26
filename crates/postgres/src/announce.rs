@@ -11,6 +11,7 @@
 //! A replica that misses an announcement still looks on its own timer, so a failure here delays
 //! it and never loses a commit.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -31,6 +32,8 @@ pub(crate) struct Announcer {
     url: Arc<str>,
     /// The connection every tenant of the process announces on, when it serves many.
     line: Option<Arc<SharedLine>>,
+    /// Set while every replica hears of publishes from the primary's commit stream.
+    quiet: AtomicBool,
     state: Mutex<State>,
     wake: Condvar,
 }
@@ -102,6 +105,7 @@ impl Announcer {
             channel,
             url,
             line,
+            quiet: AtomicBool::new(false),
             state: Mutex::new(State::default()),
             wake: Condvar::new(),
         })
@@ -114,6 +118,9 @@ impl Announcer {
     /// Whether the commit that records a publish should announce it. When it should not, the
     /// publish is owed an announcement: call [`Announcer::owe`] once it has committed.
     pub(crate) fn announce_with_commit(self: &Arc<Self>) -> bool {
+        if self.quiet.load(Ordering::Relaxed) {
+            return false;
+        }
         if self.interval.is_zero() {
             return true;
         }
@@ -136,13 +143,26 @@ impl Announcer {
     /// interval allows. Called after the commit that recorded it, so the announcement is never
     /// heard before the watermark it is about.
     pub(crate) fn owe(self: &Arc<Self>) {
-        if self.interval.is_zero() {
+        if self.interval.is_zero() || self.quiet.load(Ordering::Relaxed) {
             return;
         }
         let mut state = locked(&self.state);
         state.owed = true;
         self.ensure_thread(&mut state);
         self.wake.notify_all();
+    }
+
+    /// Stops or starts announcing. Starting again announces once at once, for a replica that
+    /// stopped hearing the stream while nothing was announced.
+    pub(crate) fn set_quiet(self: &Arc<Self>, quiet: bool) {
+        let was = self.quiet.swap(quiet, Ordering::SeqCst);
+        if was && !quiet {
+            let mut state = locked(&self.state);
+            state.owed = true;
+            state.last = None;
+            self.ensure_thread(&mut state);
+            self.wake.notify_all();
+        }
     }
 
     fn ensure_thread(self: &Arc<Self>, state: &mut State) {

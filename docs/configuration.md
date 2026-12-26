@@ -16,6 +16,15 @@ Configuration file search order: `./refhir.toml`, `/etc/refhir/refhir.toml`, or 
 
 `[server].max_request_bytes` (or `REFHIR_MAX_REQUEST_BYTES`, and it has no CLI flag) is the largest request the server takes, in bytes: a REST request's body, or one `/sync` message. It is 33554432 (32 MiB) by default, room for a 10 MB file sent as a `Binary` in JSON. A larger request is refused with `413` and an `OperationOutcome` (`too-costly`); a `/sync` message more than twice as large closes the socket (close code 1009). A replica holds a request to the same limit before it sends it to the primary, and a host that serves every tenant (`--all-tenants`) applies it to each tenant. A `/sync` client must read messages as large as the limit for a reply that carries a large `Binary`.
 
+`[cluster].commit_bus` (or `REFHIR_COMMIT_BUS`, and it has no CLI flag) sets how a replica hears of the primary's commits. Use it with Postgres only.
+
+| Value | What a replica does |
+|-------|---------------------|
+| `"database"` (default) | It waits for a Postgres `NOTIFY` from the primary, then reads the commit's index rows from the database. |
+| `"primary"` | It gets a note for each commit from the primary over one WebSocket on `--primary-url`, and reads nothing from the database for it. |
+
+With `"primary"`, give every process (primary, standby, and replica) the same cluster secret in `REFHIR_CLUSTER_SECRET`. The secret has 16 characters or more. To make one, run `openssl rand -hex 32`. A process with `"primary"` and no secret does not start. Set the same value of `commit_bus` on every process. See [The commit stream](clustering.md#the-commit-stream).
+
 `[mcp]` sets up the [MCP](mcp.md) endpoint at `/mcp`: `enabled` (on by default), `writes` (off by default) and `write_types` (the resource types MCP clients may write, needed when `writes` is on), `require_basis` (on: a write must say what it was decided on), `approval` (on: write tools say they need a person's approval), `max_sessions` (1000), `max_sessions_per_caller` (16), `max_watches` (100, the resources one session may subscribe to) and `session_idle_seconds` (1800).
 
 `[deidentify]` changes what the [de-identified view](fhir-api.md#de-identified-view) hides: `data_types` and `types.<Type>.elements` set an action (`remove`, `mask`, `generalise` or `keep`) for a data type or an element, `types.<Type>.free_text` and `types.<Type>.extensions` keep or remove a type's free text and extensions, and `keep_types` and `keep_extensions` replace the lists of types returned as stored and extensions kept. A host that serves every tenant applies it to each tenant.
