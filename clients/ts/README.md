@@ -208,13 +208,13 @@ Populate a questionnaire for a patient, render its items, and submit the answers
 import { dial, populate, renderItems, submitResponse } from "@haihq/refhir";
 
 const client = await dial("http://127.0.0.1:8080");
-const questionnaire = await client.read("Questionnaire", "intake");
+const questionnaire = await client.query("Questionnaire/read", { id: "intake" });
 
-const populated = await populate(client, questionnaire, "Patient/ada");
+const response = await populate(client, questionnaire, "Patient/ada");
 const items = renderItems(questionnaire);
 console.log(items.map((item) => item.linkId));
 
-// ... collect the answers into a QuestionnaireResponse, starting from `populated` ...
+// ... add the answers to response.item ...
 await submitResponse(client, response);
 ```
 
