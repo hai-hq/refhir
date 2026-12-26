@@ -1025,6 +1025,7 @@ impl Manager {
             ))),
             deidentify: self.cfg.deidentify.clone(),
             mcp: self.cfg.mcp.clone(),
+            events: self.cfg.events.clone(),
             smart_trust: settings.smart_trust.clone(),
         };
         // Opened: the lease is the tenant's now.

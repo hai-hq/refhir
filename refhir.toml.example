@@ -167,6 +167,14 @@ approval = true
 # max_watches = 100              # resources one session may subscribe to
 # session_idle_seconds = 1800
 
+# The change feed at GET /$changes: every committed change after a checkpoint, as NDJSON. It needs
+# a system read scope for each type. Set REFHIR_EVENTS_PSEUDONYM_KEY to keep the pseudonyms of the
+# de-identified feed after a restart. See docs/fhir-api.md.
+# [events]
+# feed_endpoint = false
+# view = "full"                    # full | deidentified
+# sink = "none"
+
 # The de-identified view (?_deidentify=true, and every request of a token with the
 # `deidentified` scope). The built-in policy removes names, contact details, photos, narrative
 # and notes, keeps only the state and country of an address and the year of a date of birth,

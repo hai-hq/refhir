@@ -409,6 +409,28 @@ pub fn denied(scope: &RequestScope, path: &str, args: &Value, status: u16, reaso
     governance.push_audit(vec![row]);
 }
 
+/// Record a read of the change feed (`GET /$changes`). It is recorded whenever the audit is on,
+/// whatever `reads` says, because it hands out every change of the types it carries.
+pub fn feed_read(resource_type: Option<String>, query: String, detail: String) {
+    let Some(scope) = current() else {
+        return;
+    };
+    let governance = scope.governance();
+    if !governance.config.audit.enabled {
+        return;
+    }
+    let mut row = base_row(&scope, super::now_ms(), "R", "changes-read", 200);
+    row.resource_type = resource_type.map(|name| truncate(&name, MAX_NAME));
+    row.query = governance
+        .config
+        .audit
+        .include_query
+        .then(|| truncate(&query, MAX_QUERY));
+    row.detail = Some(truncate(&detail, MAX_DETAIL));
+    scope.note_audited(1);
+    governance.push_audit(vec![row]);
+}
+
 fn base_row(
     scope: &RequestScope,
     ts_ms: u64,

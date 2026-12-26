@@ -695,6 +695,7 @@ fn serve(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
             subscription_retry: cfg.subscription_retry,
             deidentify: cfg.deidentify,
             mcp: cfg.mcp,
+            events: cfg.events,
             smart_trust: None,
             // Export jobs are rows in the same database, so they outlive a restart.
             jobs: Some(refhir_server::SharedJobStore::new(job_store)),
