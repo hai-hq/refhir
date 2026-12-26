@@ -20,7 +20,7 @@ const KM_PER_MILE: f64 = 1.60934;
 /// How far `near` reaches when the query names no distance. FHIR leaves that to the server.
 const DEFAULT_DISTANCE: f64 = 10.0;
 /// UCUM, which the units of a `valueDistance` are written in.
-const UCUM: &str = "http://unitsofmeasure.org";
+pub(crate) const UCUM: &str = "http://unitsofmeasure.org";
 
 /// Most ranges one square is cut into. Each is a read of the index, and cutting finer saves reading
 /// places the distance check would only turn away: past a few dozen, a range costs more than the

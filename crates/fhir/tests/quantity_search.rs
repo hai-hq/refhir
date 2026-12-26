@@ -4,9 +4,10 @@
 //! Each expected answer is worked out by hand from the data below, and none is copied from what a
 //! search returned. A search that is accepted but answers wrongly fails.
 //!
-//! A unit in the search is compared as it is written: `gt80|http://unitsofmeasure.org|kg` finds
-//! values stored in `kg`, and not 85000 `g` or 190 `[lb_av]`. R4 lets a server convert to
-//! canonical units, and does not require it. A search with no unit compares the numbers alone.
+//! A search in a UCUM unit compares the UCUM values of the same dimension in canonical units:
+//! `gt80|http://unitsofmeasure.org|kg` finds 85000 `g` and 190 `[lb_av]` too. A composite search,
+//! and a unit with no system, compare in the unit of the search only. A search with no unit
+//! compares the numbers alone.
 //!
 //! The Postgres test runs against the server named by `REFHIR_TEST_POSTGRES_URL`. It is skipped
 //! when that is not set, and fails when `REFHIR_REQUIRE_POSTGRES` is.
@@ -138,19 +139,44 @@ const CASES: &[Case] = &[
             "ht-cm-180",
         ],
     },
-    // 2. In kg of UCUM: neither g nor [lb_av], and not the value with no system.
+    // 2. In kg of UCUM: every UCUM mass above 80 kg, 85000 g and 190 [lb_av] (86.18 kg) too. Not
+    //    the value with no system, and not 79000 g or 150 [lb_av] (68.04 kg).
     Case {
         params: &[("value-quantity", "gt80|http://unitsofmeasure.org|kg")],
-        expected: &["wt-kg-81", "wt-kg-88", "wt-kg-88-1", "wt-other-code"],
+        expected: &[
+            "wt-kg-81",
+            "wt-kg-88",
+            "wt-kg-88-1",
+            "wt-g-85000",
+            "wt-lb-190",
+            "wt-other-code",
+        ],
     },
     Case {
         params: &[
             ("code", "http://loinc.org|29463-7"),
             ("value-quantity", "gt80|http://unitsofmeasure.org|kg"),
         ],
-        expected: &["wt-kg-81", "wt-kg-88", "wt-kg-88-1"],
+        expected: &[
+            "wt-kg-81",
+            "wt-kg-88",
+            "wt-kg-88-1",
+            "wt-g-85000",
+            "wt-lb-190",
+        ],
     },
-    // A code with no system matches the code or the unit text of the value, in any system.
+    // 190 [lb_av] is not above itself.
+    Case {
+        params: &[("value-quantity", "gt190|http://unitsofmeasure.org|[lb_av]")],
+        expected: &["wt-kg-88", "wt-kg-88-1", "wt-other-code"],
+    },
+    // 85 kg names 84.5 kg up to 85.5 kg.
+    Case {
+        params: &[("value-quantity", "eq85|http://unitsofmeasure.org|kg")],
+        expected: &["wt-g-85000"],
+    },
+    // A code with no system matches the code or the unit text of the value, in any system, and
+    // does not convert.
     Case {
         params: &[("value-quantity", "gt80||kg")],
         expected: &[
@@ -161,12 +187,19 @@ const CASES: &[Case] = &[
             "wt-other-code",
         ],
     },
-    // Another unit of the same dimension is its own unit: 85000 g is found in g, not in kg.
+    // The same search in g finds the same resources.
     Case {
         params: &[("value-quantity", "gt80000|http://unitsofmeasure.org|g")],
-        expected: &["wt-g-85000"],
+        expected: &[
+            "wt-kg-81",
+            "wt-kg-88",
+            "wt-kg-88-1",
+            "wt-g-85000",
+            "wt-lb-190",
+            "wt-other-code",
+        ],
     },
-    // To find both, give both units, OR.
+    // Two units of one search, OR: each resource once.
     Case {
         params: &[(
             "value-quantity",
@@ -176,18 +209,40 @@ const CASES: &[Case] = &[
             "wt-kg-81",
             "wt-kg-88",
             "wt-kg-88-1",
-            "wt-other-code",
             "wt-g-85000",
+            "wt-lb-190",
+            "wt-other-code",
         ],
     },
+    // 200 [lb_av] is 90.72 kg: every UCUM weight but 95 kg. Not 180 cm, a length.
     Case {
         params: &[("value-quantity", "lt200|http://unitsofmeasure.org|[lb_av]")],
-        expected: &["wt-lb-190", "wt-lb-150"],
+        expected: &[
+            "wt-kg-70",
+            "wt-kg-71-9",
+            "wt-kg-72",
+            "wt-kg-80",
+            "wt-kg-81",
+            "wt-kg-88",
+            "wt-kg-88-1",
+            "wt-g-85000",
+            "wt-g-79000",
+            "wt-lb-190",
+            "wt-lb-150",
+        ],
     },
-    // 3. Approximately 80 kg: within 10% of 80, from 72 to 88 inclusive.
+    // 3. Approximately 80 kg: within 10% of 80, from 72 to 88 kg inclusive, in any unit of mass.
     Case {
         params: &[("value-quantity", "ap80|http://unitsofmeasure.org|kg")],
-        expected: &["wt-kg-72", "wt-kg-80", "wt-kg-81", "wt-kg-88"],
+        expected: &[
+            "wt-kg-72",
+            "wt-kg-80",
+            "wt-kg-81",
+            "wt-kg-88",
+            "wt-g-85000",
+            "wt-g-79000",
+            "wt-lb-190",
+        ],
     },
     Case {
         params: &[("value-quantity", "ap80")],
@@ -199,7 +254,8 @@ const CASES: &[Case] = &[
             "wt-kg-nosystem",
         ],
     },
-    // 4. The code and the value of the same Observation, in kg.
+    // 4. The code and the value of the same Observation, in kg. A composite parameter compares in
+    //    the unit of the search only, so 85000 g is not found.
     Case {
         params: &[(
             "code-value-quantity",
