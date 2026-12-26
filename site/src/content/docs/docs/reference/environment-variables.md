@@ -38,11 +38,11 @@ between deployments, so they stay out of the config file.
 | `REFHIR_PACKAGE_BUNDLE` | The file of prepared packages (made by `refhir package-bundle`) that a first start installs. Found beside the binary when unset; `off` says not to look. A file that is named and is not there, or that is there and unusable, stops the start. |
 | `REFHIR_PACKAGE_CACHE` | The on-disk cache for downloaded packages. Without it the cache is `package-cache` next to the SQLite file, or `.refhir/packages` for an in-memory or Postgres database (`.refhir/packages/<tenant>` for a tenant). |
 | `REFHIR_SKIP_DEFAULT_PACKAGES` | Skips installing the release's default packages, so the server knows no resource types until you add a package with `--package`. Not for production. |
-| `REFHIR_S3_ACCESS_KEY_ID` | The access key for an `s3://` package source. |
-| `REFHIR_S3_SECRET_ACCESS_KEY` | The secret key for an `s3://` package source. |
+| `REFHIR_S3_ACCESS_KEY_ID` | The access key for an `s3://` package source and for `[objects] backend = "s3"`. |
+| `REFHIR_S3_SECRET_ACCESS_KEY` | The secret key for an `s3://` package source and for `[objects] backend = "s3"`. |
 | `REFHIR_S3_SESSION_TOKEN` | The session token, for temporary keys. `AWS_SESSION_TOKEN` is read too. |
-| `REFHIR_S3_ENDPOINT` | The store's URL, for S3-compatible stores. `AWS_ENDPOINT_URL_S3` and `AWS_ENDPOINT_URL` are read too. |
-| `REFHIR_S3_REGION` | Part of the request signature. The default is `us-east-1`; some stores want another value, for example `auto` for R2. `AWS_REGION` and `AWS_DEFAULT_REGION` are read too. |
+| `REFHIR_S3_ENDPOINT` | The store's URL, for S3-compatible stores. `AWS_ENDPOINT_URL_S3` and `AWS_ENDPOINT_URL` are read too. It overrides `endpoint` in `[objects]`. |
+| `REFHIR_S3_REGION` | Part of the request signature. The default is `us-east-1`; some stores want another value, for example `auto` for R2. `AWS_REGION` and `AWS_DEFAULT_REGION` are read too. It overrides `region` in `[objects]`. |
 
 See [Production deployment](/docs/operate/production/#package-source) for building your own package
 bundle.

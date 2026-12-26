@@ -73,6 +73,9 @@ const TEST_ONLY = new Set([
   'REFHIR_REQUIRE_POSTGRES_TLS',
   'REFHIR_MEASURE_BUNDLE',
   'REFHIR_BENCH_ROUNDS',
+  'REFHIR_TEST_S3_ENDPOINT',
+  'REFHIR_TEST_S3_BUCKET',
+  'REFHIR_TEST_S3_REGION',
 ]);
 test('every REFHIR_ variable the code reads is on the environment variables page', () => {
   const page = fs.readFileSync(path.join(siteRoot, 'src/content/docs/docs/reference/environment-variables.md'), 'utf8');
