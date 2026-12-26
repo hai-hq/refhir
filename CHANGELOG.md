@@ -24,7 +24,6 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
 - **Tests of quantity, `ap`, and composite searches on SQLite and Postgres.** Each search states the
   ids it must find. See [Searching by a quantity](docs/fhir-api.md#searching-by-a-quantity) for how
   a search with a unit treats a value stored in another unit.
-
 - **What a tenant takes on disk.** `GET /admin/tenants/{name}` answers `served.disk_bytes`, the disk
   the tenant's records take: every version of every resource (deleted ones included), attachments,
   search rows, and the tenant's share of the Postgres indexes on them. `served.audit_bytes` is the
@@ -46,6 +45,17 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
 
 ### Changed
 
+- **A search in a UCUM unit finds the values stored in other units of the same dimension.**
+  `Observation?value-quantity=gt80|http://unitsofmeasure.org|kg` now finds 85000 g and 190 [lb_av],
+  and not only the values stored in kg. A value converts when its system is UCUM and the server
+  knows its unit. A composite search, and a unit with no system, do not convert
+  ([Searching by a quantity](docs/fhir-api.md#searching-by-a-quantity)). A quantity index now holds
+  each value whose code is a known UCUM unit in the canonical unit of its dimension, in place of
+  its own unit, so a write makes the same number of index rows as before. **Schema migration 6 (7 on Postgres, 11 in the
+  shared tenant layout) makes the first start after an upgrade rebuild each quantity index.** The
+  server runs these backfills as it starts, before it answers requests. The migration is
+  forward-only. Back up the database first, as for any migration
+  ([Schema migrations](docs/migrations.md)).
 - **A live sorted search changes only the entries that a commit wrote.** Before, each write that
   touched a live query ran the whole search again. Now the server keeps the last result of a plain
   sorted search whose page holds every match. It searches only the resources that the commits
@@ -66,9 +76,6 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   `Retry-After` ([Interactions](docs/fhir-api.md)).
 - **The REST benchmark report counts shed requests.** The table for each kind of request has a
   **Shed (503)** column, apart from **Wrong content**.
-
-### Changed
-
 - **An empty tenant takes about 0.07 MB of the database, not 13 MB.** On a host that serves many
   tenants (`--all-tenants`), every tenant had its own copy of the search parameters and value set
   expansions of the packages that tenants share. Now a tenant reads them in place, and holds a row only

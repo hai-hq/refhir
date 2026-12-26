@@ -539,6 +539,32 @@ jobs:
       - name: Suite C, 100 replayed agents
         run: go run ./replay --local --traces replay/testdata --agents 100 --warmup 10s --repeats 1
 
+      # An arm whose option the server lacks writes a run.json that says why, and the step passes.
+      - name: Suite D, REST sub-suites on SQLite
+        run: >-
+          go run ./rest --local --package-bundle refhir-packages.bundle --dataset data/sets/XS --tier small
+          --arms database,feed,tantivy
+          --workloads search-d,search-knee,parity,search-writes,paging,restart,binary,objects-compat,export-group
+          --rate 10 --write-rate 10 --paging-count 100 --paging-hold 5s --paging-writes 5
+          --binary-sizes 1 --binary-rates 1 --saturation-start 10 --saturation-max 40
+          --warmup 3s --window 10s --repeats 1
+
+      - name: Suite D, tenant cells on Postgres
+        run: >-
+          go run ./rest --local --backend postgres --tenants t1,t2,t3 --tenant t1
+          --package-bundle refhir-packages.bundle --dataset data/sets/XS --tier medium
+          --workloads tenants --saturation-start 10 --saturation-max 40 --warmup 2s --window 5s --repeats 1
+
+      - name: Suite D, scenario 12 in three tenants
+        run: >-
+          go run ./sync --local --backend postgres --tenants t1,t2,t3 --tier medium
+          --scenarios 12 --arms live --clients 5 --rates 2 --window 10s --repeats 1
+
+      - name: Suite D, change feed consumers
+        run: |
+          go run ./feed --local --server-arm none --rates 20 --sizes 1,10 --warmup 2s --window 10s --repeats 1
+          go run ./feed --local --server-arm feed --rates 20 --sizes 1,10 --consumers 1,2 --warmup 2s --window 10s --repeats 1
+
       - name: Report
         run: go run ./report --draft --out report-out results/*/
 

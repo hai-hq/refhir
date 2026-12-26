@@ -61,6 +61,23 @@ pub fn parse(raw: &str) -> Option<Unit> {
     parse_product(text, indefinite)
 }
 
+/// The canonical unit of a UCUM code (`g`, `m2`, `g/l`) and the factor to it. `None` for a code
+/// this parser does not know or reads as another unit, a calendar word, and a unit whose size
+/// varies (`mo`, `a`).
+pub fn canonical(code: &str) -> Option<(String, Decimal)> {
+    if named_calendar(code).is_some() || calendar_unit(code).is_some() || MISREAD.contains(&code) {
+        return None;
+    }
+    let unit = parse(code)?;
+    if unit.indefinite || unit.dim.contains_key("a") || unit.dim.contains_key("mo") {
+        return None;
+    }
+    Some((format_dim(&unit.dim), unit.factor))
+}
+
+/// UCUM codes whose atoms this parser does not know but reads as a prefix and a base it does know.
+const MISREAD: &[&str] = &["cd"];
+
 fn bare(label: &str, factor: Decimal, dim: BTreeMap<String, i32>, indefinite: bool) -> Unit {
     Unit {
         factor,
@@ -263,5 +280,38 @@ fn format_exp(name: &str, exp: i32) -> String {
         name.into()
     } else {
         format!("{name}{exp}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn units_of_one_dimension_share_a_canonical_unit() {
+        let kg = canonical("kg").expect("kg");
+        let lb = canonical("[lb_av]").expect("lb");
+        assert_eq!((kg.0.as_str(), kg.1), ("g", Decimal::from(1000)));
+        assert_eq!((lb.0.as_str(), lb.1), ("g", Decimal::new(45359237, 5)));
+        assert_eq!(canonical("mg/dL").expect("mg/dL").0, "g/l");
+        assert_eq!(canonical("/min").expect("/min").0, "1/s");
+    }
+
+    #[test]
+    fn codes_the_parser_cannot_place_have_no_canonical_unit() {
+        for code in [
+            "mm[Hg]",
+            "Cel",
+            "mmol/L",
+            "%",
+            "a",
+            "mo",
+            "Pa",
+            "cd",
+            "days",
+            "{beats}/min",
+        ] {
+            assert_eq!(canonical(code), None, "{code}");
+        }
     }
 }

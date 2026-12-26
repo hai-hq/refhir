@@ -7,6 +7,7 @@
 
 mod change_log;
 mod commit_bus;
+pub mod feed;
 mod reads;
 mod snapshot_manager;
 mod subscription;
@@ -20,7 +21,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use refhir_persistence::{
-    ConflictStrategy, PersistError, Persistence, PersistenceGlobalKey, PersistenceReader,
+    work, ConflictStrategy, PersistError, Persistence, PersistenceGlobalKey, PersistenceReader,
     PoolStats, TimestampRange,
 };
 use refhir_types::{IndexId, TabletId, Timestamp};
@@ -336,6 +337,7 @@ impl Watermark {
             return Ok(());
         }
         let target = self.target.load(Ordering::SeqCst);
+        work::add(|work| work.calls += 1);
         let result = Timestamp::from_u64(target)
             .map_err(|_| PersistError::Definite(format!("bad timestamp {target}")))
             .and_then(|target| persistence.advance_published_ts(target));
@@ -600,6 +602,8 @@ impl Database {
         }
         let keys = tx.occ_keys();
         let begin_ts = tx.begin_timestamp();
+        let read_intervals = tx.read_set().interval_count() as u64;
+        work::add(|work| work.read_intervals += read_intervals);
         let validating = Instant::now();
         let commit_ts = {
             let mut state = self.state.lock().expect("committer");
@@ -632,6 +636,11 @@ impl Database {
         let written = tx.written_documents();
         let (documents, indexes) = tx.log_entries(commit_ts);
         let persisting = Instant::now();
+        work::add(|work| {
+            work.calls += 1;
+            work.documents_written += documents.len() as u64;
+            work.index_rows_written += indexes.len() as u64;
+        });
         let persisted = self
             .persistence
             .write(&documents, &indexes, ConflictStrategy::Error);
@@ -1139,6 +1148,64 @@ mod tests {
             prev_ts: prev,
         })
         .unwrap();
+    }
+
+    #[test]
+    fn a_commit_writes_its_index_rows_in_key_order() {
+        let db = memory_db();
+        let mut tx = db.begin();
+        let code = IndexId::new("t/code");
+        for id in ["m", "c", "x", "a"] {
+            tx.stage_put(Put {
+                tablet: tablet(),
+                id: id.into(),
+                json: json!({"id": id}),
+                new_keys: vec![
+                    (code.clone(), format!("{id}-code").into_bytes()),
+                    (by_id(), exact_key(id)),
+                ],
+                old_keys: Vec::new(),
+                prev_ts: None,
+            })
+            .unwrap();
+        }
+        let ts = Timestamp::from_u64(7).unwrap();
+        let (documents, indexes) = tx.log_entries(ts);
+        let keys: Vec<_> = indexes
+            .iter()
+            .map(|row| (row.index_id.clone(), row.key.clone()))
+            .collect();
+        let mut sorted = keys.clone();
+        sorted.sort();
+        assert_eq!(keys, sorted);
+        assert_eq!(keys.len(), 8);
+        let ids: Vec<_> = documents.iter().map(|row| row.id.id.clone()).collect();
+        assert_eq!(
+            ids,
+            [b"a".to_vec(), b"c".to_vec(), b"m".to_vec(), b"x".to_vec()]
+        );
+    }
+
+    #[test]
+    fn a_commit_counts_what_it_read_and_wrote() {
+        let db = memory_db();
+        let mut tx = db.begin();
+        put_doc(&mut tx, "a", "a1", None);
+        db.commit(tx).unwrap();
+        let before = work::snapshot();
+        let mut tx = db.begin();
+        assert!(tx.get(&tablet(), "b", &by_id()).unwrap().is_none());
+        put_doc(&mut tx, "b", "b1", None);
+        put_doc(&mut tx, "c", "c1", None);
+        db.commit(tx).unwrap();
+        let done = work::snapshot() - before;
+        assert_eq!(done.documents_read, 0);
+        assert_eq!(done.documents_written, 2);
+        assert_eq!(done.index_rows_written, 2);
+        // The `get` of b, and the keys of b and c.
+        assert_eq!(done.read_intervals, 3);
+        // The read of b, the write, and the watermark.
+        assert_eq!(done.calls, 3);
     }
 
     #[test]

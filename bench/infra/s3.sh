@@ -17,7 +17,8 @@ dir=${BENCH_DIR:-$here}
 # shellcheck source=/dev/null
 [ ! -e "$dir/machine.env" ] || . "$dir/machine.env"
 : "${BENCH_BUCKET:?no research bucket: run bench/infra/bucket.sh create, then aws.sh up}"
-export AWS_DEFAULT_REGION=${AWS_DEFAULT_REGION:-${BENCH_REGION:-us-east-1}} AWS_PAGER=""
+# The bucket may be in another region than the machines.
+export AWS_DEFAULT_REGION=${BENCH_BUCKET_REGION:-${AWS_DEFAULT_REGION:-${BENCH_REGION:-us-east-1}}} AWS_PAGER=""
 s3=s3://$BENCH_BUCKET
 build=$dir/build.sh
 [ -e "$build" ] || build=$here/../data/build.sh
@@ -90,6 +91,8 @@ dataset() {
     echo "Synthea data in $s3/$synthea"
   fi
   [ "$DRY_RUN" = 1 ] || same_settings "$set/settings.json" "$settings" || die "$s3/$synthea was made with other settings than $build"
+  # The cases of Suite D come from the Synthea output, so a key made before them gets them here.
+  [ -e "$set/manifest-d.json" ] || run "$dir/data" manifest-d --dir "$set"
 
   version=$(run_out 'refhir 0.2.1' "$dir/refhir" --version | awk '{print $NF}')
   [[ $version =~ ^[0-9A-Za-z.+-]+$ ]] || die "no version from $dir/refhir --version"

@@ -401,20 +401,23 @@ prefix, and an optional unit: `[prefix]number|system|code`.
 
 - **A search with no unit compares the numbers only.** `value-quantity=gt80` finds 81 kg, 85000 g,
   and 190 [lb_av].
-- **A search with a unit finds only the values stored in that unit.**
-  `value-quantity=gt80|http://unitsofmeasure.org|kg` finds 81 kg. It does not find 85000 g or
-  190 [lb_av], although each is more than 80 kg. The server does not convert between units. R4
-  lets a server convert to canonical units, and does not require it.
-- **To find the values in another unit, give that unit.** Use a comma for OR:
-  `value-quantity=gt80|http://unitsofmeasure.org|kg,gt80000|http://unitsofmeasure.org|g`.
+- **A search in a UCUM unit converts the UCUM values of the same dimension.**
+  `value-quantity=gt80|http://unitsofmeasure.org|kg` finds 81 kg, 85000 g, and 190 [lb_av],
+  because each is more than 80 kg. It does not find 180 cm, which is a length. A value converts
+  only when its system is `http://unitsofmeasure.org`.
+- **Some UCUM units do not convert.** A unit with an offset, such as `Cel`, does not convert, and
+  neither does a unit whose size varies, such as `mo` or `a`. A unit that the server does not know,
+  such as `mm[Hg]` or `mmol/L`, does not convert either. A search in one of these units finds only
+  the values stored in that unit.
 - **A code with no system, `gt80||kg`, matches the code or the unit text of the value.** It finds
-  a value of `{"value": 85, "unit": "kg"}` that has no system and no code.
+  a value of `{"value": 85, "unit": "kg"}` that has no system and no code. It does not convert.
 - **`ap` finds the values within 10% of the number.** `ap80|http://unitsofmeasure.org|kg` finds
-  the values from 72 kg to 88 kg, both included. When the number has few decimals, the range is at
-  least the precision of the number.
+  the values from 72 kg to 88 kg, both included, in any unit of mass. When the number has few
+  decimals, the range is at least the precision of the number.
 - **A composite parameter compares the parts of one item.**
   `code-value-quantity=http://loinc.org|29463-7$gt80|http://unitsofmeasure.org|kg` finds the body
-  weights above 80 kg. `component-code-value-quantity=http://loinc.org|8480-6$gt140` finds a
+  weights above 80 kg. A composite parameter does not convert: this search does not find
+  85000 g. `component-code-value-quantity=http://loinc.org|8480-6$gt140` finds a
   systolic pressure above 140. It does not find a blood pressure whose diastolic is above 140 and
   whose systolic is not. Two separate parameters, `component-code` and
   `component-value-quantity`, find that blood pressure too, because each can match a different
@@ -425,6 +428,7 @@ prefix, and an optional unit: `[prefix]number|system|code`.
 | Operation | Where | Notes |
 |-----------|-------|-------|
 | `$everything` | `Patient/[id]` | Holds only the kinds of resource the caller's scopes let them read |
+| `$changes` | system | `GET`. Every committed change after a checkpoint, as NDJSON. Off by default. See [Change feed](#change-feed) |
 | `$export` | system, type, instance | Asynchronous (`202`, then `GET /export/{job}` and `GET /export/{job}/file`). Jobs are durable; see [Operations](operations.md#export-jobs) |
 | `$validate` | type, instance | Validates against the installed StructureDefinitions |
 | `$match` | `Patient`, `RelatedPerson` | Finds the Patients that may be the person a Patient resource describes, or the RelatedPersons that may be the person a RelatedPerson resource describes. See [Finding a patient](#finding-a-patient-patientmatch) and [Finding a carer or parent](#finding-a-carer-or-parent-relatedpersonmatch) |
@@ -988,6 +992,89 @@ disconnected. `status` never changes for this channel, since there is no deliver
 
 R5 topic-based Subscriptions (`SubscriptionTopic`) are not supported.
 
+## Change feed
+
+`GET /$changes` returns every committed change after a checkpoint, in commit order, as NDJSON. A
+data platform, a warehouse, or another service can follow every write with it, with no broker. The
+consumer keeps its own checkpoint, and the server keeps no state for it.
+
+To turn the feed on, set `feed_endpoint = true` under `[events]` in the
+[configuration](configuration.md). When the feed is off, the server answers `404`.
+
+### Read the feed
+
+1. Send `GET /$changes?since=0`.
+2. Process each line of the response.
+3. Store the value of the `X-Refhir-Checkpoint` response header.
+4. Send `GET /$changes?since={checkpoint}` to get the changes after it.
+
+The `Link` header with `rel="next"` holds the next request. A response with no lines is not the end
+of the feed. It means that no change of the types you asked for came after the checkpoint.
+
+| Parameter | Meaning |
+|-----------|---------|
+| `since` | The checkpoint: a value of `X-Refhir-Checkpoint`. The default is `0`, the start of the log. |
+| `_count` | The most resources in one response, from 1 to 10000. The default is 1000. A response never splits a commit, so a large transaction can go over this number. |
+| `_type` | A comma-separated list of resource types. The feed returns only these types. |
+| `_wait` | A number of seconds from 0 to 60. If no change comes after `since`, the server waits this long for a commit before it answers. The default is 0. |
+
+Each line is one changed resource:
+
+```json
+{"key":"Observation/o1","resourceType":"Observation","id":"o1","version":"42","ts":42,"deleted":false,"commitSize":2,"position":0,"resource":{"resourceType":"Observation","id":"o1","meta":{"versionId":"42","lastUpdated":"2026-12-25T10:00:00.000Z"},"status":"final"}}
+{"key":"Patient/p2","resourceType":"Patient","id":"p2","version":"42","ts":42,"deleted":false,"commitSize":2,"position":1,"resource":{"resourceType":"Patient","id":"p2","meta":{"versionId":"42","lastUpdated":"2026-12-25T10:00:00.000Z"}}}
+{"key":"Patient/p1","resourceType":"Patient","id":"p1","version":"43","ts":43,"deleted":true,"commitSize":1,"position":0,"resource":null}
+```
+
+| Field | Meaning |
+|-------|---------|
+| `key` | `{type}/{id}`. The changes to one resource are in the order they were written. |
+| `version` | The `meta.versionId` that the change wrote. |
+| `ts` | The commit timestamp. The resources of one transaction have the same `ts`. |
+| `deleted` | `true` for a delete. The `resource` of a delete is `null`. |
+| `commitSize` | The number of resources of this commit in the response. |
+| `position` | The place of this resource in its commit, from 0. |
+| `resource` | The resource as stored. |
+
+### What the feed promises
+
+- **No gaps.** The feed reads the log only up to the newest commit that is published. Every commit
+  at or below the checkpoint is in a response that you got, or it wrote nothing that you asked
+  for.
+- **At least once.** If you lose a response, ask again with the same checkpoint. To remove
+  duplicates, use the key and the version, or use `ts` as an idempotency key.
+- **Whole transactions.** A response never splits a commit. Use `ts`, `commitSize`, and
+  `position` to group the resources of one transaction.
+- **History.** The log keeps every version, so a new consumer can start at `since=0`.
+
+A replica serves the feed up to its own snapshot. To move the load of the consumers off the
+primary, send them to a replica.
+
+### Who may read the feed
+
+When SMART is on, the feed needs a token with a system read scope for each type that it returns,
+such as `system/Observation.read` or `system/*.rs`.
+
+- Without `_type`, the feed returns only the types that the token can read.
+- With `_type`, the server refuses the request with `403` if the token cannot read one of the
+  types.
+- A scope that is limited by a search, such as `system/Observation.rs?category=laboratory`, does
+  not let the feed return that type.
+- A `user/` or `patient/` scope does not let a token read the feed.
+- A `Binary` with a `securityContext` is returned only if the token can read the resource that it
+  names.
+
+The feed returns the resources of one tenant only: the tenant of the server that answers.
+
+If `view = "deidentified"` is set under `[events]`, the feed applies the
+[de-identified view](#de-identified-view) to each resource. A token with the `deidentified` scope
+gets the view in all cases. The view keeps the key, the id, and the version. Its pseudonyms stay
+the same from one response to the next, so a consumer can match records across responses.
+
+The [audit trail](governance.md) records each read of the feed as `changes-read`, with the
+checkpoint, the number of resources, and the types. It records a read even when `[audit] reads` is
+off.
+
 ## Reference checking
 
 `--references` (or `reference_policy` under `[conformance]`) chooses how a reference is checked when a resource
@@ -1127,6 +1214,8 @@ is given, so the client cannot leave it out. Such a token is also refused, with 
 - `$export` and its files, which would hand over whole records;
 - `/_audit`, `/_usage` and `/_requests`, which say who did what;
 - issuing a SMART Health Card, which signs the whole record.
+
+The [change feed](#change-feed) answers such a token in the view.
 
 Over `/sync` and MCP the same token gets the same view, on every query, push and tool call.
 

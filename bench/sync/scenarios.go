@@ -24,6 +24,8 @@ type spec struct {
 	noWarmup bool
 	// adds is the rate of new live queries, for the churn scenario, which has no writer.
 	adds float64
+	// tenants runs one copy of the cell in each tenant of the server at once.
+	tenants bool
 }
 
 type grid struct {
@@ -127,6 +129,14 @@ func (g grid) specs(scenario string) ([]spec, error) {
 			each(nil, func(string) spec {
 				return spec{clients: 100, params: map[string]any{"clients": 100, "commits_per_s": rate}, plan: hot(100, rate)}
 			})
+		}
+	case "12":
+		for _, clients := range pick(g.clients, []int{50}) {
+			for _, rate := range pick(g.rates, []float64{10}) {
+				each(nil, func(string) spec {
+					return spec{clients: clients, tenants: true, params: map[string]any{"clients": clients, "commits_per_s": rate}, plan: stream(min(clients, 100), 10, rate)}
+				})
+			}
 		}
 	default:
 		return nil, fmt.Errorf("no scenario %q", scenario)
