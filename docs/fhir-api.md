@@ -23,9 +23,16 @@ Every resource type gets the same set:
 Every resource is versioned, and the server sets `meta.versionId` to the commit timestamp of the
 write, and `meta.lastUpdated` to the time it received it (see [When a resource was
 written](#when-a-resource-was-written)). An `If-Match` that no longer matches, on a `PUT`, `PATCH`
-or `DELETE` or as a Bundle entry's `request.ifMatch`, is a `412`; a write that keeps conflicting
-with others is a `409` once the server has retried it. A `transaction` Bundle is one atomic commit,
-which is what lets [live queries](sync-protocol.md) move from one consistent snapshot to the next.
+or `DELETE` or as a Bundle entry's `request.ifMatch`, is a `412`. A stale `meta.versionId` in the
+body is a `409`. A `transaction` Bundle is one atomic commit, which is what lets
+[live queries](sync-protocol.md) move from one consistent snapshot to the next.
+
+A write that conflicts with writes from other clients runs again, up to 4 times. When it loses
+each time, the server sheds it with `503 Service Unavailable`, `Retry-After: 1`, and an
+`OperationOutcome` whose code is `transient`. The server wrote nothing, so you can send the same
+request again after the wait. In a `batch` Bundle, only that entry gets `503 Service Unavailable`,
+and the other entries commit. A `transaction` Bundle fails as a whole with `503`, and no entry is
+written. A `409` or `412` is always about the versions that the client sent.
 
 `PUT` does not create a resource under an id the client chooses unless you opt in; see
 [Resource ids](#resource-ids).
@@ -82,8 +89,8 @@ When the write commits:
 - If every fingerprint matches, the write goes ahead, and there is no gap between the check and
   the commit. A commit by someone else into what the queries read, landing in between, makes the
   server run the whole write again, checks included. It is then refused if a result changed and
-  committed if none did. A write that keeps losing this way ends as a `409`, like any write that
-  keeps conflicting.
+  committed if none did. A write that keeps losing this way ends as a `503` with `Retry-After`,
+  like any write that keeps conflicting.
 - Each query runs as the caller: with the token's scopes and, for a patient token, only inside its
   patient's compartment. A query the token may not run is refused with `403`, whatever the
   fingerprint, so an assumption cannot tell a caller anything its own search could not.
