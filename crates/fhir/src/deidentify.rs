@@ -329,6 +329,24 @@ pub fn new_pseudonym_key() -> String {
     text
 }
 
+/// The de-identified view of whole resources, for answers the engine does not make: the change
+/// feed. The caller keeps the key, so a value has one pseudonym for as long as the key is kept.
+pub struct ResourceDeidentifier<'a>(Deidentifier<'a>);
+
+impl<'a> ResourceDeidentifier<'a> {
+    pub fn new(catalog: &'a Catalog, key: String) -> Self {
+        Self(Deidentifier::with_key(
+            catalog.deidentify_policy(),
+            catalog.path_model(),
+            key,
+        ))
+    }
+
+    pub fn apply(&self, resource: &mut Value) {
+        self.0.apply(resource);
+    }
+}
+
 /// Applies a policy to what an operation returns.
 pub(crate) struct Deidentifier<'a> {
     policy: &'a DeidentifyPolicy,

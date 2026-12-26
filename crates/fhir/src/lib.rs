@@ -52,8 +52,8 @@ pub use catalog::{
 pub use conform::{commit_operation, repair_conformance};
 pub use deidentify::{
     new_pseudonym_key, Action as DeidentifyAction, DeidentifyPolicy, PolicyOverride,
-    TypePolicy as DeidentifyTypePolicy, DEIDENTIFIED_SCOPE, DEIDENTIFY, OBSERVATION_VALUE,
-    PSEUDONYM_KEY,
+    ResourceDeidentifier, TypePolicy as DeidentifyTypePolicy, DEIDENTIFIED_SCOPE, DEIDENTIFY,
+    OBSERVATION_VALUE, PSEUDONYM_KEY,
 };
 pub use error::{outcome_code, FhirError};
 pub use memory::release_unused_memory;

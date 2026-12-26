@@ -2,6 +2,7 @@
 
 mod auth;
 mod cluster;
+mod feed;
 mod governance;
 mod graphql;
 mod health;
@@ -25,6 +26,7 @@ use tokio::net::TcpListener;
 
 pub use auth::{FhirUserLookup, OidcConfig, SmartStore, SmartTrust};
 pub use cluster::{bootstrap_router, serve_bootstrap, Bootstrap};
+pub use feed::{EventView, EventsConfig, CHECKPOINT_HEADER};
 pub use governance::{
     AuditConfig, Cidr, ClientRate, Costs, Governance, GovernanceConfig, ProxyConfig, QuotaConfig,
     QuotaLimits, RateLimitConfig, RequestLogConfig,
@@ -149,6 +151,8 @@ mod binary_tests;
 mod booking_tests;
 #[cfg(test)]
 mod deidentify_tests;
+#[cfg(test)]
+mod feed_tests;
 #[cfg(test)]
 mod match_tests;
 #[cfg(test)]

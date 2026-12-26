@@ -109,6 +109,8 @@ pub struct ServerConfig {
     /// carries a token is checked against it even where `auth` is off. A tenant's can be changed
     /// while it is served ([`TenantApp::set_smart_trust`]).
     pub smart_trust: Option<crate::auth::SmartTrust>,
+    /// `[events]`: the change feed at `GET /$changes`. Off by default.
+    pub events: crate::feed::EventsConfig,
     /// How a test holds Subscription delivery back, and knows when it is done.
     #[cfg(test)]
     pub(crate) delivery: crate::jobs::DeliveryProbe,
@@ -178,6 +180,7 @@ impl Default for ServerConfig {
             deidentify: None,
             mcp: crate::mcp::McpConfig::default(),
             smart_trust: None,
+            events: crate::feed::EventsConfig::default(),
             #[cfg(test)]
             delivery: Default::default(),
         }
@@ -206,6 +209,8 @@ pub struct AppState {
     pub(crate) mcp: Arc<crate::mcp::McpState>,
     /// The authorization server whose tokens are accepted (see [`ServerConfig::smart_trust`]).
     pub(crate) trust: crate::auth::TrustCell,
+    /// The change feed, where it is served.
+    pub(crate) feed: Option<Arc<crate::feed::FeedState>>,
 }
 
 impl AppState {
@@ -405,6 +410,7 @@ pub fn tenant_app(
         .route("/_usage", get(crate::governance::usage))
         .route("/_requests", get(crate::governance::requests))
         .route("/$export", post(export_system))
+        .route("/$changes", get(crate::feed::changes))
         .route("/export/:job", get(export_status))
         .route("/export/:job/file", get(export_file))
         .route("/", post(bundle_post))
@@ -523,6 +529,8 @@ pub fn tenant_app(
             .map(|shared| shared.0.clone()),
     );
     governance.start_background();
+    let stop = Stop::default();
+    let feed = crate::feed::start(&db, &config.events, &stop);
     let state = AppState {
         db: db.clone(),
         catalog: catalog.clone(),
@@ -541,10 +549,11 @@ pub fn tenant_app(
         governance: governance.clone(),
         ready_probe: Arc::default(),
         sockets: Arc::default(),
-        stop: Stop::default(),
+        stop,
         public_url: PublicUrl::new(config.public_url.clone()),
         mcp: Arc::default(),
         trust: crate::auth::TrustCell::new(config.smart_trust.clone()),
+        feed,
     };
     let (sockets, stop) = (state.sockets.clone(), state.stop.clone());
     let public_url = state.public_url.clone();
@@ -919,7 +928,7 @@ fn apply_cors(headers: &mut HeaderMap, path: &str, origin: Option<&str>, origin_
     headers.insert(
         header::ACCESS_CONTROL_EXPOSE_HEADERS,
         "Location, Content-Location, ETag, WWW-Authenticate, X-Refhir-Commit-Ts, Retry-After, \
-         X-Request-Id, RateLimit-Limit, RateLimit-Remaining, RateLimit-Reset, Preference-Applied"
+         X-Refhir-Checkpoint, Link, X-Request-Id, RateLimit-Limit, RateLimit-Remaining, RateLimit-Reset, Preference-Applied"
             .parse()
             .unwrap(),
     );
@@ -3457,6 +3466,10 @@ pub(crate) fn outcome_json(code: &str, diagnostics: &str) -> Value {
 
 fn outcome(status: StatusCode, code: &str, diagnostics: &str) -> Response {
     fhir_json(status, outcome_json(code, diagnostics))
+}
+
+pub(crate) fn outcome_response(status: StatusCode, code: &str, diagnostics: &str) -> Response {
+    outcome(status, code, diagnostics)
 }
 
 fn fhir_status(err: &FhirError) -> StatusCode {

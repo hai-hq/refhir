@@ -77,3 +77,9 @@ generated value changes on every restart, and those roles refuse to start withou
 | Variable | What it does |
 |---|---|
 | `REFHIR_AUDIT_KEY` | The key for the audit trail's hash chain: at least 16 bytes, for example `openssl rand -hex 32`, the same on every server and kept outside the database. Without it the chain catches mistakes but proves nothing against someone who can write the database. `GET /_audit/verify` checks it. |
+
+## Events
+
+| Variable | What it does |
+|---|---|
+| `REFHIR_EVENTS_PSEUDONYM_KEY` | The key for the pseudonyms of the de-identified change feed. With it, a pseudonym stays the same after a restart. Without it, each start makes a new key. See [Change feed](/docs/guides/fhir-api/#change-feed). |
