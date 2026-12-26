@@ -26,24 +26,23 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
 
 ### Fixed
 
-- **A composite search of a code and a value reads the values that can match.** A search such as
+- **A composite search of a code and a value reads the index rows that can match.** A search such as
   `Observation?code-value-quantity=http://loinc.org|72514-3$gt5.005` read every Observation with the
   code, and then compared the value of each one. On 1,000 patients it read 24,378 Observations for
-  1,848 matches, and took 941 ms (median). Now it reads the 1,848, and takes 69 ms. The matches do
-  not change. Without `_sort`, they now come in the order of the value. A composite index now holds
-  a pair key for each code and value, when the first component is a token and the second is a
-  number, a quantity, or a date. **Schema migration 5 (6 on Postgres, 9 in the shared tenant layout)
-  makes the first start after an upgrade rebuild each composite index.** On 1,000 patients this took
-  40 minutes on a laptop, and grew the database from 8.35 GB to 8.95 GB. The server runs these
-  backfills as it starts, before it answers requests. The migration is forward-only. After the
-  upgrade, a 0.2.1 binary refuses to start on the database. Back up the database first, as for any
-  migration ([Schema migrations](docs/migrations.md)).
+  1,848 matches. Now it reads 1,848 index rows. The matches do not change. Without `_sort`, they now
+  come in the order of the value. A composite index now holds a pair key for each code and value,
+  when the first component is a token and the second is a number, a quantity, or a date. **Schema
+  migration 5 (6 on Postgres, 9 in the shared tenant layout) makes the first start after an upgrade
+  rebuild each composite index.** On 1,000 patients, this grew the database from 8.35 GB to 8.95 GB.
+  The server runs these backfills as it starts, before it answers requests. The migration is
+  forward-only. After the upgrade, a 0.2.1 binary refuses to start on the database. Back up the
+  database first, as for any migration ([Schema migrations](docs/migrations.md)).
 - **A backfill writes only the keys that change.** A backfill wrote every key of each changed
   resource again, and each one became a second row. It also read each stored key with its whole
   document. Now it reads the keys alone, keeps the rows of the keys that do not change, and writes
-  the new keys. On the XS data set, the first start after this upgrade grows the database from
-  168 MB to 178 MB, in place of 212 MB, and takes 49 s in place of 80 s. On 1,000 patients, the
-  old way used more than 4 GB of memory before it wrote the first resource.
+  the new keys. On 1,000 patients, the old way grew the database to 11.05 GB in place of 8.95 GB,
+  and used more than 4 GB of memory before it wrote the first resource. On the XS data set, the
+  first start after this upgrade grows the database from 168 MB to 178 MB, in place of 212 MB.
 
 ## [0.2.1] - 2026-12-23
 
