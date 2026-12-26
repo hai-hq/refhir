@@ -16,6 +16,12 @@ use common::{admin_url, database_of_an_ordinary_role, free_port};
 const TOKEN: &str = "test-admin-token";
 
 /// A directory with the resource types a user needs, so a tenant has more than the core ones.
+/// The keys of the store in the tests that have one.
+const S3_TEST_KEYS: [(&str, &str); 2] = [
+    ("REFHIR_S3_ACCESS_KEY_ID", "TESTKEY"),
+    ("REFHIR_S3_SECRET_ACCESS_KEY", "testsecret"),
+];
+
 fn types_package(tag: &str) -> PathBuf {
     static COUNTER: AtomicU32 = AtomicU32::new(0);
     let dir = std::env::temp_dir().join(format!(
@@ -157,8 +163,7 @@ impl Host {
             )
             .env("REFHIR_PACKAGE_CACHE", dir.join("packages"))
             // For a host whose configuration names an object store.
-            .env("REFHIR_S3_ACCESS_KEY_ID", "TESTKEY")
-            .env("REFHIR_S3_SECRET_ACCESS_KEY", "testsecret")
+            .envs(S3_TEST_KEYS)
             .stdout(Stdio::from(file.try_clone().unwrap()))
             .stderr(Stdio::from(file))
             .spawn()
@@ -2130,6 +2135,8 @@ fn files_in_the_object_store_count_towards_a_tenants_limit() {
     assert_eq!(limit(330_000), 200);
     assert_eq!(put_patient(&host, "acme", "p1", "Ann"), 507);
     assert_eq!(put_file("f3", 2_000, 3), 507);
+    // One too large to have been sent by the time it is refused gets the answer too.
+    assert_eq!(put_file("f3", 6_000_000, 3), 507);
     assert_eq!(fake.keys().len(), 3, "{:?}", fake.keys());
     let url = format!("{}/t/acme/Binary/f1", host.base());
     let (status, file) = call("GET", &url, &[("accept", "application/fhir+json")], None);
@@ -2140,6 +2147,57 @@ fn files_in_the_object_store_count_towards_a_tenants_limit() {
     fake.age(&format!("acme/binary/{old}"), 7_200);
     wait_for(300_000);
     assert_eq!(put_patient(&host, "acme", "p1", "Ann"), 201);
+
+    // Removed for good, the tenant leaves nothing in the store, and no other tenant loses a file.
+    fake.insert("acme/export/job.ndjson", b"{}");
+    fake.insert("acme-2/binary/file", b"another tenant's");
+    let others = [
+        "acme-2/binary/file".to_string(),
+        format!("other/binary/{other}"),
+    ];
+    let delete = |query: &str| {
+        let path = format!("/admin/tenants/acme?export=false&{query}");
+        host.admin("DELETE", &path, None)
+    };
+    fake.set_down(true);
+    let (status, body) = delete("grace=0s");
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["status"], "deleted", "{body}");
+    fake.set_down(false);
+    assert_eq!(fake.keys().len(), 4, "{:?}", fake.keys());
+    // The store was down, so the tenant is still there to be removed: here by the command.
+    let purge = |config: &Path| {
+        let output = Command::new(env!("CARGO_BIN_EXE_refhir"))
+            .args(["tenant", "purge", "--config", config.to_str().unwrap()])
+            .args(["--postgres", &app])
+            .envs(S3_TEST_KEYS)
+            .output()
+            .expect("run refhir tenant purge");
+        (
+            output.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&output.stdout).into_owned()
+                + &String::from_utf8_lossy(&output.stderr),
+        )
+    };
+    fake.set_down(true);
+    let (code, said) = purge(&config);
+    assert_eq!(code, 1, "{said}");
+    assert!(said.contains("tenant acme not removed yet"), "{said}");
+    fake.set_down(false);
+    let (code, said) = purge(&config);
+    assert_eq!(code, 0, "{said}");
+    assert!(said.contains("removed 2 files of tenant acme"), "{said}");
+    assert_eq!(fake.keys(), others);
+
+    // The host does it too, in the request that deletes a tenant at once.
+    let (status, body) = host.admin("POST", "/admin/tenants", Some(create_body("acme")));
+    assert_eq!(status, 201, "{body}");
+    assert_eq!(put_file("f1", 300_000, 1), 201);
+    assert_eq!(fake.keys().len(), 3);
+    let (status, body) = delete("grace=0s");
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["status"], "removed", "{body}");
+    assert_eq!(fake.keys(), others);
 }
 
 #[test]

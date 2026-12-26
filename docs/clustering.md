@@ -174,7 +174,8 @@ refhir --postgres $URL --tenant acme --role replica --primary-url http://acme:80
   period (7 days unless `--grace` says otherwise), and `refhir tenant restore NAME` undoes it until
   then. `--grace 0` removes it and everything it holds at once; that refuses while a primary of
   the tenant runs and cannot be undone, so take a backup first. `refhir tenant purge` removes the
-  tenants whose grace period is over. The same can be done over HTTP: see
+  tenants whose grace period is over, and exits with status 1 if one could not be removed. The same
+  can be done over HTTP: see
   [the admin API](#the-admin-api).
 - **Connections.** Every process opens its pool. A primary also keeps a connection that holds the
   writer lease and, for a tenant, another that announces its commits; a replica keeps one that
@@ -337,7 +338,7 @@ and in its own `limits`, when it is created or [later](#a-tenants-limits):
 | Limit | Effect |
 |-------|--------|
 | `requests_per_second`, `burst` | Past it, a request is refused with `429` and `Retry-After`. Each process counts its own, so a deployment of several allows up to that many times the rate. A tenant's own [rate limits and quotas](operations.md) (`[rate_limit]`, `[quota]`) apply as well, on top |
-| `storage_bytes` | The rows of the tenant's document log and search index, and [the files it keeps in the object store](#files-in-the-object-store), measured every `storage_check_interval` (5 minutes). Past it, requests that could store more are refused with `507` until it is under again; reads and deletes are not. A `/sync` mutation that could store more is refused the same way, on a socket that is already open too, with a `too-costly` outcome. So is a create or an update by an [MCP](mcp.md#writes) tool |
+| `storage_bytes` | The rows of the tenant's document log and search index, and [the files it keeps in the object store](#files-in-the-object-store), measured every `storage_check_interval` (5 minutes). Past it, requests that could store more are refused with `507` until it is under again; reads and deletes are not. A `/sync` mutation that could store more is refused the same way, on a socket that is already open too, with a `too-costly` outcome. So is a create or an update by an [MCP](mcp.md#writes) tool, and a GraphQL mutation other than a delete is a `507` |
 | `connections` | The tenant's share of the pool, above |
 
 Counters for each tenant (responses by class, throttled and refused requests, requests in flight,
@@ -483,6 +484,7 @@ It is exact, and it is read from the database: a measurement does not ask the st
 - **Content that was in the store before ReFHIR recorded sizes** is counted from the tenant's first
   start on this version. The primary lists the tenant's objects once, in the background, and records
   their sizes. If the store does not answer, it asks again every minute.
+- **A deleted tenant's files** are [deleted with its rows](configuration.md#consistency).
 - **`$export` files do not count.** They are copies that are [kept for a day](operations.md#export-jobs),
   and an export must not fill the tenant that asks for it.
 
@@ -677,8 +679,10 @@ given up, and the hook, if there is one, is told. `[tenants] delete_hook` is a U
 `POST` with `{"event": "tenant.deleted", "tenant", "deleted_at", "purge_after", "export"}`: the
 place to copy the export somewhere safe, or to tell whatever else holds data for the tenant. Its
 answer is reported in the response and is never a reason to undo the deletion. The primary
-removes the rows of every deleted tenant whose grace period is over, once a minute; until then the
-name stays taken, and `restore` brings the tenant back with everything it held.
+removes the rows of every deleted tenant whose grace period is over, once a minute, and before them
+[its files in the object store](configuration.md#consistency); until then the
+name stays taken, and `restore` brings the tenant back with everything it held. Once the removal
+has begun, `restore` is a `409`.
 
 On a replica, a request that changes tenants is sent on to the primary (`--primary-url`), as a
 write is; a standby answers `503` until it has taken over.

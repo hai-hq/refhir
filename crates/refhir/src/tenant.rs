@@ -41,6 +41,9 @@ without tenants cannot (a database keeps its layout).
   restore NAME  bring back a deleted tenant whose rows have not been removed yet
   purge         remove the rows of every deleted tenant whose grace period is over
 
+`purge` and `delete --grace 0` also delete the tenant's files in the object store, if the
+configuration file has [objects] and the environment has the keys of the store.
+
 The database is the one `refhir` would open: the same file, environment and flags.
 
 Exit codes: 0 done; 1 refused or failed; 2 the arguments were wrong.";
@@ -292,6 +295,16 @@ fn execute(parsed: Parsed) -> Result<(), Box<dyn std::error::Error>> {
     }
     // The URL carries the password, so it is never printed.
     let (url, cfg) = database_url(config_path, postgres)?;
+    let files = |name: &str, recorded: u64| {
+        use crate::config::RemovedFiles::{Kept, Removed};
+        match crate::config::remove_tenant_files(cfg.objects.as_ref(), name, recorded) {
+            Ok(Removed(0)) => {}
+            Ok(Removed(files)) => println!("removed {files} files of tenant {name}"),
+            Ok(Kept(why)) => eprintln!("{why}"),
+            Err(err) => return Err(refhir_persistence::PersistError::Definite(err)),
+        }
+        Ok(())
+    };
     match command {
         Command::Create(name) => {
             let tenant = if settings.any {
@@ -389,7 +402,7 @@ fn execute(parsed: Parsed) -> Result<(), Box<dyn std::error::Error>> {
             }
             if grace.is_zero() {
                 // At once, as `delete` always did: refused while a primary runs, never undone.
-                let removed = refhir_postgres::delete_tenant(&url, &name)?;
+                let removed = refhir_postgres::delete_tenant_with(&url, &name, &files)?;
                 println!("deleted tenant {name}: {removed} rows removed");
                 return Ok(());
             }
@@ -414,12 +427,22 @@ fn execute(parsed: Parsed) -> Result<(), Box<dyn std::error::Error>> {
             println!("restored tenant {}", tenant.name);
         }
         Command::Purge => {
-            let removed = refhir_postgres::purge_due_tenants(&url)?;
+            let removed = refhir_postgres::purge_due_tenants(&url, &files)?;
             if removed.is_empty() {
                 println!("no deleted tenant is due to be removed");
             }
+            let mut left = 0;
             for (name, rows) in removed {
-                println!("removed tenant {name}: {rows} rows");
+                match rows {
+                    Ok(rows) => println!("removed tenant {name}: {rows} rows"),
+                    Err(err) => {
+                        left += 1;
+                        eprintln!("tenant {name} not removed yet: {err}");
+                    }
+                }
+            }
+            if left > 0 {
+                return Err(format!("{left} deleted tenants not removed").into());
             }
         }
     }

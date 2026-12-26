@@ -331,6 +331,9 @@ pub struct HostConfig {
     /// Whether the admin API is served on a listener of its own (`admin_bind`). Then the public
     /// listener does not serve it at all.
     pub admin_separate: bool,
+    /// The largest request a tenant's server takes: how much of a refused one is read off before
+    /// it is answered.
+    pub max_request_bytes: usize,
 }
 
 /// What a tenant stores: what `limits.storage_bytes` is compared with.
@@ -592,8 +595,9 @@ tokio::task_local! {
 }
 
 /// The storage limit of a tenant, for what the host cannot tell from the request alone: whether an
-/// MCP call writes, and what is sent over a `/sync` socket once it is open. Whoever runs such an
-/// operation asks this first, and is told by the limit and the measurement of that moment.
+/// MCP or GraphQL call writes, and what is sent over a `/sync` socket once it is open. Whoever
+/// runs such an operation asks this first, and is told by the limit and the measurement of that
+/// moment.
 #[derive(Clone)]
 pub(crate) struct StorageLimit {
     host: Arc<TenantHost>,
@@ -650,73 +654,13 @@ async fn dispatch(State(host): State<Arc<TenantHost>>, request: Request<Body>) -
             Err(never) => match never {},
         };
     };
-    let (app, limits, counters) = {
-        let slots = host.slots.read().expect("slots");
-        let Some(slot) = slots.get(&name) else {
-            return refusal(
-                StatusCode::NOT_FOUND,
-                "not-found",
-                &format!("there is no tenant `{name}` here"),
-                None,
-            );
-        };
-        let app = match &slot.state {
-            TenantState::Ready(app) => app.clone(),
-            TenantState::Starting => {
-                return refusal(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "transient",
-                    &format!("tenant `{name}` is starting"),
-                    Some(2),
-                )
-            }
-            TenantState::Unavailable(reason) => {
-                return refusal(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "transient",
-                    &format!("tenant `{name}` cannot be served here now: {reason}"),
-                    Some(5),
-                )
-            }
-            TenantState::Deleted => {
-                return refusal(
-                    StatusCode::GONE,
-                    "deleted",
-                    &format!("tenant `{name}` has been deleted"),
-                    None,
-                )
-            }
-        };
-        (app, slot.limits.clone(), slot.counters.clone())
+    let (app, counters, started) = match admit(&host, &name, &request, path.as_ref()) {
+        Ok(admitted) => admitted,
+        Err(refused) => {
+            crate::http::discard_body(request, host.config.max_request_bytes).await;
+            return refused;
+        }
     };
-    let started = Instant::now();
-    if let Some(rate) = limits.requests_per_second {
-        let burst = limits.burst.unwrap_or_else(|| rate.ceil().max(1.0) as u32);
-        let decision = host.limiter.take(
-            &name,
-            rate,
-            burst,
-            1,
-            host.epoch.elapsed().as_nanos() as u64,
-        );
-        if !decision.allowed {
-            counters.throttled();
-            return refusal(
-                StatusCode::TOO_MANY_REQUESTS,
-                "throttled",
-                &format!("tenant `{name}` is over its request rate"),
-                Some(decision.retry_after_secs()),
-            );
-        }
-    }
-    let seen_path = path
-        .as_ref()
-        .map_or_else(|| request.uri().path(), |uri| uri.path());
-    if stores_more(request.method(), seen_path) {
-        if let Some(why) = host.refuse_if_full(&name) {
-            return refusal(StatusCode::INSUFFICIENT_STORAGE, "too-costly", &why, None);
-        }
-    }
     let mut request = request;
     if let Some(path) = path {
         *request.uri_mut() = path;
@@ -735,11 +679,89 @@ async fn dispatch(State(host): State<Arc<TenantHost>>, request: Request<Body>) -
     response
 }
 
+/// The tenant that serves the request, with its counters and when it was let in; or why it is not
+/// served: there is no such tenant here, it is not open, it is over its rate, or it is full.
+fn admit(
+    host: &TenantHost,
+    name: &str,
+    request: &Request<Body>,
+    path: Option<&Uri>,
+) -> Result<(Arc<TenantApp>, Arc<TenantCounters>, Instant), Response> {
+    let (app, limits, counters) = {
+        let slots = host.slots.read().expect("slots");
+        let Some(slot) = slots.get(name) else {
+            return Err(refusal(
+                StatusCode::NOT_FOUND,
+                "not-found",
+                &format!("there is no tenant `{name}` here"),
+                None,
+            ));
+        };
+        let app = match &slot.state {
+            TenantState::Ready(app) => app.clone(),
+            TenantState::Starting => {
+                return Err(refusal(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "transient",
+                    &format!("tenant `{name}` is starting"),
+                    Some(2),
+                ))
+            }
+            TenantState::Unavailable(reason) => {
+                return Err(refusal(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "transient",
+                    &format!("tenant `{name}` cannot be served here now: {reason}"),
+                    Some(5),
+                ))
+            }
+            TenantState::Deleted => {
+                return Err(refusal(
+                    StatusCode::GONE,
+                    "deleted",
+                    &format!("tenant `{name}` has been deleted"),
+                    None,
+                ))
+            }
+        };
+        (app, slot.limits.clone(), slot.counters.clone())
+    };
+    let started = Instant::now();
+    if let Some(rate) = limits.requests_per_second {
+        let burst = limits.burst.unwrap_or_else(|| rate.ceil().max(1.0) as u32);
+        let decision =
+            host.limiter
+                .take(name, rate, burst, 1, host.epoch.elapsed().as_nanos() as u64);
+        if !decision.allowed {
+            counters.throttled();
+            return Err(refusal(
+                StatusCode::TOO_MANY_REQUESTS,
+                "throttled",
+                &format!("tenant `{name}` is over its request rate"),
+                Some(decision.retry_after_secs()),
+            ));
+        }
+    }
+    let seen_path = path.map_or_else(|| request.uri().path(), |uri| uri.path());
+    if stores_more(request.method(), seen_path) {
+        if let Some(why) = host.refuse_if_full(name) {
+            return Err(refusal(
+                StatusCode::INSUFFICIENT_STORAGE,
+                "too-costly",
+                &why,
+                None,
+            ));
+        }
+    }
+    Ok((app, counters, started))
+}
+
 /// Requests that can make a tenant store more resources: updates and patches, and the `POST`s that
 /// create or install something (a create, a batch or transaction, `$install`, `$extract`, `$apply`,
 /// `$submit`). Reads, deletes, searches by `POST`, the other operations and the SMART endpoints
 /// are not: a tenant over its limit must still be able to sign in and delete its way back under it.
-/// Nor is `/mcp`, where a read is a `POST` too: a tool that writes asks [`StorageLimit`].
+/// Nor are `/mcp` and `/graphql`, where a read is a `POST` too: what writes there asks
+/// [`StorageLimit`].
 fn stores_more(method: &Method, path: &str) -> bool {
     match *method {
         Method::PUT | Method::PATCH => true,

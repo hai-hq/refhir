@@ -1407,6 +1407,52 @@ async fn a_replica_or_standby_does_not_change_tenants_itself() {
     assert_eq!(reply.status, StatusCode::OK);
 }
 
+/// A client that is still sending when it is answered may never see the answer, so what a refused
+/// request holds is read first: unless it is too large, or the client is waiting to be told.
+#[tokio::test]
+async fn a_refused_request_is_read_before_it_is_answered() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    const CHUNK: usize = 1_000;
+    let host = TenantHost::new(HostConfig {
+        routing: Routing {
+            path_prefix: Some("/t".into()),
+            ..Routing::default()
+        },
+        max_request_bytes: 50 * CHUNK,
+        ..HostConfig::default()
+    });
+    host.set("gone", TenantState::Deleted, TenantLimits::default());
+    host.set_ready();
+    let send = |path: &str, chunks: usize, headers: &[(&str, &str)]| {
+        let read = Arc::new(AtomicUsize::new(0));
+        let counting = read.clone();
+        let body = futures_util::stream::iter((0..chunks).map(move |_| {
+            counting.fetch_add(1, Ordering::SeqCst);
+            Ok::<_, std::io::Error>(vec![b' '; CHUNK])
+        }));
+        let mut request = Request::builder().method("PUT").uri(path);
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        let request = request.body(Body::from_stream(body)).unwrap();
+        let router = host.router();
+        async move {
+            let status = router.oneshot(request).await.unwrap().status();
+            (status, read.load(Ordering::SeqCst))
+        }
+    };
+    let patient = "/t/gone/Patient/p1";
+    assert_eq!(send(patient, 50, &[]).await, (StatusCode::GONE, 50));
+    let missing = send("/t/nobody/Patient/p1", 50, &[]).await;
+    assert_eq!(missing, (StatusCode::NOT_FOUND, 50));
+    // No further than the largest request.
+    assert_eq!(send(patient, 500, &[]).await, (StatusCode::GONE, 51));
+    let declared = [("content-length", "500000")];
+    assert_eq!(send(patient, 500, &declared).await, (StatusCode::GONE, 0));
+    let waits = [("expect", "100-continue")];
+    assert_eq!(send(patient, 50, &waits).await, (StatusCode::GONE, 0));
+}
+
 #[test]
 fn only_requests_that_can_store_resources_count_against_the_storage_limit() {
     for (method, path, stores) in [

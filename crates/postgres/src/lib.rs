@@ -38,9 +38,9 @@ use serde_json::Value as JsonValue;
 use shared::Connections;
 pub use shared::{SharedConnections, SharedOptions};
 pub use tenant::{
-    create_tenant, create_tenant_with, delete_tenant, get_tenant, holds_tenants, list_tenants,
-    purge_due_tenants, restore_tenant, soft_delete_tenant, validate_tenant_name, Created, Tenant,
-    WARM_TENANT,
+    create_tenant, create_tenant_with, delete_tenant, delete_tenant_with, get_tenant,
+    holds_tenants, list_tenants, purge_due_tenants, restore_tenant, soft_delete_tenant,
+    validate_tenant_name, Created, RemoveFiles, Tenant, WARM_TENANT,
 };
 
 pub(crate) struct Inner {

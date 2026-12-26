@@ -20,6 +20,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -375,6 +376,9 @@ impl std::fmt::Debug for Objects {
     }
 }
 
+/// How many objects of a removed tenant are deleted at the same time.
+const REMOVALS_AT_ONCE: usize = 16;
+
 /// What a sweep found and did.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Swept {
@@ -459,6 +463,32 @@ impl Objects {
             }
         }
         Ok(removed)
+    }
+
+    /// Deletes every object of the tenant, `Binary` content and export files, and returns how many
+    /// there were. For a tenant that is being removed: nothing may be writing to it.
+    pub fn remove_all(&self) -> Result<usize, BlobError> {
+        let mut keys = Vec::new();
+        for kind in ["binary/", "export/"] {
+            keys.extend(self.store.list(&format!("{}{kind}", self.prefix))?);
+        }
+        // A request for each, several at a time: a tenant can have a great many.
+        let next = AtomicUsize::new(0);
+        let work = || {
+            while let Some(object) = keys.get(next.fetch_add(1, Ordering::Relaxed)) {
+                self.store.delete(&BlobKey(object.key.clone()))?;
+            }
+            Ok(())
+        };
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..REMOVALS_AT_ONCE.min(keys.len()))
+                .map(|_| scope.spawn(work))
+                .collect();
+            workers
+                .into_iter()
+                .try_for_each(|worker| worker.join().expect("removing objects"))
+        })?;
+        Ok(keys.len())
     }
 
     /// Moves the content of each `Binary` that `tx` writes and that is larger than the inline
@@ -1339,6 +1369,28 @@ mod tests {
         assert!(store.put(&BlobKey::new("../x"), &mut &b""[..], "").is_err());
         assert!(store.get(&BlobKey::new("t//x")).is_err());
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_removed_tenants_objects_all_go_and_no_others() {
+        let fake = FakeS3::start();
+        fake.set_page_size(7);
+        for at in 0..40 {
+            fake.insert(&format!("acme/binary/{at}"), b"x");
+        }
+        fake.insert("acme/export/job.ndjson", b"x");
+        let kept = ["acme-2/binary/1", "acme/notes.txt", "other/binary/1"];
+        for key in kept {
+            fake.insert(key, b"x");
+        }
+        let store = Arc::new(fake.store());
+        let objects = Objects::new(store, &ObjectsOptions::default(), "acme");
+        fake.set_down(true);
+        assert!(objects.remove_all().is_err());
+        fake.set_down(false);
+        assert_eq!(objects.remove_all(), Ok(41));
+        assert_eq!(fake.keys(), kept);
+        assert_eq!(objects.remove_all(), Ok(0));
     }
 
     #[test]

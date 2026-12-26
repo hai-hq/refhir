@@ -358,8 +358,12 @@ keys first.
   records with the store, so an object that you add or remove yourself is counted right after the next
   one. With the sweep off, an object that you delete yourself goes on counting. These sizes are
   part of [what a tenant stores](clustering.md#files-in-the-object-store).
-- **A deleted tenant.** Its objects stay in the bucket when its rows are removed. If you make a tenant
-  with the same name later, they count for that tenant until its first sweep deletes them.
+- **A deleted tenant.** Its objects, `Binary` content and export files, are deleted when its rows are
+  removed: at the end of the grace period, or at once with `grace=0`. They go first. If the store does
+  not answer, the rows stay too, and the primary tries again a minute later. `refhir tenant purge`
+  and `refhir tenant delete --grace 0` do the same, so give them the server's configuration file and
+  the keys of the store. The objects stay in the bucket if `prefix` has no `{tenant}`, because
+  other tenants may use them, or if the command has no `[objects]` settings. Both are reported.
 - **Import.** `refhir import` uses the same `[objects]` settings. It stores large `Binary` content
   before each commit, as the server does.
 

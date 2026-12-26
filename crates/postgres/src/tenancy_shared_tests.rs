@@ -524,7 +524,9 @@ fn the_registry_creates_deletes_restores_and_purges() {
     assert_eq!(again.purge_after, deleted.purge_after);
     assert!(shared.tenants_due_for_purge().unwrap().is_empty());
     assert!(
-        shared.purge_tenant("acme").is_err(),
+        shared
+            .purge_tenant("acme", &|_, _| panic!("not due"))
+            .is_err(),
         "purged inside its grace period"
     );
 
@@ -536,10 +538,35 @@ fn the_registry_creates_deletes_restores_and_purges() {
     // Past its grace period it is removed, but not while its lease is held.
     shared.delete_tenant("acme", 0).unwrap();
     assert_eq!(shared.tenants_due_for_purge().unwrap(), ["acme"]);
-    let held = shared.purge_tenant("acme").unwrap_err().to_string();
+    let held = shared.purge_tenant("acme", &|_, _| panic!("held"));
+    let held = held.unwrap_err().to_string();
     assert!(held.contains("primary running"), "{held}");
+    acme.write_binary_objects(&[("a".repeat(64), 7), ("b".repeat(64), 8)], &[])
+        .unwrap();
     acme.release_writer_lease();
-    let removed = shared.purge_tenant("acme").unwrap();
+    // Its files go first. If that fails, every row stays, and it can be brought back or removed.
+    let rows = || crate::tenancy_tests::rows_of(&url, "acme", "documents");
+    let before = rows();
+    let down = |_: &str, _: u64| {
+        Err(refhir_persistence::PersistError::Definite(
+            "the store is down".into(),
+        ))
+    };
+    let failed = shared.purge_tenant("acme", &down).unwrap_err().to_string();
+    assert!(failed.contains("the store is down"), "{failed}");
+    assert_eq!(rows(), before);
+    assert_eq!(shared.tenants_due_for_purge().unwrap(), ["acme"]);
+    assert!(!shared.restore_tenant("acme").unwrap().unwrap().is_deleted());
+    shared.delete_tenant("acme", 0).unwrap();
+    // From the moment its files go, it is not brought back.
+    let files = |name: &str, recorded: u64| {
+        assert_eq!((name, recorded), ("acme", 2));
+        let refused = shared.restore_tenant(name).unwrap_err().to_string();
+        assert!(refused.contains("being removed"), "{refused}");
+        assert_eq!(rows(), before);
+        Ok(())
+    };
+    let removed = shared.purge_tenant("acme", &files).unwrap();
     assert!(removed > 0);
     assert!(shared.get_tenant("acme").unwrap().is_none());
     assert_eq!(crate::tenancy_tests::rows_of(&url, "acme", "documents"), 0);

@@ -873,7 +873,9 @@ may search Patients included. Send it over REST, where the scope above is what i
 
 Beyond REST:
 
-- **GraphQL** at `POST /graphql`.
+- **GraphQL** at `POST /graphql`. In a tenant over its
+  [`storage_bytes` limit](clustering.md#connections-and-limits-per-tenant), a mutation other than a
+  delete is a `507`.
 - **Subscriptions.** `Subscription` resources with a `rest-hook` or `websocket` channel are
   delivered by the primary; the WebSocket channel is `GET /[type]/[id]/$websocket`. See
   [Subscriptions](#subscriptions) for what is and is not notified.

@@ -1363,13 +1363,51 @@ async fn a_full_tenant_is_read_and_emptied_over_mcp_and_not_written() {
         )
         .await;
     assert_eq!(deleted["isError"], false, "{deleted}");
+    // GraphQL is held to the same limit, and can be read and deleted from too.
+    let graphql = |query: String| {
+        let app = app.clone();
+        async move {
+            send(
+                &app,
+                "POST",
+                "/graphql",
+                Some(json!({"query": query})),
+                None,
+            )
+            .await
+        }
+    };
+    let resource = patient("p1").to_string();
+    for action in ["Create", "Update", "Patch"] {
+        let query = format!(
+            "mutation {{ Patient{action}(id: \"p1\", resource: '{resource}', patch: \"[]\") {{ id }} }}"
+        );
+        let refused = graphql(query).await;
+        let status = StatusCode::INSUFFICIENT_STORAGE;
+        assert_eq!(refused.status, status, "{action}: {}", refused.body);
+        let why = refused.body["errors"][0]["message"].as_str().unwrap();
+        assert!(why.contains("10 bytes"), "{why}");
+    }
+    assert_eq!(counted(), 8);
+    let read = graphql("{ Patient(id: \"p1\") { id } }".into()).await;
+    assert_eq!(read.body["data"]["Patient"]["id"], "p1", "{}", read.body);
+    let gone = graphql("mutation { PatientDelete(id: \"p1\") { id } }".into()).await;
+    assert_eq!(gone.status, StatusCode::OK, "{}", gone.body);
     host.set_storage("a", 9);
+    let query = format!("mutation {{ PatientCreate(resource: '{resource}') {{ id }} }}");
+    let made = graphql(query).await;
+    assert_eq!(made.status, StatusCode::OK, "{}", made.body);
+    let id = made.body["data"]["PatientCreate"]["id"].as_str().unwrap();
+    let read = client
+        .tool("fhir_read", json!({"resourceType": "Patient", "id": id}))
+        .await;
+    let basis = read["structuredContent"]["basis"].clone();
     let made = client
         .tool(
             "fhir_update",
-            json!({"resource": patient("p1"), "basis": basis}),
+            json!({"resource": patient(id), "basis": basis}),
         )
         .await;
     assert_eq!(made["isError"], false, "{made}");
-    assert_eq!(counted(), 5);
+    assert_eq!(counted(), 8);
 }

@@ -293,6 +293,7 @@ pub(crate) fn run(
         primary_url: cfg.primary_url.clone(),
         default_limits: cfg.tenants.limits.clone(),
         admin_separate: cfg.tenants.admin_bind.is_some(),
+        max_request_bytes: cfg.max_request_bytes,
     });
     let streaming = cfg.commit_bus == crate::config::CommitBusKind::Primary;
     let secret = cfg.cluster_secret.clone().unwrap_or_default();
@@ -1253,7 +1254,7 @@ impl Manager {
         }
     }
 
-    /// Removes the rows of the deleted tenants whose grace period is over.
+    /// Removes the files and the rows of the deleted tenants whose grace period is over.
     fn purge_due(&self) {
         let due = match self.shared.tenants_due_for_purge() {
             Ok(due) => due,
@@ -1269,7 +1270,19 @@ impl Manager {
 
     fn purge(&self, name: &str) -> Option<u64> {
         self.stop(name, TenantState::Deleted);
-        match self.shared.purge_tenant(name) {
+        let files = |name: &str, recorded: u64| {
+            use crate::config::RemovedFiles::{Kept, Removed};
+            match crate::config::remove_tenant_files(self.cfg.objects.as_ref(), name, recorded) {
+                Ok(Removed(0)) => {}
+                Ok(Removed(files)) => {
+                    tracing::info!("removed deleted tenant {name}: {files} files in the store");
+                }
+                Ok(Kept(why)) => tracing::warn!("{why}"),
+                Err(err) => return Err(refhir_persistence::PersistError::Definite(err)),
+            }
+            Ok(())
+        };
+        match self.shared.purge_tenant(name, &files) {
             Ok(rows) => {
                 tracing::info!("removed deleted tenant {name}: {rows} rows");
                 let index = self
@@ -1412,6 +1425,8 @@ impl Manager {
         let text = err.to_string();
         if text.contains("is not a tenant name") {
             AdminError::invalid(text)
+        } else if text.contains("is past its grace period") {
+            AdminError::new(StatusCode::CONFLICT, text)
         } else {
             AdminError::internal(text)
         }
@@ -1594,6 +1609,11 @@ impl TenantAdmin for Manager {
             }
         };
         let this = self.arc();
+        // Another process may have removed a deleted tenant of this name: what this one stopped
+        // for that is not what it opens now.
+        if let Some(entry) = self.entries.lock().expect("entries").get_mut(&name) {
+            entry.cancelled.store(false, Ordering::SeqCst);
+        }
         if let Err(err) = this.ensure_open(&name, &tenant) {
             if created {
                 // A tenant that never opened (a package that cannot be installed, say) is taken
