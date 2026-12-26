@@ -20,6 +20,20 @@ Configuration file search order: `./refhir.toml`, `/etc/refhir/refhir.toml`, or 
 
 `[deidentify]` changes what the [de-identified view](fhir-api.md#de-identified-view) hides: `data_types` and `types.<Type>.elements` set an action (`remove`, `mask`, `generalise` or `keep`) for a data type or an element, `types.<Type>.free_text` and `types.<Type>.extensions` keep or remove a type's free text and extensions, and `keep_types` and `keep_extensions` replace the lists of types returned as stored and extensions kept. A host that serves every tenant applies it to each tenant.
 
+`[events]` sets up what other systems can follow:
+
+- `feed_endpoint` serves the [change feed](fhir-api.md#change-feed) at `GET /$changes`. It is off by default.
+- `view` is `"full"` (the default) or `"deidentified"`. With `"deidentified"`, the feed applies the [de-identified view](fhir-api.md#de-identified-view) to each resource for every caller.
+- `sink` is `"none"`. This build has no event sinks, and it refuses any other value.
+
+To keep the pseudonyms of the de-identified feed the same after a restart, set `REFHIR_EVENTS_PSEUDONYM_KEY`. Without it, each start makes a new key.
+
+```toml
+[events]
+feed_endpoint = true
+view = "full"
+```
+
 ## Search (`[search]`)
 
 | Setting | Default | Meaning |

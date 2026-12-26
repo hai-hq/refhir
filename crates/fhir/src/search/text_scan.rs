@@ -51,9 +51,11 @@ pub(super) fn choose_with_text(
     }
     scan.order = RowOrder::ById;
     scan.by_id_order = RowOrder::ById;
+    let mut sized = scan.sized;
     let mut best: Option<(usize, &TextProbe)> = None;
     for text in &probes {
-        let size = estimate(tx, text)?;
+        let (size, counted) = estimate(tx, text)?;
+        sized += counted;
         if best.is_none_or(|(smallest, _)| size < smallest) {
             best = Some((size, text));
         }
@@ -61,16 +63,18 @@ pub(super) fn choose_with_text(
     let Some((size, text)) = best else {
         return Ok(scan);
     };
-    if !scan.reads_whole_type(model) && regular_size(tx, &scan, size)? <= size {
-        return Ok(scan);
+    if !scan.reads_whole_type(model) {
+        let regular = regular_size(tx, &scan, size)?;
+        sized += regular;
+        if regular <= size {
+            scan.sized = sized;
+            return Ok(scan);
+        }
     }
-    let ids = candidates(tx, text)?;
-    Ok(Scan::by_id(
-        model,
-        ids.into_iter().collect(),
-        RowOrder::ById,
-        false,
-    ))
+    let ids = candidates(tx, text, &mut sized)?;
+    let mut scan = Scan::by_id(model, ids.into_iter().collect(), RowOrder::ById, false);
+    scan.sized = sized;
+    Ok(scan)
 }
 
 /// How many rows the other parameters' range holds, counted no further than `limit + 1`.
@@ -87,25 +91,31 @@ fn regular_size(tx: &Transaction, scan: &Scan, limit: usize) -> Result<usize, Fh
 }
 
 /// How many rows a text clause reads at most: for each alternative its narrowest term, and the
-/// resources past the term limit.
-fn estimate(tx: &Transaction, text: &TextProbe) -> Result<usize, FhirError> {
+/// resources past the term limit. Also the rows counted to tell.
+fn estimate(tx: &Transaction, text: &TextProbe) -> Result<(usize, usize), FhirError> {
     let mut ranges = vec![(text.index.clone(), overflow_interval())];
     for terms in &text.alternatives {
         ranges.extend(terms.iter().map(|term| (text.index.clone(), term.clone())));
     }
     let sizes = tx.index_sizes(&ranges, COUNT_LIMIT)?;
+    let counted = sizes.iter().sum();
     let mut sizes = sizes.into_iter();
     let mut total = sizes.next().unwrap_or(0);
     for terms in &text.alternatives {
         let narrowest = sizes.by_ref().take(terms.len()).min().unwrap_or(0);
         total = total.saturating_add(narrowest);
     }
-    Ok(total)
+    Ok((total, counted))
 }
 
 /// The ids that can match a text clause: for each alternative, the ids in every term range that
-/// was read, and the ids past the term limit. Each range read is recorded.
-fn candidates(tx: &mut Transaction, text: &TextProbe) -> Result<BTreeSet<String>, FhirError> {
+/// was read, and the ids past the term limit. Each range read is recorded, and the rows counted
+/// are added to `sized`.
+fn candidates(
+    tx: &mut Transaction,
+    text: &TextProbe,
+    sized: &mut usize,
+) -> Result<BTreeSet<String>, FhirError> {
     let mut found = ids_in(tx, &text.index, overflow_interval())?;
     for terms in &text.alternatives {
         if terms.is_empty() {
@@ -116,6 +126,7 @@ fn candidates(tx: &mut Transaction, text: &TextProbe) -> Result<BTreeSet<String>
             .map(|term| (text.index.clone(), term.clone()))
             .collect();
         let sizes = tx.index_sizes(&ranges, MAX_ROWS_INTERSECTED)?;
+        *sized += sizes.iter().sum::<usize>();
         let mut order: Vec<usize> = (0..terms.len()).collect();
         order.sort_by_key(|at| sizes[*at]);
         let mut ids = ids_in(tx, &text.index, terms[order[0]].clone())?;

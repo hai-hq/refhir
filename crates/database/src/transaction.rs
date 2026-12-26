@@ -461,6 +461,43 @@ impl Transaction {
         }
     }
 
+    /// `index_range_first`, and how many rows `index_range_entries` lists, counted in storage in
+    /// the same request. `None` when the transaction has staged writes, which a count in storage
+    /// leaves out, or when the backend cannot count.
+    pub fn index_range_first_counted(
+        &mut self,
+        index: &IndexId,
+        interval: Interval,
+        wanted: usize,
+    ) -> Result<Option<(Vec<ScannedEntry>, bool, usize)>, PersistError> {
+        if self.has_writes() {
+            return Ok(None);
+        }
+        let limit = wanted.saturating_add(1);
+        let Some((entries, total)) =
+            self.reader
+                .index_scan_ids_counted(index, self.begin_ts, &interval, limit)?
+        else {
+            return Ok(None);
+        };
+        let exhausted = entries.len() < limit;
+        let persisted = entries
+            .into_iter()
+            .map(|row| (row.key, None, row.id, None))
+            .collect();
+        let mut rows =
+            self.merge_scanned(index, &interval, persisted, |json| Some(json.to_string()));
+        if rows.len() > wanted || exhausted {
+            self.reads.record(index.clone(), interval);
+            let more = rows.len() > wanted;
+            rows.truncate(wanted);
+            return Ok(Some((rows, more, total)));
+        }
+        // Documents with several keys in the range filled the rows read: read on, without the count.
+        let (rows, more) = self.index_range_first(index, interval, wanted)?;
+        Ok(Some((rows, more, total)))
+    }
+
     /// The document of each of `rows`, which `index_range_entries` or `index_range_first` gave, in
     /// the same order, and the timestamp of the revision read (`None` for one this transaction
     /// staged). A staged document is its staged JSON; the others are read from the snapshot, all in
