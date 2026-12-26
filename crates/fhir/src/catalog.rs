@@ -436,6 +436,8 @@ pub struct Catalog {
     detach_deferred: bool,
     /// What the de-identified view hides, and how. See [`crate::DeidentifyPolicy`].
     deidentify: Arc<crate::DeidentifyPolicy>,
+    /// Whether text rows are written and read. See [`crate::text`].
+    text_rows: crate::TextRows,
 }
 
 impl Catalog {
@@ -516,6 +518,7 @@ impl Catalog {
             rebuild_in_place: false,
             detach_deferred: false,
             deidentify: Arc::new(crate::DeidentifyPolicy::builtin()),
+            text_rows: crate::TextRows::default(),
         }
     }
 
@@ -743,6 +746,7 @@ impl Catalog {
             rebuild_in_place: false,
             detach_deferred: false,
             deidentify: Arc::new(crate::DeidentifyPolicy::builtin()),
+            text_rows: crate::TextRows::default(),
         }
     }
 
@@ -846,6 +850,15 @@ impl Catalog {
 
     pub fn set_update_create(&mut self, enabled: bool) {
         self.update_create = enabled;
+    }
+
+    /// Whether text rows are written and read.
+    pub fn text_rows(&self) -> crate::TextRows {
+        self.text_rows
+    }
+
+    pub fn set_text_rows(&mut self, text_rows: crate::TextRows) {
+        self.text_rows = text_rows;
     }
 
     /// What the de-identified view hides, and how.
@@ -1077,6 +1090,28 @@ pub fn index_keys(
         );
     }
     Ok(dedup_keys(keys))
+}
+
+/// [`index_keys`], and the text rows when the catalog writes them.
+pub fn document_keys(
+    catalog: &Catalog,
+    model: &ResourceModel,
+    resource: &Value,
+    host: &dyn Host,
+) -> Result<Vec<(IndexId, Vec<u8>)>, FhirError> {
+    let mut keys = index_keys(catalog.path_model(), model, resource, host)?;
+    if catalog.text_rows.on {
+        let id = resource_id(resource)?;
+        keys.extend(crate::text::text_keys(
+            model,
+            model.writer_params(),
+            resource,
+            id,
+            catalog.path_model(),
+            host,
+        ));
+    }
+    Ok(keys)
 }
 
 pub fn pending_index_keys(

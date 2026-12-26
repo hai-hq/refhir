@@ -56,6 +56,10 @@ pub enum PersistenceGlobalKey {
     /// its own catalog in place. A replica or a standby that sees only this one move reloads the
     /// terminology and nothing else, so it never loads a search parameter on the way.
     TerminologyVersion,
+    /// Whether the text rows of every stored resource are built, and by which rules:
+    /// `{"version": n, "built": bool}`. A writer started with text rows off sets `built` to false,
+    /// since it stops keeping them.
+    TextRows,
 }
 
 impl PersistenceGlobalKey {
@@ -67,6 +71,7 @@ impl PersistenceGlobalKey {
             PersistenceGlobalKey::CatalogVersion => "catalog_version",
             PersistenceGlobalKey::CatalogRevision => "catalog_revision",
             PersistenceGlobalKey::TerminologyVersion => "terminology_version",
+            PersistenceGlobalKey::TextRows => "text_rows",
         }
     }
 }

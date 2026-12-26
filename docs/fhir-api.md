@@ -423,6 +423,55 @@ prefix, and an optional unit: `[prefix]number|system|code`.
   `component-value-quantity`, find that blood pressure too, because each can match a different
   component.
 
+### Searching text
+
+`_text` searches the narrative of a resource (`text.div`, without the markup). `_content` searches
+every string in the resource. The `:contains` modifier searches the values of a string parameter,
+such as `name:contains=ller`.
+
+How these searches match depends on `[search] text_rows` (see
+[Configuration](configuration.md#search-search)).
+
+With `text_rows = false` (the default):
+
+- `_text` and `_content` find a resource whose text holds the value, case-insensitive.
+- `:contains` finds a resource with a value that holds the search value, case-insensitive.
+- The server checks each resource that the other parameters leave. With no other parameter, it
+  checks every resource of the type.
+
+With `text_rows = true`:
+
+- Text is folded before it is compared: lowercase, without accents, and in Unicode compatibility
+  form (NFKD). `José` and `JOSE` match the same searches. The ligature `ﬁ` matches `fi`.
+- A word is a run of letters and digits. Other characters separate words.
+- `_text` and `_content` find a resource when each word of the value starts a word of its text.
+  `_text=chest pain` finds "Pain in the chest". `_text=diabet` finds "diabetes" and "diabetic".
+  A value with no word (`_text=!!`) finds nothing.
+- `:contains` finds a resource with a folded value that holds the folded search value.
+- `_text:not` finds the resources that `_text` does not find. The same is true for `_content:not`.
+- A comma between values is OR, and a parameter given twice is AND, as for every parameter.
+- For `_text` and `:contains`, the server reads the index rows of the words and trigrams, so it
+  reads only the resources that can match. It then checks each of them, so the answer is exact.
+- `_content` has no index rows. The server checks each resource that the other parameters leave.
+- A `:contains` value with fewer than three characters after folding reads no trigram rows. The
+  server checks each resource that the other parameters leave, as with `text_rows = false`.
+- Without `_sort`, the matches come in id order, so a page does not repeat or skip a match.
+- A [live query](sync-protocol.md) on `_text` or `:contains` stays live. A write that makes a
+  resource match, or stop matching, runs the query again. A write to a resource that cannot match
+  does not.
+
+Index rows:
+
+- `_text` writes one row for each word of the narrative. A word is indexed by its first 40
+  characters. `_content` writes no rows, because a row for each word of the whole resource makes
+  the index log more than three times as large.
+- `:contains` uses one row for each trigram (three-character sequence) of each value of a string
+  parameter. Each string parameter has an index of its own.
+- A resource with more than 1,000 distinct words or trigrams for one parameter writes one overflow
+  row for that parameter, and no word or trigram rows. Each search of that parameter reads and
+  checks the resources with an overflow row.
+- Writes, updates, and deletes change the rows in the same commit as the resource.
+
 ## Operations
 
 | Operation | Where | Notes |
