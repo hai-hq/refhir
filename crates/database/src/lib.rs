@@ -852,6 +852,16 @@ impl Database {
         Ok(state.subscriptions.insert(query_id, reads, ts, tx))
     }
 
+    /// Whether a result that read `reads` at `ts` is still what a run now would read: no commit
+    /// since `ts`, published or on its way, wrote what it read.
+    pub fn is_current(&self, reads: &ReadSet, ts: Timestamp) -> bool {
+        !self
+            .state
+            .lock()
+            .expect("committer")
+            .reads_are_stale(reads, ts)
+    }
+
     pub fn refresh_subscription(
         &self,
         token: SubToken,

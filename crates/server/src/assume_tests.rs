@@ -545,7 +545,7 @@ async fn a_sync_mutation_carries_assumptions_and_cannot_put_them_where_the_serve
         .send(mutate(update.clone(), Some(two)))
         .await
         .unwrap();
-    let over = next_json(&mut socket).await;
+    let over = mutation_response(&mut socket).await;
     assert_eq!(over["success"], false, "{over}");
     assert!(diagnostics(&over["result"]).contains("at most 1"), "{over}");
 
@@ -554,8 +554,22 @@ async fn a_sync_mutation_carries_assumptions_and_cannot_put_them_where_the_serve
     let mut smuggled = update.clone();
     smuggled[refhir_fhir::ASSUMPTIONS] = json!([relied_on[0], relied_on[0]]);
     socket.send(mutate(smuggled, None)).await.unwrap();
-    let dropped = next_json(&mut socket).await;
+    let dropped = mutation_response(&mut socket).await;
     assert_eq!(dropped["success"], true, "{dropped}");
+}
+
+/// The next `MutationResponse`. A push for an earlier write may come first.
+async fn mutation_response(
+    socket: &mut tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+) -> Value {
+    loop {
+        let message = next_json(socket).await;
+        if message["type"] == "MutationResponse" {
+            return message;
+        }
+    }
 }
 
 /// A replica does not check assumptions against its own snapshot, which can be behind the result
