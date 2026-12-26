@@ -221,6 +221,30 @@ pub struct ClusterSection {
     /// Most Postgres connections to open (default 8). On SQLite, the read connections opened
     /// next to the one writer (default 4).
     pub db_pool: Option<usize>,
+    /// How replicas hear of commits: `database` (default) or `primary`.
+    pub commit_bus: Option<String>,
+}
+
+/// How a replica hears of the primary's commits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CommitBusKind {
+    /// Postgres `NOTIFY`, then a read of the log.
+    #[default]
+    Database,
+    /// A note for each commit from the primary over one WebSocket.
+    Primary,
+}
+
+impl CommitBusKind {
+    pub fn parse(text: &str) -> Result<Self, String> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "database" => Ok(Self::Database),
+            "primary" => Ok(Self::Primary),
+            other => Err(format!(
+                "unknown commit_bus `{other}`: use database or primary"
+            )),
+        }
+    }
 }
 
 /// What this process does in a deployment with more than one process.
@@ -599,6 +623,9 @@ pub struct ResolvedConfig {
     pub primary_url: Option<String>,
     /// Database connections to open at most; `None` means the default.
     pub db_pool: Option<usize>,
+    pub commit_bus: CommitBusKind,
+    /// What every process of the cluster presents to join the commit stream.
+    pub cluster_secret: Option<String>,
     /// The tenant this process serves, in a Postgres database that many tenants share; `None` is a
     /// database that holds one deployment.
     pub tenant: Option<String>,
@@ -648,6 +675,8 @@ impl ResolvedConfig {
             role: Role::Primary,
             primary_url: None,
             db_pool: None,
+            commit_bus: CommitBusKind::Database,
+            cluster_secret: None,
             tenant: None,
             tenants: TenantsConfig::default(),
             deidentify: None,
@@ -668,6 +697,9 @@ impl ResolvedConfig {
                 return Err("cluster.db_pool must be a positive number".into());
             }
             self.db_pool = Some(size);
+        }
+        if let Some(bus) = &file.cluster.commit_bus {
+            self.commit_bus = CommitBusKind::parse(bus)?;
         }
         if let Some(v) = &file.server.bind {
             self.bind = v.clone();
@@ -1231,6 +1263,12 @@ pub fn apply_env(cfg: &mut ResolvedConfig) -> Result<(), String> {
     }
     if let Some(url) = env_value("REFHIR_PRIMARY_URL") {
         cfg.primary_url = Some(url);
+    }
+    if let Some(bus) = env_value("REFHIR_COMMIT_BUS") {
+        cfg.commit_bus = CommitBusKind::parse(&bus)?;
+    }
+    if let Some(secret) = env_value("REFHIR_CLUSTER_SECRET") {
+        cfg.cluster_secret = Some(secret);
     }
     if let Some(tenant) = env_value("REFHIR_TENANT") {
         cfg.tenant = Some(tenant);

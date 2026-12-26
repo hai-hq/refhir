@@ -445,3 +445,35 @@ fn announcing_less_often_lets_many_tenants_publish_faster() {
         );
     }
 }
+
+#[test]
+fn a_quiet_primary_announces_nothing_and_announces_once_when_it_speaks_again() {
+    let Some(admin) = test_url("announcements") else {
+        return;
+    };
+    let url = fresh_database(&admin, "announce_quiet");
+    for interval in [Duration::ZERO, Duration::from_millis(20)] {
+        let store = open_classic(&url, interval);
+        let listener = Listener::start(&url, "refhir_published");
+        settle(Duration::from_millis(100));
+        store.set_announcing(false);
+        for n in 1..=10 {
+            store.advance_published_ts(ts(n)).unwrap();
+        }
+        settle(Duration::from_millis(300));
+        assert!(listener.times().is_empty(), "quiet at {interval:?}");
+        assert_eq!(watermark(&url), 10, "the watermark is still written");
+        store.set_announcing(true);
+        hear(&listener, 1, Duration::from_secs(5));
+        assert_eq!(listener.times().len(), 1, "one wake-up at {interval:?}");
+        store.advance_published_ts(ts(11)).unwrap();
+        hear(&listener, 2, Duration::from_secs(5));
+        assert_eq!(listener.times().len(), 2);
+        drop(listener);
+        store.advance_published_ts(ts(0)).ok();
+        // The next pass starts from a watermark of 11.
+        client(&url)
+            .batch_execute("DELETE FROM persistence_globals")
+            .unwrap();
+    }
+}

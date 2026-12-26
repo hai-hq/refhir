@@ -523,6 +523,10 @@ pub trait Persistence: PersistenceReader {
         false
     }
 
+    /// Writer side: whether to announce each publish to readers that wait in `wait_for_publish`.
+    /// On by default. Off while every reader hears of commits another way.
+    fn set_announcing(&self, _on: bool) {}
+
     fn reader(&self) -> Arc<dyn PersistenceReader>;
 
     /// Documents and index rows in one SQL transaction.

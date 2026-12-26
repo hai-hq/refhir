@@ -189,6 +189,11 @@ pub(crate) struct Manager {
     /// Set when a change to a tenant (its Health Cards, its address) could not be applied, until it
     /// is.
     cards_retry: AtomicBool,
+    /// With `commit_bus = "primary"`: the stream of the tenants this process writes, which a
+    /// standby has too, for when it takes one over.
+    stream: Option<Arc<refhir_server::CommitStream>>,
+    /// With `commit_bus = "primary"` on a replica: the one connection to the primary.
+    follower: Option<Arc<refhir_server::CommitFollower>>,
 }
 
 /// Runs the process: serves `listener` (and the admin listener, if any) until told to stop.
@@ -283,6 +288,18 @@ pub(crate) fn run(
         default_limits: cfg.tenants.limits.clone(),
         admin_separate: cfg.tenants.admin_bind.is_some(),
     });
+    let streaming = cfg.commit_bus == crate::config::CommitBusKind::Primary;
+    let secret = cfg.cluster_secret.clone().unwrap_or_default();
+    let stream =
+        (streaming && role != Role::Replica).then(|| refhir_server::CommitStream::new(&secret));
+    let follower = match (streaming && role == Role::Replica, &cfg.primary_url) {
+        (true, Some(primary)) => Some(refhir_server::CommitFollower::new(primary, &secret, true)?),
+        _ => None,
+    };
+    if let Some(follower) = &follower {
+        let follower = follower.clone();
+        host.set_commit_stream_status(move || follower.status());
+    }
     let manager = Arc::new_cyclic(|me| Manager {
         me: me.clone(),
         dcr_secret: cfg.smart_dcr_token.clone().unwrap_or_default(),
@@ -299,6 +316,8 @@ pub(crate) fn run(
         default_share,
         warm_up_started: AtomicBool::new(false),
         cards_retry: AtomicBool::new(false),
+        stream: stream.clone(),
+        follower,
         cfg,
     });
     host.set_admin(manager.clone());
@@ -340,7 +359,10 @@ pub(crate) fn run(
         manager.clone().start_warm_up();
     }
 
-    let router = host.router();
+    let router = match &stream {
+        Some(stream) => stream.router().merge(host.router()),
+        None => host.router(),
+    };
     let admin_router = host.admin_router();
     runtime.block_on(async move {
         let main = axum::serve(
@@ -817,7 +839,14 @@ impl Manager {
             let (loaded, version) = Catalog::open_consistent(store.as_ref(), CatalogClock::Stable)
                 .map_err(|err| err.to_string())?;
             let catalog = Arc::new(RwLock::new(loaded));
-            db.start_refresher(crate::REPLICA_NOTIFIED_REFRESH);
+            match &self.follower {
+                Some(follower) => {
+                    let _enter = self.runtime.enter();
+                    let source = follower.source(Some(name.to_string()), as_persistence.clone());
+                    db.start_follower(source, crate::REPLICA_NOTIFIED_REFRESH);
+                }
+                None => db.start_refresher(crate::REPLICA_NOTIFIED_REFRESH),
+            }
             watcher = Some(refhir_fhir::watch_catalog(
                 store.clone(),
                 &catalog,
@@ -1034,6 +1063,9 @@ impl Manager {
         lease_guard.0 = None;
         // The server starts tasks on the runtime.
         let _enter = self.runtime.enter();
+        if let (Some(stream), false) = (&self.stream, replica) {
+            stream.attach(Some(name.to_string()), &db);
+        }
         let app = refhir_server::tenant_app(db.clone(), catalog.clone(), store, config);
         Ok(Some(Opened {
             persistence,
@@ -1074,6 +1106,12 @@ impl Manager {
             .expect("entries")
             .get_mut(name)
             .and_then(|entry| entry.opened.take());
+        if let Some(stream) = &self.stream {
+            stream.detach(&Some(name.to_string()));
+        }
+        if let Some(follower) = &self.follower {
+            follower.forget(&Some(name.to_string()));
+        }
         if let Some(opened) = opened {
             self.runtime.block_on(opened.app.shut_down());
             if let Some(watcher) = opened.watcher.lock().expect("watcher").take() {
