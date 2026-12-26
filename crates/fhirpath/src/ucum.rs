@@ -140,14 +140,25 @@ fn apply_side(
         let (prefix, base) = split_prefix(atom);
         let (exp, next) = take_exp(next);
         rest = next;
-        *factor *= prefix;
         let canonical = canonical_base(base)?;
-        *factor *= canonical.1;
+        *factor *= power(prefix * canonical.1, sign * exp);
         if canonical.0 != "1" {
             *dim.entry(canonical.0.into()).or_insert(0) += sign * exp;
         }
     }
     Some(())
+}
+
+fn power(base: Decimal, exp: i32) -> Decimal {
+    let mut out = Decimal::ONE;
+    for _ in 0..exp.unsigned_abs() {
+        out *= base;
+    }
+    if exp < 0 {
+        Decimal::ONE / out
+    } else {
+        out
+    }
 }
 
 fn canonical_base(base: &str) -> Option<(&str, Decimal)> {
@@ -295,6 +306,20 @@ mod tests {
         assert_eq!((lb.0.as_str(), lb.1), ("g", Decimal::new(45359237, 5)));
         assert_eq!(canonical("mg/dL").expect("mg/dL").0, "g/l");
         assert_eq!(canonical("/min").expect("/min").0, "1/s");
+    }
+
+    #[test]
+    fn a_denominator_divides_and_an_exponent_multiplies() {
+        let factor = |code| canonical(code).expect(code).1;
+        assert_eq!(factor("mg/dL"), Decimal::new(1, 2));
+        assert_eq!(factor("g/dL"), Decimal::from(10));
+        assert_eq!(factor("kg/m2"), Decimal::from(1000));
+        assert_eq!(factor("cm2"), Decimal::new(1, 4));
+        assert_eq!(factor("/min").round_dp(6), Decimal::new(16667, 6));
+        assert_eq!(
+            (factor("mm/h") * Decimal::from(3600)).round_dp(12),
+            Decimal::new(1, 3)
+        );
     }
 
     #[test]
