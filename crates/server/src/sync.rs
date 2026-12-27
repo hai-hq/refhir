@@ -1586,7 +1586,7 @@ async fn send_text(
     sink: &mut (impl SinkExt<Message, Error = axum::Error> + Unpin),
     text: String,
 ) -> Result<(), ()> {
-    sink.send(Message::Text(text)).await.map_err(|_| ())
+    sink.send(Message::Text(text.into())).await.map_err(|_| ())
 }
 
 #[derive(Deserialize)]

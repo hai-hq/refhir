@@ -8,7 +8,7 @@ fn note(body: &str) -> Note {
     Note {
         ts: Timestamp::ZERO,
         event: Arc::from("event"),
-        body: Arc::from(body),
+        body: body.to_owned().into(),
         at: Instant::now(),
         channel: 0,
     }

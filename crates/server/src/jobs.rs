@@ -21,6 +21,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use axum::extract::ws::Utf8Bytes;
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -1417,7 +1418,7 @@ pub(super) struct Note {
     ts: Timestamp,
     /// The same however often it is sent: the commit, and the version of the resource.
     event: Arc<str>,
-    body: Arc<str>,
+    body: Utf8Bytes,
     /// When it was matched.
     at: Instant,
     /// [`channel_of`] the Subscription at the commit.
@@ -1928,9 +1929,9 @@ fn send_notifications(relay: &Relay, sends: Vec<Sending>, from: Timestamp, to: T
 /// is a Subscription. Its `channel.header` entries are credentials for its own receiver, so they
 /// are left out of what another Subscription's receiver is sent (a Subscription whose criteria
 /// are `Subscription` is notified of every other one).
-fn notification_body(type_name: &str, resource: &Value, text: &str) -> Arc<str> {
+fn notification_body(type_name: &str, resource: &Value, text: &str) -> Utf8Bytes {
     if type_name != "Subscription" {
-        return text.into();
+        return text.to_owned().into();
     }
     let mut resource = resource.clone();
     if let Some(channel) = resource.get_mut("channel").and_then(Value::as_object_mut) {
@@ -1952,19 +1953,19 @@ const SOCKET_QUEUE: usize = 1024;
 
 /// Where delivery puts one listener's notifications.
 struct SocketSender {
-    tx: tokio::sync::mpsc::UnboundedSender<Arc<str>>,
+    tx: tokio::sync::mpsc::UnboundedSender<Utf8Bytes>,
     waiting: Arc<AtomicUsize>,
 }
 
 /// One `$websocket` client's notifications, in order.
 pub struct SocketListener {
-    rx: tokio::sync::mpsc::UnboundedReceiver<Arc<str>>,
+    rx: tokio::sync::mpsc::UnboundedReceiver<Utf8Bytes>,
     waiting: Arc<AtomicUsize>,
 }
 
 impl SocketListener {
     /// The next notification; `None` once the listener has been let go.
-    pub async fn recv(&mut self) -> Option<Arc<str>> {
+    pub async fn recv(&mut self) -> Option<Utf8Bytes> {
         let next = self.rx.recv().await;
         if next.is_some() {
             self.waiting.fetch_sub(1, Ordering::Relaxed);
@@ -1973,7 +1974,7 @@ impl SocketListener {
     }
 
     #[cfg(test)]
-    fn try_recv(&mut self) -> Option<Arc<str>> {
+    fn try_recv(&mut self) -> Option<Utf8Bytes> {
         let next = self.rx.try_recv().ok();
         if next.is_some() {
             self.waiting.fetch_sub(1, Ordering::Relaxed);

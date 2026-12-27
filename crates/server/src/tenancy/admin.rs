@@ -332,10 +332,10 @@ pub trait TenantAdmin: Send + Sync {
 pub(super) fn routes() -> Router<Arc<TenantHost>> {
     Router::new()
         .route("/tenants", get(list).post(create))
-        .route("/tenants/:name", get(read).patch(update).delete(remove))
-        .route("/tenants/:name/restore", post(restore))
+        .route("/tenants/{name}", get(read).patch(update).delete(remove))
+        .route("/tenants/{name}/restore", post(restore))
         .route(
-            "/tenants/:name/health-cards/rotate",
+            "/tenants/{name}/health-cards/rotate",
             post(rotate_health_cards),
         )
         .route("/metrics", get(metrics))

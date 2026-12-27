@@ -429,102 +429,105 @@ pub fn tenant_app(
         .route("/_requests", get(crate::governance::requests))
         .route("/$export", post(export_system))
         .route("/$changes", get(crate::feed::changes))
-        .route("/export/:job", get(export_status))
-        .route("/export/:job/file", get(export_file))
+        .route("/export/{job}", get(export_status))
+        .route("/export/{job}/file", get(export_file))
         .route("/", post(bundle_post))
         .route(
-            "/:resource_type",
+            "/{resource_type}",
             get(search)
                 .post(create)
                 .put(conditional_update)
                 .delete(conditional_delete),
         )
-        .route("/:resource_type/_history", get(type_history))
-        .route("/:resource_type/$validate", post(validate_op))
-        .route("/:resource_type/$populate", post(populate_type))
-        .route("/:resource_type/$assemble", post(assemble_type))
-        .route("/:resource_type/$next-question", post(next_question_type))
-        .route("/:resource_type/$behavior", post(behavior_type))
-        .route("/:resource_type/$extract", post(extract_type))
-        .route("/:resource_type/$install", post(install_op))
+        .route("/{resource_type}/_history", get(type_history))
+        .route("/{resource_type}/$validate", post(validate_op))
+        .route("/{resource_type}/$populate", post(populate_type))
+        .route("/{resource_type}/$assemble", post(assemble_type))
+        .route("/{resource_type}/$next-question", post(next_question_type))
+        .route("/{resource_type}/$behavior", post(behavior_type))
+        .route("/{resource_type}/$extract", post(extract_type))
+        .route("/{resource_type}/$install", post(install_op))
         .route(
-            "/:resource_type/$expand",
+            "/{resource_type}/$expand",
             post(expand_op).get(terminology_get),
         )
-        .route("/:resource_type/$expandability", post(expandability_op))
+        .route("/{resource_type}/$expandability", post(expandability_op))
         .route(
-            "/:resource_type/$validate-code",
+            "/{resource_type}/$validate-code",
             post(validate_code_op).get(terminology_get),
         )
         .route(
-            "/:resource_type/$lookup",
+            "/{resource_type}/$lookup",
             post(lookup_op).get(terminology_get),
         )
         .route(
-            "/:resource_type/$translate",
+            "/{resource_type}/$translate",
             post(translate_op).get(terminology_get),
         )
         .route(
-            "/:resource_type/$subsumes",
+            "/{resource_type}/$subsumes",
             post(subsumes_op).get(terminology_get),
         )
-        .route("/:resource_type/$match", post(match_op))
-        .route("/:resource_type/$submit", post(submit_op))
-        .route("/:resource_type/$export", post(export_type))
+        .route("/{resource_type}/$match", post(match_op))
+        .route("/{resource_type}/$submit", post(submit_op))
+        .route("/{resource_type}/$export", post(export_type))
         .route(
-            "/:resource_type/$summary",
+            "/{resource_type}/$summary",
             get(summary_type).post(summary_type),
         )
-        .route("/:resource_type/:id/_history/:vid", get(vread))
-        .route("/:resource_type/:id/_history", get(instance_history))
-        .route("/:resource_type/:id/$meta", get(meta_get).post(meta_post))
-        .route("/:resource_type/:id/$validate", post(validate_instance))
+        .route("/{resource_type}/{id}/_history/{vid}", get(vread))
+        .route("/{resource_type}/{id}/_history", get(instance_history))
+        .route("/{resource_type}/{id}/$meta", get(meta_get).post(meta_post))
+        .route("/{resource_type}/{id}/$validate", post(validate_instance))
         .route(
-            "/:resource_type/:id/$expand",
+            "/{resource_type}/{id}/$expand",
             post(terminology_instance_post).get(terminology_get),
         )
         .route(
-            "/:resource_type/:id/$validate-code",
+            "/{resource_type}/{id}/$validate-code",
             post(terminology_instance_post).get(terminology_get),
         )
         .route(
-            "/:resource_type/:id/$subsumes",
+            "/{resource_type}/{id}/$subsumes",
             post(terminology_instance_post).get(terminology_get),
         )
         .route(
-            "/:resource_type/:id/$translate",
+            "/{resource_type}/{id}/$translate",
             post(terminology_instance_post).get(terminology_get),
         )
-        .route("/:resource_type/:id/$populate", post(populate_instance))
-        .route("/:resource_type/:id/$assemble", post(assemble_instance))
+        .route("/{resource_type}/{id}/$populate", post(populate_instance))
+        .route("/{resource_type}/{id}/$assemble", post(assemble_instance))
         .route(
-            "/:resource_type/:id/$next-question",
+            "/{resource_type}/{id}/$next-question",
             post(next_question_instance),
         )
-        .route("/:resource_type/:id/$behavior", post(behavior_instance))
-        .route("/:resource_type/:id/$extract", post(extract_instance))
-        .route("/:resource_type/:id/$apply", post(apply_op))
-        .route("/:resource_type/:id/$everything", get(everything))
-        .route("/:resource_type/:id/$document", get(document_op))
+        .route("/{resource_type}/{id}/$behavior", post(behavior_instance))
+        .route("/{resource_type}/{id}/$extract", post(extract_instance))
+        .route("/{resource_type}/{id}/$apply", post(apply_op))
+        .route("/{resource_type}/{id}/$everything", get(everything))
+        .route("/{resource_type}/{id}/$document", get(document_op))
         .route(
-            "/:resource_type/:id/$summary",
+            "/{resource_type}/{id}/$summary",
             get(summary_instance).post(summary_instance),
         )
         .route(
-            "/:resource_type/:id/$health-cards-issue",
+            "/{resource_type}/{id}/$health-cards-issue",
             post(health_cards_issue),
         )
         .route(
             "/health-cards/.well-known/jwks.json",
             get(health_cards_jwks),
         )
-        .route("/:resource_type/:id/$websocket", get(subscription_socket))
-        .route("/:resource_type/:id/$export", post(export_instance))
+        .route("/{resource_type}/{id}/$websocket", get(subscription_socket))
+        .route("/{resource_type}/{id}/$export", post(export_instance))
         .route(
-            "/:resource_type/:id",
+            "/{resource_type}/{id}",
             get(read).put(update).delete(remove).patch(patch_op),
         )
-        .route("/:resource_type/:id/:compartment", get(compartment_search));
+        .route(
+            "/{resource_type}/{id}/{compartment}",
+            get(compartment_search),
+        );
     // Without a store from the caller, SMART state lives in memory and ends with the process.
     let smart = config.smart.clone().unwrap_or_else(|| {
         let secret = config
@@ -2668,7 +2671,7 @@ async fn subscription_socket(
                     {
                         break;
                     }
-                    if sink.send(Message::Text(payload.to_string())).await.is_err() {
+                    if sink.send(Message::Text(payload)).await.is_err() {
                         break;
                     }
                 }
