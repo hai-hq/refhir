@@ -1682,6 +1682,26 @@ async fn the_admin_api_keeps_to_its_listener_and_shuts_out_guessing() {
     )
     .await;
     assert_eq!(shut.status, StatusCode::TOO_MANY_REQUESTS, "{}", shut.body);
+    // The guesses came from one address: the right token from another still works.
+    let mut elsewhere = Request::builder()
+        .method("GET")
+        .uri("/admin/tenants")
+        .header("authorization", &bearer)
+        .body(Body::empty())
+        .unwrap();
+    let peer: std::net::SocketAddr = "198.51.100.9:4000".parse().unwrap();
+    elsewhere
+        .extensions_mut()
+        .insert(axum::extract::ConnectInfo(peer));
+    let answered = admin.clone().oneshot(elsewhere).await.unwrap();
+    assert!(
+        !matches!(
+            answered.status(),
+            StatusCode::TOO_MANY_REQUESTS | StatusCode::UNAUTHORIZED
+        ),
+        "{}",
+        answered.status()
+    );
 }
 
 #[tokio::test]
