@@ -262,6 +262,8 @@ export interface HostOptions {
   /** The most bytes of files one manifest embeds together. The rest are given by `location`. */
   maxEmbeddedTotalBytes?: number;
   maxConcurrent?: number;
+  /** Uploads read at once. Each holds up to `maxFileBytes` in memory. */
+  maxConcurrentUploads?: number;
   trustProxy?: number;
   /** The addresses and ranges of the proxies in front: `X-Forwarded-For` is read only from a request
    * that came from one. Default, when `trustProxy` is more than 0: loopback and the private ranges. */

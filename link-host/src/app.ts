@@ -70,6 +70,7 @@ export const DEFAULTS = Object.freeze({
   maxEmbeddedBytes: 512 * 1024,
   maxEmbeddedTotalBytes: 1024 * 1024,
   maxConcurrent: 200,
+  maxConcurrentUploads: 8,
   trustProxy: 0,
   rateLimits: Object.freeze({ public: 120, perLink: 60, management: 300, create: 60, authFailures: 10 }) as RateLimits,
 });
@@ -240,6 +241,7 @@ export async function createHost(options: HostOptions): Promise<Host> {
     maxEmbeddedBytes = DEFAULTS.maxEmbeddedBytes,
     maxEmbeddedTotalBytes = DEFAULTS.maxEmbeddedTotalBytes,
     maxConcurrent = DEFAULTS.maxConcurrent,
+    maxConcurrentUploads = DEFAULTS.maxConcurrentUploads,
     trustProxy = DEFAULTS.trustProxy,
     trustedProxies,
     requirePasscode = false,
@@ -558,6 +560,7 @@ export async function createHost(options: HostOptions): Promise<Host> {
     });
   }
 
+  let uploading = 0;
   async function putFile(c: C, ctx: Ctx): Promise<Response> {
     const id = c.req.param('id')!;
     ctx.link = id;
@@ -576,7 +579,17 @@ export async function createHost(options: HostOptions): Promise<Host> {
     const full = () => new Refused(409, { error: `a link holds up to ${first.maxFiles} files` });
     if (first.files.length >= first.maxFiles) throw full();
     // The file is read before the link is taken, so a slow upload cannot hold up a manifest.
-    const text = (await readBody(c.req.raw, first.maxFileBytes)).trim();
+    if (uploading >= maxConcurrentUploads) {
+      metrics.count('shl_rate_limited_total', { bucket: 'uploads' });
+      throw new Refused(503, { error: 'busy: try again' }, { 'retry-after': '1' });
+    }
+    uploading += 1;
+    let text: string;
+    try {
+      text = (await readBody(c.req.raw, first.maxFileBytes)).trim();
+    } finally {
+      uploading -= 1;
+    }
     if (!looksEncrypted(text)) {
       throw new Refused(400, {
         error: 'a file has to be a compact JWE (alg dir, enc A256GCM): this host stores only encrypted files',

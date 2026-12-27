@@ -215,6 +215,32 @@ describe('how often a host may be asked', () => {
       expect((await makeLink(host, {}, ADMIN)).status).toBe(201); // asking after a link that does not exist is not a failed login
     }));
 
+  it('turns away an upload past the uploads it reads at once, and still answers other requests', async () => {
+    await using({ maxConcurrentUploads: 1 }, async (host) => {
+      const sockets: ReturnType<typeof rawRequest>[] = [];
+      try {
+        const link = (await makeLink(host)).json;
+        sockets.push(
+          rawRequest(
+            host.port,
+            [`POST /shl/${link.id}/file HTTP/1.1`, `Host: 127.0.0.1:${host.port}`, `Authorization: Bearer ${link.manageToken}`, 'Content-Length: 500', '', 'only-a-little'].join('\r\n'),
+          ),
+        );
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        const second = await call(`${host.base}/shl/${link.id}/file`, { method: 'POST', token: link.manageToken, body: 'x' });
+        expect(second.status).toBe(503);
+        expect(second.headers.get('retry-after')).toBe('1');
+        expect((await manifest(`${host.base}/shl/${link.id}`, { recipient: 'r' })).status).toBe(200);
+        for (const socket of sockets) socket.destroy();
+        await new Promise((resolve) => setTimeout(resolve, 200));
+        const after = await call(`${host.base}/shl/${link.id}/file`, { method: 'POST', token: link.manageToken, body: 'x' });
+        expect(after.status).toBe(400);
+      } finally {
+        for (const socket of sockets) socket.destroy();
+      }
+    });
+  });
+
   it('is told to come back by a host that is full, which still answers its probes, and one slow upload does not hold up the rest', async () => {
     await using({ maxConcurrent: 2 }, async (host) => {
       const sockets: ReturnType<typeof rawRequest>[] = [];

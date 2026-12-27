@@ -207,6 +207,7 @@ export function loadConfig(env: Env = process.env, { read = (file: string) => re
     maxEmbeddedBytes: number('MAX_EMBEDDED_BYTES', DEFAULTS.maxEmbeddedBytes),
     maxEmbeddedTotalBytes: number('MAX_EMBEDDED_TOTAL_BYTES', DEFAULTS.maxEmbeddedTotalBytes),
     maxConcurrent: number('MAX_CONCURRENT', DEFAULTS.maxConcurrent, { min: 1, max: 100000 }),
+    maxConcurrentUploads: number('MAX_CONCURRENT_UPLOADS', DEFAULTS.maxConcurrentUploads, { min: 1, max: 100000 }),
     rateLimits: {
       public: number('RATE_LIMIT_PUBLIC', DEFAULTS.rateLimits.public),
       perLink: number('RATE_LIMIT_PER_LINK', DEFAULTS.rateLimits.perLink),

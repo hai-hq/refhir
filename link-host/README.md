@@ -209,6 +209,7 @@ addresses of one network are one caller.
 | `RATE_LIMIT_CREATE` | The links one client may make in a minute. Default 60. |
 | `RATE_LIMIT_AUTH_FAILURES` | Wrong tokens from one address in five minutes before it is shut out of what needs a token, for the rest of the five minutes, even with the right one. Default 10. A shut-out is never forgotten early. When the host already counts 10,000 addresses, it counts each new address with the others of its network: the `/24` of an IPv4 address, or the `/48` of an IPv6 address. A flood of new addresses then shuts out its own networks only, and callers from other networks keep their access. `shl_rate_limit_overflow_total` counts the requests counted this way. |
 | `MAX_CONCURRENT` | Requests at once. More are told to come back. Default 200. |
+| `MAX_CONCURRENT_UPLOADS` | File uploads at once. More are told to come back. Default 8. |
 
 ### Logging, counts and stopping
 
@@ -405,8 +406,8 @@ Things it cannot do, which are for the sender and the deployment:
 - **Back up the database**, with `pg_dump` or `refhir-link-host backup`. It holds each link's settings
   and its encrypted files, and no key and nothing readable.
 - **Limit its memory.** The compose files set `mem_limit: 1g` and `NODE_OPTIONS=--max-old-space-size=768`.
-  The host holds each file in memory while it receives or sends it, so allow about
-  `MAX_CONCURRENT` × `MAX_FILE_BYTES` × 2 in the worst case, or lower `MAX_CONCURRENT`.
+  The host holds each file in memory while it receives or sends it. Allow about
+  `MAX_CONCURRENT_UPLOADS` × `MAX_FILE_BYTES` × 3 for uploads, or lower `MAX_CONCURRENT_UPLOADS`.
 - **Run several copies**, and replace them whenever you like: a new one may start before the old one
   stops, and they share the one database. With Postgres they can be on any machines; with SQLite, on
   the one. Limits are counted by each copy, so a caller may ask each copy its share.
