@@ -518,8 +518,7 @@ async fn a_patient_token_reads_no_other_patient_through_a_form() {
             {"name": "subject", "valueString": subject}
         ]});
         for uri in ["/Questionnaire/$populate", "/Questionnaire/nope/$populate"] {
-            let (status, text) =
-                call(&app, "POST", uri, "p1-reader", Some(&body), &[]).await;
+            let (status, text) = call(&app, "POST", uri, "p1-reader", Some(&body), &[]).await;
             assert!(
                 !text.contains("secret-weight") && !text.contains("Observation/w2"),
                 "{uri} {subject}: {status} {text}"

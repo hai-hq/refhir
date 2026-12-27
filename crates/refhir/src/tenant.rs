@@ -521,7 +521,14 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(parsed.postgres.as_deref(), Some("host=y"));
-        assert!(parse(&args(&["list", "--postgres", "host=x", "--postgres-file", path])).is_err());
+        assert!(parse(&args(&[
+            "list",
+            "--postgres",
+            "host=x",
+            "--postgres-file",
+            path
+        ]))
+        .is_err());
         std::fs::remove_file(&file).unwrap();
         let parsed = parse(&args(&["delete", "acme", "--yes"])).unwrap().unwrap();
         assert!(matches!(parsed.command, Command::Delete(_)) && parsed.yes);

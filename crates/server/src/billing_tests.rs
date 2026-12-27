@@ -1831,10 +1831,12 @@ async fn a_repeated_submission_answers_only_a_token_that_may_read_the_response()
     let submission = |key: &str| {
         let mut claim = claim("claim");
         claim["identifier"] = json!([{"system": "http://example.org/resubmitted", "value": key}]);
-        parameters(json!({"resourceType": "Bundle", "type": "transaction", "entry": [
-            {"resource": claim, "request": {"method": "POST", "url": "Claim",
-                "ifNoneExist": format!("identifier=http://example.org/resubmitted|{key}")}}
-        ]}))
+        parameters(
+            json!({"resourceType": "Bundle", "type": "transaction", "entry": [
+                {"resource": claim, "request": {"method": "POST", "url": "Claim",
+                    "ifNoneExist": format!("identifier=http://example.org/resubmitted|{key}")}}
+            ]}),
+        )
     };
     let (status, body) = submit_as("resubmitter", "Claim", submission("hidden")).await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -1846,5 +1848,8 @@ async fn a_repeated_submission_answers_only_a_token_that_may_read_the_response()
     assert_eq!(status, StatusCode::OK, "{first}");
     let (status, again) = submit_as("resubmitter-who-reads", "Claim", submission("shown")).await;
     assert_eq!(status, StatusCode::OK, "{again}");
-    assert_eq!(again["entry"][0]["resource"]["id"], first["entry"][0]["resource"]["id"]);
+    assert_eq!(
+        again["entry"][0]["resource"]["id"],
+        first["entry"][0]["resource"]["id"]
+    );
 }
