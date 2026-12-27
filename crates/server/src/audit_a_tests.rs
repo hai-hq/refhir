@@ -527,3 +527,42 @@ async fn a_patient_token_reads_no_other_patient_through_a_form() {
         }
     }
 }
+
+#[tokio::test]
+async fn a_token_that_expires_while_its_body_arrives_keeps_its_compartment() {
+    use axum::body::{Body, Bytes};
+    use futures_util::StreamExt;
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    let (app, smart) = app_with(|_| {});
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    smart.install_token_exp("p1-brief", &["patient/*.read"], Some("p1"), now + 2);
+    let batch = json!({"resourceType": "Bundle", "type": "batch", "entry": [
+        {"request": {"method": "GET", "url": "Observation"}}
+    ]})
+    .to_string();
+    let (head, tail) = batch.split_at(batch.len() / 2);
+    let (head, tail) = (head.to_string(), tail.to_string());
+    let chunks = futures_util::stream::iter([Ok::<_, std::io::Error>(Bytes::from(head))]).chain(
+        futures_util::stream::once(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+            Ok(Bytes::from(tail))
+        }),
+    );
+    let request = axum::http::Request::builder()
+        .method("POST")
+        .uri("/")
+        .header("authorization", "Bearer p1-brief")
+        .header("content-type", "application/fhir+json")
+        .body(Body::from_stream(chunks))
+        .unwrap();
+    let response = app.oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let text = String::from_utf8_lossy(&bytes);
+    assert!(!text.contains("\"o2\""), "{status}: {text}");
+}
