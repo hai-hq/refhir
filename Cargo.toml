@@ -58,6 +58,13 @@ hmac = "0.12"
 toml = "1"
 unicode-normalization = "0.1"
 
+# One codegen unit and thin LTO let the compiler inline across crates, at the cost of a longer
+# release build. Panics must unwind: a panic in spawn_blocking work becomes an error response.
+[profile.release]
+lto = "thin"
+codegen-units = 1
+panic = "unwind"
+
 # Full debug info made each test binary over 100 MB. Line tables keep file and line numbers in backtraces.
 [profile.dev]
 debug = "line-tables-only"

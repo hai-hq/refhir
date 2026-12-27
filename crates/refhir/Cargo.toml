@@ -25,6 +25,11 @@ toml = { workspace = true }
 axum = { workspace = true }
 serde_json = { workspace = true }
 ureq = { workspace = true }
+mimalloc = { version = "3", optional = true }
+
+[features]
+# The mimalloc global allocator instead of the system one. See docs/development.md.
+mimalloc = ["dep:mimalloc"]
 
 [dev-dependencies]
 refhir-fhir = { path = "../fhir", features = ["fake-s3"] }
