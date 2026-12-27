@@ -10,6 +10,7 @@ fn note(body: &str) -> Note {
         event: Arc::from("event"),
         body: Arc::from(body),
         at: Instant::now(),
+        channel: 0,
     }
 }
 
