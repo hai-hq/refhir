@@ -1831,6 +1831,8 @@ async fn a_repeated_submission_answers_only_a_token_that_may_read_the_response()
     let submission = |key: &str| {
         let mut claim = claim("claim");
         claim["identifier"] = json!([{"system": "http://example.org/resubmitted", "value": key}]);
+        // Not Patient/billed, whose claims another test on this server counts.
+        claim["patient"] = json!({"reference": "Patient/put-patient"});
         parameters(
             json!({"resourceType": "Bundle", "type": "transaction", "entry": [
                 {"resource": claim, "request": {"method": "POST", "url": "Claim",
