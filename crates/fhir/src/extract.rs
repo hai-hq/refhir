@@ -2917,6 +2917,7 @@ fn chain_of(expr: &Expr) -> Option<(Vec<String>, Option<String>)> {
             focus: Some(focus),
             name,
             args,
+            ..
         } => {
             let (mut chain, cast) = chain_of(focus)?;
             match name.as_str() {

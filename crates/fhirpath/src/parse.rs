@@ -2,7 +2,7 @@
 
 use rust_decimal::Decimal;
 
-use crate::ast::{BinOp, Expr, UnaryOp};
+use crate::ast::{BinOp, Expr, Func, UnaryOp};
 use crate::error::Error;
 use crate::value::Temporal;
 
@@ -275,6 +275,7 @@ impl Parser {
                     self.grow()?;
                     expr = Expr::Call {
                         focus: Some(Box::new(expr)),
+                        func: Func::of(&name),
                         name,
                         args,
                     };
@@ -352,6 +353,7 @@ impl Parser {
                 let args = self.parse_args(&name)?;
                 return Ok(Expr::Call {
                     focus: None,
+                    func: Func::of(&name),
                     name,
                     args,
                 });
