@@ -1572,6 +1572,9 @@ impl TenantAdmin for Manager {
                  for testing) and start it again",
             ));
         }
+        if let Some(refusal) = crate::open_tenant_refusal(&self.cfg, settings.smart) {
+            return Err(AdminError::invalid(refusal));
+        }
         check_package_specs(&settings.packages)?;
         self.refuse_taken_address(
             &request.name,

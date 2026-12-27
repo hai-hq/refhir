@@ -7,10 +7,14 @@ use std::path::Path;
 
 use std::process::ExitCode;
 
-use crate::config::{database_value, discover_config_path, load_file, ResolvedConfig};
+use crate::config::{
+    database_value, discover_config_path, load_file, postgres_url_from_env, read_secret_file,
+    ResolvedConfig,
+};
 
 pub const HELP: &str = "\
-refhir migrate --status | --dry-run | --apply [--config path] [--sqlite path | --postgres url]
+refhir migrate --status | --dry-run | --apply [--config path]
+               [--sqlite path | --postgres url | --postgres-file path]
 
 Reports the schema version of the database the server would open (the same file, environment
 and flags as `refhir`) and what starting this build would do to it. Nothing is changed, and a
@@ -20,6 +24,9 @@ SQLite file that does not exist is not created.
   --dry-run   the same, plus the SQL that would run
   --apply     Postgres only: apply them, as startup would, and exit. Run it as the role that
               owns the tables when the server connects as a role that may not change them
+
+--postgres-file reads the URL from a file, so other users of the machine do not see it in the
+process list. REFHIR_POSTGRES_URL_FILE does the same.
 
 The server applies pending migrations itself at startup, in one transaction. Migrations are
 not reversible: take a backup first.
@@ -101,6 +108,14 @@ fn inspect(args: &[String]) -> Result<bool, Box<dyn std::error::Error>> {
                 )?);
                 databases += 1;
             }
+            "--postgres-file" => {
+                let path = database_value(
+                    "--postgres-file",
+                    take(args, &mut index, "--postgres-file")?,
+                )?;
+                postgres = Some(read_secret_file("--postgres-file", &path)?);
+                databases += 1;
+            }
             other => {
                 return Err(format!("unknown argument {other} (see refhir migrate --help)").into())
             }
@@ -123,10 +138,7 @@ fn inspect(args: &[String]) -> Result<bool, Box<dyn std::error::Error>> {
     }
     // Only the database setting is read from the environment: the rest of `apply_env` validates
     // settings (role, pool size) that have nothing to do with looking at a schema.
-    if let Some(url) = std::env::var("REFHIR_POSTGRES_URL")
-        .ok()
-        .filter(|url| !url.is_empty())
-    {
+    if let Some(url) = postgres_url_from_env()? {
         cfg.postgres = Some(url);
         cfg.memory = false;
         cfg.sqlite = None;

@@ -20,8 +20,9 @@ use std::process::ExitCode;
 use std::sync::{Arc, RwLock};
 
 use config::{
-    apply_env, check_release_matches_database, database_value, discover_config_path, load_file,
-    release_from_plan, CommitBusKind, FhirRelease, PackagePlan, ResolvedConfig, Role,
+    apply_env, check_release_matches_database, database_value, discover_config_path, file_warnings,
+    load_file, read_secret_file, readable_by_others, release_from_plan, CommitBusKind, FhirRelease,
+    PackagePlan, ResolvedConfig, Role,
 };
 use refhir_database::Database;
 use refhir_fhir::{Catalog, CatalogClock};
@@ -79,14 +80,19 @@ type Stores = (
     Arc<dyn GovernanceStore>,
 );
 
+/// The runtime that serves requests. Every engine call runs on its blocking pool.
+fn build_runtime(cfg: &ResolvedConfig) -> std::io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .max_blocking_threads(cfg.max_blocking_threads)
+        .thread_keep_alive(cfg.blocking_keep_alive)
+        .build()
+}
+
 /// Startup runs on this thread, outside the runtime: the synchronous Postgres client refuses
 /// to block on a thread that belongs to one. The runtime only serves requests and runs the
 /// small bootstrap server; `enter` lets startup spawn onto it.
 fn serve(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()?;
-    let _enter = runtime.enter();
     let mut cfg = ResolvedConfig::defaults();
     let mut config_path: Option<std::path::PathBuf> = None;
     let mut cli_packages = Vec::new();
@@ -158,6 +164,11 @@ fn serve(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
                 )?));
                 cli_databases += 1;
             }
+            "--postgres-file" => {
+                index += 1;
+                cli_postgres = Some(Some(secret_flag(&args, index, "--postgres-file")?));
+                cli_databases += 1;
+            }
             "--package" => {
                 index += 1;
                 cli_packages.push(required(&args, index, "--package")?);
@@ -195,6 +206,19 @@ fn serve(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
                 index += 1;
                 cli_smart_confidential_secret =
                     Some(Some(required(&args, index, "--smart-confidential-secret")?));
+            }
+            "--smart-dcr-token-file" => {
+                index += 1;
+                cli_smart_dcr_token =
+                    Some(Some(secret_flag(&args, index, "--smart-dcr-token-file")?));
+            }
+            "--smart-confidential-secret-file" => {
+                index += 1;
+                cli_smart_confidential_secret = Some(Some(secret_flag(
+                    &args,
+                    index,
+                    "--smart-confidential-secret-file",
+                )?));
             }
             "--smart-demo-login" => cli_demo_login = true,
             "--oidc-issuer" => {
@@ -269,10 +293,12 @@ fn serve(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
 
     let file_path = discover_config_path(config_path.as_deref());
     let mut unknown_sections = Vec::new();
+    let mut file_notes = Vec::new();
     if let Some(path) = &file_path {
         let file = load_file(path)?;
         cfg.apply_file(&file)?;
         unknown_sections = file.unknown.keys().cloned().collect();
+        file_notes = file_warnings(path, &file);
     }
     apply_env(&mut cfg)?;
 
@@ -391,6 +417,8 @@ fn serve(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     if cfg.sqlite.is_some() && cfg.memory {
         return Err(ONE_DATABASE.into());
     }
+    let runtime = build_runtime(&cfg)?;
+    let _enter = runtime.enter();
 
     let default_filter = if cfg.trace_engine {
         "info,refhir_server=info,refhir_engine=debug"
@@ -412,12 +440,8 @@ fn serve(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
              check its spelling"
         );
     }
-    if cfg.governance.proxy.trusted_hops > 0 && cfg.governance.proxy.trusted_peers.is_empty() {
-        tracing::warn!(
-            "[server] trusted_proxy_hops is set without trusted_proxy_peers, so X-Forwarded-For \
-             is believed on every connection: a client that reaches this server directly can \
-             choose, or frame, an address. List the networks your proxies connect from"
-        );
+    for note in file_notes {
+        tracing::warn!("{note}");
     }
     if cfg.trace_engine {
         tracing::info!("reactive engine tracing enabled (target refhir_engine=debug)");
@@ -425,6 +449,9 @@ fn serve(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
 
     check_tenant(&cfg)?;
     check_open_access(&cfg)?;
+    check_oidc_needs_smart(&cfg)?;
+    check_proxy_peers(&cfg)?;
+    check_signing_key_passphrase(&cfg, env_value("REFHIR_SIGNING_KEY_PASSPHRASE").is_some())?;
     if cfg.auth && !cfg.tenants.serve_all {
         // Settings that can be checked up front are, before any package install.
         let loopback = cfg.bind.parse::<SocketAddr>()?.ip().is_loopback();
@@ -484,10 +511,15 @@ fn serve(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     let listener = TcpListener::from_std(std_listener)?;
     tracing::info!("{} listening on http://{addr}, not ready yet", role.name());
     if open_to_anyone(&cfg, addr) {
+        let what = if cfg.tenants.serve_all {
+            "a tenant without SMART"
+        } else {
+            "it"
+        };
         tracing::warn!(
             "SMART authorization is off and the server listens on {addr} (allow_unauthenticated): \
-             anyone who can reach it can read, change and delete every resource, so a gateway in \
-             front must decide who gets through"
+             anyone who can reach {what} can read, change and delete every resource, so a gateway \
+             in front must decide who gets through"
         );
     }
     if cfg.tenants.serve_all {
@@ -795,6 +827,12 @@ fn load_health_cards_key(
     let warning = health_cards_address(cfg.public_url.as_deref(), loopback)?;
     let mut key = refhir_server::IssuerKey::from_file(path)
         .map_err(|err| format!("[health_cards] key_file {path}: {err}"))?;
+    if readable_by_others(Path::new(path)) {
+        tracing::warn!(
+            "[health_cards] key_file {path} holds a private key and other users can read it: run \
+             chmod 600 on it"
+        );
+    }
     // A card names the issuer set, so the warning about the address it would name does not apply.
     // The links in an answer are still addresses of this server, which needs `public_url` to say.
     match &cfg.health_cards_issuer {
@@ -1002,9 +1040,10 @@ fn wait_for_signing_key(tables: &refhir_server::SmartStore) {
 }
 
 /// Whether this process serves without SMART on an address other than loopback: every request
-/// may read and change everything. (A host of many tenants keeps SMART per tenant.)
+/// may read and change everything. On a host of many tenants, SMART off is the default of a new
+/// tenant.
 fn open_to_anyone(cfg: &ResolvedConfig, addr: SocketAddr) -> bool {
-    !cfg.auth && !cfg.tenants.serve_all && !addr.ip().is_loopback()
+    !cfg.auth && !addr.ip().is_loopback()
 }
 
 /// Without SMART, a server reachable from other machines lets anyone read, change and delete
@@ -1013,15 +1052,94 @@ fn open_to_anyone(cfg: &ResolvedConfig, addr: SocketAddr) -> bool {
 fn check_open_access(cfg: &ResolvedConfig) -> Result<(), Box<dyn std::error::Error>> {
     let addr = cfg.bind.parse::<SocketAddr>()?;
     if open_to_anyone(cfg, addr) && !cfg.allow_unauthenticated {
+        let what = if cfg.tenants.serve_all {
+            "a tenant created without SMART is open, so anyone could read, change and delete its \
+             resources"
+        } else {
+            "anyone could read, change and delete every resource"
+        };
         return Err(format!(
             "SMART authorization is off and --bind {addr} is reachable from other machines, so \
-             anyone could read, change and delete every resource. Turn SMART on (--smart, or \
-             [smart] enabled = true), bind 127.0.0.1, or, if a gateway in front decides who gets \
-             through, set [server] allow_unauthenticated = true (REFHIR_ALLOW_UNAUTHENTICATED=1)"
+             {what}. Turn SMART on (--smart, or [smart] enabled = true), bind 127.0.0.1, or, if a \
+             gateway in front decides who gets through, set [server] allow_unauthenticated = true \
+             (REFHIR_ALLOW_UNAUTHENTICATED=1)"
         )
         .into());
     }
     Ok(())
+}
+
+/// Why a host of many tenants must not create a tenant with SMART `smart`, if it must not.
+pub(crate) fn open_tenant_refusal(cfg: &ResolvedConfig, smart: bool) -> Option<String> {
+    let addr = cfg.bind.parse::<SocketAddr>().ok()?;
+    (!smart && !addr.ip().is_loopback() && !cfg.allow_unauthenticated).then(|| {
+        format!(
+            "a tenant without SMART on {addr} lets anyone who reaches it read, change and delete \
+             its resources: create it with \"smart\": true, or start the host with [server] \
+             allow_unauthenticated = true (REFHIR_ALLOW_UNAUTHENTICATED=1) if a gateway in front \
+             decides who gets through"
+        )
+    })
+}
+
+/// `[smart.oidc]` restricts who signs in to SMART. With SMART off nobody signs in, so a process
+/// that names a provider and does not use it would leave its operator believing access is limited.
+/// A host of many tenants uses it for the tenants that have SMART.
+fn check_oidc_needs_smart(cfg: &ResolvedConfig) -> Result<(), Box<dyn std::error::Error>> {
+    if cfg.oidc.is_some() && !cfg.auth && !cfg.tenants.serve_all {
+        return Err(
+            "[smart.oidc] (or REFHIR_OIDC_*) is set but SMART is off, so no one signs \
+                    in and the server is not protected by it: set [smart] enabled = true \
+                    (--smart), or remove [smart.oidc]"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+/// A client that reaches the server directly can write `X-Forwarded-For` itself unless the proxies
+/// are named. On loopback only a proxy on this machine connects.
+fn check_proxy_peers(cfg: &ResolvedConfig) -> Result<(), Box<dyn std::error::Error>> {
+    let proxy = &cfg.governance.proxy;
+    if proxy.trusted_hops == 0 || !proxy.trusted_peers.is_empty() {
+        return Ok(());
+    }
+    if cfg.bind.parse::<SocketAddr>()?.ip().is_loopback() {
+        tracing::warn!(
+            "[server] trusted_proxy_hops is set without trusted_proxy_peers, so X-Forwarded-For \
+             is believed on every connection to this loopback address"
+        );
+        return Ok(());
+    }
+    Err(
+        "[server] trusted_proxy_hops is set without trusted_proxy_peers on an address other \
+         machines reach, so a client that connects directly could choose, or frame, an address. \
+         List the networks your proxies connect from in trusted_proxy_peers (to believe every \
+         connection, list [\"0.0.0.0/0\", \"::/0\"])"
+            .into(),
+    )
+}
+
+/// Signing keys that live in the database (the SMART key, and a tenant's Health Cards keys) are
+/// stored in the clear without a passphrase, where a copy of the database is a copy of the keys.
+fn check_signing_key_passphrase(
+    cfg: &ResolvedConfig,
+    passphrase: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let keys_in_database = cfg.auth || cfg.tenants.serve_all;
+    if !keys_in_database || passphrase || cfg.allow_unencrypted_signing_key {
+        return Ok(());
+    }
+    if cfg.bind.parse::<SocketAddr>()?.ip().is_loopback() {
+        return Ok(());
+    }
+    Err(
+        "signing keys are kept in the database, and without REFHIR_SIGNING_KEY_PASSPHRASE they \
+         are stored unencrypted: set REFHIR_SIGNING_KEY_PASSPHRASE (or \
+         REFHIR_SIGNING_KEY_PASSPHRASE_FILE), or set [smart] allow_unencrypted_signing_key = true \
+         (REFHIR_ALLOW_UNENCRYPTED_SIGNING_KEY=1) to store them so"
+            .into(),
+    )
 }
 
 /// SMART needs a way to sign users in: an OpenID Connect provider, or explicit demo login.
@@ -1080,6 +1198,10 @@ fn ensure_package_cache_env(cfg: &ResolvedConfig) {
             .unwrap_or_else(|| Path::new("package-cache").to_path_buf())
     };
     env::set_var("REFHIR_PACKAGE_CACHE", cache);
+}
+
+fn env_value(name: &str) -> Option<String> {
+    env::var(name).ok().filter(|value| !value.is_empty())
 }
 
 fn env_flag(name: &str) -> bool {
@@ -1303,11 +1425,12 @@ fn install_extra_packages(
 
 fn print_help() {
     println!(
-        "refhir [--config path] [--sqlite path | --memory | --postgres url] [--bind 127.0.0.1:8080]\n\
-         [--package dir|name@version] [--references strict|fhir] [--smart]\n\
+        "refhir [--config path] [--sqlite path | --memory | --postgres url | --postgres-file path]\n\
+         [--bind 127.0.0.1:8080] [--package dir|name@version] [--references strict|fhir] [--smart]\n\
          [--public-url url] [--smart-patient id] [--smart-encounter id]\n\
-         [--smart-fhir-user Resource/id] [--smart-dcr-token token] [--update-as-create]\n\
-         [--smart-confidential-secret secret]\n\
+         [--smart-fhir-user Resource/id] [--smart-dcr-token token | --smart-dcr-token-file path]\n\
+         [--smart-confidential-secret secret | --smart-confidential-secret-file path]\n\
+         [--update-as-create]\n\
          [--oidc-issuer url --oidc-client-id id] [--smart-demo-login]\n\
          [--export-dir path] [--terminology url] [--trace-engine] [--sdc-archiver]\n\
          [--role primary|standby|replica] [--standby] [--primary-url url] [--db-pool n]\n\
@@ -1335,6 +1458,9 @@ fn print_help() {
          --smart enables SMART App Launch 2.2. --public-url is required when\n\
          --smart is used with a non-loopback --bind. Generated DCR and confidential\n\
          secrets print once to stderr in a terminal and are never written to logs.\n\
+         Other users of this machine can see flags in the process list: pass a secret with a\n\
+         --...-file flag, or in its environment variable (or that name with _FILE added, which\n\
+         names a file that holds it).\n\
          --sdc-archiver stores QuestionnaireResponse without allowing a later read.\n\
          \n\
          Rate limits, quotas, the audit trail and the request log are set in the config file\n\
@@ -1405,6 +1531,12 @@ fn fill_smart_credentials(
     Ok(())
 }
 
+/// The secret in the file a `--...-file` flag names.
+fn secret_flag(args: &[String], index: usize, flag: &str) -> Result<String, String> {
+    let path = database_value(flag, required(args, index, flag)?)?;
+    read_secret_file(flag, &path)
+}
+
 fn required(args: &[String], index: usize, flag: &str) -> Result<String, String> {
     args.get(index)
         .cloned()
@@ -1448,10 +1580,101 @@ mod tests {
         cfg.auth = false;
         cfg.bind = "[::1]:8080".into();
         assert!(check_open_access(&cfg).is_ok());
-        // A host of many tenants keeps SMART per tenant.
+        // A host of many tenants creates a tenant without SMART unless told otherwise.
         cfg.bind = "0.0.0.0:8080".into();
         cfg.tenants.serve_all = true;
+        let refused = check_open_access(&cfg).unwrap_err().to_string();
+        assert!(
+            refused.contains("a tenant created without SMART"),
+            "{refused}"
+        );
+        cfg.allow_unauthenticated = true;
         assert!(check_open_access(&cfg).is_ok());
+        cfg.allow_unauthenticated = false;
+        cfg.auth = true;
+        assert!(check_open_access(&cfg).is_ok());
+        cfg.auth = false;
+        cfg.bind = "127.0.0.1:8080".into();
+        assert!(check_open_access(&cfg).is_ok());
+    }
+
+    #[test]
+    fn a_host_creates_a_tenant_without_smart_elsewhere_only_when_allowed() {
+        let mut cfg = ResolvedConfig::defaults();
+        cfg.tenants.serve_all = true;
+        cfg.auth = true;
+        cfg.bind = "0.0.0.0:8080".into();
+        let refused = open_tenant_refusal(&cfg, false).expect("refused");
+        assert!(refused.contains("allow_unauthenticated"), "{refused}");
+        assert_eq!(open_tenant_refusal(&cfg, true), None);
+        cfg.allow_unauthenticated = true;
+        assert_eq!(open_tenant_refusal(&cfg, false), None);
+        cfg.allow_unauthenticated = false;
+        cfg.bind = "[::1]:8080".into();
+        assert_eq!(open_tenant_refusal(&cfg, false), None);
+    }
+
+    #[test]
+    fn a_sign_in_provider_without_smart_is_refused() {
+        let mut cfg = ResolvedConfig::defaults();
+        assert!(check_oidc_needs_smart(&cfg).is_ok());
+        cfg.oidc = Some(refhir_server::OidcConfig::new(
+            "https://idp.example",
+            "refhir",
+        ));
+        let refused = check_oidc_needs_smart(&cfg).unwrap_err().to_string();
+        assert!(refused.contains("SMART is off"), "{refused}");
+        cfg.auth = true;
+        assert!(check_oidc_needs_smart(&cfg).is_ok());
+        // A host signs in the users of its tenants that have SMART.
+        cfg.auth = false;
+        cfg.tenants.serve_all = true;
+        assert!(check_oidc_needs_smart(&cfg).is_ok());
+    }
+
+    #[test]
+    fn proxy_hops_without_proxy_networks_are_refused_where_others_connect() {
+        let mut cfg = ResolvedConfig::defaults();
+        cfg.governance.proxy.trusted_hops = 1;
+        assert!(check_proxy_peers(&cfg).is_ok(), "loopback only warns");
+        cfg.bind = "0.0.0.0:8080".into();
+        let refused = check_proxy_peers(&cfg).unwrap_err().to_string();
+        assert!(refused.contains("trusted_proxy_peers"), "{refused}");
+        cfg.governance.proxy.trusted_peers =
+            vec![refhir_server::Cidr::parse("10.0.0.0/8").unwrap()];
+        assert!(check_proxy_peers(&cfg).is_ok());
+        cfg.governance.proxy.trusted_peers.clear();
+        cfg.governance.proxy.trusted_hops = 0;
+        assert!(check_proxy_peers(&cfg).is_ok());
+    }
+
+    #[test]
+    fn signing_keys_in_the_database_need_a_passphrase_where_others_connect() {
+        let mut cfg = ResolvedConfig::defaults();
+        cfg.bind = "0.0.0.0:8080".into();
+        assert!(
+            check_signing_key_passphrase(&cfg, false).is_ok(),
+            "no SMART, no key"
+        );
+        cfg.auth = true;
+        let refused = check_signing_key_passphrase(&cfg, false)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refused.contains("REFHIR_SIGNING_KEY_PASSPHRASE"),
+            "{refused}"
+        );
+        assert!(check_signing_key_passphrase(&cfg, true).is_ok());
+        cfg.allow_unencrypted_signing_key = true;
+        assert!(check_signing_key_passphrase(&cfg, false).is_ok());
+        cfg.allow_unencrypted_signing_key = false;
+        cfg.bind = "127.0.0.1:8080".into();
+        assert!(check_signing_key_passphrase(&cfg, false).is_ok());
+        // Each tenant of a host may keep keys of its own.
+        cfg.auth = false;
+        cfg.tenants.serve_all = true;
+        cfg.bind = "0.0.0.0:8080".into();
+        assert!(check_signing_key_passphrase(&cfg, false).is_err());
     }
 
     #[test]
