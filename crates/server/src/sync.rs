@@ -1325,7 +1325,7 @@ async fn add_query(
             if Run::is_current(&source.db, &told) {
                 // Served without the engine, so recorded here.
                 if let Some(scope) = crate::governance::current() {
-                    crate::governance::audit_joined_read(&scope, path, args, &told.value);
+                    crate::governance::audit_joined_read(&scope, path, args, || told.value());
                 }
                 tracing::debug!(
                     target: ENGINE,
@@ -1397,7 +1397,7 @@ async fn push_updates(
                             &engine.source.db,
                             &loaded,
                             patient,
-                            &told.value,
+                            told.shape(),
                         )
                     };
                     if allowed != Ok(true) {

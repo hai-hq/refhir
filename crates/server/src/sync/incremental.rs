@@ -193,12 +193,17 @@ impl Kept {
             stamp,
         })
     }
+
+    /// The kept result as JSON text.
+    pub(super) fn text(&self) -> String {
+        self.value.to_string()
+    }
 }
 
 /// A step that gave the result a full run would give, at `ts`.
 pub(super) struct Step {
-    /// The new result, or `None` when nothing it depends on changed.
-    pub value: Option<Value>,
+    /// The kept result changed. It is false when nothing it depends on changed.
+    pub changed: bool,
     pub ts: Timestamp,
     pub reads: ReadSet,
 }
@@ -274,7 +279,7 @@ pub(super) async fn step(
         #[cfg(test)]
         APPLIED.set(APPLIED.get() + 1);
         return Some(Step {
-            value: None,
+            changed: false,
             ts: latest,
             reads: kept.reads.clone(),
         });
@@ -331,13 +336,12 @@ pub(super) async fn step(
         kept.value["entry"] = Value::Array(entries);
         kept.ranked = Some(ranked);
         kept.at = result.ts;
-        let value = kept.value.clone();
         let mut reads = kept.reads.clone();
         reads.extend(result.reads);
         #[cfg(test)]
         APPLIED.set(APPLIED.get() + 1);
         return Some(Step {
-            value: Some(value),
+            changed: true,
             ts: result.ts,
             reads,
         });

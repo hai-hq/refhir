@@ -49,7 +49,8 @@ pub(super) fn next_id() -> u64 {
 
 /// A result a run told its watchers.
 pub(super) struct Told {
-    pub value: Value,
+    /// Unset for a searchset made by a step until it is asked for.
+    value: std::sync::OnceLock<Value>,
     /// `value` as JSON text, made once for every socket that sends it.
     pub text: String,
     pub ts: Timestamp,
@@ -57,15 +58,40 @@ pub(super) struct Told {
     fingerprint: std::sync::OnceLock<super::resume::Fingerprint>,
 }
 
+/// What [`Told::shape`] gives for a searchset that has not been parsed.
+static SEARCHSET: LazyLock<Value> =
+    LazyLock::new(|| serde_json::json!({"resourceType": "Bundle", "type": "searchset"}));
+
 impl Told {
     pub(super) fn new(result: RunResult) -> Self {
         Self {
             text: result.value.to_string(),
-            value: result.value,
+            value: std::sync::OnceLock::from(result.value),
             ts: result.ts,
             reads: result.reads,
             fingerprint: std::sync::OnceLock::new(),
         }
+    }
+
+    /// A searchset Bundle known only by its text. The value is parsed from it when asked for.
+    fn searchset(text: String, ts: Timestamp, reads: ReadSet) -> Self {
+        Self {
+            value: std::sync::OnceLock::new(),
+            text,
+            ts,
+            reads,
+            fingerprint: std::sync::OnceLock::new(),
+        }
+    }
+
+    pub(super) fn value(&self) -> &Value {
+        self.value
+            .get_or_init(|| serde_json::from_str(&self.text).expect("text made from a JSON value"))
+    }
+
+    /// The value, or for a searchset not yet parsed, its `resourceType` and `type` only.
+    pub(super) fn shape(&self) -> &Value {
+        self.value.get().unwrap_or(&SEARCHSET)
     }
 
     /// Made once, for the sockets that keep what they told their client.
@@ -411,7 +437,7 @@ impl Driver {
         };
         let incremental = stepped.is_some();
         let result = match stepped {
-            Some(step) if step.value.is_none() => {
+            Some(step) if !step.changed => {
                 // Nothing it reads changed: the watchers have this result.
                 self.standing = self.standing.renew(
                     &self.source.db,
@@ -423,8 +449,9 @@ impl Driver {
                 );
                 return true;
             }
+            // The value stays in `kept`, and the text is made from it when it is told.
             Some(step) => RunResult {
-                value: step.value.unwrap_or_default(),
+                value: Value::Null,
                 ts: step.ts,
                 reads: step.reads,
                 wrote: false,
@@ -482,7 +509,11 @@ impl Driver {
         // last run is not in a snapshot yet, or failed.
         if self.standing.tells(result.ts != self.told) {
             self.told = result.ts;
-            let told = Arc::new(Told::new(result));
+            let told = match self.kept.as_ref().filter(|_| incremental) {
+                Some(kept) => Told::searchset(kept.text(), result.ts, result.reads),
+                None => Told::new(result),
+            };
+            let told = Arc::new(told);
             // A result the watchers already have is not sent again.
             let same =
                 matches!(run.latest(), Some(Outcome::Updated(last)) if last.text == told.text);

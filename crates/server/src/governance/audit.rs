@@ -515,7 +515,12 @@ fn entry_rows(
 
 /// Record the read a live query made for a session that joined a run another session started:
 /// it was served without the engine, so the engine did not record it.
-pub fn read_by_joiner(scope: &RequestScope, path: &str, args: &Value, result: &Value) {
+pub fn read_by_joiner<'a>(
+    scope: &RequestScope,
+    path: &str,
+    args: &Value,
+    result: impl FnOnce() -> &'a Value,
+) {
     let governance = scope.governance();
     let config = &governance.config.audit;
     if !config.enabled || !config.reads {
@@ -533,7 +538,7 @@ pub fn read_by_joiner(scope: &RequestScope, path: &str, args: &Value, result: &V
     let mut row = base_row(scope, super::now_ms(), action, &subtype, 200);
     fill_from_facts(&mut row, &facts);
     if row.patient.is_none() && matches!(facts.op.as_str(), "read" | "vread") {
-        row.patient = patient_of_resource(result);
+        row.patient = patient_of_resource(result());
     }
     row.detail = facts.op.starts_with('$').then(|| facts.op.clone());
     scope.note_audited(1);
