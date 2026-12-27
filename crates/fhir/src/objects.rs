@@ -537,24 +537,23 @@ impl Objects {
             objects: self,
             keys: Vec::new(),
         };
-        for json in tx.documents_mut("Binary") {
-            // Base64 is longer than the bytes, so a short document holds no large content.
-            if json.len() <= self.inline_limit && !json.contains(OBJECT_EXTENSION) {
+        for value in tx.documents_mut("Binary") {
+            // Base64 is longer than the bytes, so short data is no large content.
+            let data_len = value
+                .get("data")
+                .and_then(Value::as_str)
+                .map_or(0, str::len);
+            if data_len <= self.inline_limit && !has_reference(value) {
                 continue;
             }
-            let mut value: Value = serde_json::from_str(json)
-                .map_err(|err| CommitError::Invalid(format!("Binary json: {err}")))?;
             // Only the server sets the extension: every copy a client sent is removed.
-            let (forged, _) = strip_references(&mut value);
+            strip_references(value);
             let content = match value.get("data").and_then(Value::as_str) {
                 Some(data) => decode(data)
                     .map_err(|_| CommitError::Invalid("Binary.data is not base64".into()))?,
                 None => Vec::new(),
             };
             if content.len() <= self.inline_limit {
-                if forged {
-                    *json = to_text(&value)?;
-                }
                 continue;
             }
             let sha256 = hex(&Sha256::digest(&content));
@@ -580,8 +579,7 @@ impl Objects {
                     raw.write_binary_objects(&[(sha256.clone(), content.len() as u64)], &[])
                 })
                 .map_err(|err| CommitError::Persist(err.to_string()))?;
-            set_reference(&mut value, &sha256);
-            *json = to_text(&value)?;
+            set_reference(value, &sha256);
         }
         Ok(flight)
     }
@@ -896,10 +894,6 @@ fn unix_now() -> u64 {
         .map_or(0, |elapsed| elapsed.as_secs())
 }
 
-fn to_text(value: &Value) -> Result<String, CommitError> {
-    serde_json::to_string(value).map_err(|err| CommitError::Invalid(format!("Binary json: {err}")))
-}
-
 /// What the validator accepts: whitespace anywhere, and padding or none.
 fn decode(data: &str) -> Result<Vec<u8>, base64::DecodeError> {
     const LENIENT: base64::engine::GeneralPurpose = base64::engine::GeneralPurpose::new(
@@ -938,6 +932,18 @@ fn set_reference(value: &mut Value, sha256: &str) {
         .as_array_mut()
         .expect("an array")
         .push(json!({"url": OBJECT_EXTENSION, "valueString": sha256}));
+}
+
+/// Whether `_data` holds the extension.
+fn has_reference(value: &Value) -> bool {
+    value
+        .pointer("/_data/extension")
+        .and_then(Value::as_array)
+        .is_some_and(|extensions| {
+            extensions
+                .iter()
+                .any(|item| item.get("url").and_then(Value::as_str) == Some(OBJECT_EXTENSION))
+        })
 }
 
 /// Removes the extension from `_data` and returns the hash it named.

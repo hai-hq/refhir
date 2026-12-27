@@ -22,8 +22,8 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use refhir_persistence::{
-    work, ConflictStrategy, PersistError, Persistence, PersistenceGlobalKey, PersistenceReader,
-    PoolStats, TimestampRange,
+    work, ConflictStrategy, DocumentLogEntry, PersistError, Persistence, PersistenceGlobalKey,
+    PersistenceReader, PoolStats, TimestampRange,
 };
 use refhir_types::{IndexId, TabletId, Timestamp};
 use tokio::sync::mpsc::UnboundedSender;
@@ -59,8 +59,8 @@ pub use commit_bus::{
 pub use reads::ReadSet;
 pub use subscription::{Invalidation, SubToken};
 pub use transaction::{
-    Delete, DocumentWrite, IndexPut, Put, Revision, Scanned, ScannedEntry, ScannedRow, ScannedText,
-    Stored, Transaction, WrittenId,
+    Body, Delete, DocumentWrite, IndexPut, Put, Revision, Scanned, ScannedEntry, ScannedRow,
+    ScannedText, Stored, Transaction, WrittenId,
 };
 
 /// OCC conflict, reduced to the index key and the write timestamp.
@@ -644,9 +644,36 @@ impl Database {
     /// `stamp` rewrites buffered JSON once `commit_ts` is known and before the log write.
     pub fn commit_with(
         &self,
-        mut tx: Transaction,
-        mut stamp: impl FnMut(&mut String, Timestamp),
+        tx: Transaction,
+        stamp: impl FnMut(&mut serde_json::Value, Timestamp),
     ) -> Result<Timestamp, CommitError> {
+        self.commit_logged(tx, stamp).map(|(ts, _)| ts)
+    }
+
+    /// `commit_with`, and the documents it created, updated, or deleted, as stored.
+    pub fn commit_writes(
+        &self,
+        tx: Transaction,
+        stamp: impl FnMut(&mut serde_json::Value, Timestamp),
+    ) -> Result<(Timestamp, Vec<DocumentWrite>), CommitError> {
+        let (ts, documents) = self.commit_logged(tx, stamp)?;
+        let writes = documents
+            .into_iter()
+            .map(|document| DocumentWrite {
+                tablet: document.id.tablet.as_str().to_string(),
+                id: String::from_utf8(document.id.id)
+                    .unwrap_or_else(|bytes| String::from_utf8_lossy(bytes.as_bytes()).into_owned()),
+                json: document.value,
+            })
+            .collect();
+        Ok((ts, writes))
+    }
+
+    fn commit_logged(
+        &self,
+        mut tx: Transaction,
+        mut stamp: impl FnMut(&mut serde_json::Value, Timestamp),
+    ) -> Result<(Timestamp, Vec<DocumentLogEntry>), CommitError> {
         if !tx.has_writes() {
             tracing::debug!(
                 target: ENGINE,
@@ -654,7 +681,7 @@ impl Database {
                 reads = tx.read_set().summary(),
                 "read-only transaction finished (no publish)"
             );
-            return Ok(tx.begin_timestamp());
+            return Ok((tx.begin_timestamp(), Vec::new()));
         }
         if self.mode == Mode::Reader {
             return Err(CommitError::ReadOnly);
@@ -733,7 +760,7 @@ impl Database {
         pending.armed = false;
         self.publish_commit(commit_ts, keys, written);
         self.counters.commits.fetch_add(1, Ordering::Relaxed);
-        Ok(commit_ts)
+        Ok((commit_ts, documents))
     }
 
     /// Append the write log, push the snapshot and wake subscribers.
