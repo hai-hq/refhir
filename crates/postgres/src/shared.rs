@@ -83,10 +83,16 @@ impl Connections {
             Some(share) => Some(share.acquire()?),
             None => None,
         };
-        let mut guard = if commit {
-            self.pool.get_priority()?
-        } else {
-            self.pool.get()?
+        // An idle connection that serves the tenant already needs no `set_config`.
+        let serves = |inner: &Inner| match self.scope {
+            Scope::Tenant(id) => inner.tenant == Some(id),
+            Scope::Classic => true,
+        };
+        let mut guard = match (commit, self.share.is_some()) {
+            (true, true) => self.pool.get_priority_preferring(&serves)?,
+            (false, true) => self.pool.get_preferring(&serves)?,
+            (true, false) => self.pool.get_priority()?,
+            (false, false) => self.pool.get()?,
         };
         if let Scope::Tenant(id) = self.scope {
             if guard.tenant != Some(id) {
@@ -272,6 +278,8 @@ pub struct SharedConnections {
     pub(crate) announce: Arc<crate::announce::SharedLine>,
     pub(crate) listen: Arc<crate::listen::ListenHub>,
     pub(crate) row_security: bool,
+    /// The connection every tenant's storage measurements share.
+    pub(crate) measurer: crate::Measurer,
 }
 
 impl std::fmt::Debug for SharedConnections {
@@ -340,6 +348,7 @@ impl SharedConnections {
                 url: owned,
                 pool: Arc::new(pool),
                 row_security,
+                measurer: crate::Measurer::default(),
             }))
         })
     }

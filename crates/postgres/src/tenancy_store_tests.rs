@@ -165,8 +165,14 @@ fn each_tenant_has_a_key_of_its_own_for_the_ids_it_is_shown() {
         return;
     };
     let url = shared(&admin, "tidkeys", &["a", "b"]);
-    let a = open(&url, "a").id_key().unwrap().expect("a key for tenant a");
-    let b = open(&url, "b").id_key().unwrap().expect("a key for tenant b");
+    let a = open(&url, "a")
+        .id_key()
+        .unwrap()
+        .expect("a key for tenant a");
+    let b = open(&url, "b")
+        .id_key()
+        .unwrap()
+        .expect("a key for tenant b");
     assert_ne!(a, b);
     assert_eq!(open(&url, "a").id_key().unwrap(), Some(a));
 }
