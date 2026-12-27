@@ -7,7 +7,7 @@ use serde_json::{Map, Value as Json};
 
 use crate::outcome::{Issue, Outcome, Severity};
 use crate::primitive::{check_primitive, is_primitive, type_suffix};
-use crate::schema::{Cardinality, DiscriminatorKind, ElementDef, Schema, Structure};
+use crate::schema::{Cardinality, DiscriminatorKind, ElementDef, Native, Schema, Structure};
 use crate::slice::{self, pattern_match};
 use crate::terminology::{TermAnswer, Terminology};
 
@@ -1007,6 +1007,20 @@ impl State<'_> {
                 );
                 continue;
             };
+            if let Some(holds) = constraint
+                .native
+                .and_then(|native| native_holds(native, focus, resource))
+            {
+                if !holds {
+                    self.issue(
+                        constraint.severity,
+                        "invariant",
+                        format!("{}: {}", constraint.key, constraint.human),
+                        path,
+                    );
+                }
+                continue;
+            }
             let focus_path = if element.types.iter().any(|kind| kind.code == "Extension") {
                 "Extension"
             } else {
@@ -1199,6 +1213,104 @@ fn ordered(left: &Json, right: &Json) -> bool {
     }
 }
 
+/// The answer of a stock invariant, or `None` where only the FHIRPath evaluator can tell.
+fn native_holds(native: Native, focus: &Json, resource: &Json) -> Option<bool> {
+    match native {
+        Native::ContainedReferredTo => contained_referred_to(focus, resource).then_some(true),
+        Native::HasValueOrChildren => has_value_or_children(focus),
+        Native::ValueOrExtensions => value_or_extensions(focus),
+    }
+}
+
+/// `ele-1` as the evaluator reads it: a primitive has a value, and an object has a member other
+/// than `id`, `resourceType`, and the `_` members. Each array item counts, null or not.
+fn has_value_or_children(focus: &Json) -> Option<bool> {
+    let object = match focus {
+        Json::Null => return Some(false),
+        Json::Array(_) => return None,
+        Json::Object(object) => object,
+        _ => return Some(true),
+    };
+    if object.get("id").is_some_and(|id| !id.is_string()) {
+        return None;
+    }
+    Some(object.iter().any(|(key, value)| {
+        !key.starts_with('_')
+            && key != "id"
+            && key != "resourceType"
+            && value.as_array().is_none_or(|items| !items.is_empty())
+    }))
+}
+
+/// `ext-1` on an Extension object: it has nested extensions or a `value[x]`, not both.
+fn value_or_extensions(focus: &Json) -> Option<bool> {
+    let object = focus.as_object()?;
+    let present = |value: &Json| value.as_array().is_none_or(|items| !items.is_empty());
+    let extensions = object.get("extension").is_some_and(present);
+    let value = object.iter().any(|(key, item)| {
+        key.strip_prefix("value")
+            .and_then(|suffix| suffix.chars().next())
+            .is_some_and(char::is_uppercase)
+            && present(item)
+    });
+    Some(extensions != value)
+}
+
+/// Whether `dom-3` holds by the `reference` members alone: each contained resource with an id is
+/// referred to as `#id` from inside `resource`, or refers to its container as `#`. False means
+/// the evaluator has to tell, as a `canonical`, `uri`, or `url` can also refer.
+fn contained_referred_to(focus: &Json, resource: &Json) -> bool {
+    let Some(contained) = focus.get("contained").and_then(Json::as_array) else {
+        return true;
+    };
+    if contained.is_empty() {
+        return true;
+    }
+    let mut referred = HashSet::new();
+    references_below(resource, &mut referred);
+    contained.iter().all(|item| {
+        let Some(id) = item.get("id").and_then(Json::as_str) else {
+            return true;
+        };
+        if referred.contains(format!("#{id}").as_str()) {
+            return true;
+        }
+        let mut own = HashSet::new();
+        references_below(item, &mut own);
+        own.contains("#")
+    })
+}
+
+/// The `reference` strings of the objects below `value`, as `descendants().reference` reads them.
+fn references_below<'a>(value: &'a Json, found: &mut HashSet<&'a str>) {
+    let mut pending = Vec::new();
+    push_children(value, &mut pending);
+    while let Some(value) = pending.pop() {
+        match value {
+            Json::Array(items) => pending.extend(items),
+            Json::Object(object) => {
+                if let Some(Json::String(reference)) = object.get("reference") {
+                    found.insert(reference);
+                }
+                push_children(value, &mut pending);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The members `children()` reads: all but `resourceType` and the `_` members.
+fn push_children<'a>(value: &'a Json, pending: &mut Vec<&'a Json>) {
+    if let Json::Object(object) = value {
+        pending.extend(
+            object
+                .iter()
+                .filter(|(key, _)| !key.starts_with('_') && *key != "resourceType")
+                .map(|(_, child)| child),
+        );
+    }
+}
+
 fn is_true(items: &[Value]) -> bool {
     items.len() == 1 && items[0].as_singleton_bool() == Some(true)
 }
@@ -1259,5 +1371,153 @@ mod ops_setup_tests {
             validate_resource(&invalid, &schema, &MemoryTerminology::default(), &NoHost)
                 .has_errors()
         );
+    }
+}
+
+#[cfg(test)]
+mod native_tests {
+    use super::{contained_referred_to, has_value_or_children, value_or_extensions};
+    use serde_json::{json, Value as Json};
+
+    fn holds(resource: &Json) -> bool {
+        contained_referred_to(resource, resource)
+    }
+
+    #[test]
+    fn dom_3_holds_by_the_reference_members_of_the_whole_resource() {
+        let org = json!({"resourceType": "Organization", "id": "1"});
+        assert!(holds(&json!({"resourceType": "Patient"})));
+        assert!(holds(
+            &json!({"resourceType": "Patient", "contained": [org],
+            "managingOrganization": {"reference": "#1"}})
+        ));
+        assert!(!holds(
+            &json!({"resourceType": "Patient", "contained": [org]})
+        ));
+        assert!(!holds(
+            &json!({"resourceType": "Patient", "contained": [org],
+            "managingOrganization": {"reference": "#2"}})
+        ));
+        assert!(holds(&json!({"resourceType": "Patient", "contained": [
+            {"resourceType": "Provenance", "id": "p", "target": [{"reference": "#"}]}
+        ]})));
+        assert!(holds(&json!({"resourceType": "Patient", "contained": [
+            {"resourceType": "Organization", "name": "no id"}
+        ]})));
+        assert!(holds(&json!({"resourceType": "Patient", "contained": [
+            org, {"resourceType": "Practitioner", "id": "2",
+                  "extension": [{"url": "u", "valueReference": {"reference": "#1"}}]}
+        ], "generalPractitioner": [{"reference": "#2"}]})));
+        assert!(!holds(
+            &json!({"resourceType": "Patient", "contained": [org],
+            "_gender": {"extension": [{"url": "u", "valueReference": {"reference": "#1"}}]}})
+        ));
+        assert!(!holds(&json!({"resourceType": "CarePlan", "contained": [
+            {"resourceType": "PlanDefinition", "id": "1"}
+        ], "instantiatesCanonical": ["#1"]})));
+    }
+
+    #[test]
+    fn ele_1_and_ext_1_answer_as_the_evaluator_does() {
+        assert_eq!(has_value_or_children(&json!("x")), Some(true));
+        assert_eq!(has_value_or_children(&json!(false)), Some(true));
+        assert_eq!(has_value_or_children(&Json::Null), Some(false));
+        assert_eq!(has_value_or_children(&json!({})), Some(false));
+        assert_eq!(has_value_or_children(&json!({"id": "a"})), Some(false));
+        assert_eq!(
+            has_value_or_children(&json!({"id": "a", "text": "t"})),
+            Some(true)
+        );
+        assert_eq!(has_value_or_children(&json!({"coding": []})), Some(false));
+        assert_eq!(
+            has_value_or_children(&json!({"coding": [null]})),
+            Some(true)
+        );
+        assert_eq!(
+            has_value_or_children(&json!({"_text": {"id": "a"}})),
+            Some(false)
+        );
+        assert_eq!(has_value_or_children(&json!({"id": 1})), None);
+        assert_eq!(
+            value_or_extensions(&json!({"url": "u", "valueString": "x"})),
+            Some(true)
+        );
+        assert_eq!(
+            value_or_extensions(&json!({"url": "u", "extension": [{}]})),
+            Some(true)
+        );
+        assert_eq!(value_or_extensions(&json!({"url": "u"})), Some(false));
+        assert_eq!(
+            value_or_extensions(&json!({"url": "u", "valueString": "x", "extension": [{}]})),
+            Some(false)
+        );
+        assert_eq!(
+            value_or_extensions(&json!({"url": "u", "values": "x"})),
+            Some(false)
+        );
+        assert_eq!(value_or_extensions(&json!("x")), None);
+    }
+
+    #[test]
+    fn ele_1_and_ext_1_agree_with_their_expressions() {
+        let samples = [
+            json!("x"),
+            json!(3),
+            Json::Null,
+            json!({}),
+            json!({"id": "a"}),
+            json!({"id": "a", "text": "t"}),
+            json!({"coding": []}),
+            json!({"coding": [null]}),
+            json!({"_text": {"id": "a"}}),
+            json!({"resourceType": "Patient"}),
+            json!({"url": "u", "valueString": "x"}),
+            json!({"url": "u", "valueCoding": {"code": "c"}}),
+            json!({"url": "u", "extension": [{"url": "v", "valueString": "y"}]}),
+            json!({"url": "u", "valueString": "x", "extension": [{"url": "v"}]}),
+            json!({"url": "u", "extension": []}),
+            json!({"url": "u", "values": "x"}),
+        ];
+        let model = refhir_fhirpath::Model::new();
+        for (expression, native) in [
+            (
+                "hasValue() or (children().count() > id.count())",
+                has_value_or_children as fn(&Json) -> Option<bool>,
+            ),
+            ("extension.exists() != value.exists()", value_or_extensions),
+        ] {
+            let expr = refhir_fhirpath::parse(expression).unwrap();
+            for focus in &samples {
+                let Some(answer) = native(focus) else {
+                    continue;
+                };
+                let items = refhir_fhirpath::evaluate_invariant(
+                    &expr,
+                    focus,
+                    "Extension",
+                    focus,
+                    focus,
+                    &model,
+                    &refhir_fhirpath::EmptyHost,
+                )
+                .unwrap();
+                assert_eq!(answer, super::is_true(&items), "{expression} {focus}");
+            }
+        }
+    }
+
+    #[test]
+    fn dom_3_reads_the_resource_once_however_many_resources_it_contains() {
+        let contained: Vec<Json> = (0..1000)
+            .map(|at| json!({"resourceType": "Organization", "id": format!("o{at}")}))
+            .collect();
+        let references: Vec<Json> = (0..1000)
+            .map(|at| json!({"url": "u", "valueReference": {"reference": format!("#o{at}")}}))
+            .collect();
+        let resource = json!({"resourceType": "Patient", "contained": contained,
+            "extension": references, "text": {"div": "x".repeat(1_000_000)}});
+        let started = std::time::Instant::now();
+        assert!(holds(&resource));
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
     }
 }
