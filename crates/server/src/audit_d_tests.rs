@@ -420,3 +420,60 @@ async fn meta_on_a_full_tenant_is_refused_like_any_write() {
         refused.body
     );
 }
+
+#[tokio::test]
+async fn callers_without_a_credential_do_not_spend_the_tenants_rate() {
+    use crate::tenancy::{HostConfig, Routing, TenantHost, TenantLimits, TenantState};
+    let host = TenantHost::new(HostConfig {
+        routing: Routing {
+            path_prefix: Some("/t".into()),
+            ..Routing::default()
+        },
+        role: "primary".into(),
+        ..HostConfig::default()
+    });
+    let (db, catalog, store) = crate::deidentify_tests::r4();
+    let smart = Arc::new(SmartStore::with_defaults());
+    smart.install_token("reader", &["user/*.read"], None);
+    let tenant = crate::tenant_app(
+        db,
+        catalog,
+        store,
+        ServerConfig {
+            auth: true,
+            smart: Some(smart),
+            ..Default::default()
+        },
+    );
+    let limits = TenantLimits {
+        requests_per_second: Some(0.01),
+        burst: Some(3),
+        ..TenantLimits::default()
+    };
+    host.set("a", TenantState::Ready(Arc::new(tenant)), limits);
+    host.set_ready();
+    let app = host.router();
+    let from = |address: &str, token: Option<&str>| {
+        let mut request = Request::builder().method("GET").uri("/t/a/Patient");
+        if let Some(token) = token {
+            request = request.header("authorization", format!("Bearer {token}"));
+        }
+        let mut request = request.body(Body::empty()).unwrap();
+        let peer: SocketAddr = format!("{address}:4000").parse().unwrap();
+        request
+            .extensions_mut()
+            .insert(axum::extract::ConnectInfo(peer));
+        app.clone().oneshot(request)
+    };
+    let mut throttled = false;
+    for _ in 0..10 {
+        let anonymous = from("203.0.113.7", None).await.unwrap();
+        throttled |= anonymous.status() == StatusCode::TOO_MANY_REQUESTS;
+    }
+    assert!(
+        throttled,
+        "anonymous callers are held to a rate of their own"
+    );
+    let reader = from("198.51.100.2", Some("reader")).await.unwrap();
+    assert_eq!(reader.status(), StatusCode::OK);
+}
