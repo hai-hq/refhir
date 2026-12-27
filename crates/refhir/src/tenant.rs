@@ -7,11 +7,14 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use crate::config::{database_value, discover_config_path, load_file, ResolvedConfig};
+use crate::config::{
+    database_value, discover_config_path, load_file, postgres_url_from_env, read_secret_file,
+    ResolvedConfig,
+};
 
 pub const HELP: &str = "\
 refhir tenant create NAME [settings] | list | show NAME | delete NAME --yes [--grace D] [--export]
-              | restore NAME | purge   [--config path] [--postgres url]
+              | restore NAME | purge   [--config path] [--postgres url | --postgres-file path]
 
 A Postgres database can hold many tenants. Each is a separate FHIR server with its own resources,
 SMART clients and audit trail; they share the database's tables and schema. A process serves one
@@ -169,6 +172,16 @@ fn parse(args: &[String]) -> Result<Option<Parsed>, String> {
                     take(args, &mut index, "--postgres")?,
                 )?);
             }
+            "--postgres-file" => {
+                if postgres.is_some() {
+                    return Err("pass --postgres once".into());
+                }
+                let path = database_value(
+                    "--postgres-file",
+                    take(args, &mut index, "--postgres-file")?,
+                )?;
+                postgres = Some(read_secret_file("--postgres-file", &path)?);
+            }
             other if other.starts_with('-') => {
                 return Err(format!(
                     "unknown argument {other} (see refhir tenant --help)"
@@ -252,10 +265,7 @@ fn database_url(
     }
     // Only the database setting is read from the environment, as in `refhir migrate`: the rest of
     // the settings have nothing to do with looking at the tenants.
-    if let Some(url) = std::env::var("REFHIR_POSTGRES_URL")
-        .ok()
-        .filter(|url| !url.is_empty())
-    {
+    if let Some(url) = postgres_url_from_env()? {
         cfg.postgres = Some(url);
         cfg.memory = false;
         cfg.sqlite = None;
@@ -266,8 +276,8 @@ fn database_url(
         cfg.sqlite = None;
     }
     let url = cfg.postgres.clone().ok_or_else(|| {
-        "tenants live in a Postgres database: pass --postgres, or set REFHIR_POSTGRES_URL or \
-         [database] postgres_url"
+        "tenants live in a Postgres database: pass --postgres, or set REFHIR_POSTGRES_URL, \
+         REFHIR_POSTGRES_URL_FILE, or [database] postgres_url"
             .to_string()
     })?;
     Ok((url, cfg))
@@ -504,6 +514,15 @@ mod tests {
             .unwrap();
         assert!(matches!(parsed.command, Command::List));
         assert_eq!(parsed.postgres.as_deref(), Some("host=x"));
+        let file = std::env::temp_dir().join(format!("refhir-tenant-url-{}", std::process::id()));
+        std::fs::write(&file, "host=y\n").unwrap();
+        let path = file.to_str().unwrap();
+        let parsed = parse(&args(&["list", "--postgres-file", path]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(parsed.postgres.as_deref(), Some("host=y"));
+        assert!(parse(&args(&["list", "--postgres", "host=x", "--postgres-file", path])).is_err());
+        std::fs::remove_file(&file).unwrap();
         let parsed = parse(&args(&["delete", "acme", "--yes"])).unwrap().unwrap();
         assert!(matches!(parsed.command, Command::Delete(_)) && parsed.yes);
 
