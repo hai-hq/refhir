@@ -2,7 +2,7 @@
 
 ## Configuration file
 
-Set `[fhir].version = "r4"` (default) to install that release’s defaults (**hl7.fhir.r4.core@4.0.1**, **hl7.fhir.uv.sdc@4.0.0**) from [packages.fhir.org](https://packages.fhir.org) on first startup (skipped when already in the database). Release archives and container images install them from a prepared file beside the binary and reach no registry; a binary you built yourself has none, and the server downloads nothing unless `[conformance].package_download = true`. `[conformance].package_bundle` names another prepared file, or `"off"` to ignore any file. A file that is there but unusable stops the start (once a package of it has to be read: the packages a database already holds are not read again). Add other IGs with `[conformance].packages` (`name@version`, a `.tgz`, or a local folder). See [refhir.toml.example](../refhir.toml.example).
+Set `[fhir].version = "r4"` (default) to install that release’s defaults (**hl7.fhir.r4.core@4.0.1**, **hl7.fhir.uv.sdc@4.0.0**) from [packages.fhir.org](https://packages.fhir.org) on first startup (skipped when already in the database). Release archives and container images install them from a prepared file beside the binary and reach no registry; a binary you built yourself has none, and the server downloads nothing unless `[conformance].package_download = true`. `[conformance].package_bundle` names another prepared file, or `"off"` to ignore any file. A file that is there but unusable stops the start (once a package of it has to be read: the packages a database already holds are not read again). Add other IGs with `[conformance].packages` (`name@version`, a `.tgz`, or a local folder). A downloaded package must have the name and version you asked for. When the registry publishes a digest for that version, the package must also match it. See [refhir.toml.example](../refhir.toml.example).
 
 **Production:** [deploy/refhir.production.toml](../deploy/refhir.production.toml) and [deploy/production.md](../deploy/production.md) (Postgres, SMART secrets via env, Helm, `cargo install --git …`).
 
@@ -324,6 +324,11 @@ line does not go unseen.
 **Keys come only from the environment.** Set `REFHIR_S3_ACCESS_KEY_ID` and
 `REFHIR_S3_SECRET_ACCESS_KEY`, and `REFHIR_S3_SESSION_TOKEN` for temporary keys. The `AWS_*` names
 also work. Do not put keys in the configuration file.
+
+**A page reads at most about 32 MiB of `Binary` content from the store.** This applies to a
+search, a history, and any other answer with more than one resource. After that limit, each `Binary`
+on the page comes back without `data`, with the `SUBSETTED` tag in `meta.tag`. To get the content
+of such a `Binary`, read it by its id. A read of one `Binary` always includes its content.
 
 `REFHIR_S3_ENDPOINT` and `REFHIR_S3_REGION` override `endpoint` and `region`. The file overrides
 `AWS_ENDPOINT_URL_S3`, `AWS_ENDPOINT_URL`, `AWS_REGION`, and `AWS_DEFAULT_REGION`. The same

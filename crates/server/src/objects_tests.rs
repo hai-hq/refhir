@@ -32,6 +32,7 @@ const LIMIT: usize = 64;
 struct Served {
     app: axum::Router,
     db: Arc<Database>,
+    catalog: Arc<RwLock<Catalog>>,
     raw: Arc<SqlitePersistence>,
     objects: Arc<Objects>,
     fake: FakeS3,
@@ -48,7 +49,7 @@ fn served(options: ObjectsOptions, config: ServerConfig) -> Served {
     catalog.write().unwrap().set_update_create(true);
     let app = crate::app_with(
         db.clone(),
-        catalog,
+        catalog.clone(),
         raw.clone(),
         ServerConfig {
             objects: Some(objects.clone()),
@@ -58,6 +59,7 @@ fn served(options: ObjectsOptions, config: ServerConfig) -> Served {
     Served {
         app,
         db,
+        catalog,
         raw,
         objects,
         fake,
@@ -871,4 +873,83 @@ async fn an_export_is_stored_and_listed_with_a_signed_url() {
         .unwrap_or_default();
     assert!(left.is_empty(), "{left:?}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_page_reads_binary_content_up_to_its_budget() {
+    let served = default_served();
+    let mut ids = Vec::new();
+    for seed in 0..3 {
+        ids.push(create_file(&served.app, &content(300, seed)).await);
+    }
+    let (db, catalog) = (served.db.clone(), served.catalog.clone());
+    let page = tokio::task::spawn_blocking(move || {
+        refhir_fhir::with_content_budget(700, || {
+            refhir_fhir::run(
+                &db,
+                &catalog.read().unwrap(),
+                "Binary/search",
+                &json!({"_count": "10"}),
+            )
+        })
+    })
+    .await
+    .unwrap()
+    .unwrap()
+    .value;
+    let entries = page["entry"].as_array().unwrap();
+    assert_eq!(entries.len(), 3, "{page}");
+    let whole = entries
+        .iter()
+        .filter(|entry| entry["resource"]["data"].is_string())
+        .count();
+    assert_eq!(whole, 2, "{page}");
+    for entry in entries {
+        let resource = &entry["resource"];
+        if resource["data"].is_string() {
+            continue;
+        }
+        assert_eq!(
+            resource["meta"]["tag"][0]["code"], "SUBSETTED",
+            "{resource}"
+        );
+        assert!(
+            !resource.to_string().contains(OBJECT_EXTENSION),
+            "{resource}"
+        );
+        let id = resource["id"].as_str().unwrap();
+        let read = get_json(&served.app, &format!("/Binary/{id}")).await.json();
+        assert!(read["data"].is_string(), "{read}");
+    }
+}
+
+#[tokio::test]
+async fn a_store_error_does_not_show_the_store_to_the_client() {
+    let served = served(
+        ObjectsOptions {
+            redirect: false,
+            ..options()
+        },
+        ServerConfig::default(),
+    );
+    let file = content(1000, 9);
+    let id = create_file(&served.app, &file).await;
+    served.fake.set_down(true);
+    for accept in ["application/pdf", "application/fhir+json"] {
+        let read = request(
+            &served.app,
+            "GET",
+            &format!("/Binary/{id}"),
+            &[("accept", accept)],
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(read.status, StatusCode::SERVICE_UNAVAILABLE, "{accept}");
+        let body = String::from_utf8_lossy(&read.bytes);
+        assert!(!body.contains(&sha256(&file)), "{accept}: {body}");
+        assert!(
+            !body.contains("127.0.0.1") && !body.contains("acme/"),
+            "{accept}: {body}"
+        );
+    }
 }

@@ -348,7 +348,13 @@ pub fn dispatch(
             record_provenance(tx, catalog, template, type_name, &id_arg(args)?, "DELETE")?;
         }
     }
-    let mut value = dispatch_inner(tx, catalog, path, args)?;
+    let mut value = if write || matches!(op, "read" | "vread") {
+        dispatch_inner(tx, catalog, path, args)?
+    } else {
+        crate::objects::with_content_budget(PAGE_CONTENT_BYTES, || {
+            dispatch_inner(tx, catalog, path, args)
+        })?
+    };
     if let Some(template) = provenance.filter(|_| op != "delete") {
         if let (Some(written_type), Some(id)) = (
             value.get("resourceType").and_then(Value::as_str),
@@ -1432,6 +1438,9 @@ fn handling_arg(args: &Value) -> search::Handling {
 /// `_count` gets this many and a `next` link, as FHIR lets a server do (search.html#count), so
 /// one request cannot make the server build a response of every resource at once.
 pub const MAX_PAGE: usize = 1000;
+
+/// About the most `Binary` content one page reads from the object store.
+const PAGE_CONTENT_BYTES: u64 = 32 * 1024 * 1024;
 
 fn cap_page(params: &mut BTreeMap<String, String>) {
     if let Some(count) = params.get_mut("_count") {

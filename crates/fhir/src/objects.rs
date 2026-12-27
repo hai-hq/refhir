@@ -645,7 +645,15 @@ impl Objects {
         if references_only() || id.tablet.as_str() != "Binary" || !text.contains(OBJECT_EXTENSION) {
             return Ok(());
         }
+        let budget = CONTENT_BUDGET.get();
+        if budget == Some(0) {
+            leave_out_content(text);
+            return Ok(());
+        }
         if let Some(whole) = self.rehydrate(text)? {
+            if let Some(left) = budget {
+                CONTENT_BUDGET.set(Some(left.saturating_sub(whole.len() as u64)));
+            }
             *text = whole;
         }
         Ok(())
@@ -979,6 +987,40 @@ pub fn binary_reference(value: &Value) -> Option<String> {
 
 thread_local! {
     static REFERENCES_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static CONTENT_BUDGET: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `body` with at most about `bytes` of `Binary` content read from the store, or less when
+/// an outer call allows less. A `Binary` read after that has no `data`, and is tagged
+/// `SUBSETTED`: it is read again by its id.
+pub fn with_content_budget<T>(bytes: u64, body: impl FnOnce() -> T) -> T {
+    struct Restore(Option<u64>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CONTENT_BUDGET.set(self.0);
+        }
+    }
+    let outer = CONTENT_BUDGET.get();
+    let _restore =
+        Restore(CONTENT_BUDGET.replace(Some(outer.map_or(bytes, |left| left.min(bytes)))));
+    body()
+}
+
+/// `text` without its content reference, and tagged `SUBSETTED`.
+fn leave_out_content(text: &mut String) {
+    let Ok(mut value) = serde_json::from_str::<Value>(text) else {
+        return;
+    };
+    strip_references(&mut value);
+    if let Some(object) = value.as_object_mut() {
+        let meta = object.entry("meta").or_insert_with(|| json!({}));
+        if let Some(meta) = meta.as_object_mut() {
+            crate::deidentify::add_coding(meta, "tag", "SUBSETTED", "subsetted");
+        }
+    }
+    if let Ok(left) = serde_json::to_string(&value) {
+        *text = left;
+    }
 }
 
 fn references_only() -> bool {

@@ -1154,7 +1154,7 @@ fn label(resource: &mut Map<String, Value>, changes: &Changes) {
     add_coding(meta, "tag", "SUBSETTED", "subsetted");
 }
 
-fn add_coding(meta: &mut Map<String, Value>, list: &str, code: &str, display: &str) {
+pub(crate) fn add_coding(meta: &mut Map<String, Value>, list: &str, code: &str, display: &str) {
     let items = meta.entry(list).or_insert_with(|| Value::Array(Vec::new()));
     let Some(items) = items.as_array_mut() else {
         return;
