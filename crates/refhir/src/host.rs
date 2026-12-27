@@ -799,6 +799,14 @@ impl Manager {
         }
         let settings = Self::settings_of(tenant);
         let limits = self.limits_of(&settings);
+        // A tenant created before the host refused open tenants, or by `refhir tenant create`.
+        if let Some(refusal) = crate::open_tenant_refusal(&self.cfg, settings.smart) {
+            let err = format!("tenant `{name}` is not served: {refusal}");
+            self.host
+                .set(name, TenantState::Unavailable(err.clone()), limits);
+            self.note_failure(name);
+            return Err(err);
+        }
         self.host.set(name, TenantState::Starting, limits.clone());
         match self.open(name, &settings, &limits, &cancelled) {
             Ok(Some(opened)) => {
