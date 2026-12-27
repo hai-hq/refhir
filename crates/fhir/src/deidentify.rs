@@ -1024,8 +1024,8 @@ pub(crate) fn gate(type_name: &str, op: &str, with_resource: bool) -> Gate {
         // the caller sent.
         "$validate" if with_resource => Gate::Answer,
         // A Subscription would send what it finds as it is stored, outside this view.
-        "create" if type_name == "Subscription" => Gate::Refused(
-            "a Subscription sends resources as they are stored, so it cannot be made in the \
+        "create" | "update" | "patch" if type_name == "Subscription" => Gate::Refused(
+            "a Subscription sends resources as they are stored, so it cannot be written in the \
              de-identified view"
                 .into(),
         ),

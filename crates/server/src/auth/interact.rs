@@ -68,6 +68,18 @@ pub fn interact_get(app: &AppState, headers: &HeaderMap, session_id: &str) -> Re
         }
         _ => {}
     }
+    // A signed-in session is shown only to the browser that signed in.
+    if let Some(expected) = &session.browser {
+        let same_browser = browser_binder(headers, session_id)
+            .is_some_and(|binder| constant_time_eq(&binder, expected));
+        if !same_browser {
+            return oauth_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "consent must be given in the browser that signed in",
+            );
+        }
+    }
     html_response(render_page(app, headers, session_id, &session, ""))
 }
 
@@ -326,15 +338,31 @@ fn bind_identity(
     }
     // A person who is a patient is the launch patient whatever the setting says: the picker is
     // for staff choosing whom to work on, and would let a patient open anyone's record.
+    let iss = issuer(app, headers);
+    let bound = identity
+        .fhir_user
+        .as_deref()
+        .and_then(|reference| bound_patient(&iss, reference));
+    let is_patient = identity.fhir_user.as_deref().is_some_and(names_patient);
+    // Where people are looked up to find their patient, one who is found to be nobody is not
+    // taken for staff either.
+    let unbound = wants_patient && identity.fhir_user.is_none() && session.fhir_user.is_none();
+    if is_patient || unbound {
+        if session
+            .scopes
+            .iter()
+            .any(|scope| scope.starts_with("user/"))
+        {
+            return Err("user/ scopes are for staff, and the signed-in user is not known as staff");
+        }
+        if needs_patient && bound.is_none() && session.patient.is_none() {
+            return Err("no patient on this server is bound to the signed-in user");
+        }
+    }
     if !needs_patient {
         return Ok(());
     }
-    let iss = issuer(app, headers);
-    let Some(bound) = identity
-        .fhir_user
-        .as_deref()
-        .and_then(|reference| bound_patient(&iss, reference))
-    else {
+    let Some(bound) = bound else {
         return Ok(());
     };
     if session
@@ -362,6 +390,13 @@ pub(crate) fn bound_patient(iss: &str, reference: &str) -> Option<String> {
     };
     let (kind, id) = relative.split_once('/')?;
     (kind == "Patient" && valid_fhir_reference(relative)).then(|| id.to_string())
+}
+
+/// Whether `reference` names a Patient, on this server or any other.
+fn names_patient(reference: &str) -> bool {
+    let mut segments = reference.trim_end_matches('/').rsplit('/');
+    let _id = segments.next();
+    segments.next() == Some("Patient")
 }
 
 /// The search value for `lookup`, or `None` when `key` cannot be put in a search safely.
@@ -733,7 +768,12 @@ label{{display:block;margin:.75rem 0}} .err{{color:#b00020}}</style></head>
 fn html_response(body: String) -> Response {
     (
         StatusCode::OK,
-        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+        [
+            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-store"),
+            (header::CONTENT_SECURITY_POLICY, "frame-ancestors 'none'"),
+            (header::X_FRAME_OPTIONS, "DENY"),
+        ],
         body,
     )
         .into_response()

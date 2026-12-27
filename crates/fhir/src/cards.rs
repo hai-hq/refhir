@@ -307,9 +307,95 @@ fn names_only(names: &Value) -> Value {
     )
 }
 
-/// Whether a record is one to stand behind: not entered in error, not refuted.
+/// The `meta.tag` on a resource a patient-scoped token wrote. The server cannot vouch for what a
+/// patient wrote, so it signs no card that holds one.
+pub(crate) const PATIENT_WRITTEN_SYSTEM: &str = "https://refhir.dev/CodeSystem/source";
+pub(crate) const PATIENT_WRITTEN_CODE: &str = "patient-written";
+
+/// The request's args with the patient-written tag on each resource it stores.
+pub(crate) fn mark_patient_written(path: &str, args: &Value) -> Value {
+    let mut args = args.clone();
+    if path == "Bundle/transaction" {
+        let bundle = if args.get("resource").is_some() {
+            &mut args["resource"]
+        } else {
+            &mut args
+        };
+        if let Some(entries) = bundle.get_mut("entry").and_then(Value::as_array_mut) {
+            for entry in entries {
+                if let Some(resource) = entry.get_mut("resource") {
+                    mark_resource(resource);
+                }
+            }
+        }
+    } else if let Some(resource) = args.get_mut("resource") {
+        mark_resource(resource);
+    }
+    args
+}
+
+/// Put the patient-written tag on `resource`, once.
+pub(crate) fn mark_resource(resource: &mut Value) {
+    let Some(object) = resource.as_object_mut() else {
+        return;
+    };
+    let meta = object.entry("meta").or_insert_with(|| json!({}));
+    if !meta.is_object() {
+        *meta = json!({});
+    }
+    let tags = meta
+        .as_object_mut()
+        .expect("object")
+        .entry("tag")
+        .or_insert_with(|| json!([]));
+    if !tags.is_array() {
+        *tags = json!([]);
+    }
+    let tags = tags.as_array_mut().expect("array");
+    if !tags.iter().any(is_mark) {
+        tags.push(json!({"system": PATIENT_WRITTEN_SYSTEM, "code": PATIENT_WRITTEN_CODE}));
+    }
+}
+
+fn is_mark(tag: &Value) -> bool {
+    tag.get("system").and_then(Value::as_str) == Some(PATIENT_WRITTEN_SYSTEM)
+        && tag.get("code").and_then(Value::as_str) == Some(PATIENT_WRITTEN_CODE)
+}
+
+/// Whether a `$meta-delete` Parameters (or Meta) names the patient-written tag.
+pub(crate) fn names_mark(body: &Value) -> bool {
+    let mut found = false;
+    let mut visit = |meta: &Value| {
+        found |= meta
+            .get("tag")
+            .and_then(Value::as_array)
+            .is_some_and(|tags| tags.iter().any(is_mark));
+    };
+    visit(body);
+    for parameter in body
+        .get("parameter")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        if let Some(meta) = parameter.get("valueMeta") {
+            visit(meta);
+        }
+    }
+    found
+}
+
+/// Whether a record is one to stand behind: not entered in error, not refuted, and not written
+/// by the patient.
 fn believed(resource: &Value) -> bool {
     if resource.get("status").and_then(|status| status.as_str()) == Some("entered-in-error") {
+        return false;
+    }
+    if resource
+        .pointer("/meta/tag")
+        .and_then(Value::as_array)
+        .is_some_and(|tags| tags.iter().any(is_mark))
+    {
         return false;
     }
     !summary::codes(resource.get("verificationStatus"))
@@ -581,6 +667,14 @@ mod tests {
         ));
         assert!(believed(
             &json!({"verificationStatus": {"coding": [{"code": "confirmed"}]}})
+        ));
+        let mut written = json!({"resourceType": "Immunization", "status": "completed"});
+        mark_resource(&mut written);
+        mark_resource(&mut written);
+        assert_eq!(written["meta"]["tag"].as_array().unwrap().len(), 1);
+        assert!(!believed(&written), "a patient's own record is not signed");
+        assert!(names_mark(
+            &json!({"parameter": [{"name": "meta", "valueMeta": written["meta"]}]})
         ));
     }
 }

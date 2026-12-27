@@ -601,7 +601,7 @@ impl Governance {
             (true, 0)
         };
         if logged {
-            let query = crate::http::redact_query(done.query);
+            let query = crate::http::log_query(done.query);
             let elapsed_ms = done.elapsed.as_secs_f64() * 1000.0;
             let remote = scope.remote_ip.map(|ip| ip.to_string());
             macro_rules! line {

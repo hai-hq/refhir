@@ -470,6 +470,15 @@ fn dispatch_inner(
     path: &str,
     args: &Value,
 ) -> Result<Value, FhirError> {
+    let scopes = crate::scopes::caller_scopes(args);
+    let patient = caller_patient(args, scopes.as_deref())?;
+    let marked;
+    let args = if patient.is_some() && writes_resource(path) {
+        marked = crate::cards::mark_patient_written(path, args);
+        &marked
+    } else {
+        args
+    };
     if path == "Bundle/transaction" {
         let bundle = args.get("resource").unwrap_or(args);
         return bundle::transaction(tx, catalog, bundle, args);
@@ -484,8 +493,10 @@ fn dispatch_inner(
         let args = crate::terms::resolve_instance(tx, catalog, type_name, op, args)?;
         return crate::terms::operation(catalog, type_name, op, &args);
     }
-    let scopes = crate::scopes::caller_scopes(args);
     if path == "system/history" {
+        if patient.is_some() {
+            return Err(outside_patient());
+        }
         if let Some(scopes) = &scopes {
             crate::scopes::require(scopes, "*", "search")?;
         }
@@ -510,11 +521,11 @@ fn dispatch_inner(
     // An operation on one resource reads it, so it is held to the part of its type the caller's
     // scopes reach, as a read is. (`$summary` may find its patient by identifier, and checks the
     // one it finds.)
-    if matches!(
+    let instance_read = matches!(
         op,
         "$meta" | "$everything" | "$document" | "$health-cards-issue"
-    ) || (op == "$validate" && args.get("resource").is_none())
-    {
+    ) || (op == "$validate" && args.get("resource").is_none());
+    if instance_read {
         if let Some(id) = args
             .get("id")
             .and_then(Value::as_str)
@@ -523,7 +534,10 @@ fn dispatch_inner(
             within_reach(tx, catalog, model, id, &reach)?;
         }
     }
-    match op {
+    if let Some(patient) = patient {
+        patient_may(tx, catalog, model, op, args, patient, instance_read)?;
+    }
+    let value = match op {
         "create" => {
             let resource = crate::sdc::prepare_store(tx, catalog, args, resource_arg(args)?)?;
             let value = ops::create(tx, catalog, model, resource)?;
@@ -537,6 +551,9 @@ fn dispatch_inner(
             within_reach(tx, catalog, model, &id, &reach)?;
             if let Some(scopes) = &scopes {
                 context_within_scopes(tx, catalog, scopes, &value, "read")?;
+            }
+            if let Some(patient) = patient {
+                require_in_patient(tx, catalog, &value, patient)?;
             }
             Ok(value)
         }
@@ -570,7 +587,13 @@ fn dispatch_inner(
                 .cloned()
                 .ok_or_else(|| FhirError::Invalid("patch is required".into()))?;
             let mut resource = ops::read(tx, model, &id)?;
+            if let Some(patient) = patient {
+                require_in_patient(tx, catalog, &resource, patient)?;
+            }
             crate::patch::apply(&mut resource, &patch)?;
+            if patient.is_some() {
+                crate::cards::mark_resource(&mut resource);
+            }
             // What the patch would store is judged as an update's body is.
             if let Some(scopes) = &scopes {
                 context_within_scopes(tx, catalog, scopes, &resource, "update")?;
@@ -587,7 +610,8 @@ fn dispatch_inner(
         }
         "conditional-create" => {
             let resource = crate::sdc::prepare_store(tx, catalog, args, resource_arg(args)?)?;
-            let (value, status) = ops::conditional_create(
+            let limits = caller_limits(args, &reach);
+            let (value, status) = ops::conditional_create_limited(
                 tx,
                 catalog,
                 model,
@@ -595,13 +619,15 @@ fn dispatch_inner(
                 args.get("ifNoneExist")
                     .and_then(|value| value.as_str())
                     .unwrap_or(""),
+                &limits,
             )?;
             set_status(status);
             Ok(value)
         }
         "conditional-update" => {
             let resource = crate::sdc::prepare_store(tx, catalog, args, resource_arg(args)?)?;
-            let (value, status) = ops::conditional_update(
+            let limits = caller_limits(args, &reach);
+            let (value, status) = ops::conditional_update_limited(
                 tx,
                 catalog,
                 model,
@@ -609,17 +635,19 @@ fn dispatch_inner(
                 args.get("query")
                     .and_then(|value| value.as_str())
                     .unwrap_or(""),
+                &limits,
             )?;
             set_status(status);
             Ok(value)
         }
-        "conditional-delete" => ops::conditional_delete(
+        "conditional-delete" => ops::conditional_delete_limited(
             tx,
             catalog,
             model,
             args.get("query")
                 .and_then(|value| value.as_str())
                 .unwrap_or(""),
+            &caller_limits(args, &reach),
         ),
         "vread" => {
             catalog.deny_response_read(type_name)?;
@@ -633,6 +661,9 @@ fn dispatch_inner(
             if let Some(scopes) = &scopes {
                 context_within_scopes(tx, catalog, scopes, &value, "read")?;
             }
+            if let Some(patient) = patient {
+                require_in_patient(tx, catalog, &value, patient)?;
+            }
             Ok(value)
         }
         "history" => {
@@ -641,6 +672,17 @@ fn dispatch_inner(
                 if !id.is_empty() {
                     within_reach(tx, catalog, model, id, &reach)?;
                     let bundle = history::history(tx, model, id)?;
+                    if let Some(patient) = patient {
+                        for version in bundle
+                            .get("entry")
+                            .and_then(Value::as_array)
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|entry| entry.get("resource"))
+                        {
+                            require_in_patient(tx, catalog, version, patient)?;
+                        }
+                    }
                     if let Some(scopes) = &scopes {
                         for entry in bundle
                             .get("entry")
@@ -655,6 +697,9 @@ fn dispatch_inner(
                     }
                     return Ok(bundle);
                 }
+            }
+            if patient.is_some() {
+                return Err(outside_patient());
             }
             if reach != crate::scopes::Reach::All {
                 return Err(FhirError::Forbidden(format!(
@@ -727,6 +772,11 @@ fn dispatch_inner(
         }
         "$meta-delete" => {
             catalog.deny_response_read(type_name)?;
+            if patient.is_some() && crate::cards::names_mark(&resource_arg(args)?) {
+                return Err(FhirError::Forbidden(
+                    "a patient-scoped token cannot remove the patient-written tag".into(),
+                ));
+            }
             crate::meta::delete(tx, catalog, model, &id_arg(args)?, &resource_arg(args)?)
         }
         "$everything" => {
@@ -742,12 +792,198 @@ fn dispatch_inner(
             catalog.deny_response_read(type_name)?;
             crate::summary::summary(tx, catalog, model, args)
         }
-        "$match" => crate::patient_match::operation(tx, catalog, type_name, args),
+        "$match" => {
+            if reach != crate::scopes::Reach::All {
+                return Err(FhirError::Forbidden(format!(
+                    "scope allows search of only some {type_name} resources, and $match would \
+                     compare every one"
+                )));
+            }
+            crate::patient_match::operation(tx, catalog, type_name, args)
+        }
         "$submit" => crate::submit::operation(tx, catalog, type_name, args),
         "$apply" => crate::apply::operation(tx, catalog, type_name, args),
         other => Err(FhirError::Unsupported(format!(
             "unsupported operation {type_name}/{other}"
         ))),
+    }?;
+    // What a write stores must be the patient's too.
+    if let Some(patient) = patient {
+        if matches!(
+            op,
+            "create" | "update" | "patch" | "conditional-create" | "conditional-update"
+        ) && value.get("resourceType").is_some()
+        {
+            require_in_patient(tx, catalog, &value, patient)?;
+        }
+    }
+    Ok(value)
+}
+
+/// The patient the server limited the caller to (`_patientCompartment`), as an id. A token with a
+/// `patient/` scope must have one.
+/// Whether `path` stores a resource the request sends.
+fn writes_resource(path: &str) -> bool {
+    path == "Bundle/transaction"
+        || path.rsplit_once('/').is_some_and(|(_, op)| {
+            matches!(
+                op,
+                "create" | "update" | "conditional-create" | "conditional-update"
+            )
+        })
+}
+
+fn caller_patient<'a>(
+    args: &'a Value,
+    scopes: Option<&[String]>,
+) -> Result<Option<&'a str>, FhirError> {
+    let patient = match args.get(search::PATIENT_COMPARTMENT) {
+        None => None,
+        Some(Value::String(text)) => Some(text.strip_prefix("Patient/").ok_or_else(|| {
+            FhirError::Invalid(format!(
+                "{} must be Patient/id",
+                search::PATIENT_COMPARTMENT
+            ))
+        })?),
+        Some(_) => {
+            return Err(FhirError::Invalid(format!(
+                "{} must be a string",
+                search::PATIENT_COMPARTMENT
+            )))
+        }
+    };
+    let patient_scoped =
+        scopes.is_some_and(|scopes| scopes.iter().any(|scope| scope.starts_with("patient/")));
+    if patient.is_none() && patient_scoped {
+        return Err(FhirError::Forbidden(
+            "a patient/ scope needs the patient it is for, and this token names none".into(),
+        ));
+    }
+    Ok(patient)
+}
+
+fn outside_patient() -> FhirError {
+    FhirError::Forbidden("token is limited to a different patient".into())
+}
+
+/// Refuse what a caller limited to `patient` may not do before it runs: an operation that reads
+/// across patients, or one on a stored resource that is not the patient's.
+fn patient_may(
+    tx: &mut refhir_database::Transaction,
+    catalog: &Catalog,
+    model: &crate::catalog::ResourceModel,
+    op: &str,
+    args: &Value,
+    patient: &str,
+    instance_read: bool,
+) -> Result<(), FhirError> {
+    let named = args
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty());
+    match op {
+        "$match" | "$submit" | "$apply" => Err(outside_patient()),
+        "$summary" => match named {
+            Some(id) => stored_in_patient(tx, catalog, model, id, patient),
+            None => Err(outside_patient()),
+        },
+        "update" | "delete" | "$meta-add" | "$meta-delete" => match named {
+            Some(id) => stored_in_patient(tx, catalog, model, id, patient),
+            None => Ok(()),
+        },
+        _ if instance_read => match named {
+            Some(id) => stored_in_patient(tx, catalog, model, id, patient),
+            None => Ok(()),
+        },
+        _ => Ok(()),
+    }
+}
+
+/// Refuse the stored resource of `model` with `id` unless it is the patient's. One that is not
+/// there is left to the operation.
+fn stored_in_patient(
+    tx: &mut refhir_database::Transaction,
+    catalog: &Catalog,
+    model: &crate::catalog::ResourceModel,
+    id: &str,
+    patient: &str,
+) -> Result<(), FhirError> {
+    match ops::read(tx, model, id) {
+        Ok(stored) => require_in_patient(tx, catalog, &stored, patient),
+        Err(FhirError::NotFound(_) | FhirError::Gone(_)) => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+fn require_in_patient(
+    tx: &mut refhir_database::Transaction,
+    catalog: &Catalog,
+    resource: &Value,
+    patient: &str,
+) -> Result<(), FhirError> {
+    if in_patient_compartment(tx, catalog, resource, patient) {
+        Ok(())
+    } else {
+        Err(outside_patient())
+    }
+}
+
+/// Whether `resource` is the patient's: in their compartment, or, for a Binary with a
+/// `securityContext`, when the resource that names is (R4 binary.html#security).
+pub(crate) fn in_patient_compartment(
+    tx: &mut refhir_database::Transaction,
+    catalog: &Catalog,
+    resource: &Value,
+    patient: &str,
+) -> bool {
+    if resource.get("resourceType").and_then(Value::as_str) == Some("Binary") {
+        let Some((type_name, id)) = resource
+            .pointer("/securityContext/reference")
+            .and_then(Value::as_str)
+            .and_then(|reference| {
+                let mut parts = reference.split('/');
+                Some((parts.next()?, parts.next()?))
+            })
+        else {
+            return false;
+        };
+        // A Binary's context is never another Binary: that would chain without end.
+        if type_name == "Binary" {
+            return false;
+        }
+        let Ok(model) = catalog.get(type_name) else {
+            return false;
+        };
+        return match ops::read(tx, model, id) {
+            Ok(context) => {
+                search::resource_in_compartment(catalog, tx, &context, "Patient", patient)
+            }
+            Err(_) => false,
+        };
+    }
+    search::resource_in_compartment(catalog, tx, resource, "Patient", patient)
+}
+
+/// Whether a resource of `type_name` belongs to the Patient compartment at all.
+pub(crate) fn belongs_to_patient(catalog: &Catalog, type_name: &str) -> bool {
+    type_name == "Patient"
+        || catalog
+            .compartment("Patient")
+            .is_some_and(|compartment| compartment.params_for(type_name).is_some())
+}
+
+/// What a conditional operation's search is held to: the caller's compartment and the part of
+/// the type their scopes reach.
+fn caller_limits(args: &Value, reach: &crate::scopes::Reach) -> ops::Limits {
+    ops::Limits {
+        compartment: args
+            .get(search::PATIENT_COMPARTMENT)
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        queries: match reach {
+            crate::scopes::Reach::Matching(queries) => queries.clone(),
+            crate::scopes::Reach::All => Vec::new(),
+        },
     }
 }
 
@@ -1015,7 +1251,7 @@ pub fn binary_readable(
 }
 
 /// Whether the resource of `model` with `id` is found by one of `queries`.
-fn matches_any(
+pub(crate) fn matches_any(
     tx: &mut refhir_database::Transaction,
     catalog: &Catalog,
     model: &crate::catalog::ResourceModel,

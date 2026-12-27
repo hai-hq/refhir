@@ -1810,7 +1810,7 @@ fn notification_body(type_name: &str, resource: &Value, text: &str) -> Arc<str> 
 /// (each tenant of a process that serves many) has its own, so a Subscription is only ever told
 /// about the commits of the server it belongs to, whatever id another tenant gives its own.
 #[derive(Default)]
-pub struct Sockets(Mutex<BTreeMap<String, tokio::sync::mpsc::Sender<String>>>);
+pub struct Sockets(Mutex<BTreeMap<String, Vec<tokio::sync::mpsc::Sender<String>>>>);
 
 /// How many notifications wait for a `$websocket` client that is slow to read them. A client
 /// that falls this far behind is let go: its socket closes, and it may open another.
@@ -1824,15 +1824,35 @@ const SOCKET_PATIENCE: Duration = Duration::from_secs(1);
 impl Sockets {
     pub fn register(&self, id: String) -> tokio::sync::mpsc::Receiver<String> {
         let (tx, rx) = tokio::sync::mpsc::channel(SOCKET_QUEUE);
-        self.0.lock().expect("sockets").insert(id, tx);
+        let mut sockets = self.0.lock().expect("sockets");
+        let listeners = sockets.entry(id).or_default();
+        listeners.retain(|sender| !sender.is_closed());
+        listeners.push(tx);
         rx
     }
 
     fn notify(&self, id: &str, notes: &[Note]) {
         // Not held while waiting for one client, which other sockets have no part in.
-        let Some(sender) = self.0.lock().expect("sockets").get(id).cloned() else {
+        let Some(senders) = self.0.lock().expect("sockets").get(id).cloned() else {
             return;
         };
+        for sender in senders {
+            if !Self::deliver(&sender, notes) {
+                // Full (the client stopped reading) or closed: either way it is not listening,
+                // and what would wait for it must not grow without end.
+                let mut sockets = self.0.lock().expect("sockets");
+                if let Some(listeners) = sockets.get_mut(id) {
+                    listeners.retain(|now| !now.same_channel(&sender));
+                    if listeners.is_empty() {
+                        sockets.remove(id);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Send `notes` to one listener. `false` when it is not listening.
+    fn deliver(sender: &tokio::sync::mpsc::Sender<String>, notes: &[Note]) -> bool {
         let mut patience = None;
         for note in notes {
             let mut message = note.body.to_string();
@@ -1845,20 +1865,12 @@ impl Sockets {
                     {
                         message
                     }
-                    // Full (the client stopped reading) or closed: either way it is not listening,
-                    // and what would wait for it must not grow without end.
-                    Err(_) => {
-                        let mut sockets = self.0.lock().expect("sockets");
-                        // Unless another connection has taken its place.
-                        if sockets.get(id).is_some_and(|now| now.same_channel(&sender)) {
-                            sockets.remove(id);
-                        }
-                        return;
-                    }
+                    Err(_) => return false,
                 };
                 std::thread::sleep(Duration::from_millis(2));
             }
         }
+        true
     }
 }
 

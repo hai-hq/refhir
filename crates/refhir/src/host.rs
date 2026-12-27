@@ -1090,6 +1090,7 @@ impl Manager {
             smart_fhir_user: self.cfg.smart_fhir_user.clone(),
             smart_dcr_token: Some(dcr),
             smart_confidential_secret: Some(confidential),
+            smart_public_client_scopes: self.cfg.smart_public_client_scopes.clone(),
             oidc: self.cfg.oidc.clone(),
             smart_demo_login: self.cfg.smart_demo_login,
             health_cards: health_cards.clone(),

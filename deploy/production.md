@@ -215,6 +215,15 @@ patient_from_fhir_user = true
 
 `patient_from_fhir_user` is off by default, so existing deployments keep the picker. Turn it on when patients sign in as themselves. It applies to a Patient binding from the claim as well as from the lookup, to apps that ask for `patient/` or `launch` scopes. It does not apply to a practitioner (the picker stays), and an EHR launch for a different patient than the one who signed in ends the login with `access_denied`.
 
+With `patient_from_fhir_user` on, a person that no resource binds is not taken for staff. That person cannot get `user/` scopes, and an app that needs a patient gets no patient picker. A person whose `fhirUser` is a `Patient` cannot get `user/` scopes, whatever the setting.
+
+To limit the built-in `public` client, set `public_client_scopes` under `[smart]`. To turn it off, set `public_client_scopes = []`. Register your own clients for production.
+
+```toml
+[smart]
+public_client_scopes = []
+```
+
 ### Token introspection for a resource gateway
 
 `POST /oauth/introspect` (RFC 7662) tells a gateway who a SMART access token was issued to, without giving it the token's internals. For an unexpired `tok-` access token it returns:

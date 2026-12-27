@@ -126,6 +126,8 @@ enabled = false
 # other than loopback the server refuses to start without it, unless this is true.
 # REFHIR_ALLOW_UNENCRYPTED_SIGNING_KEY.
 # allow_unencrypted_signing_key = false
+# The scopes the built-in `public` client can get. An empty list turns the client off.
+# public_client_scopes = ["launch/patient", "openid", "fhirUser", "patient/*.rs"]
 #
 # SMART needs a login. Use an OpenID Connect provider for real deployments:
 # [smart.oidc]

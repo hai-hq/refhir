@@ -33,9 +33,10 @@ The URL is the server origin with the path `/sync`: `ws://host:port/sync`, or `w
 The server reads a bearer token from the HTTP upgrade request, in this order:
 
 1. The header `Authorization: Bearer <token>`. The prefix is case-sensitive.
-2. The query parameter `access_token=<token>`, percent-decoded.
+2. The header `Sec-WebSocket-Protocol`, as an entry `refhir.bearer.<token>`.
+3. The query parameter `access_token=<token>`, percent-decoded.
 
-The Go client and the TypeScript client on Node send the header. The TypeScript client in a browser sends the query parameter, because the browser WebSocket API cannot set headers. A token in a URL can end up in proxy logs; the server redacts `access_token` in its own request logs.
+The Go client and the TypeScript client on Node send the header. A browser WebSocket cannot set headers. In a browser, send the subprotocols `refhir.sync` and `refhir.bearer.<token>`, and the server selects `refhir.sync`. A token in a URL can end up in proxy logs, so use the query parameter only when you cannot send a subprotocol. The server redacts `access_token` in its own request logs, and it never logs `Sec-WebSocket-Protocol`.
 
 The token is checked when the socket opens, and only when the server runs with `--smart`. It is checked again while the socket is open (see [Token lifetime](#token-lifetime)).
 
@@ -46,7 +47,7 @@ The token is checked when the socket opens, and only when the server runs with `
 | SMART on, unknown, expired, or scopeless token | HTTP 401 (`unknown token`, `token expired`, `token has no scopes`). |
 | SMART on, valid token | The upgrade succeeds. The token's scopes are copied into the connection. |
 
-A 401 carries a `WWW-Authenticate` header and an `OperationOutcome` body. No WebSocket exists after a refused upgrade, so none of the messages below apply. Rate limits can refuse an upgrade with HTTP 429; see [Limits](#limits-and-rate-limiting). The server does not check the `Origin` header.
+A 401 carries a `WWW-Authenticate` header and an `OperationOutcome` body. No WebSocket exists after a refused upgrade, so none of the messages below apply. Rate limits can refuse an upgrade with HTTP 429; see [Limits](#limits-and-rate-limiting). The server refuses an upgrade with HTTP 403 when the `Origin` header is from a site that is not this server or a registered client. A loopback origin and the origin of `public_url` are this server. An origin equal to the `Host` header is this server only when that host is the host of `public_url`, a loopback name, or an IP address. This stops DNS rebinding. A request with no `Origin`, such as one from a native client, is accepted. The same check applies to `Subscription/[id]/$websocket` and to `/mcp`.
 
 With SMART on, scopes are checked per message, not at the upgrade. A token that may open the socket can still be refused every operation.
 
