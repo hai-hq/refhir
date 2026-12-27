@@ -37,6 +37,11 @@ fn app_with(config: impl FnOnce(&mut crate::ServerConfig)) -> (axum::Router, Arc
     );
     smart.install_token("staff", &["user/*.read", "user/*.write"], None);
     smart.install_token("female-only", &["user/Patient.rs?gender=female"], None);
+    smart.install_token(
+        "deidentified",
+        &["user/*.cruds", refhir_fhir::DEIDENTIFIED_SCOPE],
+        None,
+    );
     let mut server = crate::ServerConfig {
         auth: true,
         smart_demo_login: true,
@@ -239,6 +244,28 @@ async fn an_mcp_request_from_another_site_is_refused() {
     assert_eq!(rebound.0, StatusCode::FORBIDDEN, "{}", rebound.1);
     let own = post(("origin", "http://127.0.0.1:3000")).await;
     assert_ne!(own.0, StatusCode::FORBIDDEN, "{}", own.1);
+}
+
+#[tokio::test]
+async fn the_deidentified_view_cannot_write_a_subscription() {
+    let app = app();
+    let subscription = json!({
+        "resourceType": "Subscription",
+        "status": "requested",
+        "reason": "watch",
+        "criteria": "Observation?code=8480-6",
+        "channel": {"type": "rest-hook", "endpoint": "https://example.org/hook"}
+    });
+    let answer = call(
+        &app,
+        "POST",
+        "/Subscription",
+        "deidentified",
+        Some(&subscription),
+        &[],
+    )
+    .await;
+    assert_eq!(answer.0, StatusCode::FORBIDDEN, "{}", answer.1);
 }
 
 #[tokio::test]
