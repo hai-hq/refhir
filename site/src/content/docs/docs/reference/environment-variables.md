@@ -8,12 +8,20 @@ as a flag, the order is: the file, then the environment, then the command line, 
 source overriding the one before. Use the environment for secrets and for values that change
 between deployments, so they stay out of the config file.
 
+To keep a secret out of the environment too, add `_FILE` to its name and set that variable to the
+path of a file that holds the secret. The server reads the file and drops the line ending after the
+value. Set one of the two variables, not both. These variables have a `_FILE` form:
+`REFHIR_POSTGRES_URL_FILE`, `REFHIR_SMART_DCR_TOKEN_FILE`, `REFHIR_SMART_CONFIDENTIAL_SECRET_FILE`,
+`REFHIR_OIDC_CLIENT_SECRET_FILE`, `REFHIR_SIGNING_KEY_PASSPHRASE_FILE`, `REFHIR_ADMIN_TOKEN_FILE`,
+`REFHIR_AUDIT_KEY_FILE`, `REFHIR_CLUSTER_SECRET_FILE`, and `REFHIR_EVENTS_PSEUDONYM_KEY_FILE`.
+
 ## Server and database
 
 | Variable | What it does |
 |---|---|
 | `REFHIR_CONFIG` | Path to the configuration file. Without it the server looks for `./refhir.toml`, then `/etc/refhir/refhir.toml`. |
 | `REFHIR_POSTGRES_URL` | The Postgres connection URL. Overrides `[database].postgres_url`. TLS is chosen in the URL: with no `sslmode` there is no TLS. |
+| `REFHIR_POSTGRES_URL_FILE` | The path of a file that holds the Postgres connection URL, in place of `REFHIR_POSTGRES_URL`. |
 | `REFHIR_PUBLIC_URL` | The server's public URL, used as the SMART issuer. Overrides `[server].public_url`. Required for SMART on a non-loopback bind. |
 | `REFHIR_ROLE` | `primary`, `standby` or `replica`. The same as `--role`. See [Several processes](/docs/operate/clustering/). |
 | `REFHIR_PRIMARY_URL` | Where a replica sends writes. The same as `--primary-url`. |
@@ -29,6 +37,8 @@ between deployments, so they stay out of the config file.
 | `REFHIR_MAX_ASSUMPTIONS` | The most assumptions one write may carry: queries the server runs again when the write commits, refusing it if a result changed. The default is 16; a write with more is refused with `400`, and `0` refuses every write that carries one. Overrides `[server].max_assumptions`. There is no flag. |
 | `REFHIR_MAX_REQUEST_BYTES` | The largest request the server takes, in bytes: a REST request's body or one `/sync` message. The default is 33554432 (32 MiB), room for a 10 MB file as a `Binary` in JSON; a larger request is refused with `413` (`too-costly`). Overrides `[server].max_request_bytes`. There is no flag. |
 | `REFHIR_ALLOW_UNAUTHENTICATED` | `1` lets the server start without SMART on a bind other than loopback, where anyone who reaches it may read, change and delete every resource. Set it only when a gateway in front decides who gets through, or when the port is published on this machine only (`docker run -p 127.0.0.1:8080:8080`). Without it such a server refuses to start. The same as `[server].allow_unauthenticated`. There is no flag. |
+| `REFHIR_MAX_BLOCKING_THREADS` | The most threads that run database and engine work at once. The default is 512. Overrides `[server].max_blocking_threads`. There is no flag. |
+| `REFHIR_BLOCKING_KEEP_ALIVE_SECONDS` | How long an idle thread of that pool waits for work before it stops. The default is 60. Overrides `[server].blocking_keep_alive_seconds`. There is no flag. |
 | `REFHIR_UPDATE_AS_CREATE` | Set to `true` to let `PUT [type]/[id]` create a resource under the id the client names. The same as `--update-as-create`. |
 | `REFHIR_SEARCH_WORK_HEADER` | `1` adds the `x-refhir-search-work` header to each search response, with the index rows and documents the search read. For profiling only: the counts include rows outside the caller's access. |
 
@@ -59,7 +69,8 @@ bundle.
 | `REFHIR_OIDC_ISSUER` | The OpenID Connect issuer. Overrides `[smart.oidc].issuer`. |
 | `REFHIR_OIDC_CLIENT_ID` | The OpenID Connect client id. Overrides `[smart.oidc].client_id`. |
 | `REFHIR_OIDC_CLIENT_SECRET` | The OpenID Connect client secret. Keep it out of the config file. |
-| `REFHIR_SIGNING_KEY_PASSPHRASE` | Encrypts the SMART signing key stored in the database. Without it the key is stored unencrypted and a warning is logged. Losing or changing it makes the stored key unreadable. |
+| `REFHIR_SIGNING_KEY_PASSPHRASE` | Encrypts the SMART signing key, and a tenant's Health Cards keys, stored in the database. With SMART on, or on a tenant host, a server on a non-loopback bind refuses to start without it. Losing or changing it makes the stored keys unreadable. |
+| `REFHIR_ALLOW_UNENCRYPTED_SIGNING_KEY` | `1` lets a server on a non-loopback bind store its signing keys without `REFHIR_SIGNING_KEY_PASSPHRASE`. The same as `[smart].allow_unencrypted_signing_key`. There is no flag. |
 | `REFHIR_ALLOW_REMOTE_DEMO_LOGIN` | Lets `demo_login` run on a non-loopback bind. For throwaway test servers only. |
 
 Set the DCR token and the confidential secret explicitly whenever you run a standby or a replica: a

@@ -8,9 +8,23 @@ Set `[fhir].version = "r4"` (default) to install that release’s defaults (**hl
 
 Configuration file search order: `./refhir.toml`, `/etc/refhir/refhir.toml`, or `REFHIR_CONFIG`. CLI flags override the file. In containers, set `REFHIR_CONFIG=/etc/refhir/refhir.toml` and mount the file there.
 
+The server refuses to start when a section of the file has a key it does not know, and the error names the key. A section it does not know is a warning at start-up.
+
+When the file holds a secret (a Postgres URL with a password, `dcr_token`, `confidential_secret`, the OIDC `client_secret`, or `admin_token`) and other users can read it, the server warns at start-up. To clear the warning, run `chmod 600` on the file, or move the secrets to environment variables.
+
+Other users of the same machine can see command-line flags in the process list. To keep a secret out of it, use `--postgres-file`, `--smart-dcr-token-file`, or `--smart-confidential-secret-file`, or set the secret's environment variable. Each secret variable also has a `_FILE` form, such as `REFHIR_POSTGRES_URL_FILE`, that names a file that holds the secret. See [Environment variables](../deploy/production.md#environment-variables-secrets-and-overrides).
+
 `[server].default_page_size` (or `REFHIR_DEFAULT_PAGE_SIZE`, and it has no CLI flag) is how many matches a search `GET` returns on a page when it names no `_count`: 100 by default, and `0` returns every match in one response. See [FHIR API](fhir-api.md#search).
 
-`[server].allow_unauthenticated` (or `REFHIR_ALLOW_UNAUTHENTICATED=1`, and it has no CLI flag) lets the server start without SMART on a bind other than loopback. Without SMART every request may read, change and delete every resource, so the server refuses to start that way unless this says a gateway in front decides who gets through; it then warns at start-up. Off by default. The container image listens on `0.0.0.0`, so running it without SMART needs this too: publish the port on `127.0.0.1` (`-p 127.0.0.1:8080:8080`) unless something in front authenticates. A host that serves every tenant keeps SMART per tenant and is not checked.
+`[server].allow_unauthenticated` (or `REFHIR_ALLOW_UNAUTHENTICATED=1`, and it has no CLI flag) lets the server start without SMART on a bind other than loopback. Without SMART every request may read, change and delete every resource, so the server refuses to start that way unless this says a gateway in front decides who gets through; it then warns at start-up. Off by default. The container image listens on `0.0.0.0`, so running it without SMART needs this too: publish the port on `127.0.0.1` (`-p 127.0.0.1:8080:8080`) unless something in front authenticates. A host that serves every tenant (`--all-tenants`) without `--smart` needs this too, because a tenant created without `"smart"` has SMART off. A host started with `--smart` refuses to create a tenant with `"smart": false` unless this is set.
+
+`[smart].allow_unencrypted_signing_key` (or `REFHIR_ALLOW_UNENCRYPTED_SIGNING_KEY=1`, and it has no CLI flag) lets the server store its signing keys in the database without `REFHIR_SIGNING_KEY_PASSPHRASE`. With SMART on, or on a host that serves every tenant, a server on a bind other than loopback refuses to start without the passphrase unless this is set. Off by default.
+
+`[smart.oidc]` with SMART off is refused, because nobody signs in and the provider protects nothing. A host that serves every tenant may set it with SMART off: it signs in the users of its tenants that have SMART.
+
+`[server].trusted_proxy_hops` above 0 needs `[server].trusted_proxy_peers` on a bind other than loopback, and the server refuses to start without it. To believe `X-Forwarded-For` on every connection, list `["0.0.0.0/0", "::/0"]`. See [Tell it how many proxies are in front](../deploy/production.md#tell-it-how-many-proxies-are-in-front).
+
+`[server].max_blocking_threads` (or `REFHIR_MAX_BLOCKING_THREADS`) is the most threads that run database and engine work at once: 512 by default, the Tokio default. `[server].blocking_keep_alive_seconds` (or `REFHIR_BLOCKING_KEEP_ALIVE_SECONDS`) is how long an idle thread of that pool waits for work before it stops: 60 by default. Neither has a CLI flag. Before you lower the cap, run a load test: a request waits for a free thread when all of them are busy.
 
 `[server].max_assumptions` (or `REFHIR_MAX_ASSUMPTIONS`, and it has no CLI flag) is the most [assumptions](fhir-api.md#writes-that-rest-on-what-a-query-returned-assumptions) one write may carry, over REST or `/sync`. Each is a search the write runs when it commits. It is 16 by default; a write with more is refused with `400` before any runs, and `0` refuses every write that carries one.
 
@@ -122,6 +136,7 @@ Installing the same version again, or a version older than the one the server ho
 | `--sqlite path` | SQLite file (default `refhir.sqlite`) |
 | `--memory` | SQLite in RAM; no file (not with `--sqlite` or `--postgres`) |
 | `--postgres url` | Postgres (not with `--sqlite` or `--memory`; or `REFHIR_POSTGRES_URL`). TLS is set in the URL: see [Postgres and TLS](operations.md#postgres-and-tls) |
+| `--postgres-file path` | The same, with the URL read from a file (or `REFHIR_POSTGRES_URL_FILE`) |
 | `--bind host:port` | Default `127.0.0.1:8080` |
 | `--package spec` | FHIR IG. Repeatable. Installed after `[fhir].version` defaults. Directory, `.tgz`, or `name@version`. |
 | `--smart` | SMART App Launch 2.2 (`/.well-known/smart-configuration`, `/oauth/*`) |
@@ -136,6 +151,7 @@ Installing the same version again, or a version older than the one the server ho
 | `--terminology url` | Pull terminology from this URL into the internal index (`[terminology].urls`). Not consulted per request |
 | `--sdc-archiver` | Store completed `QuestionnaireResponse` resources unchanged instead of validating them first (the SDC form archiver role; `[features].sdc_archiver`) |
 | `--smart-dcr-token token`, `--smart-confidential-secret secret` | Dynamic client registration token and the `confidential` client's secret. Prefer `REFHIR_SMART_DCR_TOKEN` and `REFHIR_SMART_CONFIDENTIAL_SECRET` in production |
+| `--smart-dcr-token-file path`, `--smart-confidential-secret-file path` | The same two secrets, read from files, so they are not in the process list |
 | `--version`, `-V` | Print the version and exit |
 | `--update-as-create` | Let `PUT [type]/[id]` create a resource under an id the client names (also `[conformance].update_as_create`). Off by default: the server assigns ids. |
 | `--role primary\|standby\|replica` | What this process does next to others on one database (default `primary`; or `REFHIR_ROLE`). See [Several processes](clustering.md#several-processes-on-one-database) |

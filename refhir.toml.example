@@ -19,7 +19,9 @@ bind = "0.0.0.0:8080"
 # trusted_proxy_hops = 1
 # The networks those proxies connect from. X-Forwarded-For is then believed only on a connection
 # from one of them; without this a client that reaches the server directly (a node port, a pod
-# address) can write the header itself and choose, or frame, an address.
+# address) can write the header itself and choose, or frame, an address. On a bind other than
+# loopback the server refuses trusted_proxy_hops without this. To believe every connection, list
+# ["0.0.0.0/0", "::/0"].
 # trusted_proxy_peers = ["10.0.0.0/8", "fd00::/8"]
 # How many matches a search returns when it names no _count; the rest follow behind the `next`
 # link of the Bundle. A client that asks for _count gets what it asked for. 0 returns every match
@@ -39,12 +41,18 @@ bind = "0.0.0.0:8080"
 # delete every resource, so the server refuses to start that way unless this says a gateway in
 # front decides who gets through. REFHIR_ALLOW_UNAUTHENTICATED.
 # allow_unauthenticated = false
+# The most threads that run database and engine work at once, and how long an idle one waits for
+# work before it stops. Run a load test before you lower the cap. REFHIR_MAX_BLOCKING_THREADS,
+# REFHIR_BLOCKING_KEEP_ALIVE_SECONDS.
+# max_blocking_threads = 512
+# blocking_keep_alive_seconds = 60
 
 [database]
 kind = "sqlite" # sqlite | memory | postgres
 sqlite_path = "/data/refhir.sqlite"
 # postgres_url = "postgresql://refhir:refhir@postgres:5432/refhir"
-# Or set REFHIR_POSTGRES_URL instead of postgres_url.
+# Or set REFHIR_POSTGRES_URL (or REFHIR_POSTGRES_URL_FILE) instead of postgres_url. A file that
+# holds a password must be readable by the server's user only (chmod 600).
 # tenant = "acme" # serve one tenant of a Postgres database that many tenants share; REFHIR_TENANT
 # TLS: no sslmode means no TLS. In production use
 #   ?sslmode=verify-full&sslrootcert=/etc/refhir-pg-tls/ca.crt
@@ -114,6 +122,10 @@ enabled = false
 # encounter = "example-encounter"
 # fhir_user = "Practitioner/example"   # demo login only
 # REFHIR_SMART_DCR_TOKEN / REFHIR_SMART_CONFIDENTIAL_SECRET in production
+# The signing key is kept in the database, encrypted with REFHIR_SIGNING_KEY_PASSPHRASE. On a bind
+# other than loopback the server refuses to start without it, unless this is true.
+# REFHIR_ALLOW_UNENCRYPTED_SIGNING_KEY.
+# allow_unencrypted_signing_key = false
 #
 # SMART needs a login. Use an OpenID Connect provider for real deployments:
 # [smart.oidc]
