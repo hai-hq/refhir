@@ -265,10 +265,38 @@ impl Bucket {
     /// A presigned `GET` URL for `key` that works for `expires` seconds from `now`: Signature V4
     /// in the query string. `None` without keys.
     pub(crate) fn presign_get(&self, key: &str, expires: u64, now: u64) -> Option<String> {
-        self.presign(&self.object(key), expires, now)
+        self.presign(&self.object(key), expires, now, &[])
     }
 
-    fn presign(&self, object: &S3Object, expires: u64, now: u64) -> Option<String> {
+    /// [`presign_get`](Self::presign_get) for an answer that is a download of `content_type`: S3
+    /// sends the type and `Content-Disposition: attachment` that the signed URL names.
+    pub(crate) fn presign_download_at(
+        &self,
+        key: &str,
+        expires: u64,
+        now: u64,
+        content_type: &str,
+    ) -> Option<String> {
+        let extra = [
+            (
+                "response-content-disposition".to_string(),
+                "attachment".to_string(),
+            ),
+            (
+                "response-content-type".to_string(),
+                content_type.to_string(),
+            ),
+        ];
+        self.presign(&self.object(key), expires, now, &extra)
+    }
+
+    fn presign(
+        &self,
+        object: &S3Object,
+        expires: u64,
+        now: u64,
+        extra: &[(String, String)],
+    ) -> Option<String> {
         let keys = self.settings.keys.as_ref()?;
         let region = &self.settings.region;
         let (amz_date, date) = amz_timestamps(now);
@@ -292,6 +320,7 @@ impl Bucket {
         if let Some(token) = &keys.session_token {
             query.push(("X-Amz-Security-Token".to_string(), token.clone()));
         }
+        query.extend(extra.iter().cloned());
         let canonical = canonical_query(&query);
         let headers = BTreeMap::from([("host".to_string(), object.host.clone())]);
         let request = Canonical {
@@ -342,11 +371,24 @@ impl S3Client {
         body: &[u8],
         content_type: Option<&str>,
     ) -> Result<ureq::Response, BlobError> {
+        self.send_hashed(method, key, query, body, content_type, None)
+    }
+
+    /// [`send`](Self::send) with the body's SHA-256 already worked out.
+    fn send_hashed(
+        &self,
+        method: &str,
+        key: &str,
+        query: &[(String, String)],
+        body: &[u8],
+        content_type: Option<&str>,
+        sha256: Option<&str>,
+    ) -> Result<ureq::Response, BlobError> {
         let object = self.bucket.object(key);
-        let payload = if body.is_empty() {
-            EMPTY_SHA256.to_string()
-        } else {
-            sha256_hex(body)
+        let payload = match sha256 {
+            Some(hash) => hash.to_ascii_lowercase(),
+            None if body.is_empty() => EMPTY_SHA256.to_string(),
+            None => sha256_hex(body),
         };
         let url = if query.is_empty() {
             object.url.clone()
@@ -400,6 +442,18 @@ impl S3Client {
         content_type: &str,
     ) -> Result<(), BlobError> {
         self.send("PUT", key, &[], body, Some(content_type))
+            .map(|_| ())
+    }
+
+    /// [`put_object`](Self::put_object) with the SHA-256 of `body` given.
+    pub(crate) fn put_object_hashed(
+        &self,
+        key: &str,
+        body: &[u8],
+        content_type: &str,
+        sha256: &str,
+    ) -> Result<(), BlobError> {
+        self.send_hashed("PUT", key, &[], body, Some(content_type), Some(sha256))
             .map(|_| ())
     }
 
@@ -541,6 +595,16 @@ impl S3Client {
 
     pub(crate) fn presign_get(&self, key: &str, ttl: std::time::Duration) -> Option<String> {
         self.bucket.presign_get(key, ttl.as_secs(), unix_now())
+    }
+
+    pub(crate) fn presign_download(
+        &self,
+        key: &str,
+        ttl: std::time::Duration,
+        content_type: &str,
+    ) -> Option<String> {
+        self.bucket
+            .presign_download_at(key, ttl.as_secs(), unix_now(), content_type)
     }
 }
 
@@ -929,7 +993,7 @@ mod tests {
             host: "examplebucket.s3.amazonaws.com".into(),
             path: "/test.txt".into(),
         };
-        let url = bucket.presign(&object, 86_400, 1_369_353_600).unwrap();
+        let url = bucket.presign(&object, 86_400, 1_369_353_600, &[]).unwrap();
         assert_eq!(
             url,
             "https://examplebucket.s3.amazonaws.com/test.txt?X-Amz-Algorithm=AWS4-HMAC-SHA256\
@@ -966,6 +1030,33 @@ mod tests {
         );
         assert!(url.contains("&X-Amz-Security-Token=tok%2Fen&"), "{url}");
         assert!(url.contains("X-Amz-Expires=300&"), "{url}");
+    }
+
+    #[test]
+    fn a_download_url_signs_its_disposition_and_type() {
+        let bucket = Bucket::new(
+            "b",
+            Settings {
+                region: "auto".into(),
+                endpoint: Some("http://127.0.0.1:9000".into()),
+                keys: Some(example_keys()),
+            },
+        );
+        let url = bucket
+            .presign_download_at("t/binary/ab", 300, 0, "text/html")
+            .unwrap();
+        assert!(
+            url.contains("response-content-disposition=attachment"),
+            "{url}"
+        );
+        assert!(url.contains("response-content-type=text%2Fhtml"), "{url}");
+        let (signed, signature) = url.rsplit_once("&X-Amz-Signature=").unwrap();
+        assert!(!signed.is_empty());
+        let plain = bucket.presign_get("t/binary/ab", 300, 0).unwrap();
+        assert!(
+            !plain.ends_with(signature),
+            "the extra parameters are signed"
+        );
     }
 
     #[test]
