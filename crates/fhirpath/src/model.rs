@@ -51,12 +51,16 @@ struct Steps {
 struct Known {
     by_path: HashMap<String, HashMap<String, Arc<Step>>>,
     count: usize,
+    /// Pairs whose name the model does not know, which a caller can choose.
+    unknown: usize,
 }
 
 impl Steps {
     /// More pairs than this are names no model holds, from expressions it was not built for; their
     /// steps are worked out each time rather than kept.
     const KEPT: usize = 200_000;
+    /// Most pairs kept whose name the model does not know.
+    const KEPT_UNKNOWN: usize = 10_000;
 }
 
 // A model is cloned as a whole only while it is built; the steps are worked out again after.
@@ -251,13 +255,30 @@ impl Model {
             return step.clone();
         }
         let step = Arc::new(self.work_out_step(path, name));
+        let full = |known: &Known| {
+            if step.known {
+                known.count >= Steps::KEPT
+            } else {
+                known.unknown >= Steps::KEPT_UNKNOWN
+            }
+        };
+        if full(
+            &steps
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        ) {
+            return step;
+        }
         let mut known = steps
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if known.count < Steps::KEPT {
+        if !full(&known) {
             let names = known.by_path.entry(path.to_string()).or_default();
             if names.insert(name.to_string(), step.clone()).is_none() {
                 known.count += 1;
+                if !step.known {
+                    known.unknown += 1;
+                }
             }
         }
         step
@@ -379,6 +400,21 @@ mod tests {
                 .elements
                 .keys()
                 .any(|key| key == &format!("{name}[x]"))
+    }
+
+    #[test]
+    fn names_the_model_does_not_know_fill_only_their_own_part_of_the_steps() {
+        let model = model();
+        for index in 0..Steps::KEPT_UNKNOWN + 50 {
+            assert!(!model.step("Patient", &format!("bogus{index}")).known);
+        }
+        let held = |model: &Model| {
+            let known = model.inner.steps.known.read().unwrap();
+            (known.count, known.unknown)
+        };
+        assert_eq!(held(&model), (Steps::KEPT_UNKNOWN, Steps::KEPT_UNKNOWN));
+        assert!(model.step("Patient", "gender").known);
+        assert_eq!(held(&model), (Steps::KEPT_UNKNOWN + 1, Steps::KEPT_UNKNOWN));
     }
 
     #[test]

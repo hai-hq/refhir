@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -35,7 +36,13 @@ struct Ctx<'c, 'a> {
     /// `as()` applies to each item, as in an R4 invariant, and nothing else changes. R4 search
     /// parameters need it: `Observation.component.value as Quantity` reads every component.
     cast_each: bool,
+    /// The work this evaluation may still do, shared by every scope of it.
+    budget: &'c Cell<u64>,
 }
+
+/// The work one evaluation may do: a unit for each step, each item a step yields, and each
+/// 64 comparisons of a set operation. Real invariants and search parameters use a small part.
+pub const MAX_WORK: u64 = 5_000_000;
 
 pub fn evaluate_expr<'a>(
     expr: &Expr,
@@ -130,6 +137,7 @@ fn evaluate_focused<'a>(
         focus_path,
         Vec::new(),
     );
+    let budget = Cell::new(MAX_WORK);
     let ctx = Ctx {
         resource,
         root_resource,
@@ -141,6 +149,7 @@ fn evaluate_focused<'a>(
         total: None,
         r4_invariant,
         cast_each,
+        budget: &budget,
     };
     let outcome = ctx.eval(expr, std::slice::from_ref(&focus_node), true)?;
     Ok(outcome.items)
@@ -163,7 +172,42 @@ struct Outcome<'a> {
 }
 
 impl<'c, 'a> Ctx<'c, 'a> {
+    /// Takes `units` from the budget, or fails when it is spent.
+    fn spend(&self, units: usize) -> Result<(), Error> {
+        let left = self.budget.get();
+        match left.checked_sub(units as u64) {
+            Some(rest) => {
+                self.budget.set(rest);
+                Ok(())
+            }
+            None => {
+                self.budget.set(0);
+                Err(Error::eval(format!(
+                    "expression does more than {MAX_WORK} units of work"
+                )))
+            }
+        }
+    }
+
+    /// Charges comparing each of `left` items with each of `right`.
+    fn spend_pairs(&self, left: usize, right: usize) -> Result<(), Error> {
+        self.spend(left.saturating_mul(right) / 64)
+    }
+
+    #[inline]
     fn eval(&self, expr: &Expr, focus: &[Value<'a>], ordered: bool) -> Result<Outcome<'a>, Error> {
+        self.spend(1)?;
+        let outcome = self.eval_node(expr, focus, ordered)?;
+        self.spend(outcome.items.len())?;
+        Ok(outcome)
+    }
+
+    fn eval_node(
+        &self,
+        expr: &Expr,
+        focus: &[Value<'a>],
+        ordered: bool,
+    ) -> Result<Outcome<'a>, Error> {
         match expr {
             Expr::Empty => Ok(Outcome {
                 items: vec![],
@@ -508,6 +552,8 @@ impl<'c, 'a> Ctx<'c, 'a> {
             return Ok(one(Value::String(format!("{left}{right}"))));
         }
         if matches!(op, BinOp::Union) {
+            let all = left_out.items.len() + right_out.items.len();
+            self.spend_pairs(all, all)?;
             return Ok(Outcome {
                 items: union(&left_out.items, &right_out.items),
                 ordered: true,
@@ -696,27 +742,21 @@ impl<'c, 'a> Ctx<'c, 'a> {
             return Ok(None);
         };
         let both_int = matches!(left, Value::Integer(_)) && matches!(right, Value::Integer(_));
+        // A result that does not fit is empty, as a division by zero is.
         match op {
-            BinOp::Add => Ok(Some(number_value(
-                left_n + right_n,
-                left_scale.max(right_scale),
-                both_int,
-            ))),
-            BinOp::Sub => Ok(Some(number_value(
-                left_n - right_n,
-                left_scale.max(right_scale),
-                both_int,
-            ))),
-            BinOp::Mul => Ok(Some(number_value(
-                left_n * right_n,
-                left_scale.saturating_add(right_scale),
-                both_int,
-            ))),
+            BinOp::Add => Ok(left_n
+                .checked_add(right_n)
+                .map(|value| number_value(value, left_scale.max(right_scale), both_int))),
+            BinOp::Sub => Ok(left_n
+                .checked_sub(right_n)
+                .map(|value| number_value(value, left_scale.max(right_scale), both_int))),
+            BinOp::Mul => Ok(left_n.checked_mul(right_n).map(|value| {
+                number_value(value, left_scale.saturating_add(right_scale), both_int)
+            })),
             BinOp::Div => {
-                if right_n.is_zero() {
+                let Some(value) = left_n.checked_div(right_n) else {
                     return Ok(None);
-                }
-                let value = left_n / right_n;
+                };
                 let scale = if value.fract().is_zero() {
                     0
                 } else {
@@ -724,24 +764,13 @@ impl<'c, 'a> Ctx<'c, 'a> {
                 };
                 Ok(Some(Value::Decimal { value, scale }))
             }
-            BinOp::TruncDiv => {
-                if right_n.is_zero() {
-                    return Ok(None);
-                }
-                Ok(Some(Value::Integer(
-                    (left_n / right_n).trunc().try_into().unwrap_or(0),
-                )))
-            }
-            BinOp::Mod => {
-                if right_n.is_zero() {
-                    return Ok(None);
-                }
-                Ok(Some(number_value(
-                    left_n % right_n,
-                    left_scale.max(right_scale),
-                    both_int,
-                )))
-            }
+            BinOp::TruncDiv => Ok(left_n
+                .checked_div(right_n)
+                .and_then(|value| value.trunc().try_into().ok())
+                .map(Value::Integer)),
+            BinOp::Mod => Ok(left_n
+                .checked_rem(right_n)
+                .map(|value| number_value(value, left_scale.max(right_scale), both_int))),
             _ => Ok(None),
         }
     }
@@ -1021,6 +1050,7 @@ impl<'c, 'a> Ctx<'c, 'a> {
             total,
             r4_invariant: self.r4_invariant,
             cast_each: self.cast_each,
+            budget: self.budget,
         }
     }
 
@@ -1078,13 +1108,19 @@ impl<'c, 'a> Ctx<'c, 'a> {
                     ordered: true,
                 })
             }
-            "distinct" => Ok(Outcome {
-                items: union(&input.items, &[]),
-                ordered: true,
-            }),
-            "isDistinct" => Ok(one(Value::system_bool(
-                union(&input.items, &[]).len() == input.items.len(),
-            ))),
+            "distinct" => {
+                self.spend_pairs(input.items.len(), input.items.len())?;
+                Ok(Outcome {
+                    items: union(&input.items, &[]),
+                    ordered: true,
+                })
+            }
+            "isDistinct" => {
+                self.spend_pairs(input.items.len(), input.items.len())?;
+                Ok(one(Value::system_bool(
+                    union(&input.items, &[]).len() == input.items.len(),
+                )))
+            }
             "combine" => {
                 let mut items = input.items.clone();
                 if let Some(extra) = args.first() {
@@ -1097,6 +1133,7 @@ impl<'c, 'a> Ctx<'c, 'a> {
             }
             "intersect" => {
                 let right = args.first().map(Vec::as_slice).unwrap_or(&[]);
+                self.spend_pairs(input.items.len(), right.len() + input.items.len())?;
                 let mut items = Vec::new();
                 for item in &input.items {
                     let kept = right
@@ -1116,6 +1153,7 @@ impl<'c, 'a> Ctx<'c, 'a> {
             }
             "exclude" => {
                 let right = args.first().map(Vec::as_slice).unwrap_or(&[]);
+                self.spend_pairs(input.items.len(), right.len())?;
                 Ok(Outcome {
                     items: input
                         .items
@@ -1132,6 +1170,7 @@ impl<'c, 'a> Ctx<'c, 'a> {
             }
             "subsetOf" | "supersetOf" => {
                 let right = args.first().map(Vec::as_slice).unwrap_or(&[]);
+                self.spend_pairs(input.items.len(), right.len())?;
                 let (left, right) = if name == "subsetOf" {
                     (input.items.as_slice(), right)
                 } else {
@@ -1275,7 +1314,7 @@ impl<'c, 'a> Ctx<'c, 'a> {
                 ordered: false,
             }),
             "descendants" => Ok(Outcome {
-                items: self.descendants_of(&input.items),
+                items: self.descendants_of(&input.items)?,
                 ordered: false,
             }),
             "today" => {
@@ -1305,6 +1344,8 @@ impl<'c, 'a> Ctx<'c, 'a> {
             }
             "union" => {
                 let right = args.first().cloned().unwrap_or_default();
+                let all = input.items.len() + right.len();
+                self.spend_pairs(all, all)?;
                 Ok(Outcome {
                     items: union(&input.items, &right),
                     ordered: true,
@@ -1653,8 +1694,7 @@ impl<'c, 'a> Ctx<'c, 'a> {
                 } else {
                     pattern
                 };
-                let regex = Regex::new(&format!("(?s){pattern}"))
-                    .map_err(|err| Error::eval(err.to_string()))?;
+                let regex = compiled(&format!("(?s){pattern}"))?;
                 Ok(one(Value::system_bool(regex.is_match(&text))))
             }
             "replaceMatches" => {
@@ -1673,8 +1713,7 @@ impl<'c, 'a> Ctx<'c, 'a> {
                 if pattern.is_empty() {
                     return Ok(one(Value::String(text)));
                 }
-                let regex = Regex::new(&format!("(?s){pattern}"))
-                    .map_err(|err| Error::eval(err.to_string()))?;
+                let regex = compiled(&format!("(?s){pattern}"))?;
                 // Built a match at a time so that a substitution repeating groups (`$1$1…`) stops
                 // at the limit instead of after it.
                 // Each `$` group is part of its match, so one expansion is at most the
@@ -1874,6 +1913,30 @@ impl<'c, 'a> Ctx<'c, 'a> {
 /// short expression (`replace('', s)` chained, or `&` of a string with itself nested) asks for
 /// gigabytes. A result no longer than the input it came from is always allowed.
 const MAX_STRING_BYTES: usize = 1024 * 1024;
+
+/// Most patterns `compiled` keeps for each thread.
+const MAX_CACHED_PATTERNS: usize = 128;
+
+thread_local! {
+    static PATTERNS: std::cell::RefCell<std::collections::HashMap<String, Regex>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// The compiled `pattern`, from this thread's cache when it was compiled before.
+fn compiled(pattern: &str) -> Result<Regex, Error> {
+    if let Some(regex) = PATTERNS.with(|cache| cache.borrow().get(pattern).cloned()) {
+        return Ok(regex);
+    }
+    let regex = Regex::new(pattern).map_err(|err| Error::eval(err.to_string()))?;
+    PATTERNS.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.len() >= MAX_CACHED_PATTERNS {
+            cache.clear();
+        }
+        cache.insert(pattern.to_string(), regex.clone());
+    });
+    Ok(regex)
+}
 
 fn check_string_growth(length: usize, longest_input: usize) -> Result<(), Error> {
     if length > MAX_STRING_BYTES && length > longest_input {
@@ -2148,8 +2211,9 @@ fn compare(left: &Value, right: &Value, op: BinOp) -> Option<bool> {
         if left_q.unit.dim != right_q.unit.dim || left_q.unit.factor.is_zero() {
             None
         } else {
-            let right = right_q.value * right_q.unit.factor / left_q.unit.factor;
-            Some(left_q.value.cmp(&right))
+            left_q
+                .converted(&right_q)
+                .map(|right| left_q.value.cmp(&right))
         }
     } else if let (Some(left), Some(right)) = (number_of(left), number_of(right)) {
         Some(left.0.cmp(&right.0))
@@ -2504,7 +2568,11 @@ fn quantity_math(
                 *dim.entry(name.clone()).or_insert(0) += *exp;
             }
             dim.retain(|_, exp| *exp != 0);
-            let value = left.value * left.unit.factor * right.value * right.unit.factor;
+            let value = left
+                .value
+                .checked_mul(left.unit.factor)?
+                .checked_mul(right.value)?
+                .checked_mul(right.unit.factor)?;
             let scale = left_scale.saturating_add(right_scale).saturating_add(2);
             Some(Value::Quantity {
                 value,
@@ -2521,7 +2589,10 @@ fn quantity_math(
                 *dim.entry(name.clone()).or_insert(0) -= *exp;
             }
             dim.retain(|_, exp| *exp != 0);
-            let value = (left.value * left.unit.factor) / (right.value * right.unit.factor);
+            let value = left
+                .value
+                .checked_mul(left.unit.factor)?
+                .checked_div(right.value.checked_mul(right.unit.factor)?)?;
             Some(Value::Quantity {
                 value,
                 scale: 0,
@@ -2529,11 +2600,11 @@ fn quantity_math(
             })
         }
         BinOp::Add | BinOp::Sub if left.unit.dim == right.unit.dim => {
-            let right_value = right.value * right.unit.factor / left.unit.factor;
+            let right_value = left.converted(right)?;
             let value = if matches!(op, BinOp::Add) {
-                left.value + right_value
+                left.value.checked_add(right_value)?
             } else {
-                left.value - right_value
+                left.value.checked_sub(right_value)?
             };
             Some(Value::Quantity {
                 value,
@@ -3125,17 +3196,18 @@ impl<'c, 'a> Ctx<'c, 'a> {
         children
     }
 
-    fn descendants_of(&self, items: &[Value<'a>]) -> Vec<Value<'a>> {
+    fn descendants_of(&self, items: &[Value<'a>]) -> Result<Vec<Value<'a>>, Error> {
         let mut all = Vec::new();
         let mut pending = self.children_of(items);
         let mut guard = 0;
         while !pending.is_empty() && guard < 64 {
             guard += 1;
+            self.spend(pending.len())?;
             let next = self.children_of(&pending);
             all.extend(pending);
             pending = next;
         }
-        all
+        Ok(all)
     }
 }
 
