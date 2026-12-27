@@ -746,8 +746,8 @@ fn page_by_checking(
     };
     // The matches that sort before the page, the page, and nothing after it.
     let wanted = controls.offset.saturating_add(limit);
-    // A deep page keeps only the keys of what it ranks, and reads its own documents by id.
-    let keep_documents = wanted <= MAX_RANKED_DOCUMENTS;
+    // A deep page that ranks many matches keeps only their keys, and reads its documents by id.
+    let mut keep_documents = true;
     let mut kept = Vec::new();
     let mut ranked = Vec::new();
     let mut total = 0usize;
@@ -795,6 +795,13 @@ fn page_by_checking(
                 });
                 work.retained = work.retained.max(ranked.len());
                 trim_ranked(&mut ranked, wanted, &descending);
+                if keep_documents
+                    && wanted > MAX_RANKED_DOCUMENTS
+                    && ranked.len() > MAX_RANKED_DOCUMENTS
+                {
+                    keep_documents = false;
+                    ranked.iter_mut().for_each(|item| item.json = None);
+                }
             }
         } else if total >= controls.offset && kept.len() < limit {
             let id = row.id.id_str().unwrap_or("").to_string();
