@@ -1502,7 +1502,7 @@ pub(crate) fn too_large_text(limit: usize) -> String {
     format!("the request is larger than the {limit} bytes this server accepts")
 }
 
-fn forbidden_response(message: &str) -> Response {
+pub(crate) fn forbidden_response(message: &str) -> Response {
     outcome(StatusCode::FORBIDDEN, "forbidden", message)
 }
 

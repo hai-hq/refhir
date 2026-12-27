@@ -318,18 +318,42 @@ impl RpcError {
     }
 }
 
+/// Without a token, a page that rebinds its own name to this server could reach it. Its `Host`
+/// is its own name, which is not this server's.
+fn foreign_host(
+    app: &AppState,
+    headers: &HeaderMap,
+    query: Option<&str>,
+    known: bool,
+) -> Option<Response> {
+    if known || crate::auth::enforced(app, headers, query) {
+        return None;
+    }
+    let host = headers.get(header::HOST)?;
+    match host.to_str() {
+        Ok(host) if crate::auth::host_is_ours(app, host) => None,
+        _ => Some(crate::http::forbidden_response(
+            "this request's Host is not this server's: set public_url to the address clients use",
+        )),
+    }
+}
+
 /// `POST /mcp`: one JSON-RPC message from the client.
 pub(crate) async fn post(
     State(app): State<AppState>,
     headers: HeaderMap,
     RawQuery(query): RawQuery,
     auth: Option<Extension<SyncSession>>,
+    known: Option<Extension<crate::tenancy::KnownHost>>,
     body: Bytes,
 ) -> Response {
     if !app.config.mcp.enabled {
         return StatusCode::NOT_FOUND.into_response();
     }
     if let Some(refusal) = crate::http::foreign_browser(&app, &headers).await {
+        return refusal;
+    }
+    if let Some(refusal) = foreign_host(&app, &headers, query.as_deref(), known.is_some()) {
         return refusal;
     }
     let auth = match caller(&app, &headers, query.as_deref(), auth) {
@@ -389,11 +413,15 @@ pub(crate) async fn get(
     headers: HeaderMap,
     RawQuery(query): RawQuery,
     auth: Option<Extension<SyncSession>>,
+    known: Option<Extension<crate::tenancy::KnownHost>>,
 ) -> Response {
     if !app.config.mcp.enabled {
         return StatusCode::NOT_FOUND.into_response();
     }
     if let Some(refusal) = crate::http::foreign_browser(&app, &headers).await {
+        return refusal;
+    }
+    if let Some(refusal) = foreign_host(&app, &headers, query.as_deref(), known.is_some()) {
         return refusal;
     }
     if let Err(response) = caller(&app, &headers, query.as_deref(), auth) {
@@ -458,9 +486,16 @@ pub(crate) async fn delete(
     headers: HeaderMap,
     RawQuery(query): RawQuery,
     auth: Option<Extension<SyncSession>>,
+    known: Option<Extension<crate::tenancy::KnownHost>>,
 ) -> Response {
     if !app.config.mcp.enabled {
         return StatusCode::NOT_FOUND.into_response();
+    }
+    if let Some(refusal) = crate::http::foreign_browser(&app, &headers).await {
+        return refusal;
+    }
+    if let Some(refusal) = foreign_host(&app, &headers, query.as_deref(), known.is_some()) {
+        return refusal;
     }
     if let Err(response) = caller(&app, &headers, query.as_deref(), auth) {
         return response;

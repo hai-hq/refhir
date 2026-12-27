@@ -248,6 +248,11 @@ new session when it is moved.
 A request from a browser page is refused (`403`) unless its `Origin` is the server's own address,
 so a web page cannot reach a server on your machine through your browser.
 
+Without a token, a request is also refused (`403`) when its `Host` is not the server's own. The
+server's own hosts are loopback names, IP addresses, and the host of `public_url`. This stops a page
+that points its own domain name at your server. To serve `/mcp` without SMART on a domain name, set
+`public_url` to the address that clients use.
+
 ## Authorization
 
 With SMART on, every request to `/mcp` needs a bearer token, as REST does. A request without one

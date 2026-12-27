@@ -638,6 +638,10 @@ fn own_routes(admin: bool) -> Router<Arc<TenantHost>> {
     }
 }
 
+/// On a request whose `Host` named its tenant, or that a peer of the cluster sent.
+#[derive(Clone, Copy)]
+pub(crate) struct KnownHost;
+
 async fn dispatch(State(host): State<Arc<TenantHost>>, request: Request<Body>) -> Response {
     let Some((name, path)) = host.config.routing.select(request.headers(), request.uri()) else {
         if host.config.admin_separate
@@ -662,8 +666,11 @@ async fn dispatch(State(host): State<Arc<TenantHost>>, request: Request<Body>) -
         }
     };
     let mut request = request;
-    if let Some(path) = path {
-        *request.uri_mut() = path;
+    match path {
+        Some(path) => *request.uri_mut() = path,
+        None => {
+            request.extensions_mut().insert(KnownHost);
+        }
     }
     let _in_flight = counters.begin();
     let limit = StorageLimit {
