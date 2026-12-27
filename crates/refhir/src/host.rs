@@ -799,6 +799,7 @@ impl Manager {
         }
         let settings = Self::settings_of(tenant);
         let limits = self.limits_of(&settings);
+        let measure = limits.storage_bytes.is_some();
         self.host.set(name, TenantState::Starting, limits.clone());
         match self.open(name, &settings, &limits, &cancelled) {
             Ok(Some(opened)) => {
@@ -811,10 +812,14 @@ impl Manager {
                     self.host
                         .set(name, TenantState::Ready(opened.app.clone()), limits);
                     if let Some(entry) = entries.get_mut(name) {
-                        entry.opened = Some(opened);
+                        entry.opened = Some(opened.clone());
                     }
                 }
                 self.forget_failures(name);
+                // A storage limit holds from the first request, not from the first measurement.
+                if measure {
+                    self.measure_tenant_storage(name, &opened);
+                }
                 tracing::info!("serving tenant {name}");
                 // Changed while it opened: it was opened as the registry said when it was read.
                 if let Ok(Some(latest)) = self.shared.get_tenant(name) {
@@ -1315,6 +1320,24 @@ impl Manager {
             .collect()
     }
 
+    /// Records an admin action in tenant `name`'s audit trail, and in the log, with the address
+    /// it came from. The log line is kept also where the trail is not, such as for a tenant
+    /// removed at once.
+    fn record_admin(&self, name: &str, subtype: &str, action: &str, detail: &Value) {
+        let remote = refhir_server::tenancy::admin_peer();
+        tracing::info!(
+            tenant = name,
+            remote = remote.map(|ip| ip.to_string()).as_deref(),
+            "admin {subtype}"
+        );
+        match self.opened(name) {
+            Some(opened) => opened.app.governance.record_admin(subtype, action, detail),
+            None => tracing::warn!(
+                "tenant `{name}` is not open here, so {subtype} is not in its audit trail"
+            ),
+        }
+    }
+
     fn measure_storage(&self) {
         for (name, opened) in self.opened_tenants() {
             self.measure_tenant_storage(&name, &opened);
@@ -1633,6 +1656,9 @@ impl TenantAdmin for Manager {
             .get_tenant(&name)
             .map_err(Self::admin_error)?
             .unwrap_or(tenant);
+        if created {
+            self.record_admin(&name, "tenant-create", "C", &json!({"tenant": name}));
+        }
         let mut body = self.describe(&tenant);
         if settings.smart {
             body["smart"] = self.credentials(&name);
@@ -1729,6 +1755,13 @@ impl TenantAdmin for Manager {
             .delete_tenant(name, grace.as_secs())
             .map_err(Self::admin_error)?
             .ok_or_else(|| AdminError::not_found(name))?;
+        // Before it stops, which writes out its audit trail.
+        self.record_admin(
+            name,
+            "tenant-delete",
+            "D",
+            &json!({"tenant": name, "export": export, "grace_seconds": grace.as_secs()}),
+        );
         this.stop(name, TenantState::Deleted);
         let mut body = self.describe(&deleted);
         if let Some(path) = &exported {
@@ -1765,6 +1798,7 @@ impl TenantAdmin for Manager {
         }
         this.ensure_open(name, &tenant)
             .map_err(|err| AdminError::new(StatusCode::SERVICE_UNAVAILABLE, err))?;
+        self.record_admin(name, "tenant-restore", "U", &json!({"tenant": name}));
         Ok(self.describe(&tenant))
     }
 
@@ -2125,7 +2159,7 @@ impl Manager {
             // Stopped or opened again meanwhile: whoever opens it installs the list.
             return Ok(Vec::new());
         }
-        let _installing = refhir_fhir::install_guard();
+        let _installing = refhir_fhir::install_guard(&opened.catalog);
         let before = in_force(store)?;
         let result = crate::install_extra_packages(store, &opened.db, &opened.catalog, &wanted);
         let installed: Vec<String> = in_force(store)?
