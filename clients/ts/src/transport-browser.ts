@@ -1,19 +1,42 @@
+import { SocketOpenError } from "./errors.js";
 import type { SocketConnection } from "./socket.js";
-import { attachAccessToken } from "./url.js";
+import { attachAccessToken, bearerProtocols } from "./url.js";
+
+export type BrowserSocketOptions = {
+  /** Send the token as `?access_token=` instead of the `refhir.bearer.` subprotocol. */
+  tokenInQuery?: boolean;
+};
+
+/** Opens browser sockets that carry the token as a subprotocol, or in the query when asked. */
+export function browserTransport(
+  options: BrowserSocketOptions = {},
+): (wsURL: string, token?: string) => Promise<SocketConnection> {
+  return (wsURL, token) => openBrowserSocket(wsURL, token, options);
+}
 
 export async function openBrowserSocket(
   wsURL: string,
   token?: string,
+  options: BrowserSocketOptions = {},
 ): Promise<SocketConnection> {
-  const url = attachAccessToken(wsURL, token);
-  const socket = new WebSocket(url);
+  let socket: WebSocket;
+  if (!token) {
+    socket = new WebSocket(wsURL);
+  } else if (options.tokenInQuery) {
+    socket = new WebSocket(attachAccessToken(wsURL, token));
+  } else {
+    const protocols = bearerProtocols(token);
+    if (!protocols) {
+      throw new Error(
+        "refhir: the token has characters a WebSocket subprotocol cannot carry; set tokenInQuery",
+      );
+    }
+    socket = new WebSocket(wsURL, protocols);
+  }
   await new Promise<void>((resolve, reject) => {
     socket.addEventListener("open", () => resolve(), { once: true });
-    socket.addEventListener(
-      "error",
-      () => reject(new Error("refhir: websocket failed to open")),
-      { once: true },
-    );
+    socket.addEventListener("error", () => reject(new SocketOpenError()), { once: true });
+    socket.addEventListener("close", () => reject(new SocketOpenError()), { once: true });
   });
   return wrapBrowser(socket);
 }

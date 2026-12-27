@@ -53,7 +53,7 @@ describe("form filler", () => {
     useBehaviorEngine(null);
   });
 
-  it("posts an absolute responseEndpoint without rewriting it", async () => {
+  it("posts an allowlisted absolute responseEndpoint without rewriting it", async () => {
     expect(responseTarget("https://receiver.example/QuestionnaireResponse")).toBe(
       "https://receiver.example/QuestionnaireResponse",
     );
@@ -67,7 +67,7 @@ describe("form filler", () => {
     }) as typeof fetch;
     try {
       await fulfillTask(
-        {} as Client,
+        { httpOrigin: () => "https://fhir.example" } as unknown as Client,
         {
           extension: [
             {
@@ -77,6 +77,7 @@ describe("form filler", () => {
           ],
         },
         { resourceType: "QuestionnaireResponse", status: "completed" },
+        { allowedOrigins: ["https://receiver.example"] },
       );
     } finally {
       globalThis.fetch = original;

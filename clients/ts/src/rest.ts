@@ -55,7 +55,7 @@ export async function requestWithHeaders(
   const minTs = client.minTs();
   if (minTs !== undefined) headers[MIN_TS_HEADER] = minTs.toString();
 
-  const response = await fetch(url, {
+  const response = await fetchKeepingToken(url, {
     method,
     headers,
     body: toFetchBody(body),
@@ -66,6 +66,51 @@ export async function requestWithHeaders(
     throw new HttpError(response.status, data);
   }
   return { status: response.status, headers: response.headers, body: data };
+}
+
+const MAX_REDIRECTS = 5;
+
+/**
+ * `fetch` that never sends `Authorization` to another origin on a redirect. In Node it follows
+ * redirects itself, so it does not rest on the bundled undici version. Browsers drop the header on
+ * a cross-origin redirect themselves, as the Fetch standard says.
+ */
+export async function fetchKeepingToken(
+  url: string,
+  init: { method: string; headers: Record<string, string>; body?: BodyInit },
+): Promise<Response> {
+  const hasToken = Object.keys(init.headers).some((name) => name.toLowerCase() === "authorization");
+  if (!hasToken || !runsInNode()) return fetch(url, init);
+  let current = new URL(url);
+  let { method, body } = init;
+  const headers = { ...init.headers };
+  for (let hop = 0; ; hop++) {
+    const response = await fetch(current, { method, headers, body, redirect: "manual" });
+    const location = response.headers.get("location");
+    if (!REDIRECTS.has(response.status) || !location) return response;
+    if (hop >= MAX_REDIRECTS) throw new Error("refhir: too many redirects");
+    await response.body?.cancel();
+    const next = new URL(location, current);
+    if (next.origin !== current.origin) {
+      for (const name of Object.keys(headers)) {
+        if (name.toLowerCase() === "authorization") delete headers[name];
+      }
+    }
+    if (response.status === 303 || (method === "POST" && response.status !== 307 && response.status !== 308)) {
+      method = method === "HEAD" ? "HEAD" : "GET";
+      body = undefined;
+      for (const name of Object.keys(headers)) {
+        if (name.toLowerCase() === "content-type") delete headers[name];
+      }
+    }
+    current = next;
+  }
+}
+
+const REDIRECTS = new Set([301, 302, 303, 307, 308]);
+
+function runsInNode(): boolean {
+  return typeof process !== "undefined" && typeof process.versions?.node === "string";
 }
 
 function toFetchBody(body?: Uint8Array): BodyInit | undefined {
