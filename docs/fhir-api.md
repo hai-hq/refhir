@@ -1095,7 +1095,11 @@ the failed one wait for it, so the order stays the same.
 
 Before each retry, the server reads the Subscription again. If the Subscription is deleted, is
 `off`, or has another endpoint, the server drops the notification. A changed header is the one that
-the server sends. After the last attempt, the server drops the notification and goes to the next
+the server sends.
+
+A change to `channel.type`, `channel.endpoint`, or `criteria` also drops every notification that
+waits for the Subscription. The server sends only the notifications that it matches after the
+change. With `--sdc-archiver`, no notification carries a `QuestionnaireResponse`. After the last attempt, the server drops the notification and goes to the next
 one. It updates the Subscription as R4 describes:
 
 - `status` becomes `error` and `error` holds the time and what went wrong, at most 500

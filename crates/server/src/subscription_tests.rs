@@ -199,7 +199,8 @@ async fn late_delivery_goes_by_what_the_subscription_asked_at_the_commit_and_whe
     put(&app, person("last", false, "Last")).await;
     drop(held);
 
-    assert_eq!(ids(&up_to(new, "last").await), ["before", "last"]);
+    // What was matched under the old criteria and endpoint is not sent to the new one.
+    assert_eq!(ids(&up_to(new, "last").await), ["last"]);
     assert_eq!(ids(&up_to(made, "last").await), ["after", "last"]);
     let stray: Vec<String> = old.try_iter().collect();
     assert!(stray.is_empty(), "{stray:?}");
@@ -403,15 +404,14 @@ async fn a_receiver_that_falls_far_behind_is_told_of_everything_in_order() {
     put(&app, person("p1", true, "First")).await;
     delivery.matched().await;
     assert!(delivery.is_behind());
-    // Matched again, each version is still judged as it was, and by the criteria there were.
+    // Matched again, each version is still judged as it was.
     put(&app, person("p1", false, "Second")).await;
     put(&app, person("p2", true, "Gone")).await;
     delete(&app, "/Patient/p2").await;
-    put(&app, subscription("sub-slow", "Patient?name=wanted", port)).await;
     put(&app, person("p3", true, "Other")).await;
     put(&app, person("last", false, "Wanted")).await;
     delivery.matched().await;
-    expected.extend(["p1", "p2", "last"].map(String::from));
+    expected.extend(["p1", "p2", "p3"].map(String::from));
     delivery.hold_sending(false);
     delivery.caught_up().await;
 
