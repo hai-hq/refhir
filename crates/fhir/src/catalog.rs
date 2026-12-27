@@ -230,6 +230,24 @@ struct Core {
     /// from the rows every tenant shares, and not from one tenant's own. A write of a tenant's
     /// own terminology makes that wrong (see [`Catalog::detach_from_shared`]).
     reads_shared_rows: bool,
+    /// The CapabilityStatement, by `update_create`.
+    capability: CapabilityCache,
+}
+
+/// Built on first use, and empty in a copy, which is made to be changed.
+#[derive(Default)]
+struct CapabilityCache([std::sync::OnceLock<Arc<Value>>; 2]);
+
+impl Clone for CapabilityCache {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl std::fmt::Debug for CapabilityCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CapabilityCache")
+    }
 }
 
 /// The compiled catalogs that tenants of this process hold in common, by what they are made of.
@@ -441,6 +459,12 @@ pub struct Catalog {
 }
 
 impl Catalog {
+    fn core_mut(&mut self) -> &mut Core {
+        let core = Arc::make_mut(&mut self.core);
+        core.capability = CapabilityCache::default();
+        core
+    }
+
     /// Whether any search parameter is still waiting for its backfill.
     pub fn has_pending_parameters(&self) -> bool {
         self.core
@@ -481,7 +505,7 @@ impl Catalog {
     /// [`Catalog::compiled_parameters`] made. A type the catalog gained since is left as it is.
     pub fn set_parameters(&mut self, compiled: BTreeMap<String, Vec<SearchParam>>) {
         for (name, params) in compiled {
-            if let Some(model) = Arc::make_mut(&mut self.core).types.get_mut(&name) {
+            if let Some(model) = self.core_mut().types.get_mut(&name) {
                 model.params = params;
             }
         }
@@ -492,7 +516,7 @@ impl Catalog {
     /// so the two sets are not held at once. That is a server that is starting; see
     /// [`Self::rebuild_in_place`].
     pub fn recompile_parameters(&mut self, parameters: &[StoredSearchParameter]) {
-        let core = Arc::make_mut(&mut self.core);
+        let core = self.core_mut();
         for model in core.types.values_mut() {
             model.params = Vec::new();
         }
@@ -511,6 +535,7 @@ impl Catalog {
                 questionnaires: Vec::new(),
                 stale_expansions: false,
                 reads_shared_rows: false,
+                capability: CapabilityCache::default(),
             }),
             reference_policy: ReferencePolicy::Strict,
             sdc_archiver: false,
@@ -577,7 +602,7 @@ impl Catalog {
 
     /// Put terminology read by [`Self::open_terminology`] in place of this catalog's own.
     pub(crate) fn replace_terminology(&mut self, part: CompiledTerminology) {
-        let core = Arc::make_mut(&mut self.core);
+        let core = self.core_mut();
         core.terms = part.terms;
         core.compartments = part.compartments;
         core.questionnaires = part.questionnaires;
@@ -733,6 +758,7 @@ impl Catalog {
             questionnaires: terminology.questionnaires,
             stale_expansions: terminology.stale_expansions,
             reads_shared_rows: false,
+            capability: CapabilityCache::default(),
         }))
     }
 
@@ -960,7 +986,7 @@ impl Catalog {
     /// For a change to terminology alone, applied in place rather than by rebuilding the whole
     /// catalog from the store.
     pub(crate) fn terms_mut(&mut self) -> &mut MemoryTerminology {
-        &mut Arc::make_mut(&mut self.core).terms
+        &mut self.core_mut().terms
     }
 
     pub fn get(&self, name: &str) -> Result<&ResourceModel, FhirError> {
@@ -978,7 +1004,13 @@ impl Catalog {
         self.core.fhir_version.as_deref().unwrap_or("4.0.1")
     }
 
-    pub fn capability_statement(&self) -> Value {
+    pub fn capability_statement(&self) -> Arc<Value> {
+        self.core.capability.0[usize::from(self.update_create)]
+            .get_or_init(|| Arc::new(self.build_capability_statement()))
+            .clone()
+    }
+
+    fn build_capability_statement(&self) -> Value {
         let resources: Vec<Value> = self
             .core
             .types

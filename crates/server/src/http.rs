@@ -907,7 +907,8 @@ async fn run_engine(
 }
 
 async fn metadata(State(app): State<AppState>, headers: HeaderMap) -> Response {
-    let mut statement = app.catalog.read().expect("catalog").capability_statement();
+    let cached = app.catalog.read().expect("catalog").capability_statement();
+    let mut statement = Value::clone(&cached);
     if crate::auth::advertised(&app) {
         if let Some(rest) = statement
             .pointer_mut("/rest/0")
