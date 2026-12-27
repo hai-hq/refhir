@@ -126,6 +126,8 @@ pub struct Extractor {
     source: Source,
     /// The resource types a reference parameter can point at, as its `SearchParameter` lists them.
     targets: Vec<String>,
+    /// `reads_world`, decided on the expression as written, before `specialize` drops operands.
+    world: bool,
 }
 
 impl Extractor {
@@ -390,10 +392,7 @@ impl Extractor {
     /// keys until they are written again, and a search no longer sets aside the ones that would
     /// not match now, as its second check did. Nothing guards against that but re-indexing.
     pub fn index_proves(&self, query: &str) -> bool {
-        let Source::Path(expr) = &self.source else {
-            return false;
-        };
-        if expr.depends_on_host() {
+        if !matches!(self.source, Source::Path(_)) || self.world {
             return false;
         }
         match self.kind {
@@ -438,13 +437,7 @@ impl Extractor {
     /// Whether what the parameter reads from a resource can change while the resource does not: a
     /// referenced resource, the clock, a profile, or a value set.
     pub fn reads_world(&self) -> bool {
-        match &self.source {
-            Source::Path(expr) => expr.depends_on_host(),
-            Source::Composite { focus, parts } => {
-                focus.depends_on_host() || parts.iter().any(|part| part.expr.depends_on_host())
-            }
-            _ => true,
-        }
+        self.world
     }
 
     /// Whether the index range that `probe(query)` selects holds every resource of type `base` that
@@ -465,15 +458,11 @@ impl Extractor {
     pub fn index_is_complete(&self, base: &str, query: &str) -> bool {
         if let Source::Composite { focus, parts } = &self.source {
             return pair_probe(parts, query).is_some()
-                && parts.iter().all(|part| !part.expr.depends_on_host())
+                && !self.world
                 && focus
                     .union_operands()
                     .iter()
-                    .any(|operand| operand.root_name().is_none_or(|root| root == base))
-                && focus
-                    .union_operands()
-                    .iter()
-                    .all(|operand| !operand.depends_on_host());
+                    .any(|operand| operand.root_name().is_none_or(|root| root == base));
         }
         let kept = match self.kind {
             SearchKind::Token | SearchKind::Reference | SearchKind::Uri => true,
@@ -523,6 +512,43 @@ impl Extractor {
         )
     }
 
+    /// Drops the operands of the expression's `|` that start from a resource type other than
+    /// `base`, which read nothing from a `base` resource. `is_resource_type` names the concrete
+    /// resource types. An expression with no operand left for `base` is kept as written.
+    pub fn specialize(&mut self, base: &str, is_resource_type: impl Fn(&str) -> bool) {
+        let expr = match &mut self.source {
+            Source::Path(expr) => expr,
+            Source::Composite { focus, .. } => focus,
+            _ => return,
+        };
+        let operands = expr.union_operands();
+        let kept: Vec<&Expr> = operands
+            .iter()
+            .copied()
+            .filter(|operand| {
+                operand
+                    .root_name()
+                    .is_none_or(|root| root == base || !is_resource_type(root))
+            })
+            .collect();
+        if kept.len() == operands.len() {
+            return;
+        }
+        if let Some(specialized) = Expr::union_of(kept.into_iter().cloned()) {
+            *expr = specialized;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn union_operands(&self) -> usize {
+        match &self.source {
+            Source::Path(expr) | Source::Composite { focus: expr, .. } => {
+                expr.union_operands().len()
+            }
+            _ => 0,
+        }
+    }
+
     pub fn keys(
         &self,
         resource: &Value,
@@ -551,18 +577,13 @@ impl Extractor {
                 .into_iter()
                 .collect();
         }
-        let values = self.indexed_values(resource, path_model, host);
+        let (values, open, pairs) = self.key_reads(resource, id, path_model, host);
         let mut rows = match self.probe("") {
             Probe::Token(_) | Probe::Tokens(_) => token_rows(index, id, &values),
             Probe::Prefix(_) | Probe::Dates(_) => string_rows(index, id, &values),
             Probe::Range(_) | Probe::Pairs(_) | Probe::Cells { .. } | Probe::Scan => Vec::new(),
         };
-        rows.extend(
-            self.pair_keys(resource, id, path_model, host)
-                .into_iter()
-                .map(|key| (index.clone(), key)),
-        );
-        let open = self.open_period_texts(resource, path_model, host);
+        rows.extend(pairs.into_iter().map(|key| (index.clone(), key)));
         if self.indexes_spans() {
             let texts = values
                 .iter()
@@ -625,38 +646,16 @@ impl Extractor {
         date_window(&first, &last)
     }
 
-    /// The keys that let a search find a period that has no end, or no start. A date is indexed by
+    /// What `keys` reads from a resource, evaluating each expression once: the indexed values
+    /// (`indexed_values`), the open-period texts, and the pair keys of a composite.
+    ///
+    /// The open-period texts let a search find a period that has no end, or no start. A date is indexed by
     /// the text it was written as, and a search reads the keys near the value it asks for; a period
     /// that never ends reaches above every value, and its own start may be far below them, so it
     /// is also indexed as `OPEN_END_KEY`, which no value is above, and one with no start as
     /// `OPEN_START_KEY`, which none is below.
-    fn open_period_texts(
-        &self,
-        resource: &Value,
-        path_model: &Model,
-        host: &dyn Host,
-    ) -> Vec<&'static str> {
-        let ranges: Vec<Range> = match &self.source {
-            Source::Path(expr) if self.kind == SearchKind::Date => {
-                date_ranges(expr, resource, path_model, host)
-            }
-            Source::Composite { focus, parts }
-                if parts
-                    .first()
-                    .is_some_and(|part| part.kind == SearchKind::Date) =>
-            {
-                let part = &parts[0];
-                focus_nodes(focus, resource, path_model, host)
-                    .into_iter()
-                    .flat_map(|node| date_ranges(&part.expr, &node, path_model, host))
-                    .collect()
-            }
-            _ => return Vec::new(),
-        };
-        open_texts(&ranges)
-    }
-
-    /// The pair keys of a composite whose first component is a token and whose second is a number,
+    ///
+    /// Pair keys are for a composite whose first component is a token and whose second is a number,
     /// a quantity, or a date: for each item the focus reads, each token of it with each value of
     /// the second component (`pair_key`). A search of both then reads the values that can match
     /// within the token (`pair_probe`), not every resource with the token.
@@ -665,71 +664,58 @@ impl Extractor {
     /// with a unit reads the values and the match checks the unit. A quantity that is a range has
     /// a wide key in place of a value, which every probe of the token reads. A date is keyed as the
     /// date index keys it (`string_key` of its text, and the keys of an open period).
-    fn pair_keys(
+    fn key_reads(
         &self,
         resource: &Value,
         id: &str,
         path_model: &Model,
         host: &dyn Host,
-    ) -> Vec<Vec<u8>> {
-        let Source::Composite { focus, parts } = &self.source else {
-            return Vec::new();
-        };
-        let Some((first, second)) = pair_parts(parts) else {
-            return Vec::new();
-        };
-        let mut keys = Vec::new();
-        for node in focus_nodes(focus, resource, path_model, host) {
-            let tokens = path_strings(first.kind, &first.expr, &node, path_model, host);
-            if tokens.is_empty() {
-                continue;
+    ) -> (Vec<String>, Vec<&'static str>, Vec<Vec<u8>>) {
+        match &self.source {
+            Source::Path(expr) if self.kind == SearchKind::Date => {
+                let (values, ranges) = date_reads(expr, resource, path_model, host);
+                (values, open_texts(&ranges), Vec::new())
             }
-            let mut values = Vec::new();
-            let mut wide = false;
-            match second.kind {
-                SearchKind::Number => {
-                    let items = eval_items(&second.expr, &node, path_model, host);
-                    values.extend(
-                        numbers_of(&items)
-                            .into_iter()
-                            .filter(|value| value.is_finite())
-                            .map(|value| number_key(value, id)),
-                    );
-                }
-                SearchKind::Quantity => {
-                    let items = eval_items(&second.expr, &node, path_model, host);
-                    for span in quantities_of(&items) {
-                        if span.start == span.end && span.exact == span.start {
-                            if span.exact.is_finite() {
-                                values.push(number_key(span.exact, id));
-                            }
-                        } else {
-                            wide = true;
-                        }
+            Source::Composite { focus, parts } => {
+                let Some(first) = parts.first() else {
+                    return (Vec::new(), Vec::new(), Vec::new());
+                };
+                let second = pair_parts(parts).map(|(_, second)| second);
+                let mut values = Vec::new();
+                let mut ranges = Vec::new();
+                let mut pairs = Vec::new();
+                for node in focus_nodes(focus, resource, path_model, host) {
+                    let (node_values, node_ranges) = match first.kind {
+                        SearchKind::Date => date_reads(&first.expr, &node, path_model, host),
+                        _ => (
+                            path_strings(first.kind, &first.expr, &node, path_model, host),
+                            Vec::new(),
+                        ),
+                    };
+                    if let Some(second) = second {
+                        pair_keys_at(
+                            &node_values,
+                            second,
+                            &node,
+                            id,
+                            path_model,
+                            host,
+                            &mut pairs,
+                        );
                     }
+                    values.extend(node_values);
+                    ranges.extend(node_ranges);
                 }
-                SearchKind::Date => {
-                    let ranges = date_ranges(&second.expr, &node, path_model, host);
-                    values.extend(
-                        path_strings(second.kind, &second.expr, &node, path_model, host)
-                            .iter()
-                            .map(String::as_str)
-                            .chain(open_texts(&ranges))
-                            .map(|text| string_key(text, id)),
-                    );
-                }
-                _ => {}
+                pairs.sort();
+                pairs.dedup();
+                (values, open_texts(&ranges), pairs)
             }
-            for token in &tokens {
-                keys.extend(values.iter().map(|value| pair_key(token, value)));
-                if wide {
-                    keys.push(wide_pair_key(token, id));
-                }
-            }
+            _ => (
+                self.indexed_values(resource, path_model, host),
+                Vec::new(),
+                Vec::new(),
+            ),
         }
-        keys.sort();
-        keys.dedup();
-        keys
     }
 
     pub fn indexed(&self, resource: &Value, path_model: &Model, host: &dyn Host) -> Vec<String> {
@@ -1025,6 +1011,7 @@ pub fn compile_parameter(
             kind,
             source: Source::Near,
             targets: Vec::new(),
+            world: true,
         });
     }
     let expr = refhir_fhirpath::parse(expression?).ok()?;
@@ -1033,6 +1020,7 @@ pub fn compile_parameter(
     }
     Some(Extractor {
         kind,
+        world: expr.depends_on_host(),
         source: Source::Path(expr),
         targets: target_types(parameter),
     })
@@ -1070,6 +1058,7 @@ fn builtin(code: &str, kind: SearchKind) -> Option<Extractor> {
         kind,
         source,
         targets: Vec::new(),
+        world: true,
     })
 }
 
@@ -1105,10 +1094,12 @@ fn compile_composite(
     if parts.is_empty() {
         return None;
     }
+    let world = focus.depends_on_host() || parts.iter().any(|part| part.expr.depends_on_host());
     Some(Extractor {
         kind: SearchKind::Composite,
         source: Source::Composite { focus, parts },
         targets: Vec::new(),
+        world,
     })
 }
 
@@ -1141,6 +1132,63 @@ fn pair_parts(parts: &[Part]) -> Option<(&Part, &Part)> {
             Some((first, second))
         }
         _ => None,
+    }
+}
+
+/// The pair keys of one item a composite's focus reads, given the `tokens` of its first component.
+fn pair_keys_at(
+    tokens: &[String],
+    second: &Part,
+    node: &Value,
+    id: &str,
+    path_model: &Model,
+    host: &dyn Host,
+    keys: &mut Vec<Vec<u8>>,
+) {
+    if tokens.is_empty() {
+        return;
+    }
+    let mut values = Vec::new();
+    let mut wide = false;
+    match second.kind {
+        SearchKind::Number => {
+            let items = eval_items(&second.expr, node, path_model, host);
+            values.extend(
+                numbers_of(&items)
+                    .into_iter()
+                    .filter(|value| value.is_finite())
+                    .map(|value| number_key(value, id)),
+            );
+        }
+        SearchKind::Quantity => {
+            let items = eval_items(&second.expr, node, path_model, host);
+            for span in quantities_of(&items) {
+                if span.start == span.end && span.exact == span.start {
+                    if span.exact.is_finite() {
+                        values.push(number_key(span.exact, id));
+                    }
+                } else {
+                    wide = true;
+                }
+            }
+        }
+        SearchKind::Date => {
+            let (texts, ranges) = date_reads(&second.expr, node, path_model, host);
+            values.extend(
+                texts
+                    .iter()
+                    .map(String::as_str)
+                    .chain(open_texts(&ranges))
+                    .map(|text| string_key(text, id)),
+            );
+        }
+        _ => {}
+    }
+    for token in tokens {
+        keys.extend(values.iter().map(|value| pair_key(token, value)));
+        if wide {
+            keys.push(wide_pair_key(token, id));
+        }
     }
 }
 
@@ -2581,14 +2629,39 @@ fn date_ranges(expr: &Expr, resource: &Value, path_model: &Model, host: &dyn Hos
     }
     eval_items(expr, resource, path_model, host)
         .iter()
-        .flat_map(|item| match item {
-            refhir_fhirpath::Value::Node { json, .. } => date_ranges_json(json),
-            other => encode_value(SearchKind::Date, other)
-                .iter()
-                .filter_map(|text| date_period(text))
-                .collect(),
-        })
+        .flat_map(item_date_ranges)
         .collect()
+}
+
+fn item_date_ranges(item: &refhir_fhirpath::Value) -> Vec<Range> {
+    match item {
+        refhir_fhirpath::Value::Node { json, .. } => date_ranges_json(json),
+        other => encode_value(SearchKind::Date, other)
+            .iter()
+            .filter_map(|text| date_period(text))
+            .collect(),
+    }
+}
+
+/// `path_strings` and `date_ranges` of a date expression, from one evaluation.
+fn date_reads(
+    expr: &Expr,
+    resource: &Value,
+    path_model: &Model,
+    host: &dyn Host,
+) -> (Vec<String>, Vec<Range>) {
+    if let Some(found) = refhir_fhirpath::member_values(expr, resource, path_model) {
+        let texts = found.iter().flat_map(|json| date_json(json)).collect();
+        let ranges = found.into_iter().flat_map(date_ranges_json).collect();
+        return (texts, ranges);
+    }
+    let items = eval_items(expr, resource, path_model, host);
+    let texts = items
+        .iter()
+        .flat_map(|item| encode_value(SearchKind::Date, item))
+        .collect();
+    let ranges = items.iter().flat_map(item_date_ranges).collect();
+    (texts, ranges)
 }
 
 fn date_ranges_json(json: &Value) -> Vec<Range> {

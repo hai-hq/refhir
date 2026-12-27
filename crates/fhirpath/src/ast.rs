@@ -104,6 +104,13 @@ impl Expr {
         }
     }
 
+    /// `a | b | c` from its operands, grouped as the parser groups them. `None` for no operand.
+    pub fn union_of(operands: impl IntoIterator<Item = Expr>) -> Option<Expr> {
+        operands
+            .into_iter()
+            .reduce(|left, right| Self::binary(BinOp::Union, left, right))
+    }
+
     /// The name an expression reads from: `Observation` in `Observation.subject.where(..)`.
     pub fn root_name(&self) -> Option<&str> {
         match self {
