@@ -388,3 +388,37 @@ async fn a_de_identified_query_is_never_shared() {
     }
     assert!(shared_runs(&db).is_empty(), "{:?}", shared_runs(&db));
 }
+
+#[tokio::test]
+async fn a_tenant_that_stops_ends_the_runs_of_its_sockets() {
+    let (db, catalog, store) = memory();
+    let tenant = crate::tenant_app(db.clone(), catalog, store, Default::default());
+    send(
+        &tenant.router,
+        "PUT",
+        "/Patient/a",
+        Some(person("a", "Moss", true)),
+        None,
+    )
+    .await;
+    let addr = serve(tenant.router.clone()).await;
+    let (mut socket, _) = connect(&format!("ws://{addr}/sync")).await;
+    add(
+        &mut socket,
+        0,
+        7,
+        "Patient/search",
+        json!({"active": "true"}),
+    )
+    .await;
+    next_json(&mut socket).await;
+    assert_eq!(shared_runs(&db), [1]);
+    tenant.shut_down().await;
+    let ended = timeout(Duration::from_secs(10), async {
+        while !shared_runs(&db).is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(ended.is_ok(), "{:?}", shared_runs(&db));
+}
