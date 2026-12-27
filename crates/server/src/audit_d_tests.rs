@@ -385,3 +385,38 @@ async fn an_export_is_not_given_to_a_token_with_fewer_scopes() {
     assert_eq!(status, StatusCode::NOT_FOUND);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[tokio::test]
+async fn meta_on_a_full_tenant_is_refused_like_any_write() {
+    use crate::tenancy::{HostConfig, Routing, TenantHost, TenantLimits, TenantState};
+    let host = TenantHost::new(HostConfig {
+        routing: Routing {
+            path_prefix: Some("/t".into()),
+            ..Routing::default()
+        },
+        role: "primary".into(),
+        ..HostConfig::default()
+    });
+    let (db, catalog, store) = crate::deidentify_tests::r4();
+    let tenant = crate::tenant_app(db, catalog, store, ServerConfig::default());
+    let limits = TenantLimits {
+        storage_bytes: Some(10),
+        ..TenantLimits::default()
+    };
+    host.set("a", TenantState::Ready(Arc::new(tenant)), limits);
+    host.set_ready();
+    let app = host.router();
+    let made = crate::tests::send(&app, "PUT", "/t/a/Patient/p1", Some(patient("p1")), None).await;
+    assert_eq!(made.status, StatusCode::CREATED, "{}", made.body);
+    host.set_storage("a", 11);
+    let tag = json!({"resourceType": "Parameters", "parameter": [{"name": "meta", "valueMeta": {
+        "tag": [{"system": "http://example.org/tags", "code": "late"}]}}]});
+    let refused =
+        crate::tests::send(&app, "POST", "/t/a/Patient/p1/$meta-add", Some(tag), None).await;
+    assert_eq!(
+        refused.status,
+        StatusCode::INSUFFICIENT_STORAGE,
+        "{}",
+        refused.body
+    );
+}
