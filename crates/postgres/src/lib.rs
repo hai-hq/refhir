@@ -11,8 +11,8 @@ use postgres::types::ToSql;
 use postgres::{Client, NoTls, Row, Transaction};
 use refhir_persistence::{
     document_from_parts, index_target, spread_rows, ConflictStrategy, DocumentLogEntry,
-    IndexScanEntry, IndexScanRow, LatestDocument, Lease, LiveEntries, PersistError, Persistence,
-    PersistenceGlobalKey, PersistenceIndexEntry, PersistenceReader, Pool, PoolStats,
+    IndexScanEntry, IndexScanRow, LatestDocument, Lease, LiveEntries, LogFilter, PersistError,
+    Persistence, PersistenceGlobalKey, PersistenceIndexEntry, PersistenceReader, Pool, PoolStats,
     TimestampRange,
 };
 use refhir_types::{DocumentId, IndexId, Interval, Order, TabletId, Timestamp};
@@ -659,6 +659,63 @@ impl PersistenceReader for PostgresPersistence {
                     &[&id.tablet.as_bytes(), &id.id, &i64_ts(snapshot)?],
                 )
                 .map_err(definite)?;
+            rows.iter().map(entry_from_row).collect()
+        })
+    }
+
+    fn document_history_page(
+        &self,
+        id: &DocumentId,
+        snapshot: Timestamp,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Vec<DocumentLogEntry>, PersistError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        crate::off_runtime(|| {
+            let mut guard = self.inner.lock()?;
+            let statement = guard.prepared(&sql_document_history_page(self.scope))?;
+            let rows = guard
+                .client
+                .query(
+                    &statement,
+                    &[
+                        &id.tablet.as_bytes(),
+                        &id.id,
+                        &i64_ts(snapshot)?,
+                        &clamp_i64(limit),
+                        &clamp_i64(offset),
+                    ],
+                )
+                .map_err(definite)?;
+            rows.iter().map(entry_from_row).collect()
+        })
+    }
+
+    fn load_documents_page(
+        &self,
+        range: TimestampRange,
+        filter: LogFilter<'_>,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Vec<DocumentLogEntry>, PersistError> {
+        if limit == 0 || filter.only.is_some_and(|only| !filter.keeps(only)) {
+            return Ok(Vec::new());
+        }
+        crate::off_runtime(|| {
+            let table = filter.only.or(filter.except).map(|table| table.as_bytes());
+            let sql = sql_load_documents_page(self.scope, filter);
+            let mut guard = self.inner.lock()?;
+            let statement = guard.prepared(&sql)?;
+            let start = i64_ts(range.start_inclusive)?;
+            let end = i64_ts(range.end_exclusive)?;
+            let (limit, offset) = (clamp_i64(limit), clamp_i64(offset));
+            let mut params: Vec<&(dyn ToSql + Sync)> = vec![&start, &end, &limit, &offset];
+            if let Some(table) = &table {
+                params.push(table);
+            }
+            let rows = guard.client.query(&statement, &params).map_err(definite)?;
             rows.iter().map(entry_from_row).collect()
         })
     }
@@ -1853,6 +1910,36 @@ fn sql_load_documents(scope: Scope, order: Order) -> String {
     )
 }
 
+/// The revisions of document `$2` of table `$1` at or before `$3`, newest first: `$4` of them
+/// after the first `$5`.
+fn sql_document_history_page(scope: Scope) -> String {
+    format!(
+        "SELECT id, ts, table_id, json_value, deleted, prev_ts FROM documents \
+         WHERE {}table_id = $1 AND id = $2 AND ts <= $3 ORDER BY ts DESC LIMIT $4 OFFSET $5",
+        scope.and()
+    )
+}
+
+/// A page of the documents written from `$1` up to but not including `$2`, newest first: `$3` of
+/// them after the first `$4`. `$5` is the one table the page holds, or the one it leaves out.
+/// One table is read along `documents_by_table_and_ts`.
+fn sql_load_documents_page(scope: Scope, filter: LogFilter<'_>) -> String {
+    let scoped = scope.and();
+    let (table, order) = match (filter.only, filter.except) {
+        (Some(_), _) => ("table_id = $5 AND ", "ts DESC, id DESC"),
+        (None, Some(_)) => ("table_id <> $5 AND ", "ts DESC, table_id DESC, id DESC"),
+        (None, None) => ("", "ts DESC, table_id DESC, id DESC"),
+    };
+    format!(
+        "SELECT id, ts, table_id, json_value, deleted, prev_ts FROM documents \
+         WHERE {scoped}{table}ts >= $1 AND ts < $2 ORDER BY {order} LIMIT $3 OFFSET $4"
+    )
+}
+
+fn clamp_i64(value: usize) -> i64 {
+    i64::try_from(value).unwrap_or(i64::MAX)
+}
+
 /// The newest revision of document `$2` of table `$1` at or before `$3`.
 fn sql_latest_document(scope: Scope) -> String {
     format!(
@@ -2278,6 +2365,7 @@ mod tests {
         conformance::exercise_index_scan_ranges(&persistence);
         conformance::exercise_older_snapshots(&persistence);
         conformance::exercise_index_scan_ids_counted(&persistence);
+        conformance::exercise_log_pages(&persistence);
     }
 
     #[test]

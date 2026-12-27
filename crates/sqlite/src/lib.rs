@@ -7,9 +7,9 @@ use std::sync::Arc;
 
 use refhir_persistence::{
     document_from_parts, index_target, spread_rows, work, ConflictStrategy, DocumentLogEntry,
-    IndexScanEntry, IndexScanRow, LatestDocument, Lease, LiveEntries, PersistError, Persistence,
-    PersistenceGlobalKey, PersistenceIndexEntry, PersistenceReader, Pool, PoolGuard, PoolStats,
-    TimestampRange, RANGES_PER_STATEMENT,
+    IndexScanEntry, IndexScanRow, LatestDocument, Lease, LiveEntries, LogFilter, PersistError,
+    Persistence, PersistenceGlobalKey, PersistenceIndexEntry, PersistenceReader, Pool, PoolGuard,
+    PoolStats, TimestampRange, RANGES_PER_STATEMENT,
 };
 use refhir_types::{DocumentId, IndexId, Interval, Order, TabletId, Timestamp};
 use rusqlite::{
@@ -71,7 +71,12 @@ impl SqlitePersistence {
     }
 
     pub fn open_with(path: &Path, options: &SqliteOptions) -> Result<Self, PersistError> {
-        let connection = Connection::open(path).map_err(definite)?;
+        create_private(path)?;
+        let connection = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE | OPEN_FLAGS,
+        )
+        .map_err(definite)?;
         let mut this = Self::from_connection(connection)?;
         this.path = Some(Arc::new(path.to_path_buf()));
         if options.read_connections > 0 {
@@ -197,12 +202,42 @@ fn page_counts(connection: &Connection) -> (i32, i32) {
     (read, written)
 }
 
+/// How the writer and the readers open the file, the same for both, so that a path names one file
+/// for all of them. The bundled SQLite reads a `file:` path as a URI whatever the flags say.
+const OPEN_FLAGS: OpenFlags = OpenFlags::SQLITE_OPEN_URI.union(OpenFlags::SQLITE_OPEN_NO_MUTEX);
+
+/// Creates the database file, if it is not there, readable and writable by its owner alone: it
+/// holds every resource and the server's signing key. SQLite gives the `-wal` and `-shm` files it
+/// makes the database file's mode. A file that is there already keeps its mode, and a `file:` URI
+/// is left to SQLite.
+#[cfg(unix)]
+pub(crate) fn create_private(path: &Path) -> Result<(), PersistError> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let text = path.to_string_lossy();
+    if text.is_empty() || text == ":memory:" || text.starts_with("file:") {
+        return Ok(());
+    }
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+    {
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(err) => Err(definite(format!("create {}: {err}", path.display()))),
+    }
+}
+
+#[cfg(not(unix))]
+pub(crate) fn create_private(_path: &Path) -> Result<(), PersistError> {
+    Ok(())
+}
+
 fn open_reader(path: &Path) -> Result<Inner, PersistError> {
-    let connection = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .map_err(definite)?;
+    let connection =
+        Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE | OPEN_FLAGS)
+            .map_err(definite)?;
     // `query_only` makes a stray write on a reader an error instead of a second writer.
     connection
         .execute_batch("PRAGMA busy_timeout=5000; PRAGMA query_only=ON;")
@@ -295,6 +330,93 @@ impl PersistenceReader for SqlitePersistence {
                 params![id.tablet.as_bytes(), id.id, i64_ts(snapshot)?],
                 read_document_row,
             )
+            .map_err(definite)?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(definite)?
+            .into_iter()
+            .collect()
+    }
+
+    fn document_history_page(
+        &self,
+        id: &DocumentId,
+        snapshot: Timestamp,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Vec<DocumentLogEntry>, PersistError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let guard = self.read()?;
+        let mut stmt = guard
+            .connection
+            .prepare_cached(
+                "SELECT id, ts, table_id, json_value, deleted, prev_ts FROM documents \
+                 WHERE table_id = ?1 AND id = ?2 AND ts <= ?3 ORDER BY ts DESC LIMIT ?4 OFFSET ?5",
+            )
+            .map_err(definite)?;
+        let rows = stmt
+            .query_map(
+                params![
+                    id.tablet.as_bytes(),
+                    id.id,
+                    i64_ts(snapshot)?,
+                    clamp_i64(limit),
+                    clamp_i64(offset)
+                ],
+                read_document_row,
+            )
+            .map_err(definite)?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(definite)?
+            .into_iter()
+            .collect()
+    }
+
+    /// One table is read along `documents_by_table_and_ts`; the whole log along the primary key.
+    fn load_documents_page(
+        &self,
+        range: TimestampRange,
+        filter: LogFilter<'_>,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Vec<DocumentLogEntry>, PersistError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let (sql, table) = match (filter.only, filter.except) {
+            (Some(only), _) if filter.keeps(only) => (
+                "SELECT id, ts, table_id, json_value, deleted, prev_ts FROM documents \
+                 WHERE table_id = ?5 AND ts >= ?1 AND ts < ?2 \
+                 ORDER BY ts DESC, id DESC LIMIT ?3 OFFSET ?4",
+                Some(only),
+            ),
+            (Some(_), _) => return Ok(Vec::new()),
+            (None, Some(except)) => (
+                "SELECT id, ts, table_id, json_value, deleted, prev_ts FROM documents \
+                 WHERE ts >= ?1 AND ts < ?2 AND table_id <> ?5 \
+                 ORDER BY ts DESC, table_id DESC, id DESC LIMIT ?3 OFFSET ?4",
+                Some(except),
+            ),
+            (None, None) => (
+                "SELECT id, ts, table_id, json_value, deleted, prev_ts FROM documents \
+                 WHERE ts >= ?1 AND ts < ?2 \
+                 ORDER BY ts DESC, table_id DESC, id DESC LIMIT ?3 OFFSET ?4",
+                None,
+            ),
+        };
+        let guard = self.read()?;
+        let mut stmt = guard.connection.prepare_cached(sql).map_err(definite)?;
+        let start = i64_ts(range.start_inclusive)?;
+        let end = i64_ts(range.end_exclusive)?;
+        let (limit, offset) = (clamp_i64(limit), clamp_i64(offset));
+        let table = table.map(|table| table.as_bytes());
+        let mut args: Vec<&dyn rusqlite::ToSql> = vec![&start, &end, &limit, &offset];
+        if let Some(table) = &table {
+            args.push(table);
+        }
+        let rows = stmt
+            .query_map(args.as_slice(), read_document_row)
             .map_err(definite)?;
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(definite)?
@@ -1183,6 +1305,10 @@ fn read_document_row(
     ))
 }
 
+fn clamp_i64(value: usize) -> i64 {
+    i64::try_from(value).unwrap_or(i64::MAX)
+}
+
 fn i64_ts(ts: Timestamp) -> Result<i64, PersistError> {
     ts.to_i64()
         .map_err(|_| PersistError::Definite(format!("timestamp {ts} does not fit in i64")))
@@ -1216,6 +1342,7 @@ mod tests {
         conformance::exercise_index_scan_ranges(&persistence);
         conformance::exercise_older_snapshots(&persistence);
         conformance::exercise_index_scan_ids_counted(&persistence);
+        conformance::exercise_log_pages(&persistence);
     }
 
     fn temp_db(tag: &str) -> PathBuf {
@@ -1296,6 +1423,53 @@ mod tests {
         assert_eq!(second.catalog_version().unwrap(), version);
         assert_eq!(second.max_ts().unwrap().map(|ts| ts.as_u64()), Some(2));
         remove_db(&path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_database_and_its_files_are_for_the_owner_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = temp_db("private");
+        let p = SqlitePersistence::open(&path).unwrap();
+        p.try_acquire_writer_lease().unwrap();
+        write_doc(&p, 1, "a").unwrap();
+        for suffix in ["", "-wal", "-shm", ".lock"] {
+            let mut name = path.as_os_str().to_owned();
+            name.push(suffix);
+            let mode = std::fs::metadata(&name).unwrap().permissions().mode();
+            assert_eq!(mode & 0o077, 0, "{suffix:?} has mode {mode:o}");
+        }
+        drop(p);
+        remove_db(&path);
+    }
+
+    /// A path that starts with `file:` is one file for the writer and for the readers.
+    #[cfg(unix)]
+    #[test]
+    fn a_path_that_looks_like_a_uri_is_one_file_for_the_writer_and_the_readers() {
+        let name = format!("file:refhir-uri-{}.sqlite", std::process::id());
+        let path = PathBuf::from(&name);
+        let p = SqlitePersistence::open(&path).unwrap();
+        write_doc(&p, 1, "a").unwrap();
+        let file_of = |connection: &Connection| -> String {
+            connection
+                .query_row(
+                    "SELECT file FROM pragma_database_list WHERE name = 'main'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        let writer = file_of(&p.inner.get().unwrap().connection);
+        let reader = file_of(&p.readers.as_ref().unwrap().get().unwrap().connection);
+        assert_eq!(writer, reader);
+        assert!(
+            writer.ends_with(name.trim_start_matches("file:")),
+            "{writer}"
+        );
+        drop(p);
+        remove_db(&path);
+        remove_db(Path::new(name.trim_start_matches("file:")));
     }
 
     #[test]

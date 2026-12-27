@@ -640,7 +640,13 @@ fn dispatch_inner(
             if let Some(id) = args.get("id").and_then(|value| value.as_str()) {
                 if !id.is_empty() {
                     within_reach(tx, catalog, model, id, &reach)?;
-                    let bundle = history::history(tx, model, id)?;
+                    let bundle = history::history(
+                        tx,
+                        model,
+                        id,
+                        optional_usize(args, "_count")?,
+                        optional_usize(args, "_offset")?.unwrap_or(0),
+                    )?;
                     if let Some(scopes) = &scopes {
                         for entry in bundle
                             .get("entry")

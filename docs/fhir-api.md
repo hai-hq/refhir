@@ -191,6 +191,17 @@ Versions written before the server kept times have none. A search by time does n
 history by time lists them only when the time is earlier than the first version that has one. A
 resource gets its time the next time it is written.
 
+### Pages of a history
+
+A history of a resource, of a type, or of the server comes in pages, newest first.
+
+- A page holds `_count` versions, at most 1000. A request with no `_count` gets 1000.
+- `_offset` skips that many versions.
+- While more versions remain, the bundle has a `next` link. Follow it to get the next page.
+- `total` is in the bundle only when the page reaches the end of the history. To count every
+  version, the server would have to read every version, and FHIR does not require a total for a
+  history.
+
 ## Search
 
 - The full R4 `SearchParameter` set is compiled into indexes. Parameters from other installed

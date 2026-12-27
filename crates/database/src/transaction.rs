@@ -7,7 +7,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use refhir_persistence::{
-    work, DocumentLogEntry, PersistError, PersistenceIndexEntry, PersistenceReader, TimestampRange,
+    work, DocumentLogEntry, LogFilter, PersistError, PersistenceIndexEntry, PersistenceReader,
+    TimestampRange,
 };
 use refhir_types::{exact_key, DocumentId, IndexId, Interval, Order, TabletId, Timestamp};
 use serde_json::Value;
@@ -610,6 +611,51 @@ impl Transaction {
         )?;
         count_documents(entries.len());
         entries.into_iter().map(revision_from_entry).collect()
+    }
+
+    /// A page of `history`: `limit` revisions after the first `offset`, newest first.
+    pub fn history_page(
+        &mut self,
+        tablet: &TabletId,
+        id: &str,
+        by_id: &IndexId,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Vec<Revision>, PersistError> {
+        self.reads
+            .record(by_id.clone(), Interval::point(exact_key(id)));
+        let entries = self.reader.document_history_page(
+            &DocumentId::new(tablet.clone(), id.as_bytes()),
+            self.begin_ts,
+            offset,
+            limit,
+        )?;
+        count_documents(entries.len());
+        entries.into_iter().map(revision_from_entry).collect()
+    }
+
+    /// A page of the document log visible at this snapshot from `start` (inclusive), newest first:
+    /// the rows `filter` keeps, `limit` of them after the first `offset`. Callers record the read
+    /// set that should wake subscribers.
+    pub fn log_page(
+        &self,
+        start: Timestamp,
+        filter: LogFilter<'_>,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Vec<DocumentLogEntry>, PersistError> {
+        let end = self.begin_ts.succ().unwrap_or(Timestamp::MAX_PERSISTED);
+        let entries = self.reader.load_documents_page(
+            TimestampRange {
+                start_inclusive: start,
+                end_exclusive: end,
+            },
+            filter,
+            offset,
+            limit,
+        )?;
+        count_documents(entries.len());
+        Ok(entries)
     }
 
     /// Document log rows visible at this snapshot, newest first.
