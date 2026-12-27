@@ -42,9 +42,9 @@ refhir --postgres $URL --role replica --primary-url http://primary:8080 # reads
   waits briefly for its snapshot to reach it, then asks the primary. A replica that has no
   `--primary-url` to ask answers `503` with `Retry-After: 1` instead of an older snapshot. The Go
   and TypeScript clients do this on their own.
-- **`/sync`** works on a replica: queries are answered and invalidated locally; mutations go to
-  the primary on a connection of their own. `$websocket` subscriptions, Subscription delivery and
-  `$export` live on the primary.
+- **`/sync`** works on a replica. Queries are answered and invalidated locally. Mutations go to
+  the primary, on one connection for each client socket. `$websocket` subscriptions, Subscription
+  delivery and `$export` live on the primary.
 - **Subscription delivery** stores its checkpoint in the database. A standby that takes over
   continues from that checkpoint, so it sends the notifications that the old primary did not
   send. See [Subscriptions](fhir-api.md#subscriptions).

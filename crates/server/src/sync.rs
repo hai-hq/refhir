@@ -52,53 +52,109 @@ pub(crate) fn socket_cap(limit: usize) -> usize {
     limit.saturating_mul(2)
 }
 
-/// Runs one mutation on the primary over a connection of its own and returns its
-/// `MutationResponse`. Per-mutation connections keep a replica's socket free of state to
-/// reconnect, and a write is rare next to the reads a replica serves.
+type UpstreamSocket =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+/// How long a client socket keeps its connection to the primary open with no mutation to send.
+const UPSTREAM_IDLE: Duration = Duration::from_secs(30);
+
+/// A client socket's connection to the primary: opened for its first mutation that has to go
+/// there, used for the ones after it, and closed when idle or when the client socket ends.
+pub(crate) struct UpstreamLink {
+    upstream: Upstream,
+    socket: Option<UpstreamSocket>,
+    used: Instant,
+}
+
+impl UpstreamLink {
+    fn new(upstream: Upstream) -> Self {
+        Self {
+            upstream,
+            socket: None,
+            used: Instant::now(),
+        }
+    }
+
+    /// When the open connection has been idle too long.
+    fn idle_at(&self) -> Option<Instant> {
+        self.socket.as_ref().map(|_| self.used + UPSTREAM_IDLE)
+    }
+
+    async fn close(&mut self) {
+        if let Some(mut socket) = self.socket.take() {
+            let _ = tokio::time::timeout(Duration::from_secs(1), socket.close(None)).await;
+        }
+    }
+
+    async fn connect(&self) -> Result<UpstreamSocket, String> {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+        let upstream = &self.upstream;
+        let mut request = upstream
+            .url
+            .as_str()
+            .into_client_request()
+            .map_err(|err| err.to_string())?;
+        if let Some(token) = &upstream.bearer {
+            let value = format!("Bearer {token}")
+                .parse()
+                .map_err(|_| "the bearer token is not a valid header value".to_string())?;
+            request.headers_mut().insert("Authorization", value);
+        }
+        // Says that a replica is asking and which tenant it serves, as a forwarded request does.
+        request.headers_mut().insert(
+            crate::cluster::FORWARDED,
+            "1".parse().expect("a valid header value"),
+        );
+        if let Some(tenant) = &upstream.tenant {
+            if let Ok(value) = tenant.parse() {
+                request.headers_mut().insert(crate::cluster::TENANT, value);
+            }
+        }
+        // The primary's answer echoes what was written, so it is as large as the request may be.
+        let config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig {
+            max_message_size: Some(socket_cap(upstream.max_message)),
+            max_frame_size: Some(socket_cap(upstream.max_message)),
+            ..Default::default()
+        };
+        let (socket, _) = tokio::time::timeout(
+            Duration::from_secs(10),
+            tokio_tungstenite::connect_async_with_config(request, Some(config), false),
+        )
+        .await
+        .map_err(|_| "connecting to the primary timed out".to_string())?
+        .map_err(|err| format!("connecting to the primary: {err}"))?;
+        Ok(socket)
+    }
+
+    /// The open connection, unless the primary ended it while it was idle.
+    fn reusable(&mut self) -> Option<UpstreamSocket> {
+        use futures_util::FutureExt as _;
+        use tokio_tungstenite::tungstenite::Message as Wire;
+
+        let mut socket = self.socket.take()?;
+        loop {
+            match socket.next().now_or_never() {
+                None => return Some(socket),
+                Some(Some(Ok(Wire::Ping(_) | Wire::Pong(_)))) => {}
+                Some(Some(Ok(Wire::Text(text)))) if !text.contains("FatalError") => {}
+                Some(_) => return None,
+            }
+        }
+    }
+}
+
+/// Runs one mutation on the primary over the client socket's connection there, and returns its
+/// `MutationResponse`.
 async fn forward_mutation(
-    upstream: &Upstream,
+    link: &mut UpstreamLink,
     request_id: u64,
     udf_path: &str,
     args: &Value,
     assumptions: Option<&Value>,
 ) -> Result<Value, String> {
-    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
     use tokio_tungstenite::tungstenite::Message as Wire;
 
-    let mut request = upstream
-        .url
-        .as_str()
-        .into_client_request()
-        .map_err(|err| err.to_string())?;
-    if let Some(token) = &upstream.bearer {
-        let value = format!("Bearer {token}")
-            .parse()
-            .map_err(|_| "the bearer token is not a valid header value".to_string())?;
-        request.headers_mut().insert("Authorization", value);
-    }
-    // Says that a replica is asking and which tenant it serves, as a forwarded request does.
-    request.headers_mut().insert(
-        crate::cluster::FORWARDED,
-        "1".parse().expect("a valid header value"),
-    );
-    if let Some(tenant) = &upstream.tenant {
-        if let Ok(value) = tenant.parse() {
-            request.headers_mut().insert(crate::cluster::TENANT, value);
-        }
-    }
-    // The primary's answer echoes what was written, so it is as large as the request may be.
-    let config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig {
-        max_message_size: Some(socket_cap(upstream.max_message)),
-        max_frame_size: Some(socket_cap(upstream.max_message)),
-        ..Default::default()
-    };
-    let (mut socket, _) = tokio::time::timeout(
-        Duration::from_secs(10),
-        tokio_tungstenite::connect_async_with_config(request, Some(config), false),
-    )
-    .await
-    .map_err(|_| "connecting to the primary timed out".to_string())?
-    .map_err(|err| format!("connecting to the primary: {err}"))?;
     let mut message = json!({
         "type": "Mutation",
         "requestId": request_id,
@@ -109,10 +165,31 @@ async fn forward_mutation(
     if let Some(assumptions) = assumptions {
         message["assumptions"] = assumptions.clone();
     }
-    socket
-        .send(Wire::Text(message.to_string()))
-        .await
-        .map_err(|err| format!("sending to the primary: {err}"))?;
+    let text = message.to_string();
+    link.used = Instant::now();
+    let mut socket = match link.reusable() {
+        Some(mut socket) => {
+            // A send that fails did not reach the primary, so it is sent again on a new one.
+            if socket.send(Wire::Text(text.clone())).await.is_ok() {
+                socket
+            } else {
+                let mut fresh = link.connect().await?;
+                fresh
+                    .send(Wire::Text(text))
+                    .await
+                    .map_err(|err| format!("sending to the primary: {err}"))?;
+                fresh
+            }
+        }
+        None => {
+            let mut fresh = link.connect().await?;
+            fresh
+                .send(Wire::Text(text))
+                .await
+                .map_err(|err| format!("sending to the primary: {err}"))?;
+            fresh
+        }
+    };
     loop {
         let next = tokio::time::timeout(Duration::from_secs(120), socket.next())
             .await
@@ -120,8 +197,9 @@ async fn forward_mutation(
         match next {
             Some(Ok(Wire::Text(text))) => {
                 let value: Value = serde_json::from_str(&text).map_err(|err| err.to_string())?;
-                if value["type"] == "MutationResponse" {
-                    let _ = socket.close(None).await;
+                if value["type"] == "MutationResponse" && value["requestId"] == request_id {
+                    link.socket = Some(socket);
+                    link.used = Instant::now();
                     return Ok(value);
                 }
                 if value["type"] == "FatalError" {
@@ -143,7 +221,7 @@ async fn forward_mutation(
 /// the caller hears it succeeded.
 async fn forwarded_response(
     db: &Arc<Database>,
-    upstream: &Upstream,
+    upstream: &mut UpstreamLink,
     request_id: u64,
     udf_path: &str,
     args: &Value,
@@ -560,8 +638,10 @@ pub async fn handle_socket(
     };
     let mut live = Live::new(notice_tx);
     let mut watch = TokenWatch::new(session.as_ref());
+    let mut upstream = upstream.map(UpstreamLink::new);
 
     loop {
+        let idle_at = upstream.as_ref().and_then(UpstreamLink::idle_at);
         tokio::select! {
             incoming = stream.next() => {
                 match incoming {
@@ -588,7 +668,7 @@ pub async fn handle_socket(
                             }
                             continue;
                         }
-                        if handle_text(&mut sink, &engine, &mut live, session.as_ref(), scope.as_ref(), upstream.as_ref(), &text).await.is_err() {
+                        if handle_text(&mut sink, &engine, &mut live, session.as_ref(), scope.as_ref(), upstream.as_mut(), &text).await.is_err() {
                             break;
                         }
                     }
@@ -619,6 +699,11 @@ pub async fn handle_socket(
                     break;
                 }
             }
+            () = sleep_until(idle_at) => {
+                if let Some(link) = upstream.as_mut() {
+                    link.close().await;
+                }
+            }
             // A socket that only listens sends nothing to check the token on, so it is also
             // looked at on a timer, and when the token's own lifetime ends.
             () = watch.due() => {
@@ -632,6 +717,9 @@ pub async fn handle_socket(
         }
     }
 
+    if let Some(link) = upstream.as_mut() {
+        link.close().await;
+    }
     for (id, query) in live.queries.drain() {
         query.run.leave(live.socket, id);
     }
@@ -646,6 +734,13 @@ pub async fn handle_socket(
     }
 }
 
+async fn sleep_until(at: Option<Instant>) {
+    match at {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
+}
+
 /// Who asks, as a resume checks it.
 fn caller(session: Option<&SyncSession>) -> String {
     session.map_or_else(|| "anonymous".to_string(), SyncSession::share_owner)
@@ -657,7 +752,7 @@ async fn handle_text(
     live: &mut Live,
     session: Option<&SyncSession>,
     scope: Option<&Arc<RequestScope>>,
-    upstream: Option<&Upstream>,
+    upstream: Option<&mut UpstreamLink>,
     text: &str,
 ) -> Result<(), ()> {
     let message: ClientMessage = match serde_json::from_str(text) {
@@ -821,7 +916,7 @@ async fn handle_text(
                 return send_json(sink, &response).await;
             }
             // Only a replica that can reach a primary may need the arguments again, to forward.
-            let replay = upstream.map(|_| args.clone());
+            let replay = upstream.is_some().then(|| args.clone());
             // A batch has no commit of its own to be refused: each entry commits, or fails, by
             // itself, so a replica would report its refusals one entry at a time inside a
             // success. A batch that writes belongs to the primary, like any other write.

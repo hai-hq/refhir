@@ -7830,6 +7830,65 @@ mod cluster {
             refhir_fhir::run(&cluster.primary_db, &loaded, "Patient/search", &json!({})).unwrap();
         assert_eq!(found.value["total"], 2, "{}", found.value);
     }
+
+    #[tokio::test]
+    async fn a_replica_socket_sends_its_mutations_over_one_connection_to_the_primary() {
+        let target = Arc::new(std::sync::OnceLock::<std::net::SocketAddr>::new());
+        let opened = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy.local_addr().unwrap();
+        {
+            let (target, opened) = (target.clone(), opened.clone());
+            tokio::spawn(async move {
+                while let Ok((mut client, _)) = proxy.accept().await {
+                    opened.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let to = *target.get().unwrap();
+                    tokio::spawn(async move {
+                        let mut server = tokio::net::TcpStream::connect(to).await.unwrap();
+                        let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+                    });
+                }
+            });
+        }
+        let cluster = pair(|settings| {
+            settings.primary_url = Some(format!("http://{proxy_addr}"));
+        })
+        .await;
+        target.set(cluster.primary_addr).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let served = cluster.replica_app.clone();
+        tokio::spawn(async move {
+            axum::serve(listener, served).await.unwrap();
+        });
+        let (mut socket, _) = connect(&format!("ws://{addr}/sync")).await;
+        for request_id in 1..=3_u64 {
+            socket
+                .send(Message::Text(
+                    json!({
+                        "type": "Mutation",
+                        "requestId": request_id,
+                        "udfPath": "Patient/create",
+                        "args": {"resource": patient(&format!("p{request_id}"))}
+                    })
+                    .to_string(),
+                ))
+                .await
+                .unwrap();
+            let reply = next_json(&mut socket).await;
+            assert_eq!(reply["requestId"], request_id);
+            assert_eq!(reply["success"], true, "{reply}");
+        }
+        assert_eq!(
+            opened.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "one connection to the primary for the client socket"
+        );
+        let loaded = cluster.primary_catalog.read().unwrap();
+        let found =
+            refhir_fhir::run(&cluster.primary_db, &loaded, "Patient/search", &json!({})).unwrap();
+        assert_eq!(found.value["total"], 3, "{}", found.value);
+    }
 }
 
 mod durable_jobs {
