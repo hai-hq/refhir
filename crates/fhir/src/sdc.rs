@@ -217,6 +217,17 @@ pub fn operation(
     result.map_err(FhirError::Invalid)
 }
 
+fn subscribed_type(subscription: &Value) -> &str {
+    let criteria = subscription
+        .get("criteria")
+        .and_then(|value| value.as_str())
+        .unwrap_or("");
+    criteria
+        .split_once('?')
+        .map_or(criteria, |(type_name, _)| type_name)
+        .trim_start_matches('/')
+}
+
 /// Validate a completed QuestionnaireResponse before it is stored.
 /// An archiver stores the body unchanged.
 /// A Subscription sends whatever matches its criteria to its endpoint, so the token that writes
@@ -275,6 +286,13 @@ pub fn prepare_store(
         .and_then(|value| value.as_str())
         == Some("Subscription")
     {
+        if catalog.sdc_archiver() && subscribed_type(&resource) == "QuestionnaireResponse" {
+            return Err(FhirError::Invalid(
+                "this server archives QuestionnaireResponse and never returns one, so a \
+                 Subscription to them is never sent anything"
+                    .into(),
+            ));
+        }
         subscription_within_scopes(catalog, args, &resource)?;
         return Ok(resource);
     }
