@@ -92,6 +92,12 @@ pub struct ServerConfig {
     /// replica buffers to forward, too), or one `/sync` message. Above it the answer is a 413 with
     /// an OperationOutcome (`too-costly`), and nothing is written.
     pub max_request_bytes: usize,
+    /// The secrets of the gateway in front, one of which every request must carry in
+    /// [`crate::GATEWAY_HEADER`]; the probes (`/livez`, `/readyz`, `/healthz`) need none. A replica
+    /// sends the first with what it asks of its primary. `None` asks for nothing. [`tenant_app`]
+    /// does not check them: the process that serves its router does, for every tenant at once
+    /// ([`crate::tenancy::HostConfig::gateway_tokens`]).
+    pub gateway_tokens: Option<crate::GatewayTokens>,
     /// Whether a Subscription's rest-hook may send to a loopback, private, link-local or other
     /// non-public address. Off, the address an endpoint's name resolves to is checked as it is
     /// connected to, so a client that may write a Subscription cannot use the server to reach
@@ -183,6 +189,7 @@ impl Default for ServerConfig {
             default_page_size: DEFAULT_PAGE_SIZE,
             tenant: None,
             max_request_bytes: DEFAULT_MAX_REQUEST_BYTES,
+            gateway_tokens: None,
             subscription_private_endpoints: false,
             subscription_retry: crate::jobs::HookRetry::default(),
             max_assumptions: DEFAULT_MAX_ASSUMPTIONS,
@@ -359,8 +366,12 @@ pub fn app_parts(
     store: Arc<dyn ConformanceStore>,
     config: ServerConfig,
 ) -> (Router, Arc<crate::governance::Governance>) {
+    let (tokens, max_request_bytes) = (config.gateway_tokens.clone(), config.max_request_bytes);
     let app = tenant_app(db, catalog, store, config);
-    (app.router, app.governance)
+    let router = crate::gateway::guard(app.router, tokens, max_request_bytes, |request| {
+        crate::gateway::is_probe(request.uri().path())
+    });
+    (router, app.governance)
 }
 
 /// The router of one server and what stops it (see [`TenantApp`]).
@@ -1457,6 +1468,7 @@ async fn sync_ws(
                 url: crate::cluster::sync_url(base),
                 bearer: crate::auth::resolve_token(&headers, query.as_deref()),
                 tenant: app.config.tenant.clone(),
+                gateway_tokens: app.config.gateway_tokens.clone(),
                 max_message: app.config.max_request_bytes,
             })
     } else {

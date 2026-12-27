@@ -153,6 +153,8 @@ impl Host {
         };
         let child = command
             .env("REFHIR_ADMIN_TOKEN", TOKEN)
+            // Read only by a host whose configuration turns the commit stream on.
+            .env("REFHIR_CLUSTER_SECRET", "test-cluster-secret-0123456789")
             // What a host does in the background at its start is for the tests of it to ask for.
             .env("REFHIR_TENANTS_WARM_UP", if warm_up { "1" } else { "0" })
             // The same on every process of a deployment, as tenants' SMART secrets come from them.
@@ -967,6 +969,84 @@ fn a_replica_of_the_host_follows_its_tenants_and_sends_changes_to_the_primary() 
     }
     assert_eq!(family(&primary, "later", "p1").0, 410);
     assert_eq!(family(&replica, "acme", "p1"), (200, json!("Ann")));
+}
+
+/// Every process asks for a gateway token, and a replica still reaches its primary with a write, a
+/// change to the tenants, and the commit stream. It sends a token of its own, not its caller's: here
+/// the callers of the replica still use one that the primary no longer takes.
+#[test]
+fn a_replica_of_a_host_with_gateway_tokens_still_reaches_its_primary() {
+    let Some(admin) = admin_url("tenants host: gateway tokens") else {
+        return;
+    };
+    const NEW: &str = "the-gateways-new-token";
+    const OLD: &str = "the-gateways-old-token";
+    let (_database, app) = database_of_an_ordinary_role(&admin, "hostgateway");
+    let dir = common::Scratch::new("host-gateway");
+    let config = |name: &str, tokens: &str| {
+        let file = dir.join(name);
+        let text =
+            format!("[server]\ngateway_tokens = [{tokens}]\n[cluster]\ncommit_bus = \"primary\"\n");
+        std::fs::write(&file, text).unwrap();
+        file.display().to_string()
+    };
+    let only_new = config("primary.toml", &format!("\"{NEW}\""));
+    let both = config("replica.toml", &format!("\"{NEW}\", \"{OLD}\""));
+
+    let bearer = format!("Bearer {TOKEN}");
+    let ask = |host: &Host, method: &str, path: &str, token: Option<&str>, body: Option<Value>| {
+        let mut headers = vec![("authorization", bearer.as_str())];
+        headers.extend(token.map(|token| (refhir_server::GATEWAY_HEADER, token)));
+        let url = format!("{}{path}", host.base());
+        call(method, &url, &headers, body.as_ref())
+    };
+    let mut primary = Host::start("gw-primary", &app, &["--config", &only_new]);
+    primary.wait_ready();
+    let mut replica = Host::start(
+        "gw-replica",
+        &app,
+        &[
+            "--config",
+            &both,
+            "--role",
+            "replica",
+            "--primary-url",
+            &primary.base(),
+        ],
+    );
+    replica.wait_ready();
+
+    // The admin token alone opens nothing on this listener.
+    for (host, token) in [(&primary, None), (&primary, Some(OLD)), (&replica, None)] {
+        let (status, body) = ask(host, "GET", "/admin/tenants", token, None);
+        assert_eq!(status, 401, "{body}");
+        assert_eq!(body["resourceType"], "OperationOutcome", "{body}");
+    }
+    let made = ask(
+        &replica,
+        "POST",
+        "/admin/tenants",
+        Some(OLD),
+        Some(create_body("acme")),
+    );
+    assert_eq!(made.0, 201, "{}\n{}", made.1, replica.log());
+    wait_until("the replica serving the tenant", &replica, || {
+        ask(&replica, "GET", "/t/acme/metadata", Some(OLD), None).0 == 200
+    });
+    let patient = json!({"resourceType": "Patient", "id": "via", "active": true});
+    let path = "/t/acme/Patient/via";
+    let written = ask(&replica, "PUT", path, Some(OLD), Some(patient));
+    assert_eq!(written.0, 201, "{}", written.1);
+    assert_eq!(ask(&primary, "GET", path, Some(NEW), None).0, 200);
+    wait_until("the commit stream connecting", &replica, || {
+        let (_, health) = ask(&replica, "GET", "/healthz?verbose=1", None, None);
+        health["commit_stream"]["state"] == "connected"
+    });
+    for host in [&primary, &replica] {
+        for token in [NEW, OLD] {
+            assert!(!host.log().contains(token), "{}", host.log());
+        }
+    }
 }
 
 #[test]

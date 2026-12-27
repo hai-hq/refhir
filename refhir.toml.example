@@ -37,8 +37,15 @@ bind = "0.0.0.0:8080"
 # max_assumptions = 16
 # Without SMART, a bind other than loopback lets anyone who reaches the server read, change and
 # delete every resource, so the server refuses to start that way unless this says a gateway in
-# front decides who gets through. REFHIR_ALLOW_UNAUTHENTICATED.
+# front decides who gets through. REFHIR_ALLOW_UNAUTHENTICATED. Prefer gateway_tokens, with which
+# the server starts without this.
 # allow_unauthenticated = false
+# The secrets of the gateway in front: every request must carry one of them in the
+# X-Refhir-Gateway-Token header, or it is refused with 401, whatever tenant it names and SMART or
+# not. Only /livez, /readyz and /healthz need none. Each has 16 characters or more
+# (`openssl rand -hex 32`). List two while you replace one. A replica sends the first to its primary,
+# so give every process the same ones. Prefer REFHIR_GATEWAY_TOKENS (comma-separated).
+# gateway_tokens = ["..."]
 
 [database]
 kind = "sqlite" # sqlite | memory | postgres

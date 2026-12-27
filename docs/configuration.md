@@ -10,7 +10,9 @@ Configuration file search order: `./refhir.toml`, `/etc/refhir/refhir.toml`, or 
 
 `[server].default_page_size` (or `REFHIR_DEFAULT_PAGE_SIZE`, and it has no CLI flag) is how many matches a search `GET` returns on a page when it names no `_count`: 100 by default, and `0` returns every match in one response. See [FHIR API](fhir-api.md#search).
 
-`[server].allow_unauthenticated` (or `REFHIR_ALLOW_UNAUTHENTICATED=1`, and it has no CLI flag) lets the server start without SMART on a bind other than loopback. Without SMART every request may read, change and delete every resource, so the server refuses to start that way unless this says a gateway in front decides who gets through; it then warns at start-up. Off by default. The container image listens on `0.0.0.0`, so running it without SMART needs this too: publish the port on `127.0.0.1` (`-p 127.0.0.1:8080:8080`) unless something in front authenticates. A host that serves every tenant keeps SMART per tenant and is not checked.
+`[server].allow_unauthenticated` (or `REFHIR_ALLOW_UNAUTHENTICATED=1`, and it has no CLI flag) lets the server start without SMART on a bind other than loopback. Without SMART every request may read, change and delete every resource, so the server refuses to start that way unless this says a gateway in front decides who gets through; it then warns at start-up. Off by default. The container image listens on `0.0.0.0`, so running it without SMART needs this too: publish the port on `127.0.0.1` (`-p 127.0.0.1:8080:8080`) unless something in front authenticates. A host that serves every tenant keeps SMART per tenant and is not checked. Where a gateway is what lets this be safe, give the server a gateway token (below) instead: it then starts without this setting.
+
+`[server].gateway_tokens` (or `REFHIR_GATEWAY_TOKENS`, a comma-separated list, and it has no CLI flag) are the secrets of a gateway in front of the server. With any set, every request to the FHIR listener must carry one of them in the `X-Refhir-Gateway-Token` header. See [Gateway tokens](#gateway-tokens).
 
 `[server].max_assumptions` (or `REFHIR_MAX_ASSUMPTIONS`, and it has no CLI flag) is the most [assumptions](fhir-api.md#writes-that-rest-on-what-a-query-returned-assumptions) one write may carry, over REST or `/sync`. Each is a search the write runs when it commits. It is 16 by default; a write with more is refused with `400` before any runs, and `0` refuses every write that carries one.
 
@@ -42,6 +44,42 @@ To keep the pseudonyms of the de-identified feed the same after a restart, set `
 feed_endpoint = true
 view = "full"
 ```
+
+## Gateway tokens
+
+A server without SMART trusts the gateway in front of it to decide who may do what. By itself it knows
+that gateway only by where it is on the network, so one wrong firewall rule opens every record. A
+gateway token is a secret that the gateway adds to each request and nobody else has:
+
+```bash
+export REFHIR_GATEWAY_TOKENS=$(openssl rand -hex 32)
+```
+
+or, in the file, `[server] gateway_tokens = ["…"]`. The variable replaces the file's list. Treat the
+token as a database password and prefer the variable.
+
+- **What needs it.** Everything the listener answers: REST, `/metadata` and discovery, GraphQL, MCP,
+  `/sync` and Subscription WebSocket upgrades, a replica's commit stream, and the admin API when it
+  has no listener of its own. A request without a right token gets `401` and an `OperationOutcome`
+  that is the same whatever it asked for, so it does not say which tenants, types or records there are.
+- **What does not.** The process's own `/livez`, `/readyz` and `/healthz`, for probes and load
+  balancers. On a host that serves every tenant, a tenant's own probes (`/t/{tenant}/healthz`) need
+  the token, since their answer says whether there is such a tenant. A separate admin listener
+  (`[tenants] admin_bind`) is not the FHIR listener and asks only for the admin token.
+- **What it is not.** It says that a request came through the gateway, not who is calling. SMART, the
+  admin token and the cluster secret are checked as before, and a client's `Authorization` header is
+  left alone. The gateway must remove any `X-Refhir-Gateway-Token` its own callers send. The token
+  crosses the network with each request, so use TLS, or a network you trust, between the two.
+- **Its form.** 16 characters or more, ASCII, with no space or comma. The server does not start with
+  one that is not, or with a `REFHIR_GATEWAY_TOKENS` that is set and empty. It compares tokens in
+  constant time and never logs one. Refused requests are counted in the log, at most once a minute.
+
+**To replace a token with no stop,** have both accepted for a while: add the new one after the old
+one and restart each process, change the gateway to send the new one, then take the old one out.
+
+**With replicas,** give every process the tokens. A replica sends the first of its own list to its
+primary, with the writes it forwards, `/sync` mutations, tenant changes and the commit stream. So when
+you take the old token out, restart the replicas before the primary.
 
 ## Subscription retries (`[subscriptions]`)
 
@@ -251,7 +289,7 @@ Read when the process is started with `--all-tenants`. See
 | `path_prefix` | `"/t"` | Tenants are at `{path_prefix}/{tenant}/…`. `""` turns it off |
 | `domain` | none | Tenants are at `{tenant}.{domain}` |
 | `public_url` | `--public-url` | Each tenant's address: `https://{tenant}.fhir.example.com`, or `https://fhir.example.com/t/{tenant}`, or a base the path prefix is added to. Required unless the bind is loopback. A tenant given an address of its own over the admin API is reached at that instead ([a tenant's own address](clustering.md#a-tenants-own-address)); Health Cards a tenant issued before its address changed still name the old one as `iss` |
-| `admin_token` | none | Bearer token of the admin API, 16 characters or more; prefer `REFHIR_ADMIN_TOKEN`. Without one the admin API refuses everything |
+| `admin_token` | none | Bearer token of the admin API, 16 characters or more; prefer `REFHIR_ADMIN_TOKEN`. Without one the admin API refuses everything. On the public listener a [gateway token](#gateway-tokens), if set, is needed as well |
 | `admin_bind` | none | A listener of its own for `/admin` and the probes; `/admin` is then not served on the public listener |
 | `allow_row_security_bypass` | `false` | Let an all-tenants host run as a superuser or `BYPASSRLS` role, which row-level security does not bind (`REFHIR_ALLOW_ROW_SECURITY_BYPASS`) |
 | `connections_per_tenant` | half of `--db-pool` | Pool connections one tenant may hold at once |

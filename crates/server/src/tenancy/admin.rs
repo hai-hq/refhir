@@ -462,6 +462,7 @@ async fn not_here(
                 .get(header::AUTHORIZATION)
                 .and_then(|value| value.to_str().ok())
                 .map(str::to_string);
+            let gateway_tokens = host.config.gateway_tokens.clone();
             let sent = tokio::task::spawn_blocking(move || {
                 let mut request = ureq::AgentBuilder::new()
                     .redirects(0)
@@ -471,6 +472,9 @@ async fn not_here(
                     .set("content-type", "application/json");
                 if let Some(authorization) = &authorization {
                     request = request.set("authorization", authorization);
+                }
+                if let Some(tokens) = &gateway_tokens {
+                    request = request.set(crate::GATEWAY_HEADER, tokens.own_text());
                 }
                 let result = if body.is_empty() {
                     request.call()

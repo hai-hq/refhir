@@ -485,6 +485,16 @@ fn serve(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
              front must decide who gets through"
         );
     }
+    if let Some(tokens) = &cfg.gateway_tokens {
+        tracing::info!(
+            "a request needs a gateway token ({}), of which {} accepted",
+            refhir_server::GATEWAY_HEADER,
+            match tokens.count() {
+                1 => "1 is".to_string(),
+                count => format!("{count} are"),
+            }
+        );
+    }
     if cfg.tenants.serve_all {
         return host::run(cfg, &runtime, listener, bootstrap);
     }
@@ -662,6 +672,7 @@ fn serve(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
         sync_token_recheck: Duration::from_secs(30),
         default_page_size: cfg.default_page_size,
         max_request_bytes: cfg.max_request_bytes,
+        gateway_tokens: cfg.gateway_tokens,
         max_assumptions: cfg.max_assumptions,
         subscription_private_endpoints: cfg.subscription_private_endpoints,
         subscription_retry: cfg.subscription_retry,
@@ -961,6 +972,7 @@ fn start_replica(
         let follower = refhir_server::CommitFollower::new(
             cfg.primary_url.as_deref().unwrap_or_default(),
             cfg.cluster_secret.as_deref().unwrap_or_default(),
+            cfg.gateway_tokens.clone(),
             false,
         )?;
         let _enter = runtime.enter();
@@ -996,15 +1008,17 @@ fn wait_for_signing_key(tables: &refhir_server::SmartStore) {
     }
 }
 
-/// Whether this process serves without SMART on an address other than loopback: every request
-/// may read and change everything. (A host of many tenants keeps SMART per tenant.)
+/// Whether this process serves without SMART on an address other than loopback, to requests that
+/// need no gateway token either: every one may read and change everything. (A host of many tenants
+/// keeps SMART per tenant.)
 fn open_to_anyone(cfg: &ResolvedConfig, addr: SocketAddr) -> bool {
-    !cfg.auth && !cfg.tenants.serve_all && !addr.ip().is_loopback()
+    !cfg.auth && !cfg.tenants.serve_all && cfg.gateway_tokens.is_none() && !addr.ip().is_loopback()
 }
 
 /// Without SMART, a server reachable from other machines lets anyone read, change and delete
-/// every resource. That is right only behind a gateway that decides who gets through, so it has
-/// to be said: `allow_unauthenticated`.
+/// every resource. That is right only behind a gateway that decides who gets through. The gateway
+/// proves itself with a token (`gateway_tokens`), or it has to be said that the network keeps
+/// everyone else away: `allow_unauthenticated`.
 fn check_open_access(cfg: &ResolvedConfig) -> Result<(), Box<dyn std::error::Error>> {
     let addr = cfg.bind.parse::<SocketAddr>()?;
     if open_to_anyone(cfg, addr) && !cfg.allow_unauthenticated {
@@ -1012,7 +1026,9 @@ fn check_open_access(cfg: &ResolvedConfig) -> Result<(), Box<dyn std::error::Err
             "SMART authorization is off and --bind {addr} is reachable from other machines, so \
              anyone could read, change and delete every resource. Turn SMART on (--smart, or \
              [smart] enabled = true), bind 127.0.0.1, or, if a gateway in front decides who gets \
-             through, set [server] allow_unauthenticated = true (REFHIR_ALLOW_UNAUTHENTICATED=1)"
+             through, give the server a token that only the gateway sends ([server] gateway_tokens, \
+             REFHIR_GATEWAY_TOKENS). Where the network alone keeps everyone else away, set [server] \
+             allow_unauthenticated = true (REFHIR_ALLOW_UNAUTHENTICATED=1)"
         )
         .into());
     }
@@ -1438,6 +1454,11 @@ mod tests {
         cfg.allow_unauthenticated = true;
         assert!(check_open_access(&cfg).is_ok());
         cfg.allow_unauthenticated = false;
+        // A gateway that proves itself is enough.
+        let token = refhir_server::GatewayTokens::new(&["a-token-of-the-gateway"]);
+        cfg.gateway_tokens = Some(token.unwrap());
+        assert!(check_open_access(&cfg).is_ok());
+        cfg.gateway_tokens = None;
         cfg.auth = true;
         assert!(check_open_access(&cfg).is_ok());
         cfg.auth = false;

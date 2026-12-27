@@ -4,6 +4,7 @@ mod auth;
 mod cluster;
 pub mod commit_stream;
 mod feed;
+mod gateway;
 mod governance;
 mod graphql;
 mod health;
@@ -30,6 +31,7 @@ pub use auth::{FhirUserLookup, OidcConfig, SmartStore, SmartTrust};
 pub use cluster::{bootstrap_router, serve_bootstrap, Bootstrap};
 pub use commit_stream::{CommitFollower, CommitStream};
 pub use feed::{EventView, EventsConfig, CHECKPOINT_HEADER};
+pub use gateway::{GatewayTokens, GATEWAY_HEADER};
 pub use governance::{
     AuditConfig, Cidr, ClientRate, Costs, Governance, GovernanceConfig, ProxyConfig, QuotaConfig,
     QuotaLimits, RateLimitConfig, RequestLogConfig,
@@ -111,11 +113,18 @@ async fn serve_until(
     shutdown: impl std::future::Future<Output = ()>,
     force: impl std::future::Future<Output = ()>,
 ) -> std::io::Result<()> {
-    let (router, governance) = app_parts(db, catalog, store, config);
+    let (tokens, max_request_bytes) = (config.gateway_tokens.clone(), config.max_request_bytes);
+    let TenantApp {
+        router, governance, ..
+    } = tenant_app(db, catalog, store, config);
     let router = match routes {
         Some(routes) => routes.merge(router),
         None => router,
     };
+    // Around `routes` too: nothing on the listener is outside it.
+    let router = gateway::guard(router, tokens, max_request_bytes, |request| {
+        gateway::is_probe(request.uri().path())
+    });
     // The connection's address is what a caller with no token is told apart by.
     let server = axum::serve(
         listener,

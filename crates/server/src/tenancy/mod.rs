@@ -331,6 +331,10 @@ pub struct HostConfig {
     /// Whether the admin API is served on a listener of its own (`admin_bind`). Then the public
     /// listener does not serve it at all.
     pub admin_separate: bool,
+    /// The secrets of the gateway in front, one of which every request to the public listener must
+    /// carry in [`crate::GATEWAY_HEADER`], whatever tenant it names and for the admin API there
+    /// too. Only the process's own probes need none. `None` asks for nothing.
+    pub gateway_tokens: Option<crate::GatewayTokens>,
     /// The largest request a tenant's server takes: how much of a refused one is read off before
     /// it is answered.
     pub max_request_bytes: usize,
@@ -580,7 +584,27 @@ impl TenantHost {
     /// The router of the whole process: the probes, the admin API (unless it has a listener of
     /// its own), and every tenant's server.
     pub fn router(self: &Arc<Self>) -> Router {
-        Router::new().fallback(dispatch).with_state(self.clone())
+        self.router_with(Router::new())
+    }
+
+    /// [`TenantHost::router`], with `routes` answered outside every tenant (the commit stream).
+    pub fn router_with(self: &Arc<Self>, routes: Router) -> Router {
+        let router = routes.merge(Router::new().fallback(dispatch).with_state(self.clone()));
+        let host = self.clone();
+        crate::gateway::guard(
+            router,
+            self.config.gateway_tokens.clone(),
+            self.config.max_request_bytes,
+            // A tenant's own probes are not open: their answer says whether there is such a tenant.
+            move |request| {
+                crate::gateway::is_probe(request.uri().path())
+                    && host
+                        .config
+                        .routing
+                        .select(request.headers(), request.uri())
+                        .is_none()
+            },
+        )
     }
 
     /// Only the admin API and the probes, for a listener of their own.

@@ -293,6 +293,7 @@ pub(crate) fn run(
         primary_url: cfg.primary_url.clone(),
         default_limits: cfg.tenants.limits.clone(),
         admin_separate: cfg.tenants.admin_bind.is_some(),
+        gateway_tokens: cfg.gateway_tokens.clone(),
         max_request_bytes: cfg.max_request_bytes,
     });
     let streaming = cfg.commit_bus == crate::config::CommitBusKind::Primary;
@@ -300,7 +301,12 @@ pub(crate) fn run(
     let stream =
         (streaming && role != Role::Replica).then(|| refhir_server::CommitStream::new(&secret));
     let follower = match (streaming && role == Role::Replica, &cfg.primary_url) {
-        (true, Some(primary)) => Some(refhir_server::CommitFollower::new(primary, &secret, true)?),
+        (true, Some(primary)) => Some(refhir_server::CommitFollower::new(
+            primary,
+            &secret,
+            cfg.gateway_tokens.clone(),
+            true,
+        )?),
         _ => None,
     };
     if let Some(follower) = &follower {
@@ -367,7 +373,7 @@ pub(crate) fn run(
     }
 
     let router = match &stream {
-        Some(stream) => stream.router().merge(host.router()),
+        Some(stream) => host.router_with(stream.router()),
         None => host.router(),
     };
     let admin_router = host.admin_router();
@@ -1103,6 +1109,7 @@ impl Manager {
             sync_token_recheck: Duration::from_secs(30),
             default_page_size: self.cfg.default_page_size,
             max_request_bytes: self.cfg.max_request_bytes,
+            gateway_tokens: self.cfg.gateway_tokens.clone(),
             max_assumptions: self.cfg.max_assumptions,
             subscription_private_endpoints: self.cfg.subscription_private_endpoints,
             subscription_retry: self.cfg.subscription_retry,

@@ -71,7 +71,8 @@ commit_bus = "primary"            # default "database"
 
 Each replica opens one WebSocket to `/cluster/commits` on its `--primary-url`. A process with
 `--all-tenants` gets the notes of every tenant on that one connection. The primary accepts only a
-connection that sends the cluster secret, and refuses any other with `401`. A note holds the commit
+connection that sends the cluster secret, and refuses any other with `401`. (Where the primary asks for
+a [gateway token](configuration.md#gateway-tokens) too, the replica sends its own.) A note holds the commit
 timestamp, the timestamp of the commit before it, and the index keys that the commit wrote. A note
 never holds a resource.
 
@@ -217,6 +218,12 @@ release and the same settings.
   is a `503` with `Retry-After`, and for a deleted tenant a `410`. What a replica forwards to its
   primary carries the tenant it is for. Naming a tenant grants nothing: each tenant checks its own
   SMART tokens, and a token issued for one tenant names that tenant as its audience.
+- **A gateway in front.** A tenant without SMART answers whoever can reach the port, and so does every
+  other one on the same host. When a gateway decides who gets through, give the host a
+  [gateway token](configuration.md#gateway-tokens) (`REFHIR_GATEWAY_TOKENS`) and have the gateway send
+  it in `X-Refhir-Gateway-Token`. A request without it is a `401` that is the same for a tenant that
+  exists and one that does not, so a mistake in the network's rules opens nothing. Keep the host on
+  a private network all the same.
 - **Each tenant's address.** `[tenants] public_url` (or `--public-url`) is the address tenants are
   reached at from outside, with `{tenant}` where the name goes (`https://{tenant}.fhir.example.com`,
   `https://fhir.example.com/t/{tenant}`), or the base that the path prefix is added to
@@ -245,7 +252,8 @@ release and the same settings.
 - **Probes.** `GET /livez` and `GET /readyz` are the process's: `/readyz` is 200 once the registry
   is loaded, whatever state a tenant is in, since one tenant's failure must not take the others out
   of rotation. `GET /healthz` lists each tenant's state, and `/t/{tenant}/healthz` is that tenant's
-  own, as a process that serves one gives.
+  own, as a process that serves one gives. With gateway tokens set, the process's own three stay open
+  and a tenant's need the token.
 - **Roles.** Each tenant has a primary, standbys and replicas as above, and they are the processes
   of the deployment: a process that is the primary holds the writer lease of every tenant it opened,
   and a standby takes the leases over as the primary's go. A tenant whose lease another process
@@ -357,6 +365,8 @@ listener of their own, so that only the network that manages tenants reaches the
 listener then answers `404` for `/admin`. Put a proxy that requires client certificates in front of
 that listener for mutual TLS. The host's `/healthz` lists each tenant's state on the admin listener,
 or to a request with the admin token; anyone else gets only `status` and `role`.
+With [gateway tokens](configuration.md#gateway-tokens) set, a request to `/admin` on the public
+listener needs one of them as well as the admin token; on a listener of its own it does not.
 
 | Request | Does |
 |---------|------|

@@ -12,6 +12,16 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
 
 ### Added
 
+- **A gateway in front can prove itself with a token.** With `[server] gateway_tokens` (or
+  `REFHIR_GATEWAY_TOKENS`) set, every request to the FHIR listener must carry one of them in the
+  `X-Refhir-Gateway-Token` header: REST, `/metadata`, GraphQL, MCP, `/sync`, Subscription WebSockets,
+  the commit stream, and the admin API on that listener. Any other request gets a `401` that says
+  nothing of the tenant it named. `/livez`, `/readyz` and `/healthz` stay open. Before, a server
+  without SMART knew its gateway only by where it was on the network, so one wrong firewall rule
+  opened every record. Several tokens are accepted at once, so one can be replaced with no stop. A
+  server with a token starts on any address without `allow_unauthenticated`. A replica sends the first
+  of its tokens to its primary. A token under 16 characters stops the start. The default is none, and
+  nothing changes. See [Gateway tokens](docs/configuration.md#gateway-tokens).
 - **`/healthz?verbose=1` shows the state of the search index.** With `backend = "tantivy"`, the
   `search` part says whether the index is ready, its lag, the plain searches that the index and
   the database answered, and how long the first build took

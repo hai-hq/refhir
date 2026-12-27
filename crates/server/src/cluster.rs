@@ -482,6 +482,7 @@ pub(crate) async fn forward(
     let scope = crate::governance::current();
     let request_id = scope.as_ref().map(|scope| scope.request_id.clone());
     let tenant = app.config.tenant.clone();
+    let gateway_tokens = app.config.gateway_tokens.clone();
     let outcome = tokio::task::spawn_blocking(move || {
         let mut request = forward_agent().request(method.as_str(), &target);
         for (name, value) in &headers {
@@ -496,6 +497,10 @@ pub(crate) async fn forward(
         request = request.set(FORWARDED, "1");
         if let Some(tenant) = &tenant {
             request = request.set(TENANT, tenant);
+        }
+        // The caller's own was taken off when it was checked.
+        if let Some(tokens) = &gateway_tokens {
+            request = request.set(crate::GATEWAY_HEADER, tokens.own_text());
         }
         if let Some(id) = &request_id {
             request = request.set("x-request-id", id);

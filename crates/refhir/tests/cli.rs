@@ -273,3 +273,75 @@ fn the_default_page_size_setting_is_the_page_of_a_search_that_names_no_count() {
         .any(|link| link["relation"] == "next"));
     assert_eq!(search("?_count=3")["entry"].as_array().unwrap().len(), 3);
 }
+
+/// Without SMART, a server that other machines can reach starts only when something says who gets
+/// through. A gateway token is that by itself; one that could be guessed is not.
+#[test]
+fn a_gateway_token_lets_a_server_without_smart_listen_on_every_address() {
+    const TOKEN: &str = "a-token-only-the-gateway-has";
+    let dir = Scratch::new("cli-gateway");
+    let bind = format!("0.0.0.0:{}", free_port());
+    let config = |tokens: &str| {
+        let file = dir.join("refhir.toml");
+        std::fs::write(&file, format!("[server]\n{tokens}\n")).unwrap();
+        file.display().to_string()
+    };
+    for (settings, said) in [
+        ("", "gateway_tokens"),
+        ("gateway_tokens = []", "gateway_tokens"),
+        (
+            "gateway_tokens = [\"guess-me\"]",
+            "gateway token 1 is shorter than 16 characters",
+        ),
+        // Allowed by the network or not, a token that is no use is a mistake.
+        (
+            "allow_unauthenticated = true\ngateway_tokens = [\"guess-me\"]",
+            "gateway token 1 is shorter than 16 characters",
+        ),
+    ] {
+        let args = ["--config", &config(settings), "--memory", "--bind", &bind];
+        let output = exits(&dir, &args);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{settings}: {stderr}");
+        assert!(stderr.contains(said), "{settings}: {stderr}");
+        assert!(!stderr.contains("guess-me"), "{settings}: {stderr}");
+    }
+    let settings = config(&format!("gateway_tokens = [\"{TOKEN}\"]"));
+    let log = dir.join("open.log");
+    let file = std::fs::File::create(&log).unwrap();
+    let mut server = start(
+        &dir,
+        &["--config", &settings, "--memory", "--bind", &bind],
+        &[],
+        Stdio::from(file.try_clone().unwrap()),
+        Stdio::from(file),
+    );
+    let base = format!("http://127.0.0.1:{}", bind.rsplit(':').next().unwrap());
+    let status = |path: &str, token: Option<&str>| {
+        let mut request = ureq::get(&format!("{base}{path}")).timeout(Duration::from_secs(2));
+        if let Some(token) = token {
+            request = request.set(refhir_server::GATEWAY_HEADER, token);
+        }
+        match request.call() {
+            Ok(response) => response.status(),
+            Err(ureq::Error::Status(status, _)) => status,
+            Err(_) => 0,
+        }
+    };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while status("/readyz", None) != 200 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let answers = (
+        status("/readyz", None),
+        status("/metadata", None),
+        status("/metadata", Some("not-the-token-of-the-gateway")),
+        status("/metadata", Some(TOKEN)),
+    );
+    let _ = server.kill();
+    let _ = server.wait();
+    let log = std::fs::read_to_string(&log).unwrap();
+    assert_eq!(answers, (200, 401, 401, 200), "{log}");
+    assert!(!log.contains(TOKEN), "{log}");
+    assert!(log.contains("without a right gateway token"), "{log}");
+}

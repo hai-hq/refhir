@@ -303,6 +303,9 @@ pub struct ServerSection {
     /// Serve without SMART on an address other than loopback. See `[server]
     /// allow_unauthenticated` in `refhir.toml.example`.
     pub allow_unauthenticated: Option<bool>,
+    /// The secrets a gateway in front sends, any one of which a request needs. See `[server]
+    /// gateway_tokens` in `refhir.toml.example`.
+    pub gateway_tokens: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -830,6 +833,8 @@ pub struct ResolvedConfig {
     /// Start without SMART on an address other than loopback, where a gateway in front decides
     /// who gets through.
     pub allow_unauthenticated: bool,
+    /// The secrets of the gateway in front: a request without one of them is refused.
+    pub gateway_tokens: Option<refhir_server::GatewayTokens>,
     /// Observing by default: usage, the request log and the audit trail are on, and nothing is
     /// limited until an operator sizes a limit for their traffic.
     pub governance: GovernanceConfig,
@@ -887,6 +892,7 @@ impl ResolvedConfig {
             max_request_bytes: refhir_server::DEFAULT_MAX_REQUEST_BYTES,
             max_assumptions: refhir_server::DEFAULT_MAX_ASSUMPTIONS,
             allow_unauthenticated: false,
+            gateway_tokens: None,
             governance: GovernanceConfig::observing(),
             role: Role::Primary,
             primary_url: None,
@@ -932,6 +938,15 @@ impl ResolvedConfig {
         }
         if let Some(allow) = file.server.allow_unauthenticated {
             self.allow_unauthenticated = allow;
+        }
+        if let Some(tokens) = &file.server.gateway_tokens {
+            self.gateway_tokens = match tokens.as_slice() {
+                [] => None,
+                tokens => Some(
+                    refhir_server::GatewayTokens::new(tokens)
+                        .map_err(|err| format!("[server] gateway_tokens: {err}"))?,
+                ),
+            };
         }
         if let Some(bytes) = file.server.max_request_bytes {
             if bytes == 0 {
@@ -1566,6 +1581,15 @@ pub fn apply_env(cfg: &mut ResolvedConfig) -> Result<(), String> {
         cfg.allow_unauthenticated =
             matches!(value.to_ascii_lowercase().as_str(), "1" | "true" | "yes");
     }
+    // Set but empty is not "unset": it is what a secret that was not filled in looks like, and the
+    // server would start without asking for one.
+    if let Ok(list) = std::env::var("REFHIR_GATEWAY_TOKENS") {
+        let tokens: Vec<&str> = list.split(',').map(str::trim).collect();
+        cfg.gateway_tokens = Some(
+            refhir_server::GatewayTokens::new(&tokens)
+                .map_err(|err| format!("REFHIR_GATEWAY_TOKENS: {err}"))?,
+        );
+    }
     if let Some(size) = env_value("REFHIR_DEFAULT_PAGE_SIZE") {
         cfg.default_page_size = size.parse::<usize>().map_err(|_| {
             format!("REFHIR_DEFAULT_PAGE_SIZE must be a number (0 for no limit), not `{size}`")
@@ -1929,6 +1953,39 @@ mod tests {
         apply_env(&mut cfg).unwrap();
         assert!(!cfg.allow_unauthenticated);
         std::env::remove_var("REFHIR_ALLOW_UNAUTHENTICATED");
+    }
+
+    #[test]
+    fn gateway_tokens_come_from_the_file_then_the_environment_and_bad_ones_are_refused() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::remove_var("REFHIR_GATEWAY_TOKENS");
+        let count = |cfg: &ResolvedConfig| cfg.gateway_tokens.as_ref().map(|t| t.count());
+        assert_eq!(count(&ResolvedConfig::defaults()), None);
+        assert_eq!(count(&resolved("[server]\ngateway_tokens = []\n")), None);
+        let mut cfg = resolved("[server]\ngateway_tokens = [\"a-token-of-the-file\"]\n");
+        assert_eq!(count(&cfg), Some(1));
+        apply_env(&mut cfg).unwrap();
+        assert_eq!(count(&cfg), Some(1), "no variable leaves the file's");
+        std::env::set_var(
+            "REFHIR_GATEWAY_TOKENS",
+            "first-token-of-two, second-token-of-two\n",
+        );
+        apply_env(&mut cfg).unwrap();
+        assert_eq!(count(&cfg), Some(2));
+        assert!(!format!("{cfg:?}").contains("token-of-two"), "{cfg:?}");
+        // A variable that was left empty does not turn the check off without a word.
+        for bad in ["", "short", "first-token-of-two,"] {
+            std::env::set_var("REFHIR_GATEWAY_TOKENS", bad);
+            let err = apply_env(&mut ResolvedConfig::defaults()).unwrap_err();
+            assert!(
+                err.contains("REFHIR_GATEWAY_TOKENS") && err.contains("16 characters"),
+                "{bad}: {err}"
+            );
+        }
+        std::env::remove_var("REFHIR_GATEWAY_TOKENS");
+        let short: FileConfig = toml::from_str("[server]\ngateway_tokens = [\"short\"]\n").unwrap();
+        let err = ResolvedConfig::defaults().apply_file(&short).unwrap_err();
+        assert!(err.contains("[server] gateway_tokens"), "{err}");
     }
 
     #[test]
