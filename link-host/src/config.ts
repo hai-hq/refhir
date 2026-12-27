@@ -158,7 +158,7 @@ export function loadConfig(env: Env = process.env, { read = (file: string) => re
   const trustProxy = number('TRUST_PROXY', DEFAULTS.trustProxy, { min: 0, max: 10 });
   if (!trustProxy && publicUrl?.startsWith('https:')) {
     notes.push(
-      'PUBLIC_URL is https and the host does not serve HTTPS itself, so a proxy is taking it: set TRUST_PROXY=1 or every caller is counted as the proxy, and shares one rate limit.',
+      'WARNING: TRUST_PROXY is 0 and PUBLIC_URL is https, so a proxy is likely in front. Every caller then counts as the proxy, and shares one rate limit and one shut-out: set TRUST_PROXY=1 (the number of proxies in front).',
     );
   }
 
@@ -204,6 +204,8 @@ export function loadConfig(env: Env = process.env, { read = (file: string) => re
     maxLifetimeSeconds: number('MAX_LIFETIME_DAYS', DEFAULTS.maxLifetimeSeconds / DAY, { min: 1, max: 36500 }) * DAY,
     retainSeconds: number('RETENTION_DAYS', DEFAULTS.retainSeconds / DAY, { min: 0, max: 36500 }) * DAY,
     sweepIntervalSeconds: number('SWEEP_INTERVAL_MINUTES', DEFAULTS.sweepIntervalSeconds / 60, { min: 0, max: 1440 }) * 60,
+    maxEmbeddedBytes: number('MAX_EMBEDDED_BYTES', DEFAULTS.maxEmbeddedBytes),
+    maxEmbeddedTotalBytes: number('MAX_EMBEDDED_TOTAL_BYTES', DEFAULTS.maxEmbeddedTotalBytes),
     maxConcurrent: number('MAX_CONCURRENT', DEFAULTS.maxConcurrent, { min: 1, max: 100000 }),
     rateLimits: {
       public: number('RATE_LIMIT_PUBLIC', DEFAULTS.rateLimits.public),

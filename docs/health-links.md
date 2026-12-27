@@ -45,7 +45,7 @@ The [link host](../link-host/README.md) stores the encrypted files and answers w
 It is a TypeScript server that keeps its links in Postgres, or in a SQLite file when it is one machine
 and wants no database server. The quickest way to run one that is ready for the internet is Docker
 Compose, which starts the host, a Postgres for it, and Caddy, which gets and renews an HTTPS
-certificate and keeps the admin API and `/metrics` off the internet (`compose.sqlite.yaml` is the same
+certificate and keeps the admin API, `/metrics`, and the health probes off the internet (`compose.sqlite.yaml` is the same
 without the Postgres). In the `link-host/deploy` directory, with a DNS name pointed at the
 machine and ports 80 and 443 open:
 
@@ -71,9 +71,13 @@ docker run -d -p 127.0.0.1:8090:8090 \
 be `https`. The host does not serve HTTPS itself, so it has to sit behind a proxy that does (Caddy,
 nginx, a load balancer), and the port is published on `127.0.0.1` only, so that the proxy on the same
 machine reaches it and nothing else does. `TRUST_PROXY=1` says there is one proxy in front, and
-`TRUSTED_PROXIES` can name it. Its README lists the settings, every
-request it answers, and what it does for you: it limits how often it may be asked, shuts out a caller
-who keeps getting a token wrong, deletes the files of a link when it ends, logs without logging
+`TRUSTED_PROXIES` can name it.
+
+> **Warning:** Set `TRUST_PROXY` when a proxy is in front. With `TRUST_PROXY=0`, every caller counts
+> as the proxy and shares one rate limit, and the host logs a warning.
+
+The host's README lists the settings, every request it answers, and what it does for you: it limits
+how often it may be asked, shuts out a caller who keeps getting a token wrong, deletes the files of a link when it ends, logs without logging
 anything that opens a link, says whether it is ready, and can be tied to the addresses your senders
 use. It keeps nothing on its own disk, so any number of copies can run against the one database. It
 is meant to be left running.
