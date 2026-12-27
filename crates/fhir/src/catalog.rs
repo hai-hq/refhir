@@ -1344,6 +1344,7 @@ fn add_parameters(
             .entry(parameter.url.clone())
             .or_insert_with(|| parameter.param_type.clone());
     }
+    let resource_types: HashSet<String> = types.keys().cloned().collect();
     for parameter in parameters {
         if parameter.status == ParamStatus::Unsupported {
             continue;
@@ -1365,6 +1366,7 @@ fn add_parameters(
                 .find(|element| element.path == path)
                 .map(|element| element.targets.as_slice())
         });
+        extractor.specialize(&parameter.base, |name| resource_types.contains(name));
         if model
             .params
             .iter()
