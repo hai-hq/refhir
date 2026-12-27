@@ -1463,10 +1463,30 @@ fn indexed_quantity_key(span: &Span, id: &str) -> Vec<u8> {
 /// Starts the code of a canonical unit in the index, apart from the codes of other units.
 const CANONICAL_MARK: char = '\u{1}';
 
-/// The index code of the canonical unit of `code`, and the factor to it.
+/// Most unit codes `canonical_unit` keeps for each thread.
+const MAX_CACHED_UNITS: usize = 256;
+
+thread_local! {
+    static UNITS: std::cell::RefCell<std::collections::HashMap<String, Option<(String, f64)>>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// The index code of the canonical unit of `code`, and the factor to it. A write and each row a
+/// search checks ask this of the same few codes, so it is worked out once for each thread.
 fn canonical_unit(code: &str) -> Option<(String, f64)> {
-    let (unit, factor) = refhir_fhirpath::ucum_canonical(code)?;
-    Some((format!("{CANONICAL_MARK}{unit}"), factor))
+    if let Some(found) = UNITS.with(|units| units.borrow().get(code).cloned()) {
+        return found;
+    }
+    let found = refhir_fhirpath::ucum_canonical(code)
+        .map(|(unit, factor)| (format!("{CANONICAL_MARK}{unit}"), factor));
+    UNITS.with(|units| {
+        let mut units = units.borrow_mut();
+        if units.len() >= MAX_CACHED_UNITS {
+            units.clear();
+        }
+        units.insert(code.to_string(), found.clone());
+    });
+    found
 }
 
 fn scaled(span: &Span, factor: f64) -> Span {
@@ -3212,6 +3232,28 @@ mod tests {
             &model,
             &host
         ));
+    }
+
+    #[test]
+    fn a_unit_with_an_exponent_out_of_range_is_not_a_ucum_unit() {
+        let host = EmptyHost;
+        let model = Model::new();
+        let extractor = compile_parameter(
+            &json!({"code": "value-quantity", "type": "quantity", "expression": "Observation.valueQuantity"}),
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        const UCUM: &str = crate::spatial::UCUM;
+        let started = std::time::Instant::now();
+        for code in ["g2147483647", "kg10", "mg-10"] {
+            let stored = json!({"resourceType": "Observation",
+                "valueQuantity": {"value": 5, "system": UCUM, "code": code}});
+            let query = format!("5|{UCUM}|{code}");
+            assert!(extractor.matches(&stored, &query, &model, &host), "{code}");
+            assert!(!extractor.matches(&stored, &format!("5|{UCUM}|g"), &model, &host));
+            let _ = super::quantity_probe(&query);
+        }
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
     }
 
     #[test]

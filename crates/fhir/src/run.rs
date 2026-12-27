@@ -681,8 +681,14 @@ fn dispatch_inner(
             let Some(scopes) = &scopes else {
                 return search::search_handling(tx, catalog, model, &params, handling_arg(args));
             };
+            // A chain or `_has` sub-search does not apply a scope's own search.
             for reached in search::reached_types(catalog, model, &params) {
-                crate::scopes::require(scopes, &reached, "search")?;
+                if crate::scopes::reach(scopes, &reached, "search")? != crate::scopes::Reach::All {
+                    return Err(FhirError::Forbidden(format!(
+                        "scope allows only some {reached} resources, so a chain or _has cannot \
+                         search them"
+                    )));
+                }
             }
             // A scope limited by one search is that search added to the caller's; with several,
             // what is found is checked against them one by one.
