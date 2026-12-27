@@ -83,12 +83,9 @@ impl SqlitePersistence {
             let reader_path = path.to_path_buf();
             let make = move || open_reader(&reader_path);
             let first = make()?;
-            this.readers = Some(Arc::new(Pool::new(
-                options.read_connections,
-                vec![first],
-                make,
-                |_| true,
-            )));
+            let readers = Pool::new(options.read_connections, vec![first], make, |_| true);
+            readers.set_timeout(refhir_persistence::checkout_timeout());
+            this.readers = Some(Arc::new(readers));
         }
         Ok(this)
     }
@@ -120,6 +117,14 @@ impl SqlitePersistence {
             path: None,
             bulk: Arc::new(std::sync::Mutex::new(None)),
         })
+    }
+
+    /// How long a read waits for a free read connection before it fails as unavailable. `None`
+    /// waits for as long as it takes. The writer always waits.
+    pub fn set_checkout_timeout(&self, timeout: Option<std::time::Duration>) {
+        if let Some(readers) = &self.readers {
+            readers.set_timeout(timeout);
+        }
     }
 
     /// Gives up the writer lease (the lock file is closed). For an orderly shutdown, and for a

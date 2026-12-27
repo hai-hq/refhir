@@ -53,7 +53,9 @@ impl std::error::Error for FhirError {}
 impl From<PersistError> for FhirError {
     fn from(err: PersistError) -> Self {
         let message = err.to_string();
-        if message.starts_with(crate::objects::UNAVAILABLE) {
+        if matches!(err, PersistError::Unavailable(_))
+            || message.starts_with(crate::objects::UNAVAILABLE)
+        {
             return FhirError::Unavailable(message);
         }
         FhirError::Storage(message)

@@ -87,6 +87,19 @@ impl CommitError {
     pub fn is_occ(&self) -> bool {
         matches!(self, CommitError::Occ(_))
     }
+
+    /// What a client may be told. `Display` is for the log: a failed persist carries the
+    /// database's own message.
+    pub fn client_message(&self) -> String {
+        match self {
+            CommitError::Persist(_) => "The database failed to store the change.".into(),
+            CommitError::Unavailable(_) => {
+                "A service the server needs is busy. Retry the request.".into()
+            }
+            CommitError::Occ(_) => "Other writes changed what this request read. Retry it.".into(),
+            other => other.to_string(),
+        }
+    }
 }
 
 impl std::fmt::Display for CommitError {
@@ -696,6 +709,9 @@ impl Database {
             Ok(()) => {}
             // The guard removes the pending entry and wakes the publishers.
             Err(PersistError::Definite(message)) => return Err(CommitError::Persist(message)),
+            Err(err @ PersistError::Unavailable(_)) => {
+                return Err(CommitError::Unavailable(err.to_string()))
+            }
             Err(PersistError::Uncertain(message)) => uncertain_persist(message),
             Err(PersistError::Fenced(message)) => fenced_persist(message),
         }

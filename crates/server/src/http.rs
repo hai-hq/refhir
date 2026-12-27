@@ -3628,6 +3628,14 @@ pub(crate) fn error_response(err: RunError) -> Response {
             tracing::warn!(status = 503, code = "transient", diagnostics = %message, "fhir operation failed");
             return overloaded_response(message);
         }
+        RunError::Fhir(FhirError::Storage(detail)) => {
+            tracing::error!(status = 500, code = "exception", diagnostics = %detail, "fhir operation failed");
+            return outcome(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "exception",
+                STORAGE_FAILED,
+            );
+        }
         RunError::Fhir(fhir) => (fhir_status(fhir), outcome_code(fhir), fhir.to_string()),
         RunError::Commit(CommitError::Occ(_)) => {
             tracing::warn!(
@@ -3641,11 +3649,14 @@ pub(crate) fn error_response(err: RunError) -> Response {
         RunError::Commit(CommitError::ReadOnly) => {
             return crate::cluster::read_only_response(crate::cluster::READ_ONLY_MESSAGE)
         }
-        RunError::Commit(other) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "exception",
-            other.to_string(),
-        ),
+        RunError::Commit(other) => {
+            tracing::error!(status = 500, code = "exception", diagnostics = %other, "fhir operation failed");
+            return outcome(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "exception",
+                &other.client_message(),
+            );
+        }
     };
     tracing::warn!(
         status = status.as_u16(),
@@ -3666,6 +3677,10 @@ pub(crate) fn run_error_status(err: &RunError) -> StatusCode {
         RunError::Commit(_) => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }
+
+/// Diagnostics for a storage failure. The database's own message, which can name its tables and
+/// hold row values, goes to the log only.
+pub(crate) const STORAGE_FAILED: &str = "The database failed. The server log has the details.";
 
 /// Diagnostics for a write that lost every OCC retry to other writes.
 pub(crate) const OCC_EXHAUSTED: &str =
@@ -3693,11 +3708,18 @@ pub(crate) fn outcome_value(err: &RunError) -> Value {
         return value.clone();
     }
     let (code, diagnostics) = match err {
+        RunError::Fhir(FhirError::Storage(detail)) => {
+            tracing::error!(diagnostics = %detail, "fhir operation failed");
+            ("exception", STORAGE_FAILED.into())
+        }
         RunError::Fhir(fhir) => (outcome_code(fhir), fhir.to_string()),
         RunError::Commit(CommitError::Occ(_)) => ("transient", OCC_EXHAUSTED.into()),
         RunError::Commit(CommitError::ReadOnly) => ("transient", other_read_only()),
         RunError::Commit(CommitError::Unavailable(message)) => ("transient", message.clone()),
-        RunError::Commit(other) => ("exception", other.to_string()),
+        RunError::Commit(other) => {
+            tracing::error!(diagnostics = %other, "fhir operation failed");
+            ("exception", other.client_message())
+        }
     };
     outcome_json(code, &diagnostics)
 }

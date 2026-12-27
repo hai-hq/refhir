@@ -10,7 +10,10 @@ mod version;
 pub mod migrate;
 pub mod work;
 
-pub use pool::{Pool, PoolGuard, PoolStats};
+pub use pool::{
+    checkout_timeout, statement_timeout, Pool, PoolGuard, PoolStats, DEFAULT_CHECKOUT_TIMEOUT,
+    DEFAULT_STATEMENT_TIMEOUT,
+};
 pub use version::compare_versions;
 
 use std::collections::HashMap;
@@ -282,6 +285,20 @@ pub enum PersistError {
     /// A newer writer holds the lease. Nothing was written, and this process must stop
     /// writing: it is a stale primary.
     Fenced(String),
+    /// No connection was free in time. Nothing was read or written, and a retry may succeed.
+    Unavailable(String),
+}
+
+impl PersistError {
+    /// What a client may be told. The text of the error, which can hold the database's own
+    /// message and the names of its tables, is for the log.
+    pub fn client_message(&self) -> &'static str {
+        match self {
+            PersistError::Unavailable(_) => "The database is busy. Retry the request.",
+            PersistError::Fenced(_) => "This server is no longer the primary.",
+            PersistError::Definite(_) | PersistError::Uncertain(_) => "The database failed.",
+        }
+    }
 }
 
 impl std::fmt::Display for PersistError {
@@ -290,6 +307,7 @@ impl std::fmt::Display for PersistError {
             PersistError::Definite(msg) => write!(f, "{msg}"),
             PersistError::Uncertain(msg) => write!(f, "uncertain persistence write: {msg}"),
             PersistError::Fenced(msg) => write!(f, "fenced by a newer writer: {msg}"),
+            PersistError::Unavailable(msg) => write!(f, "database unavailable: {msg}"),
         }
     }
 }

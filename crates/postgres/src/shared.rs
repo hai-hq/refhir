@@ -68,10 +68,26 @@ impl Connections {
     }
 
     /// `Mutex::lock` shape, as the pool's own: waits for a connection, which then serves this
-    /// persistence's tenant.
+    /// persistence's tenant. In a shared pool it leaves the reserved connection to commits.
     pub(crate) fn lock(&self) -> Result<Checkout<'_>, PersistError> {
-        let permit = self.share.as_ref().map(Share::acquire);
-        let mut guard = self.pool.get()?;
+        self.checkout(false)
+    }
+
+    /// [`Connections::lock`] for a commit, which may take the reserved connection.
+    pub(crate) fn lock_for_commit(&self) -> Result<Checkout<'_>, PersistError> {
+        self.checkout(true)
+    }
+
+    fn checkout(&self, commit: bool) -> Result<Checkout<'_>, PersistError> {
+        let permit = match &self.share {
+            Some(share) => Some(share.acquire()?),
+            None => None,
+        };
+        let mut guard = if commit {
+            self.pool.get_priority()?
+        } else {
+            self.pool.get()?
+        };
         if let Scope::Tenant(id) = self.scope {
             if guard.tenant != Some(id) {
                 // Forgotten first: a connection whose setting is in doubt must not be kept.
@@ -178,13 +194,31 @@ impl Share {
         self.freed.notify_all();
     }
 
-    fn acquire(&self) -> Permit<'_> {
+    /// Waits for a place in the share. Fails as unavailable after the checkout timeout.
+    fn acquire(&self) -> Result<Permit<'_>, PersistError> {
         let started = Instant::now();
+        let deadline = refhir_persistence::checkout_timeout().map(|limit| started + limit);
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         let mut waited = false;
         while state.in_use >= state.limit {
             waited = true;
-            state = self.freed.wait(state).unwrap_or_else(|p| p.into_inner());
+            state = match deadline {
+                None => self.freed.wait(state).unwrap_or_else(|p| p.into_inner()),
+                Some(deadline) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        self.waits.fetch_add(1, Ordering::Relaxed);
+                        return Err(PersistError::Unavailable(format!(
+                            "the tenant's connections were all in use for {} ms",
+                            (deadline - started).as_millis()
+                        )));
+                    }
+                    self.freed
+                        .wait_timeout(state, deadline - now)
+                        .unwrap_or_else(|p| p.into_inner())
+                        .0
+                }
+            };
         }
         state.in_use += 1;
         state.peak = state.peak.max(state.in_use);
@@ -194,7 +228,7 @@ impl Share {
             self.wait_ns
                 .fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
-        Permit(self)
+        Ok(Permit(self))
     }
 
     fn stats(&self, open: u64) -> PoolStats {
@@ -286,12 +320,19 @@ impl SharedConnections {
             let row_security = crate::check_row_security(&mut client, Scope::Tenant(0));
             let owned: Arc<str> = Arc::from(url);
             let factory_url = owned.clone();
+            crate::prepare_pooled(&mut client, Scope::Classic)?;
             let pool = Pool::new(
                 options.pool_size,
                 vec![Inner::new(client)],
-                move || connect_client(&factory_url).map(|client| Inner::new(Conn::new(client))),
+                move || {
+                    crate::connect_pooled(&factory_url, Scope::Classic)
+                        .map(|client| Inner::new(Conn::new(client)))
+                },
                 |inner: &Inner| !inner.client.is_closed(),
             );
+            pool.set_timeout(refhir_persistence::checkout_timeout());
+            // One connection is kept for commits, so reads of every tenant cannot hold them all.
+            pool.set_reserved(1);
             Ok(Arc::new(Self {
                 lease: crate::lease::LeaseHub::new(owned.clone()),
                 announce: crate::announce::SharedLine::new(owned.clone()),

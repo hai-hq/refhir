@@ -222,7 +222,7 @@ impl PostgresPersistence {
         off_runtime(|| {
             let mut client = Conn::new(connect_client(url)?);
             let scope = open_layout(&mut client, options)?;
-            set_tenant(&mut client, scope)?;
+            prepare_pooled(&mut client, scope)?;
             let row_security = check_row_security(&mut client, scope);
             let owned: Arc<str> = Arc::from(url);
             let factory_url = owned.clone();
@@ -235,11 +235,12 @@ impl PostgresPersistence {
                 options.pool_size,
                 vec![Inner::serving(client, scope)],
                 move || {
-                    connect_client_for(&factory_url, scope)
+                    connect_pooled(&factory_url, scope)
                         .map(|client| Inner::serving(Conn::new(client), scope))
                 },
                 |inner: &Inner| !inner.client.is_closed(),
             );
+            pool.set_timeout(refhir_persistence::checkout_timeout());
             Ok(Self {
                 inner: Arc::new(Connections::own(pool, scope)),
                 listener: Arc::new(Listener::Own(Box::new(std::sync::Mutex::new(None)))),
@@ -1155,7 +1156,7 @@ impl Persistence for PostgresPersistence {
         conflict_strategy: ConflictStrategy,
     ) -> Result<(), PersistError> {
         crate::off_runtime(|| {
-            let mut guard = self.inner.lock()?;
+            let mut guard = self.inner.lock_for_commit()?;
             let inner: &mut Inner = &mut guard;
             let statements = WriteStatements::prepare(inner, self.scope, conflict_strategy)?;
             let mut tx = inner.client.transaction().map_err(definite)?;
@@ -2198,6 +2199,31 @@ pub(crate) fn set_tenant(client: &mut Client, scope: Scope) -> Result<(), Persis
     Ok(())
 }
 
+/// A connection for a pool: it serves `scope`, and no statement on it runs longer than
+/// `refhir_persistence::statement_timeout`.
+pub(crate) fn connect_pooled(url: &str, scope: Scope) -> Result<Client, PersistError> {
+    let mut client = connect_client(url)?;
+    prepare_pooled(&mut client, scope)?;
+    Ok(client)
+}
+
+/// Makes `client`, already connected, one that [`connect_pooled`] would have made. One round trip.
+pub(crate) fn prepare_pooled(client: &mut Client, scope: Scope) -> Result<(), PersistError> {
+    let mut sql = match refhir_persistence::statement_timeout() {
+        Some(limit) => format!("SET statement_timeout = {}; ", limit.as_millis()),
+        None => String::new(),
+    };
+    if let Scope::Tenant(id) = scope {
+        sql.push_str(&format!(
+            "SELECT set_config('refhir.tenant', '{id}', false)"
+        ));
+    }
+    if sql.is_empty() {
+        return Ok(());
+    }
+    client.batch_execute(&sql).map_err(definite)
+}
+
 /// [`connect_client`], for a connection that reads or writes the rows of `scope`.
 pub(crate) fn connect_client_for(url: &str, scope: Scope) -> Result<Client, PersistError> {
     let mut client = connect_client(url)?;
@@ -2366,6 +2392,27 @@ mod tests {
         conformance::exercise_older_snapshots(&persistence);
         conformance::exercise_index_scan_ids_counted(&persistence);
         conformance::exercise_log_pages(&persistence);
+    }
+
+    /// A pool connection stops a statement that runs too long; a package install does not.
+    #[test]
+    fn pool_connections_limit_how_long_a_statement_runs_when_configured() {
+        let Some(url) = test_url("postgres statement timeout") else {
+            return;
+        };
+        let persistence = PostgresPersistence::connect(&url).expect("connect");
+        let mut guard = persistence.inner.lock().expect("postgres");
+        let limit: String = guard
+            .client
+            .query_one("SHOW statement_timeout", &[])
+            .unwrap()
+            .get(0);
+        assert_eq!(limit, "5min");
+        let mut tx = guard.client.transaction().unwrap();
+        crate::conformance_store::unlimited_for_test(&mut tx);
+        let inside: String = tx.query_one("SHOW statement_timeout", &[]).unwrap().get(0);
+        assert_eq!(inside, "0");
+        tx.rollback().unwrap();
     }
 
     #[test]

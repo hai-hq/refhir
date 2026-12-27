@@ -261,7 +261,7 @@ before the server's CPU was. It keeps:
 
 | What | How many | Shared by |
 |------|----------|-----------|
-| The pool | `--db-pool` (default 16) | every tenant. A connection says which tenant it serves, for row-level security, when it is checked out for a tenant other than the one it served last |
+| The pool | `--db-pool` (default 16) | every tenant. A connection says which tenant it serves, for row-level security, when it is checked out for a tenant other than the one it served last. One connection is kept for commits, so reads cannot hold every connection |
 | The writer leases | 1 session | every tenant the process is the primary of. An advisory lock lives as long as its session, and one session can hold any number |
 | Announcements | 1 connection | every tenant's commits. `NOTIFY` names its channel and needs no tenant |
 | Listening (replicas) | 1 connection | every tenant's channel |

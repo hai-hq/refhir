@@ -152,7 +152,8 @@ fn a_tenants_share_of_the_pool_changes_while_it_is_open() {
         return;
     };
     let url = shared(&admin, "tshreshare", &["busy"]);
-    let shared = connections(&operator_url(&url), 3);
+    // One more than the share: the pool keeps one connection for commits.
+    let shared = connections(&operator_url(&url), 4);
     let busy = PostgresPersistence::open_tenant(&shared, "busy", 1).unwrap();
     // Each holder says when it has a connection, and keeps it until told to let go.
     let hold = || {
