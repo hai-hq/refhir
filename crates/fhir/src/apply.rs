@@ -100,9 +100,15 @@ pub(crate) fn operation(
     // parameters name is not in the URL: a request that names something that does not exist is
     // well formed and cannot be acted on, a 422.
     let definition = ops::read(tx, catalog.get(TYPE)?, id)?;
-    let charge_item = read_named(tx, catalog, "ChargeItem", &charge_item_reference)?;
+    let charge_item = read_named(
+        tx,
+        catalog,
+        "ChargeItem",
+        &charge_item_reference,
+        scopes.as_deref(),
+    )?;
     if let Some(account) = &account_reference {
-        read_named(tx, catalog, "Account", account)?;
+        read_named(tx, catalog, "Account", account, scopes.as_deref())?;
     }
 
     // The definition as a whole.
@@ -233,23 +239,31 @@ fn reference_parameter(
     }
 }
 
-/// The resource a parameter names, or a 422 that says it is not there.
+/// The resource a parameter names, or a 422 that says it is not there. One the caller may not
+/// read is as one that is not there.
 fn read_named(
     tx: &mut Transaction,
     catalog: &Catalog,
     type_name: &str,
     reference: &str,
+    scopes: Option<&[String]>,
 ) -> Result<Value, FhirError> {
     let id = reference.rsplit('/').next().unwrap_or("");
     let model = catalog.get(type_name)?;
-    match ops::read(tx, model, id) {
-        Err(FhirError::NotFound(_)) => Err(FhirError::Unprocessable(outcome(
+    let missing = || {
+        FhirError::Unprocessable(outcome(
             "not-found",
             &format!("{reference} does not exist"),
             type_name,
-        ))),
-        other => other,
-    }
+        ))
+    };
+    let found = match ops::read(tx, model, id) {
+        Err(FhirError::NotFound(_)) => return Err(missing()),
+        other => other?,
+    };
+    crate::run::keep_readable(tx, catalog, scopes, vec![found])?
+        .pop()
+        .ok_or_else(missing)
 }
 
 fn conditions(of: &Value) -> Vec<&Value> {

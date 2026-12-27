@@ -153,7 +153,10 @@ pub fn scope_allows(scope: &str, resource_type: &str, interaction: &str) -> bool
     if parts.next().is_some() {
         return false;
     }
-    let (type_name, permission) = rest.split_once('.').unwrap_or((rest, "*"));
+    // A scope with no permission suffix grants nothing.
+    let Some((type_name, permission)) = rest.split_once('.') else {
+        return false;
+    };
     if type_name != "*" && type_name != resource_type {
         return false;
     }
@@ -176,7 +179,9 @@ fn install_scope_allows(scope: &str, resource_type: &str) -> bool {
     if parts.next().is_some() {
         return false;
     }
-    let (type_name, permission) = rest.split_once('.').unwrap_or((rest, "*"));
+    let Some((type_name, permission)) = rest.split_once('.') else {
+        return false;
+    };
     if type_name != "*" && type_name != "ImplementationGuide" {
         return false;
     }
@@ -247,6 +252,20 @@ mod tests {
             "patient/Observation.rs",
         ]);
         assert_eq!(reach(&both, "Observation", "read").unwrap(), Reach::All);
+    }
+
+    #[test]
+    fn a_scope_with_no_permission_grants_nothing() {
+        for interaction in ["create", "read", "update", "delete", "search"] {
+            assert!(!scope_allows("user/Patient", "Patient", interaction));
+            assert!(!scope_allows("patient/*", "Observation", interaction));
+        }
+        assert!(!scope_allows(
+            "system/ImplementationGuide",
+            "ImplementationGuide",
+            "install"
+        ));
+        assert!(scope_allows("user/Patient.rs", "Patient", "read"));
     }
 
     #[test]
