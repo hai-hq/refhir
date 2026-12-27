@@ -2,15 +2,72 @@
 
 ```bash
 helm install refhir ./deploy/helm/refhir \
-  --set image.repository=ghcr.io/hai-hq/refhir \
-  --set image.tag=latest \
   --set fhir.version=r4 \
   --set conformance.packages[0]=hl7.fhir.us.core@6.1.0
 ```
 
+The image tag is the chart's `appVersion` unless you set `image.tag`.
+
 Production notes (Postgres URL, SMART secrets, export storage): [../production.md](../../production.md).
 
 Set `server.publicUrl` when SMART is enabled behind an ingress. Put credentials in `secretEnv` (creates a Secret and wires env vars).
+
+## Values that the chart checks
+
+The chart has a `values.schema.json`. `helm install` and `helm upgrade` stop when a value has a name
+that the chart does not know, or a value of the wrong type. The chart also stops in these cases:
+
+- `smart.oidc.issuer` is set and `smart.enabled` is false.
+- `smart.enabled` is true and the chart has no signing key passphrase.
+- `server.trustedProxyHops` is above 0 and `server.trustedProxyPeers` is empty.
+- Both `database.postgresUrl` and `secretEnv.REFHIR_POSTGRES_URL` are set.
+
+## Secrets
+
+The chart keeps secrets out of the ConfigMap:
+
+- `database.postgresUrl` goes into the chart's Secret and reaches the server as
+  `REFHIR_POSTGRES_URL`.
+- Each key of `secretEnv` goes into the same Secret and becomes an environment variable.
+- `smart.signingKeyPassphrase.existingSecret` names a Secret that you create. Its key
+  `smart.signingKeyPassphrase.key` becomes `REFHIR_SIGNING_KEY_PASSPHRASE`, which encrypts the
+  signing keys that the server stores in the database.
+
+To create the passphrase Secret and use it, run these commands:
+
+```bash
+kubectl create secret generic refhir-signing-key --from-literal=passphrase="$(openssl rand -hex 32)"
+helm install refhir ./deploy/helm/refhir \
+  --set smart.enabled=true \
+  --set smart.signingKeyPassphrase.existingSecret=refhir-signing-key
+```
+
+Keep the passphrase. Without it, the server cannot read the stored keys and does not start.
+
+A change to the ConfigMap or the Secret changes the pod annotations `checksum/config` and
+`checksum/secret`, so `helm upgrade` replaces the pods.
+
+## Pod security
+
+The pods run as user and group 10001 with a read-only root file system. The server writes only to
+`/data` and `/tmp`, which are volumes. The container drops all capabilities, cannot gain
+privileges, and uses the `RuntimeDefault` seccomp profile. The pods do not mount a service account
+token. To change these settings, set `podSecurityContext` and `securityContext`.
+
+## Network policy
+
+To let in only the traffic you name, set `networkPolicy.enabled=true`. The policy lets in the peers
+in `networkPolicy.ingressFrom` and the pods of the release, on the HTTP port. It refuses all other
+incoming traffic. Your cluster needs a network plugin that enforces NetworkPolicy.
+
+```yaml
+networkPolicy:
+  enabled: true
+  ingressFrom:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: ingress-nginx
+```
 
 ## Several processes on one database
 
@@ -42,6 +99,7 @@ helm install refhir ./deploy/helm/refhir \
   resource, unless `server.allowUnauthenticated=true` says a gateway in front decides who gets
   through.
 - With `smart.enabled`, set `REFHIR_SMART_DCR_TOKEN` and `REFHIR_SMART_CONFIDENTIAL_SECRET` in
-  `secretEnv`. Every pod must use the same values, and a pod refuses to start without them.
+  `secretEnv`. Every pod must use the same values, and a pod refuses to start without them. Every
+  pod must also use the same signing key passphrase.
 - Each pod keeps its own package cache and export directory on an `emptyDir`; export jobs are
   tracked by the writer that accepted them.
