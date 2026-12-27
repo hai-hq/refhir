@@ -67,9 +67,9 @@ pub use npm::{
     NpmRegistry, PackageCheck, PackageFetcher, PackageSpec, DOWNLOAD_VARIABLE,
 };
 pub use objects::{
-    binary_reference, with_content_budget, with_object_references, BlobError, BlobKey, BlobStore,
-    Listed, LocalBlobStore, Objects, ObjectsOptions, OffloadBinaries, S3BlobStore, Swept,
-    BINARY_URL_TTL, OBJECT_EXTENSION, UNAVAILABLE,
+    binary_reference, with_content_budget, with_object_references, with_raw_binary, BlobError,
+    BlobKey, BlobStore, Listed, LocalBlobStore, Objects, ObjectsOptions, OffloadBinaries,
+    RawBinary, S3BlobStore, Swept, BINARY_URL_TTL, OBJECT_EXTENSION, UNAVAILABLE,
 };
 pub use package::{
     cards_dir, collect_superseded, cross_version_dir, default_r4_registry_specs,

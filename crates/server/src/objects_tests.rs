@@ -320,6 +320,44 @@ async fn a_small_binary_stays_in_the_database() {
 }
 
 #[tokio::test]
+async fn raw_content_goes_to_the_store_as_sent_and_the_answer_carries_it() {
+    let served = default_served();
+    for (seed, expected) in [(4_u8, StatusCode::CREATED), (5, StatusCode::OK)] {
+        let file = content(1000, seed);
+        let sent = request(
+            &served.app,
+            "PUT",
+            "/Binary/raw",
+            &[
+                ("content-type", "application/pdf"),
+                ("accept", "application/fhir+json"),
+            ],
+            file.clone(),
+        )
+        .await;
+        assert_eq!(
+            sent.status,
+            expected,
+            "{}",
+            String::from_utf8_lossy(&sent.bytes)
+        );
+        let answer = sent.json();
+        assert_eq!(answer["data"], base64(&file));
+        assert!(!answer.to_string().contains(OBJECT_EXTENSION), "{answer}");
+        let key = format!("acme/binary/{}", sha256(&file));
+        assert_eq!(served.fake.object(&key).as_deref(), Some(file.as_slice()));
+        let versions = stored(&served.raw, "raw");
+        let last = versions.last().unwrap();
+        assert_eq!(last.get("data"), None, "{last}");
+        assert!(last.to_string().contains(OBJECT_EXTENSION));
+        let read = get_json(&served.app, "/Binary/raw").await.json();
+        assert_eq!(read["data"], base64(&file));
+    }
+    assert_eq!(served.fake.keys().len(), 2);
+    assert_eq!(recorded(&served.raw).len(), 2);
+}
+
+#[tokio::test]
 async fn the_same_content_is_stored_once() {
     let served = default_served();
     let file = content(500, 3);

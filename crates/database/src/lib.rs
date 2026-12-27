@@ -1179,6 +1179,11 @@ impl Database {
         let _ = self.before_commit.set(hook);
     }
 
+    /// Whether commits run work set with [`Database::set_before_commit`].
+    pub fn has_before_commit(&self) -> bool {
+        self.before_commit.get().is_some()
+    }
+
     #[cfg(any(test, feature = "test-util"))]
     pub fn testing_fail_next_commits(&self, n: usize) {
         self.state.lock().expect("committer").occ_faults = n;

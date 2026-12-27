@@ -530,6 +530,11 @@ impl Objects {
         Ok(keys.len())
     }
 
+    /// `Binary` content over this many bytes goes to the store.
+    pub fn inline_limit(&self) -> usize {
+        self.inline_limit
+    }
+
     /// Moves the content of each `Binary` that `tx` writes and that is larger than the inline
     /// limit to the store. The guard keeps the sweep away from the new objects until it drops.
     fn offload(&self, tx: &mut Transaction) -> Result<InFlight<'_>, CommitError> {
@@ -537,27 +542,49 @@ impl Objects {
             objects: self,
             keys: Vec::new(),
         };
+        let mut raw = RAW_BINARY.with(|slot| slot.borrow().clone());
         for json in tx.documents_mut("Binary") {
             // Base64 is longer than the bytes, so a short document holds no large content.
-            if json.len() <= self.inline_limit && !json.contains(OBJECT_EXTENSION) {
+            if raw.is_none() && json.len() <= self.inline_limit && !json.contains(OBJECT_EXTENSION)
+            {
                 continue;
             }
             let mut value: Value = serde_json::from_str(json)
                 .map_err(|err| CommitError::Invalid(format!("Binary json: {err}")))?;
             // Only the server sets the extension: every copy a client sent is removed.
             let (forged, _) = strip_references(&mut value);
-            let content = match value.get("data").and_then(Value::as_str) {
-                Some(data) => decode(data)
-                    .map_err(|_| CommitError::Invalid("Binary.data is not base64".into()))?,
-                None => Vec::new(),
+            let sent = match value.get("data") {
+                None => raw.take(),
+                Some(_) => None,
+            };
+            let decoded;
+            let content: &[u8] = match &sent {
+                Some(sent) => (**sent).as_ref(),
+                None => {
+                    decoded = match value.get("data").and_then(Value::as_str) {
+                        Some(data) => decode(data).map_err(|_| {
+                            CommitError::Invalid("Binary.data is not base64".into())
+                        })?,
+                        None => Vec::new(),
+                    };
+                    &decoded
+                }
             };
             if content.len() <= self.inline_limit {
-                if forged {
+                if sent.is_some() && !content.is_empty() {
+                    if let Some(object) = value.as_object_mut() {
+                        object.insert(
+                            "data".into(),
+                            json!(base64::engine::general_purpose::STANDARD.encode(content)),
+                        );
+                    }
+                }
+                if forged || sent.is_some() {
                     *json = to_text(&value)?;
                 }
                 continue;
             }
-            let sha256 = hex(&Sha256::digest(&content));
+            let sha256 = hex(&Sha256::digest(content));
             let key = self.binary_key(&sha256);
             flight.enter(&key);
             let content_type = value
@@ -566,7 +593,7 @@ impl Objects {
                 .unwrap_or("application/octet-stream")
                 .to_string();
             self.store
-                .put_hashed(&key, &content, &content_type, &sha256)
+                .put_hashed(&key, content, &content_type, &sha256)
                 .map_err(|err| {
                     tracing::error!(key = key.as_str(), error = %err, "could not store Binary content");
                     CommitError::Unavailable(format!(
@@ -988,6 +1015,28 @@ pub fn binary_reference(value: &Value) -> Option<String> {
 thread_local! {
     static REFERENCES_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static CONTENT_BUDGET: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// The bytes of a `Binary` a client sent as its content alone, for [`with_raw_binary`].
+pub type RawBinary = Arc<dyn AsRef<[u8]> + Send + Sync>;
+
+thread_local! {
+    static RAW_BINARY: std::cell::RefCell<Option<RawBinary>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `body`, whose commit writes one `Binary` with no `data`, with `content` as that
+/// `Binary`'s content. The commit puts it in the store, or in `data` when it is under the inline
+/// limit, so it is never encoded as base64 and decoded again on its way there.
+pub fn with_raw_binary<T>(content: RawBinary, body: impl FnOnce() -> T) -> T {
+    struct Restore(Option<RawBinary>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let previous = self.0.take();
+            RAW_BINARY.with(|slot| *slot.borrow_mut() = previous);
+        }
+    }
+    let _restore = Restore(RAW_BINARY.with(|slot| slot.replace(Some(content))));
+    body()
 }
 
 /// Runs `body` with at most about `bytes` of `Binary` content read from the store, or less when

@@ -753,6 +753,8 @@ tokio::task_local! {
     static CARRIES_ASSUMPTIONS: bool;
     /// The search work of the operation `run_engine` ran, for [`SEARCH_WORK_HEADER`].
     static SEARCH_WORK: std::cell::Cell<Option<refhir_fhir::SearchWork>>;
+    /// The content of the raw `Binary` the operation writes (see [`raw_binary`]).
+    static RAW_BODY: refhir_fhir::RawBinary;
 }
 
 /// The response header that states the work of a search, when [`SEARCH_WORK_ENV`] is `1`.
@@ -864,8 +866,13 @@ async fn run_engine(
     let catalog = catalog.clone();
     let store = store.clone();
     let path = path.to_string();
+    let raw = RAW_BODY.try_with(Arc::clone).ok();
     let outcome = match tokio::task::spawn_blocking(move || {
-        let run = || refhir_fhir::commit_operation(store.as_ref(), &db, &catalog, &path, &args);
+        let commit = || refhir_fhir::commit_operation(store.as_ref(), &db, &catalog, &path, &args);
+        let run = || match &raw {
+            Some(raw) => refhir_fhir::with_raw_binary(raw.clone(), commit),
+            None => commit(),
+        };
         let read = || match reads {
             Reads::Content => run(),
             Reads::References => refhir_fhir::with_object_references(run),
@@ -1638,16 +1645,18 @@ async fn create(
     uri: axum::http::Uri,
     body: Bytes,
 ) -> Response {
-    let resource = match request_resource(
+    let (resource, raw) = match request_resource_or_raw(
         &resource_type,
         None,
         &headers,
         &body,
         app.config.max_request_bytes,
+        raw_binary(&app),
     ) {
-        Ok(value) => value,
+        Ok(sent) => sent,
         Err(response) => return response,
     };
+    let raw = raw.then_some(&body);
     let if_none_exist = headers
         .get("if-none-exist")
         .and_then(|value| value.to_str().ok());
@@ -1663,7 +1672,7 @@ async fn create(
         )
     };
     stamp_sdc(&app, &headers, &mut args);
-    match execute_write(&app, &headers, uri.query(), &path, args).await {
+    match with_raw_body(raw, execute_write(&app, &headers, uri.query(), &path, args)).await {
         Ok(result) => {
             let id = result.value["id"].as_str().unwrap_or("");
             let location = format!("{resource_type}/{id}/_history/{}", result.ts);
@@ -1674,7 +1683,7 @@ async fn create(
             };
             resource_response(
                 status,
-                result.value,
+                with_content(result, raw),
                 Some(location),
                 prefer_xml(&headers, &[]),
             )
@@ -2158,16 +2167,18 @@ async fn update(
     uri: axum::http::Uri,
     body: Bytes,
 ) -> Response {
-    let resource = match request_resource(
+    let (resource, raw) = match request_resource_or_raw(
         &resource_type,
         Some(&id),
         &headers,
         &body,
         app.config.max_request_bytes,
+        raw_binary(&app),
     ) {
-        Ok(value) => value,
+        Ok(sent) => sent,
         Err(response) => return response,
     };
+    let raw = raw.then_some(&body);
     let mut args = json!({"id": id, "resource": resource});
     if let Some(tag) = headers
         .get(header::IF_MATCH)
@@ -2176,15 +2187,8 @@ async fn update(
         args["ifMatch"] = json!(tag);
     }
     stamp_sdc(&app, &headers, &mut args);
-    match execute_write(
-        &app,
-        &headers,
-        uri.query(),
-        &format!("{resource_type}/update"),
-        args,
-    )
-    .await
-    {
+    let path = format!("{resource_type}/update");
+    match with_raw_body(raw, execute_write(&app, &headers, uri.query(), &path, args)).await {
         Ok(result) => {
             let location = format!("{resource_type}/{id}/_history/{}", result.ts);
             let status = if result.status == 201 {
@@ -2194,7 +2198,7 @@ async fn update(
             };
             resource_response(
                 status,
-                result.value,
+                with_content(result, raw),
                 Some(location),
                 prefer_xml(&headers, &[]),
             )
@@ -3461,6 +3465,19 @@ fn request_resource(
     body: &[u8],
     limit: usize,
 ) -> Result<Value, Response> {
+    request_resource_or_raw(resource_type, id, headers, body, limit, None).map(|(value, _)| value)
+}
+
+/// [`request_resource`]; with `direct`, raw content over that many bytes is left out of the
+/// resource, and `true` says so: the commit takes it as it was sent (see [`raw_binary`]).
+fn request_resource_or_raw(
+    resource_type: &str,
+    id: Option<&str>,
+    headers: &HeaderMap,
+    body: &[u8],
+    limit: usize,
+    direct: Option<usize>,
+) -> Result<(Value, bool), Response> {
     let raw = (resource_type == "Binary")
         .then(|| headers.get(header::CONTENT_TYPE))
         .flatten()
@@ -3471,7 +3488,7 @@ fn request_resource(
             !media.is_empty() && !is_fhir_media_type(&media)
         });
     let Some(content_type) = raw else {
-        return parse_body(body);
+        return parse_body(body).map(|value| (value, false));
     };
     // Stored as base64 it is a third larger. Content the server could not take back as the
     // resource (a `PUT` of what a read returned, a `/sync` mutation) is refused here, so that
@@ -3508,13 +3525,51 @@ fn request_resource(
     {
         binary.insert("securityContext".into(), json!({"reference": context}));
     }
-    if !body.is_empty() {
+    let left_out = direct.is_some_and(|limit| body.len() > limit);
+    if !body.is_empty() && !left_out {
         binary.insert(
             "data".into(),
             json!(base64::engine::general_purpose::STANDARD.encode(body)),
         );
     }
-    Ok(Value::Object(binary))
+    Ok((Value::Object(binary), left_out))
+}
+
+/// The inline limit of the object store that raw `Binary` content may go to as it was sent: one
+/// is set, and this server commits and runs the hook that moves content there.
+fn raw_binary(app: &AppState) -> Option<usize> {
+    app.config
+        .objects
+        .as_ref()
+        .filter(|_| !app.db.is_read_only() && app.db.has_before_commit())
+        .map(|objects| objects.inline_limit())
+}
+
+/// `work`, whose commit takes `body` as the content of the `Binary` it writes.
+async fn with_raw_body<T>(raw: Option<&Bytes>, work: impl std::future::Future<Output = T>) -> T {
+    match raw {
+        Some(body) => RAW_BODY.scope(Arc::new(body.clone()), work).await,
+        None => work.await,
+    }
+}
+
+/// The response's `Binary` with `body` back in it, when the write took `body` as it was sent.
+fn with_content(result: RunResult, raw: Option<&Bytes>) -> Value {
+    use base64::Engine as _;
+    let mut value = result.value;
+    if let Some(body) = raw.filter(|body| result.wrote && !body.is_empty()) {
+        if value.get("resourceType").and_then(Value::as_str) == Some("Binary")
+            && value.get("data").is_none()
+        {
+            if let Some(object) = value.as_object_mut() {
+                object.insert(
+                    "data".into(),
+                    json!(base64::engine::general_purpose::STANDARD.encode(body)),
+                );
+            }
+        }
+    }
+    value
 }
 
 /// `type/subtype` of a `Content-Type` or of one range of an `Accept`, lower case, with no
