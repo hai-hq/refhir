@@ -2158,9 +2158,20 @@ pub(crate) fn connect_client_tuned(
     url: &str,
     tune: impl FnOnce(&mut postgres::Config),
 ) -> Result<Client, PersistError> {
-    let (rest, settings) = tls::split(url).map_err(definite)?;
+    let (rest, settings, mode_given) = tls::split_noting_mode(url).map_err(definite)?;
     let mut config: postgres::Config = rest.parse().map_err(definite)?;
     tune(&mut config);
+    if tls::plaintext_over_network(&config, mode_given) {
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| {
+            tracing::warn!(
+                target: "refhir",
+                "the Postgres connection string names a host that is not on this machine and \
+                 has no sslmode, so passwords and data cross the network unencrypted. Set \
+                 sslmode=verify-full (or sslmode=disable to keep plain text and stop this warning)"
+            );
+        });
+    }
     // Like libpq, never use TLS over a Unix socket: it is a local, access-controlled channel.
     let local = tls::all_unix_sockets(&config);
     config.ssl_mode(if local {

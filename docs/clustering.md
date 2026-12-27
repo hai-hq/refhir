@@ -18,6 +18,10 @@ refhir --postgres $URL --role replica --primary-url http://primary:8080 # reads
 - **Writer lease.** The primary holds a lease on the database (a Postgres advisory lock, or a file
   lock `<db>.lock` for SQLite). If it loses the lease the process exits, and a paused primary that
   wakes up after a standby took over is fenced off and exits instead of writing.
+  On Postgres, both ends of the lease session send TCP keepalives: after 30 seconds idle, then
+  every 10 seconds, three times. A TCP user timeout of 30 seconds also applies. If a network
+  failure drops the link without a reset, Postgres ends the session and frees the lock in about a
+  minute. A standby can then take over.
 - **Conformance changes.** Installing a package, or writing a SearchParameter, CodeSystem,
   ValueSet or ConceptMap, changes the catalog the processes serve from. A replica notices within a
   moment and reloads it in the background, answering from the old catalog until the new one is
