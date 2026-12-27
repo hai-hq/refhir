@@ -174,12 +174,16 @@ impl Default for ConnectOptions {
 ///
 /// That client drives its own tokio runtime and blocks on it for every call, which tokio refuses
 /// from a thread that is already inside a runtime ("Cannot start a runtime from within a
-/// runtime"). The server is async, and its handlers reach these tables directly, so on such a
-/// thread the call is made on a short-lived thread of its own and the caller waits for it, as it
-/// would wait for the database anyway. Anywhere else it is called in place.
+/// runtime"). The server is async, and its handlers reach these tables directly. On a
+/// multi-thread runtime `block_in_place` leaves the runtime for the call, with no new thread. On
+/// a current-thread runtime the call is made on a short-lived thread of its own and the caller
+/// waits for it, as it would wait for the database anyway. Anywhere else it is called in place.
 pub(crate) fn off_runtime<T: Send>(f: impl FnOnce() -> T + Send) -> T {
-    if tokio::runtime::Handle::try_current().is_err() {
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
         return f();
+    };
+    if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
+        return tokio::task::block_in_place(f);
     }
     std::thread::scope(|scope| match scope.spawn(f).join() {
         Ok(value) => value,
@@ -2403,6 +2407,71 @@ mod tests {
         conformance::exercise_older_snapshots(&persistence);
         conformance::exercise_index_scan_ids_counted(&persistence);
         conformance::exercise_log_pages(&persistence);
+    }
+
+    /// A point read from async code and from a blocking task: `cargo test -p refhir-postgres
+    /// --release -- --ignored --nocapture point_read_from_a_runtime`.
+    #[test]
+    #[ignore]
+    fn point_read_from_a_runtime() {
+        let Some(url) = test_url("postgres point read cost") else {
+            return;
+        };
+        let persistence = Arc::new(PostgresPersistence::connect(&url).expect("connect"));
+        let id = DocumentId::new(TabletId::new("bench"), b"one");
+        let ts = persistence
+            .max_ts()
+            .unwrap()
+            .map_or(1, |ts| ts.as_u64() + 1);
+        let ts = Timestamp::from_u64(ts).unwrap();
+        persistence
+            .write(
+                &[DocumentLogEntry {
+                    ts,
+                    id: id.clone(),
+                    value: Some("{}".into()),
+                    prev_ts: None,
+                }],
+                &[],
+                ConflictStrategy::Error,
+            )
+            .unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let reads = 5_000u32;
+        let (p, i) = (persistence.clone(), id.clone());
+        let blocking = runtime.block_on(async move {
+            tokio::task::spawn_blocking(move || {
+                let started = std::time::Instant::now();
+                for _ in 0..reads {
+                    p.latest_document(&i, ts).unwrap();
+                }
+                started.elapsed() / reads
+            })
+            .await
+            .unwrap()
+        });
+        let (p, i) = (persistence.clone(), id.clone());
+        let in_task = runtime.block_on(async move {
+            tokio::spawn(async move {
+                let started = std::time::Instant::now();
+                for _ in 0..reads {
+                    p.latest_document(&i, ts).unwrap();
+                }
+                started.elapsed() / reads
+            })
+            .await
+            .unwrap()
+        });
+        let started = std::time::Instant::now();
+        for _ in 0..reads {
+            persistence.latest_document(&id, ts).unwrap();
+        }
+        let plain = started.elapsed() / reads;
+        eprintln!("latest_document: {blocking:?} in a blocking task, {in_task:?} in a task, {plain:?} off any runtime");
     }
 
     /// A pool connection stops a statement that runs too long; a package install does not.
