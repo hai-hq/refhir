@@ -222,7 +222,7 @@ pub struct ClusterSection {
     /// Where a replica sends writes and reads that need a newer snapshot than it has.
     pub primary_url: Option<String>,
     /// Most Postgres connections to open (default 8). On SQLite, the read connections opened
-    /// next to the one writer (default 4).
+    /// next to the one writer (default: the CPU count, at least 4 and at most 16).
     pub db_pool: Option<usize>,
     /// How replicas hear of commits: `database` (default) or `primary`.
     pub commit_bus: Option<String>,

@@ -1480,7 +1480,7 @@ fn print_help() {
          database answers, and 503 {{\"status\":\"starting\"|\"unavailable\",\"reason\":...}} otherwise.\n\
          \n\
          --db-pool sets the most Postgres connections (default 8), or, on SQLite, the read\n\
-         connections next to the one writer (default 4).\n\
+         connections next to the one writer (default: the CPU count, from 4 to 16).\n\
          \n\
          Tenants: one Postgres database can hold many, each a separate FHIR server sharing its\n\
          tables. `refhir tenant create NAME` adds one, and --tenant NAME (or REFHIR_TENANT, or\n\

@@ -47,8 +47,9 @@ pub struct SqliteOptions {
 
 impl Default for SqliteOptions {
     fn default() -> Self {
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
         Self {
-            read_connections: 4,
+            read_connections: cores.clamp(4, 16),
         }
     }
 }

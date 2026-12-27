@@ -157,7 +157,7 @@ Installing the same version again, or a version older than the one the server ho
 | `--role primary\|standby\|replica` | What this process does next to others on one database (default `primary`; or `REFHIR_ROLE`). See [Several processes](clustering.md#several-processes-on-one-database) |
 | `--standby` | Same as `--role standby` |
 | `--primary-url url` | Where a replica sends writes (or `REFHIR_PRIMARY_URL`) |
-| `--db-pool n` | Most Postgres connections (default 8), or on SQLite the read connections next to its one writer (default 4); or `REFHIR_DB_POOL` |
+| `--db-pool n` | Most Postgres connections (default 8), or on SQLite the read connections next to its one writer (default: the CPU count, at least 4 and at most 16); or `REFHIR_DB_POOL` |
 | `REFHIR_DB_CHECKOUT_TIMEOUT` | The most seconds a request waits for a free database connection (default 30, `0` for no limit). After that, the request gets `503`. The SQLite writer always waits |
 | `REFHIR_DB_STATEMENT_TIMEOUT` | The most seconds one statement runs on a Postgres pool connection (default 300, `0` for no limit). A package install and a migration have no limit |
 | `--tenant name` | The tenant this process serves, in a Postgres database that many tenants share (`tenant` under `[database]`, or `REFHIR_TENANT`). See [Tenants](clustering.md#tenants-on-one-database) |

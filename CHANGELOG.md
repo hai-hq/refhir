@@ -182,6 +182,8 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   Postgres in one statement for each table. Large raw `Binary` uploads go to the object store as
   they arrive.
 - **The compose files publish ports on `127.0.0.1` only,** and the image runs as user 10001.
+- **SQLite opens more read connections on larger hosts.** The default is the CPU count, at least 4
+  and at most 16. Before, it was 4. Set `--db-pool` to change it.
 - **Release builds use thin LTO and one code generation unit.**
 - **TypeScript client: the `/sync` token goes in the subprotocol.** Set `tokenInQuery` to send it in
   the URL. The client refuses `http://` addresses unless you allow them.
