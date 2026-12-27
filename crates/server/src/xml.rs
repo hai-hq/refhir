@@ -25,6 +25,7 @@ pub fn from_json(value: &Value) -> String {
     let name = object
         .get("resourceType")
         .and_then(|item| item.as_str())
+        .filter(|name| is_name(name))
         .unwrap_or("Resource");
     let mut out = format!("<{name} xmlns=\"http://hl7.org/fhir\">");
     for (key, child) in object {
@@ -38,6 +39,9 @@ pub fn from_json(value: &Value) -> String {
 }
 
 fn write_child(out: &mut String, name: &str, value: &Value) {
+    if !is_name(name) {
+        return;
+    }
     match value {
         Value::Array(items) => {
             for item in items {
@@ -46,8 +50,10 @@ fn write_child(out: &mut String, name: &str, value: &Value) {
         }
         Value::Object(map) => {
             if let Some(div) = map.get("div").and_then(|item| item.as_str()) {
+                // As text: markup a client stored is never written into the document as markup.
                 out.push_str(&format!(
-                    "<{name}><div xmlns=\"http://www.w3.org/1999/xhtml\">{div}</div></{name}>"
+                    "<{name}><div xmlns=\"http://www.w3.org/1999/xhtml\">{}</div></{name}>",
+                    escape(div_content(div))
                 ));
                 return;
             }
@@ -78,6 +84,28 @@ fn escape(text: &str) -> String {
     text.replace('&', "&amp;")
         .replace('"', "&quot;")
         .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+/// What is inside a narrative's outer `<div>`.
+fn div_content(div: &str) -> &str {
+    let trimmed = div.trim();
+    if !trimmed.starts_with("<div") {
+        return div;
+    }
+    match (trimmed.find('>'), trimmed.rfind("</div>")) {
+        (Some(open), Some(close)) if open < close => &trimmed[open + 1..close],
+        _ => div,
+    }
+}
+
+/// Whether `name` can be written as an element name. A JSON key that cannot is left out.
+fn is_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.'))
 }
 
 /// How deep elements may nest: the same limit serde_json puts on a JSON body. Without one, a
@@ -252,5 +280,18 @@ mod tests {
         assert!(error.contains("deeper"), "{error}");
         let fine = "<Patient xmlns=\"http://hl7.org/fhir\"><active value=\"true\"/></Patient>";
         assert_eq!(super::to_json(fine).unwrap()["active"], true);
+    }
+
+    #[test]
+    fn narrative_and_names_cannot_write_markup() {
+        let xml = super::from_json(&serde_json::json!({
+            "resourceType": "Patient",
+            "text": {"status": "generated", "div": "<div xmlns=\"http://www.w3.org/1999/xhtml\"><script>x()</script></div>"},
+            "a><script>y()</script><b": "z",
+            "name": [{"family": "O'Neil <b>"}]
+        }));
+        assert!(!xml.contains("<script"), "{xml}");
+        assert!(xml.contains("&lt;script&gt;x()&lt;/script&gt;"), "{xml}");
+        assert!(xml.contains("O'Neil &lt;b&gt;"), "{xml}");
     }
 }

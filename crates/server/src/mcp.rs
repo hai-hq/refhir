@@ -329,7 +329,7 @@ pub(crate) async fn post(
     if !app.config.mcp.enabled {
         return StatusCode::NOT_FOUND.into_response();
     }
-    if let Some(refusal) = check_origin(&headers) {
+    if let Some(refusal) = crate::http::foreign_browser(&app, &headers).await {
         return refusal;
     }
     let auth = match caller(&app, &headers, query.as_deref(), auth) {
@@ -393,7 +393,7 @@ pub(crate) async fn get(
     if !app.config.mcp.enabled {
         return StatusCode::NOT_FOUND.into_response();
     }
-    if let Some(refusal) = check_origin(&headers) {
+    if let Some(refusal) = crate::http::foreign_browser(&app, &headers).await {
         return refusal;
     }
     if let Err(response) = caller(&app, &headers, query.as_deref(), auth) {
@@ -546,24 +546,6 @@ fn caller(
             StatusCode::UNAUTHORIZED.into_response(),
         )),
     }
-}
-
-/// A page another site opened must not reach a server on this machine through the browser (DNS
-/// rebinding): a request that says where it comes from is let in only from this server's own
-/// address.
-fn check_origin(headers: &HeaderMap) -> Option<Response> {
-    let origin = headers.get(header::ORIGIN)?.to_str().ok()?;
-    let host = headers
-        .get(header::HOST)
-        .and_then(|value| value.to_str().ok());
-    let origin_host = origin
-        .split_once("://")
-        .map(|(_, rest)| rest)
-        .unwrap_or(origin);
-    if Some(origin_host) == host {
-        return None;
-    }
-    Some((StatusCode::FORBIDDEN, "origin not allowed").into_response())
 }
 
 fn check_version(headers: &HeaderMap) -> Option<Response> {
