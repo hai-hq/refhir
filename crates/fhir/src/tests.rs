@@ -87,6 +87,7 @@ mod ingest_work;
 mod page_reads;
 mod quantity_units;
 mod reference_reads;
+mod search_caps;
 mod specialized_unions;
 mod total_count;
 
