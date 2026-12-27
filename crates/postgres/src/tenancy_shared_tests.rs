@@ -997,6 +997,7 @@ fn every_index_of_a_tenants_rows_is_in_the_disk_estimate() {
             "audit_log_by_ts: instance_id, ts",
             "audit_log_pkey: id",
             "documents_by_table_and_id: instance_id, table_id, id, ts",
+            "documents_by_table_and_ts: instance_id, table_id, ts, id",
             "documents_pkey: instance_id, ts, table_id, id",
             "indexes_by_ts: instance_id, ts",
             "indexes_pkey: instance_id, index_id, key, ts",

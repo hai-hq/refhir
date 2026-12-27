@@ -663,7 +663,7 @@ mod tests {
         assert!(!migration_report(&url).unwrap().can_start());
         assert_eq!(
             versions(&mut client),
-            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
             "nothing was written"
         );
     }

@@ -248,9 +248,12 @@ impl Measure<'_, '_> {
                 .sum()
         };
         let by_id = "documents_by_table_and_id";
+        // The same columns as `by_id` in another order, so entries of the same size.
+        let by_ts = "documents_by_table_and_ts";
         Ok(self.disk("documents", &HEAP, rows, total(1) / rows)
             + self.disk("documents_pkey", &BTREE, rows, total(2) / rows)
             + self.disk(by_id, &BTREE, rows, total(3) / rows)
+            + self.disk(by_ts, &BTREE, rows, total(3) / rows)
             + total(4))
     }
 
