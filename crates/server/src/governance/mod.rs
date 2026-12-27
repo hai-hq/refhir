@@ -51,6 +51,7 @@ use tokio::sync::Notify;
 
 use limiter::{Decision, Limiter};
 use meter::{Breach, Meter, Observation, Totals};
+use scope::Admission;
 
 pub use config::{
     AuditConfig, Cidr, ClientRate, Costs, GovernanceConfig, ProxyConfig, QuotaConfig, QuotaLimits,
@@ -333,49 +334,7 @@ impl Governance {
     /// Whether this request may go on: the caller's quota, then their rate. A refused request
     /// is marked on the scope so that it is counted as throttled and not as served.
     pub(crate) async fn admit(&self, scope: &RequestScope, class: Class) -> Result<(), Rejection> {
-        let config = &self.config;
-        scope.set_class(class);
-        let mut quota = None;
-        if config.quota.enabled && class.counts_toward_quota() {
-            let limits = scope.with_identity(|identity| {
-                identity.map(|identity| config.quota.for_client(&identity.client_id))
-            });
-            if let Some(limits) = limits.filter(QuotaLimits::any) {
-                let principal = scope.principal();
-                let now = now_ms();
-                self.meter
-                    .ensure_loaded(&self.store, &principal, now, config.quota.refresh)
-                    .await;
-                if let Some(breach) = self.meter.check(&principal, &limits, class, now) {
-                    scope.mark_throttled();
-                    return Err(Rejection::quota(&breach, now));
-                }
-                quota = Some((principal, now));
-            }
-        }
-        if config.rate_limit.enabled {
-            let (rate, burst) = scope.with_identity(|identity| self.limits_for(identity));
-            let cost = config.rate_limit.costs.of(class);
-            // A rate of zero exempts the caller, and a cost of zero the request.
-            if rate > 0.0 && cost > 0 {
-                let decision =
-                    self.limiter
-                        .take(&scope.limiter_key(), rate, burst, cost, self.now_nanos());
-                scope.set_decision(decision);
-                if !decision.allowed {
-                    scope.mark_throttled();
-                    return Err(Rejection::rate(decision));
-                }
-            }
-        }
-        // Counted now, before it is served, so that requests that arrive together cannot all
-        // pass the same check.
-        if let Some((principal, now)) = quota {
-            let reserved = Totals::requests_of(class, 1);
-            self.meter.reserve(&principal, reserved, now);
-            scope.add_reserved(reserved);
-        }
-        Ok(())
+        self.admit_with(scope, class, false).await
     }
 
     /// [`admit`](Self::admit), unless this request has already been let through. Work that has
@@ -386,11 +345,75 @@ impl Governance {
         scope: &RequestScope,
         class: Class,
     ) -> Result<(), Rejection> {
-        if scope.admitted() {
+        self.admit_with(scope, class, true).await
+    }
+
+    async fn admit_with(
+        &self,
+        scope: &RequestScope,
+        class: Class,
+        once: bool,
+    ) -> Result<(), Rejection> {
+        let config = &self.config;
+        let cost = config.rate_limit.costs.of(class);
+        let Some((quota, rate)) = scope.admitting(class, once, |mut caller| {
+            let quota = (config.quota.enabled && class.counts_toward_quota())
+                .then(|| {
+                    caller
+                        .identity
+                        .map(|identity| config.quota.for_client(&identity.client_id))
+                })
+                .flatten()
+                .filter(QuotaLimits::any)
+                .map(|limits| (limits, caller.principal()));
+            let rate = config
+                .rate_limit
+                .enabled
+                .then(|| self.limits_for(caller.identity))
+                // A rate of zero exempts the caller, and a cost of zero the request.
+                .filter(|&(rate, _)| rate > 0.0 && cost > 0)
+                .map(|(rate, burst)| (rate, burst, caller.limiter_key()));
+            (quota, rate)
+        }) else {
             return Ok(());
+        };
+        let mut admission = Admission {
+            admitted: once,
+            ..Admission::default()
+        };
+        let mut reserve = None;
+        if let Some((limits, principal)) = quota {
+            let now = now_ms();
+            self.meter
+                .ensure_loaded(&self.store, &principal, now, config.quota.refresh)
+                .await;
+            if let Some(breach) = self.meter.check(&principal, &limits, class, now) {
+                scope.admitted_as(Admission {
+                    throttled: true,
+                    ..Admission::default()
+                });
+                return Err(Rejection::quota(&breach, now));
+            }
+            reserve = Some((principal, now));
         }
-        self.admit(scope, class).await?;
-        scope.mark_admitted();
+        if let Some((rate, burst, key)) = rate {
+            let decision = self.limiter.take(&key, rate, burst, cost, self.now_nanos());
+            admission.decision = Some(decision);
+            if !decision.allowed {
+                admission.throttled = true;
+                admission.admitted = false;
+                scope.admitted_as(admission);
+                return Err(Rejection::rate(decision));
+            }
+        }
+        // Counted now, before it is served, so that requests that arrive together cannot all
+        // pass the same check.
+        if let Some((principal, now)) = reserve {
+            let reserved = Totals::requests_of(class, 1);
+            self.meter.reserve(&principal, reserved, now);
+            admission.reserved = reserved;
+        }
+        scope.admitted_as(admission);
         Ok(())
     }
 

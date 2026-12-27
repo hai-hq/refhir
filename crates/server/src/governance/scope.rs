@@ -82,6 +82,36 @@ pub(super) struct Settled {
     pub reserved: Totals,
 }
 
+/// The caller as [`Governance::admit`] reads them.
+pub(super) struct Admitting<'a> {
+    pub identity: Option<&'a Identity>,
+    principal: &'a Option<Arc<str>>,
+    limiter_key: &'a mut Option<Arc<str>>,
+    remote_ip: Option<IpAddr>,
+}
+
+impl Admitting<'_> {
+    pub fn principal(&self) -> Arc<str> {
+        self.principal.clone().unwrap_or_else(anonymous)
+    }
+
+    pub fn limiter_key(&mut self) -> Arc<str> {
+        let remote_ip = self.remote_ip;
+        self.limiter_key
+            .get_or_insert_with(|| ip_key(remote_ip).into())
+            .clone()
+    }
+}
+
+/// What [`Governance::admit`] decided.
+#[derive(Default)]
+pub(super) struct Admission {
+    pub throttled: bool,
+    pub decision: Option<Decision>,
+    pub reserved: Totals,
+    pub admitted: bool,
+}
+
 /// One request, or one message on a long-lived connection.
 pub struct RequestScope {
     pub request_id: String,
@@ -151,9 +181,37 @@ impl RequestScope {
             .clone()
     }
 
-    /// Note the class the request was admitted as.
-    pub(super) fn set_class(&self, class: Class) {
-        self.state.lock().expect("scope").class = Some(class);
+    /// Note `class`, then `read` the caller, under one lock. `None` when `once` and the request
+    /// was already admitted.
+    pub(super) fn admitting<R>(
+        &self,
+        class: Class,
+        once: bool,
+        read: impl FnOnce(Admitting<'_>) -> R,
+    ) -> Option<R> {
+        let mut state = self.state.lock().expect("scope");
+        if once && state.admitted {
+            return None;
+        }
+        let state = &mut *state;
+        state.class = Some(class);
+        Some(read(Admitting {
+            identity: state.identity.as_ref(),
+            principal: &state.principal,
+            limiter_key: &mut state.limiter_key,
+            remote_ip: self.remote_ip,
+        }))
+    }
+
+    /// Record what [`Governance::admit`] decided, under one lock.
+    pub(super) fn admitted_as(&self, admission: Admission) {
+        let mut state = self.state.lock().expect("scope");
+        state.throttled |= admission.throttled;
+        if admission.decision.is_some() {
+            state.decision = admission.decision;
+        }
+        state.reserved.add(admission.reserved);
+        state.admitted |= admission.admitted;
     }
 
     pub(super) fn class(&self) -> Option<Class> {
@@ -217,14 +275,6 @@ impl RequestScope {
         self.state.lock().expect("scope").throttled
     }
 
-    pub fn admitted(&self) -> bool {
-        self.state.lock().expect("scope").admitted
-    }
-
-    pub fn mark_admitted(&self) {
-        self.state.lock().expect("scope").admitted = true;
-    }
-
     /// The request was sent on to the primary. It is still logged here, as a request this
     /// process received, but the primary counts and audits what it does: counted here too, a
     /// forwarded write would use up twice its quota and leave two audit rows.
@@ -234,10 +284,6 @@ impl RequestScope {
 
     pub fn forwarded(&self) -> bool {
         self.state.lock().expect("scope").forwarded
-    }
-
-    pub fn set_decision(&self, decision: Decision) {
-        self.state.lock().expect("scope").decision = Some(decision);
     }
 
     pub fn decision(&self) -> Option<Decision> {
