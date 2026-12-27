@@ -813,38 +813,37 @@ impl Transaction {
             .collect()
     }
 
-    pub(crate) fn occ_keys(&self) -> Vec<(IndexId, Vec<u8>)> {
-        let mut keys = Vec::new();
-        for write in self.writes.values() {
-            keys.extend(diff_keys(write).1);
-        }
-        keys
+    /// The index rows the writes add and remove, worked out once for the commit: their keys are
+    /// what it checks for conflicts, and the rows are what `log_entries` writes.
+    pub(crate) fn index_drafts(&self) -> Vec<IndexDraft> {
+        self.writes.values().flat_map(diff_keys).collect()
     }
 
     pub(crate) fn log_entries(
         &self,
         ts: Timestamp,
+        drafts: Vec<IndexDraft>,
     ) -> (Vec<DocumentLogEntry>, Vec<PersistenceIndexEntry>) {
-        let mut documents = Vec::new();
-        let mut indexes = Vec::new();
-        for write in self.writes.values() {
-            if !write.index_only {
-                documents.push(DocumentLogEntry {
-                    ts,
-                    id: DocumentId::new(write.tablet.clone(), write.id.as_bytes()),
-                    value: write.new_json.clone(),
-                    prev_ts: write.prev_ts,
-                });
-            }
-            for draft in diff_keys(write).0 {
-                indexes.push(PersistenceIndexEntry {
-                    ts,
-                    index_id: draft.index_id,
-                    key: draft.key,
-                    value: draft.value,
-                });
-            }
-        }
+        let documents = self
+            .writes
+            .values()
+            .filter(|write| !write.index_only)
+            .map(|write| DocumentLogEntry {
+                ts,
+                id: DocumentId::new(write.tablet.clone(), write.id.as_bytes()),
+                value: write.new_json.clone(),
+                prev_ts: write.prev_ts,
+            })
+            .collect();
+        let mut indexes: Vec<PersistenceIndexEntry> = drafts
+            .into_iter()
+            .map(|draft| PersistenceIndexEntry {
+                ts,
+                index_id: draft.index_id,
+                key: draft.key,
+                value: draft.value,
+            })
+            .collect();
         // In primary-key order, so the inserts walk each B-tree once instead of jumping between
         // its pages. Documents are in that order already: `writes` is keyed by (tablet, id).
         indexes.sort_unstable_by(|left, right| {
@@ -867,37 +866,34 @@ pub struct WrittenId {
     pub id: String,
 }
 
-struct IndexDraft {
-    index_id: IndexId,
-    key: Vec<u8>,
+pub(crate) struct IndexDraft {
+    pub(crate) index_id: IndexId,
+    pub(crate) key: Vec<u8>,
     value: Option<DocumentId>,
 }
 
-fn diff_keys(write: &BufferedWrite) -> (Vec<IndexDraft>, Vec<(IndexId, Vec<u8>)>) {
-    let new_set: BTreeSet<_> = write.new_keys.iter().cloned().collect();
-    let old_set: BTreeSet<_> = write.old_keys.iter().cloned().collect();
+fn diff_keys(write: &BufferedWrite) -> Vec<IndexDraft> {
+    let new_set: BTreeSet<_> = write.new_keys.iter().collect();
+    let old_set: BTreeSet<_> = write.old_keys.iter().collect();
     let mut drafts = Vec::new();
-    let mut occ = Vec::new();
     for (index_id, key) in old_set.difference(&new_set) {
         drafts.push(IndexDraft {
             index_id: index_id.clone(),
             key: key.clone(),
             value: None,
         });
-        occ.push((index_id.clone(), key.clone()));
     }
     if write.index_only || write.new_json.is_some() {
         let doc_id = DocumentId::new(write.tablet.clone(), write.id.as_bytes());
-        for (index_id, key) in &new_set {
+        for (index_id, key) in new_set {
             drafts.push(IndexDraft {
                 index_id: index_id.clone(),
                 key: key.clone(),
                 value: Some(doc_id.clone()),
             });
-            occ.push((index_id.clone(), key.clone()));
         }
     }
-    (drafts, occ)
+    drafts
 }
 
 /// One call to storage that read `rows` index rows.

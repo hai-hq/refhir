@@ -663,7 +663,11 @@ impl Database {
             Some(hook) => Some(hook.before_commit(&mut tx)?),
             None => None,
         };
-        let keys = tx.occ_keys();
+        let drafts = tx.index_drafts();
+        let keys: Vec<(IndexId, Vec<u8>)> = drafts
+            .iter()
+            .map(|draft| (draft.index_id.clone(), draft.key.clone()))
+            .collect();
         let begin_ts = tx.begin_timestamp();
         let read_intervals = tx.read_set().interval_count() as u64;
         work::add(|work| work.read_intervals += read_intervals);
@@ -697,7 +701,7 @@ impl Database {
         );
         tx.stamp_new_json(commit_ts, &mut stamp);
         let written = tx.written_documents();
-        let (documents, indexes) = tx.log_entries(commit_ts);
+        let (documents, indexes) = tx.log_entries(commit_ts, drafts);
         let persisting = Instant::now();
         work::add(|work| {
             work.calls += 1;
@@ -1267,6 +1271,45 @@ mod tests {
         );
     }
 
+    /// Updates that move 20 index keys each, in memory: `cargo test -p refhir-database --release
+    /// -- --ignored --nocapture commit_cost_in_memory`.
+    #[test]
+    #[ignore]
+    fn commit_cost_in_memory() {
+        let db = memory_db();
+        let keys = |round: u32| -> Vec<(IndexId, Vec<u8>)> {
+            (0..20)
+                .map(|i| {
+                    (
+                        IndexId::new(&format!("t/i{i}")),
+                        format!("{round}-{i}").into_bytes(),
+                    )
+                })
+                .collect()
+        };
+        let mut prev: Option<Timestamp> = None;
+        let rounds = 5_000u32;
+        let started = std::time::Instant::now();
+        for round in 0..rounds {
+            let mut tx = db.begin();
+            tx.stage_put(Put {
+                tablet: tablet(),
+                id: "one".into(),
+                json: json!({"id": "one", "round": round}),
+                new_keys: keys(round),
+                old_keys: if round == 0 {
+                    Vec::new()
+                } else {
+                    keys(round - 1)
+                },
+                prev_ts: prev,
+            })
+            .unwrap();
+            prev = Some(db.commit(tx).unwrap());
+        }
+        eprintln!("commit in memory: {:?} each", started.elapsed() / rounds);
+    }
+
     /// One commit after another on a file: `cargo test -p refhir-database --release -- --ignored
     /// --nocapture commit_cost_on_a_file`.
     #[test]
@@ -1308,7 +1351,8 @@ mod tests {
             .unwrap();
         }
         let ts = Timestamp::from_u64(7).unwrap();
-        let (documents, indexes) = tx.log_entries(ts);
+        let drafts = tx.index_drafts();
+        let (documents, indexes) = tx.log_entries(ts, drafts);
         let keys: Vec<_> = indexes
             .iter()
             .map(|row| (row.index_id.clone(), row.key.clone()))
