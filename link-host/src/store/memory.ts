@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 
-import { NameTaken, type AccessEntry, type Link, type LinkTx, type Store, type StoredClient, type SweepCounts } from '../types.js';
+import { NameTaken, QuotaExceeded, type AccessEntry, type Link, type LinkTx, type Store, type StoredClient, type SweepCounts } from '../types.js';
 import { endOf, inTurns, listed, newerFirst } from './shared.js';
 
 /** Links and files in memory, which a restart loses: for trying a host out, and for tests. */
@@ -13,6 +13,11 @@ export function memoryStore({ now = () => Date.now() }: { now?: () => number } =
   const nameTaken = (name: string, id: string) => [...clients.values()].some((client) => client.name === name && client.id !== id);
   // Changes to one link take turns, which is what a lock on its row is in a database.
   const inTurn = inTurns();
+  const bytesOf = (clientId: string) => {
+    let total = 0;
+    for (const link of links.values()) if (link.clientId === clientId) for (const file of link.files) total += file.bytes;
+    return total;
+  };
   const dropFiles = (id: string) => {
     for (const key of [...files.keys()]) if (key.startsWith(`${id}/`)) files.delete(key);
   };
@@ -35,8 +40,10 @@ export function memoryStore({ now = () => Date.now() }: { now?: () => number } =
         const putFiles: Array<[string, string]> = [];
         const entries: Array<[AccessEntry, number]> = [];
         let cleared = false;
+        let most = 0;
         const tx: LinkTx = {
-          async putFile(file, text) {
+          async putFile(file, text, limit) {
+            if (limit) most = most ? Math.min(most, limit) : limit;
             link?.files.push(file);
             putFiles.push([file.id, text]);
           },
@@ -50,6 +57,10 @@ export function memoryStore({ now = () => Date.now() }: { now?: () => number } =
           },
         };
         const result = await change(link, tx);
+        if (link && most && putFiles.length) {
+          const others = bytesOf(link.clientId!) - (stored?.files.reduce((total, file) => total + file.bytes, 0) ?? 0);
+          if (others + link.files.reduce((total, file) => total + file.bytes, 0) > most) throw new QuotaExceeded();
+        }
         if (link) {
           links.set(id, link);
           if (cleared) dropFiles(id);
@@ -61,6 +72,10 @@ export function memoryStore({ now = () => Date.now() }: { now?: () => number } =
     },
     async getFile(id, name) {
       return files.get(`${id}/${name}`) ?? null;
+    },
+    async getLiveFile(id, name, moment) {
+      const link = links.get(id);
+      return link && endOf(link, moment) === null ? (files.get(`${id}/${name}`) ?? null) : null;
     },
     async listAccess(id) {
       return structuredClone(access.get(id) ?? []);
@@ -110,9 +125,9 @@ export function memoryStore({ now = () => Date.now() }: { now?: () => number } =
       let count = 0;
       let bytes = 0;
       for (const link of links.values()) {
-        if (link.clientId !== clientId || endOf(link, moment) !== null) continue;
-        count += 1;
+        if (link.clientId !== clientId) continue;
         bytes += link.files.reduce((total, file) => total + file.bytes, 0);
+        if (endOf(link, moment) === null) count += 1;
       }
       return { links: count, bytes };
     },

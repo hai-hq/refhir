@@ -49,11 +49,11 @@ export interface AccessEntry {
   userAgent?: string;
 }
 
-/** What one client's live links hold. */
+/** What one client holds. */
 export interface Usage {
   /** Links that can be served. */
   links: number;
-  /** The bytes of their files. */
+  /** The bytes of every file its links still hold, live or not, until the files are deleted. */
   bytes: number;
 }
 
@@ -69,8 +69,9 @@ export interface SweepCounts {
 
 /** What `Store.update` lets a change do to the link it holds, besides changing the link's own fields. */
 export interface LinkTx {
-  /** Keeps a file on the link, and adds it to `link.files`. */
-  putFile(file: FileEntry, text: string): Promise<void>;
+  /** Keeps a file on the link, and adds it to `link.files`. With `most`, `update` throws
+   * `QuotaExceeded`, and keeps nothing, if the files of the link's client would hold more bytes. */
+  putFile(file: FileEntry, text: string, most?: number): Promise<void>;
   /** Deletes every file of the link, and empties `link.files`. */
   removeFiles(): Promise<void>;
   /** Notes who asked, and keeps only the latest `keep` entries. */
@@ -95,6 +96,9 @@ export interface Store {
   get(id: string): Promise<Link | null>;
   update<T>(id: string, change: (link: Link | null, tx: LinkTx) => Promise<T> | T): Promise<T>;
   getFile(id: string, name: string): Promise<string | null>;
+  /** A file of a link that can be served at `now`, in one read. Optional: without it the host reads
+   * the link, then the file. */
+  getLiveFile?(id: string, name: string, now: number): Promise<string | null>;
   /** The latest entries, oldest first. */
   listAccess(id: string): Promise<AccessEntry[]>;
   /** A secret of the host's, made the first time anyone asks and the same for everyone after. */
@@ -109,7 +113,7 @@ export interface Store {
   /** A client's links, newest first, `limit` at most, and only those made before `before` when it is
    * given (the last of the page before). Links that have ended are listed until they are forgotten. */
   listLinks(clientId: string, page: { limit: number; before?: { createdAt: number; id: string } }): Promise<LinkListed[]>;
-  /** How many of a client's links can be served at `now`, and the bytes of their files. */
+  /** How many of a client's links can be served at `now`, and the bytes of the files it holds. */
   usage(clientId: string, now: number): Promise<Usage>;
 
   /** Clients made over the admin API. A name is one client's: a second is `NameTaken`. */
@@ -132,6 +136,9 @@ export interface Store {
 
 /** The store could not take the work in time. The host answers 503, and the caller may try again. */
 export class StoreBusy extends Error {}
+
+/** A file would take its client over the bytes it may keep. */
+export class QuotaExceeded extends Error {}
 
 /** Another client has that name. */
 export class NameTaken extends Error {}
@@ -249,6 +256,11 @@ export interface HostOptions {
   retainSeconds?: number;
   sweepIntervalSeconds?: number;
   accessKept?: number;
+  /** The largest file a manifest embeds, whatever `embeddedLengthMax` the receiver asks for. A larger
+   * one is given by `location`. */
+  maxEmbeddedBytes?: number;
+  /** The most bytes of files one manifest embeds together. The rest are given by `location`. */
+  maxEmbeddedTotalBytes?: number;
   maxConcurrent?: number;
   trustProxy?: number;
   /** The addresses and ranges of the proxies in front: `X-Forwarded-For` is read only from a request

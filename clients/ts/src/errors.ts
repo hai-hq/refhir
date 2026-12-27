@@ -1,10 +1,20 @@
 import type { JsonValue } from "./types.js";
 
+/** The longest an error message quotes a server's answer. */
+export const MAX_MESSAGE_BODY = 300;
+
+/** Cut `text` to `MAX_MESSAGE_BODY` characters for a message. */
+export function clip(text: string): string {
+  if (text.length <= MAX_MESSAGE_BODY) return text;
+  return `${text.slice(0, MAX_MESSAGE_BODY)}... (${text.length} chars)`;
+}
+
+/** A failed mutation. `message` holds the start of the outcome; `outcome` holds all of it. */
 export class OutcomeError extends Error {
   readonly outcome: JsonValue;
 
   constructor(outcome: JsonValue) {
-    super(`refhir: ${JSON.stringify(outcome)}`);
+    super(`refhir: ${clip(JSON.stringify(outcome) ?? String(outcome))}`);
     this.name = "OutcomeError";
     this.outcome = outcome;
   }
@@ -28,7 +38,7 @@ export class HttpError extends Error {
  * the session ends rather than dial a server that has said the token does not stand.
  *
  * Only Node can see this. A browser's WebSocket does not say why a handshake failed, so there the
- * client keeps retrying with backoff.
+ * client retries with backoff and ends the session with `SocketOpenError` after repeated failures.
  */
 export class UpgradeError extends HttpError {
   /** What the server's `Retry-After` header asked for, in milliseconds; 0 when it did not. */
@@ -104,6 +114,17 @@ export class QueryError extends Error {
     this.path = path;
     this.code = code;
     this.detail = detail;
+  }
+}
+
+/**
+ * The browser `/sync` socket closed before it opened. A browser does not say why, so the client
+ * ends the session with this error after ten such closes in a row.
+ */
+export class SocketOpenError extends Error {
+  constructor(message = "refhir: the /sync socket closed before it opened") {
+    super(message);
+    this.name = "SocketOpenError";
   }
 }
 

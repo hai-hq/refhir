@@ -21,6 +21,7 @@ import { createMetrics } from './metrics.js';
 import { isLive } from './store/shared.js';
 import {
   NameTaken,
+  QuotaExceeded,
   StoreBusy,
   type AccessEntry,
   type Client,
@@ -36,7 +37,7 @@ import {
   type SweepCounts,
   type Verdict,
 } from './types.js';
-import { PRIVATE_RANGES, addressList, base64url, callerKey, clientAddress, same, sha256 } from './util.js';
+import { PRIVATE_RANGES, addressList, base64url, callerKey, callerPrefix, clientAddress, same, sha256 } from './util.js';
 
 const scryptAsync = promisify(scrypt) as (password: string, salt: Buffer, keylen: number) => Promise<Buffer>;
 
@@ -51,6 +52,7 @@ const CLIENT_NAME = /^[A-Za-z0-9][\w.@:-]{0,99}$/;
 const END_BATCH = 500;
 const LIST_LIMIT = 100;
 const LIST_MOST = 1000;
+const READY_CACHE_MS = 1000;
 
 /** What a host does when it is not told otherwise. */
 export const DEFAULTS = Object.freeze({
@@ -65,6 +67,8 @@ export const DEFAULTS = Object.freeze({
   retainSeconds: 30 * DAY,
   sweepIntervalSeconds: 600,
   accessKept: 100,
+  maxEmbeddedBytes: 512 * 1024,
+  maxEmbeddedTotalBytes: 1024 * 1024,
   maxConcurrent: 200,
   trustProxy: 0,
   rateLimits: Object.freeze({ public: 120, perLink: 60, management: 300, create: 60, authFailures: 10 }) as RateLimits,
@@ -104,15 +108,17 @@ function reply(status: number, body?: unknown, type = 'application/json', extra:
   return new Response(payload, { status, headers });
 }
 
-// A compact JWE that is direct and A256GCM, as the specification asks of a file. The host cannot
-// open it; this only keeps a file that was never encrypted from being stored by mistake.
+// A compact JWE that is direct and A256GCM, as the specification asks of a file: a protected header
+// that says so, no encrypted key, a 96-bit IV and a 128-bit tag. The host cannot open it, so this
+// cannot tell ciphertext from anything else of that shape: it keeps a file that was never encrypted
+// from being stored by mistake.
 function looksEncrypted(text: string): boolean {
   const parts = text.split('.');
-  if (parts.length !== 5 || parts[1] !== '') return false;
+  if (parts.length !== 5 || parts[1] !== '' || parts[2]!.length !== 16 || parts[4]!.length !== 22) return false;
   if (parts.some((part, index) => index !== 1 && !/^[A-Za-z0-9_-]+$/.test(part))) return false;
   try {
-    const header = JSON.parse(Buffer.from(parts[0]!, 'base64url').toString('utf8')) as { alg?: string; enc?: string };
-    return header.alg === 'dir' && header.enc === 'A256GCM';
+    const header = JSON.parse(Buffer.from(parts[0]!, 'base64url').toString('utf8')) as { alg?: string; enc?: string } | null;
+    return header?.alg === 'dir' && header.enc === 'A256GCM';
   } catch {
     return false;
   }
@@ -231,6 +237,8 @@ export async function createHost(options: HostOptions): Promise<Host> {
     retainSeconds = DEFAULTS.retainSeconds,
     sweepIntervalSeconds = DEFAULTS.sweepIntervalSeconds,
     accessKept = DEFAULTS.accessKept,
+    maxEmbeddedBytes = DEFAULTS.maxEmbeddedBytes,
+    maxEmbeddedTotalBytes = DEFAULTS.maxEmbeddedTotalBytes,
     maxConcurrent = DEFAULTS.maxConcurrent,
     trustProxy = DEFAULTS.trustProxy,
     trustedProxies,
@@ -271,8 +279,16 @@ export async function createHost(options: HostOptions): Promise<Host> {
     perLink: rateLimiter({ limit: rateLimits.perLink, now }),
     management: rateLimiter({ limit: rateLimits.management, now }),
     create: rateLimiter({ limit: rateLimits.create, now }),
-    // A shut-out is not forgotten to make room: a flood of new addresses cannot lift one.
-    authFailures: rateLimiter({ limit: rateLimits.authFailures, windowSeconds: 300, now, evict: false }),
+    // A shut-out is not forgotten to make room: a flood of new addresses cannot lift one. When it is
+    // full, new callers are counted by their network, so a flood shuts out its own network only.
+    authFailures: rateLimiter({
+      limit: rateLimits.authFailures,
+      windowSeconds: 300,
+      now,
+      evict: false,
+      overflowKey: callerPrefix,
+      onOverflow: () => metrics.count('shl_rate_limit_overflow_total', { bucket: 'auth-failures' }),
+    }),
   };
   const limited = (bucket: string, limit: Limit) => {
     if (limit.ok) return;
@@ -568,21 +584,28 @@ export async function createHost(options: HostOptions): Promise<Host> {
     }
     const owner = ownerOf(first);
     const most = (await ownerPolicy(owner)).maxStoredBytes;
-    // Counted before the file is kept, so files put at the same moment may go a little over.
-    if (most && (await store.usage(owner, seconds())).bytes + text.length > most) {
+    const overQuota = () => {
       metrics.count('shl_refused_total', { reason: 'stored-bytes' });
-      throw new Refused(413, {
-        error: `the live links of this client would hold more than the ${most} bytes it may keep: switch some off, or wait for them to end`,
+      return new Refused(413, {
+        error: `the links of this client would hold more than the ${most} bytes it may keep: switch some off, or wait for them to end`,
       });
+    };
+    // A first look, before the link is held: the store checks again as it keeps the file.
+    if (most && (await store.usage(owner, seconds())).bytes + text.length > most) throw overQuota();
+    let outcome: { refused?: Refused; fileId?: string };
+    try {
+      outcome = await store.update(id, async (link, tx) => {
+        if (!live(link)) return { refused: notYours(null) };
+        if (!manages(link, c)) return { refused: notYours(link) };
+        if (link.files.length >= link.maxFiles) return { refused: full() };
+        const fileId = `f${link.files.length}`;
+        await tx.putFile({ id: fileId, contentType, bytes: text.length }, text, most || undefined);
+        return { fileId };
+      });
+    } catch (error) {
+      if (error instanceof QuotaExceeded) throw overQuota();
+      throw error;
     }
-    const outcome = await store.update(id, async (link, tx) => {
-      if (!live(link)) return { refused: notYours(null) };
-      if (!manages(link, c)) return { refused: notYours(link) };
-      if (link.files.length >= link.maxFiles) return { refused: full() };
-      const fileId = `f${link.files.length}`;
-      await tx.putFile({ id: fileId, contentType, bytes: text.length }, text);
-      return { fileId };
-    });
     if (outcome.refused) throw outcome.refused;
     metrics.count('shl_files_stored_total');
     emit('file.stored', { id, fileId: outcome.fileId, bytes: text.length });
@@ -611,43 +634,61 @@ export async function createHost(options: HostOptions): Promise<Host> {
   // The manifest, or with `direct` the file itself (the U flag), for whoever has the address.
   async function open(c: C, ctx: Ctx, id: string, who: { recipient: string; passcode?: unknown; direct?: boolean }) {
     ctx.link = id;
-    const seen = await store.get(id);
-    if (!live(seen) || (who.direct && (seen.passcode || seen.files.length !== 1))) {
-      metrics.count('shl_manifest_total', { outcome: 'not_found' });
-      throw notFound();
-    }
-    try {
-      await permitted(authorizeManifest, { link: describe(seen), recipient: who.recipient, ip: ctx.ip, request: c.req.raw });
-    } catch (error) {
-      metrics.count('shl_manifest_total', { outcome: 'denied' });
-      emit('manifest.denied', { id, recipient: who.recipient, ip: ctx.ip, reason: 'recipient' });
-      throw error;
+    const unservable = (link: Link | null): boolean => !live(link) || Boolean(who.direct && (link.passcode || link.files.length !== 1));
+    const guess = typeof who.passcode === 'string' && who.passcode ? who.passcode : null;
+    // The passcode is hashed before the link is held, so a slow hash does not hold the link's row.
+    let hashed: { salt: string; given: Buffer } | null = null;
+    const hash = async (salt: string) => ({ salt, given: await scryptAsync(guess!, Buffer.from(salt, 'hex'), 32) });
+    // The link is read first only for a hook to judge.
+    if (authorizeManifest) {
+      const seen = await store.get(id);
+      if (unservable(seen)) {
+        metrics.count('shl_manifest_total', { outcome: 'not_found' });
+        throw notFound();
+      }
+      try {
+        await permitted(authorizeManifest, { link: describe(seen!), recipient: who.recipient, ip: ctx.ip, request: c.req.raw });
+      } catch (error) {
+        metrics.count('shl_manifest_total', { outcome: 'denied' });
+        emit('manifest.denied', { id, recipient: who.recipient, ip: ctx.ip, reason: 'recipient' });
+        throw error;
+      }
+      if (seen!.passcode && guess && !who.direct) hashed = await hash(seen!.passcode.salt);
     }
     type Opened =
       | { result: 'opened'; files: Link['files'] }
+      | { result: 'hash'; salt: string }
       | { result: 'not_found' | 'passcode_required' | 'wrong_passcode'; refused: Refused; ended?: string };
-    const outcome = await store.update<Opened>(id, async (link, tx) => {
-      if (!live(link)) return { refused: notFound(), result: 'not_found' };
-      if (link.passcode && !who.direct) {
+    const attempt = () => store.update<Opened>(id, async (link, tx) => {
+      if (unservable(link)) return { refused: notFound(), result: 'not_found' };
+      if (link!.passcode && !who.direct) {
         // A request with no passcode is not a guess, so it does not use an attempt up.
-        if (typeof who.passcode !== 'string' || !who.passcode) {
-          return { refused: new Refused(401, { remainingAttempts: link.attemptsLeft }), result: 'passcode_required' };
+        if (!guess) {
+          return { refused: new Refused(401, { remainingAttempts: link!.attemptsLeft }), result: 'passcode_required' };
         }
-        const given = await scryptAsync(who.passcode, Buffer.from(link.passcode.salt, 'hex'), 32);
-        if (!timingSafeEqual(given, Buffer.from(link.passcode.hash, 'hex'))) {
-          link.attemptsLeft -= 1;
-          await record(link, tx, ctx, c, who.recipient, 'wrong-passcode');
-          const ended = link.attemptsLeft <= 0 ? await switchOff(link, tx, 'attempts') : undefined;
+        if (hashed?.salt !== link!.passcode.salt) return { result: 'hash', salt: link!.passcode.salt };
+        const given = hashed.given;
+        if (!timingSafeEqual(given, Buffer.from(link!.passcode.hash, 'hex'))) {
+          link!.attemptsLeft -= 1;
+          await record(link!, tx, ctx, c, who.recipient, 'wrong-passcode');
+          const ended = link!.attemptsLeft <= 0 ? await switchOff(link!, tx, 'attempts') : undefined;
           return {
-            refused: new Refused(401, { remainingAttempts: Math.max(link.attemptsLeft, 0) }),
+            refused: new Refused(401, { remainingAttempts: Math.max(link!.attemptsLeft, 0) }),
             result: 'wrong_passcode',
             ...(ended ? { ended } : {}),
           };
         }
       }
-      await record(link, tx, ctx, c, who.recipient, 'opened');
-      return { result: 'opened', files: link.files.map((file) => ({ ...file })) };
+      await record(link!, tx, ctx, c, who.recipient, 'opened');
+      return { result: 'opened', files: link!.files.map((file) => ({ ...file })) };
     });
+    let outcome = await attempt();
+    // A salt is never changed, so this runs once at most.
+    for (let tries = 0; outcome.result === 'hash' && tries < 2; tries += 1) {
+      hashed = await hash(outcome.salt);
+      outcome = await attempt();
+    }
+    if (outcome.result === 'hash') throw new StoreBusy(`link ${id.slice(0, 8)} keeps changing`);
     metrics.count('shl_manifest_total', { outcome: outcome.result });
     if (outcome.result !== 'opened') {
       if (outcome.result === 'wrong_passcode') {
@@ -672,14 +713,18 @@ export async function createHost(options: HostOptions): Promise<Host> {
     }
     limited('link', limiters.perLink.hit(id));
     const files = await open(c, ctx, id, { recipient, passcode: asked.passcode });
-    const embeddedLengthMax = asked.embeddedLengthMax;
+    const asks = asked.embeddedLengthMax;
+    // The host's own caps bound what one answer holds in memory, whatever the receiver asks for.
+    const each = typeof asks === 'number' && Number.isInteger(asks) ? Math.min(asks, maxEmbeddedBytes) : -1;
+    let room = maxEmbeddedTotalBytes;
     const listed: Array<{ contentType: string; embedded?: string; location?: string }> = [];
     for (const file of files) {
       const entry: { contentType: string; embedded?: string; location?: string } = { contentType: file.contentType };
-      if (typeof embeddedLengthMax === 'number' && Number.isInteger(embeddedLengthMax) && file.bytes <= embeddedLengthMax) {
+      if (file.bytes <= each && file.bytes <= room) {
         const text = await store.getFile(id, file.id);
         if (text === null) throw notFound();
         entry.embedded = text;
+        room -= file.bytes;
       } else {
         entry.location = `${base(c)}/shl/${id}/file/${file.id}?ticket=${ticketFor(id, file.id)}`;
       }
@@ -910,9 +955,12 @@ export async function createHost(options: HostOptions): Promise<Host> {
   async function serveFile(c: C, ctx: Ctx): Promise<Response> {
     const id = c.req.param('id')!;
     const fileId = c.req.param('file') ?? '';
-    const link = await store.get(id);
-    if (!FILE_ID.test(fileId) || !live(link) || !ticketHolds(id, fileId, c.req.query('ticket'))) throw notFound();
-    const text = await store.getFile(id, fileId);
+    if (!FILE_ID.test(fileId) || !ticketHolds(id, fileId, c.req.query('ticket'))) throw notFound();
+    const text = store.getLiveFile
+      ? await store.getLiveFile(id, fileId, seconds())
+      : live(await store.get(id))
+        ? await store.getFile(id, fileId)
+        : null;
     if (text === null) throw notFound();
     ctx.link = id;
     metrics.count('shl_files_served_total');
@@ -923,6 +971,7 @@ export async function createHost(options: HostOptions): Promise<Host> {
   let inFlight = 0;
   let draining = false;
   let lastSweep: SweepCounts | null = null;
+  let readiness: { at: number; ok: Promise<boolean> } | null = null;
 
   const remoteOf = options.remoteAddress ?? ((c: Context) => getConnInfo(c).remote.address);
   const addressOf = (c: C) => {
@@ -933,6 +982,13 @@ export async function createHost(options: HostOptions): Promise<Host> {
       peer = undefined;
     }
     return clientAddress(peer, c.req.header('x-forwarded-for'), trustProxy, fromProxy);
+  };
+  // A proxy that the host was not told of makes every caller one caller: said once.
+  let proxyUnsaid = !trustProxy;
+  const warnProxy = (c: C) => {
+    if (!proxyUnsaid || !c.req.header('x-forwarded-for')) return;
+    proxyUnsaid = false;
+    log('warn', 'a request came through a proxy and TRUST_PROXY is 0: every caller counts as the proxy, and shares one rate limit. Set TRUST_PROXY.');
   };
 
   const securityHeaders: Record<string, string> = {
@@ -973,6 +1029,7 @@ export async function createHost(options: HostOptions): Promise<Host> {
     inFlight += 1;
     let response: Response;
     try {
+      if (proxyUnsaid) warnProxy(c);
       ctx.ip = addressOf(c);
       ctx.caller = callerKey(ctx.ip);
       await next();
@@ -1028,13 +1085,20 @@ export async function createHost(options: HostOptions): Promise<Host> {
     healthz: () => reply(200, { status: 'ok' }),
     readyz: async () => {
       if (draining) return reply(503, { status: 'draining' });
-      try {
-        await store.ping();
-      } catch (error) {
-        log('error', 'the store cannot take a write', { error: failure(error) });
-        return reply(503, { status: 'unavailable' });
+      // Probes within a second share one look at the store, so a flood of them does not reach it.
+      if (!readiness || now() - readiness.at >= READY_CACHE_MS) {
+        readiness = {
+          at: now(),
+          ok: store.ping().then(
+            () => true,
+            (error) => {
+              log('error', 'the store cannot take a write', { error: failure(error) });
+              return false;
+            },
+          ),
+        };
       }
-      return reply(200, { status: 'ready' });
+      return (await readiness.ok) ? reply(200, { status: 'ready' }) : reply(503, { status: 'unavailable' });
     },
     metrics: (c, ctx) => {
       if (!metricsToken) throw notFound();

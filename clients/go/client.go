@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/rand/v2"
+	"net"
 	"net/http"
 	"net/url"
 	"slices"
@@ -12,6 +14,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/coder/websocket"
 )
@@ -28,6 +31,11 @@ var (
 	// while it dials again after the connection dropped. Nothing was written, so it is safe to try
 	// again once Connected reports true.
 	ErrNotSent = errors.New("refhir: disconnected: the mutation was not sent")
+
+	// ErrInsecureTransport is what Dial fails with for an http:// or ws:// URL whose host is not
+	// loopback, and what a request fails with when it is redirected to such a URL. Use
+	// WithInsecureTransport to allow them.
+	ErrInsecureTransport = errors.New("refhir: refusing cleartext to a host that is not loopback")
 )
 
 // UpgradeError is a /sync upgrade the server refused: it answered the WebSocket handshake with
@@ -114,13 +122,28 @@ func (e *QueryError) Error() string {
 	return fmt.Sprintf("refhir: %s: %s", e.Path, e.Message)
 }
 
-// OutcomeError is a failed mutation. Outcome is the OperationOutcome JSON.
+// OutcomeError is a failed mutation. Outcome is the full OperationOutcome JSON. Error shortens it.
 type OutcomeError struct {
 	Outcome json.RawMessage
 }
 
 func (e *OutcomeError) Error() string {
-	return "refhir: " + string(e.Outcome)
+	return "refhir: " + clip(e.Outcome)
+}
+
+// maxErrorText is how many bytes of a server's body an error message holds.
+const maxErrorText = 256
+
+// clip is the first maxErrorText bytes of body, cut on a rune boundary.
+func clip(body []byte) string {
+	if len(body) <= maxErrorText {
+		return string(body)
+	}
+	end := maxErrorText
+	for end > 0 && !utf8.RuneStart(body[end]) {
+		end--
+	}
+	return string(body[:end]) + "…"
 }
 
 // Option configures Dial.
@@ -130,6 +153,39 @@ type dialOptions struct {
 	tokens         TokenSource
 	readYourWrites bool
 	http           *http.Client
+	insecure       bool
+	timing         timing
+}
+
+// timing holds the session's timeouts and intervals. Tests shorten them.
+type timing struct {
+	dialTimeout  time.Duration
+	backoffBase  time.Duration
+	backoffCap   time.Duration
+	pingInterval time.Duration
+	pongTimeout  time.Duration
+}
+
+var defaultTiming = timing{
+	dialTimeout:  10 * time.Second,
+	backoffBase:  100 * time.Millisecond,
+	backoffCap:   30 * time.Second,
+	pingInterval: 25 * time.Second,
+	pongTimeout:  10 * time.Second,
+}
+
+func withTiming(t timing) Option {
+	return func(o *dialOptions) {
+		o.timing = t
+	}
+}
+
+// WithInsecureTransport lets the client use http:// and ws:// to a host that is not loopback, and
+// follow redirects to such URLs. The bearer token and the data then cross the network unencrypted.
+func WithInsecureTransport() Option {
+	return func(o *dialOptions) {
+		o.insecure = true
+	}
 }
 
 // TokenSource gives the bearer token for the next /sync upgrade or REST call. The client asks it
@@ -197,6 +253,7 @@ type Client struct {
 	// any goroutine; the actor goroutine writes it on mutation responses.
 	lastTs         atomic.Uint64
 	readYourWrites bool
+	timing         timing
 
 	root   context.Context
 	cancel context.CancelFunc
@@ -283,7 +340,7 @@ type sessionEvent struct {
 
 // Dial connects to a ReFHIR server. baseURL is the HTTP origin, such as http://127.0.0.1:8080.
 func Dial(ctx context.Context, baseURL string, opts ...Option) (*Client, error) {
-	options := dialOptions{readYourWrites: true, http: &http.Client{}}
+	options := dialOptions{readYourWrites: true, http: &http.Client{}, timing: defaultTiming}
 	for _, opt := range opts {
 		opt(&options)
 	}
@@ -291,11 +348,15 @@ func Dial(ctx context.Context, baseURL string, opts ...Option) (*Client, error) 
 	if err != nil {
 		return nil, err
 	}
+	if parsed, _ := url.Parse(wsURL); !options.insecure && !secureURL(parsed) {
+		return nil, ErrInsecureTransport
+	}
 	client := &Client{
 		httpBase:  httpBase,
 		wsURL:     wsURL,
 		tokens:    options.tokens,
-		http:      options.http,
+		http:      guardRedirects(options.http, options.insecure),
+		timing:    options.timing,
 		cmds:      make(chan command, 64),
 		events:    make(chan sessionEvent, 64),
 		stopped:   make(chan struct{}),
@@ -314,7 +375,7 @@ func Dial(ctx context.Context, baseURL string, opts ...Option) (*Client, error) 
 	client.conn = conn
 	root, cancel := context.WithCancel(context.Background())
 	client.root, client.cancel = root, cancel
-	go client.read(conn, 1)
+	client.start(conn, 1)
 	go client.loop()
 	return client, nil
 }
@@ -581,28 +642,16 @@ func (c *Client) flush() {
 }
 
 func (c *Client) onMessage(data []byte) {
-	var env struct {
-		Type string `json:"type"`
-	}
-	if err := json.Unmarshal(data, &env); err != nil {
+	var msg serverMessage
+	if err := json.Unmarshal(data, &msg); err != nil {
 		c.dropSocket()
 		return
 	}
-	switch env.Type {
+	switch msg.Type {
 	case "Transition":
-		var msg transitionMessage
-		if err := json.Unmarshal(data, &msg); err != nil {
-			c.dropSocket()
-			return
-		}
-		c.onTransition(msg)
+		c.onTransition(&msg)
 	case "MutationResponse":
-		var msg mutationResponse
-		if err := json.Unmarshal(data, &msg); err != nil {
-			c.dropSocket()
-			return
-		}
-		c.onMutation(msg)
+		c.onMutation(&msg)
 	case "ResumeFailed":
 		if !c.resuming {
 			c.dropSocket()
@@ -620,7 +669,7 @@ func (c *Client) onMessage(data []byte) {
 	}
 }
 
-func (c *Client) onTransition(msg transitionMessage) {
+func (c *Client) onTransition(msg *serverMessage) {
 	if msg.StartVersion != c.version || msg.EndVersion <= msg.StartVersion {
 		c.dropSocket()
 		return
@@ -687,7 +736,8 @@ func (f *flight) met(mods []stateModification) bool {
 	return true
 }
 
-func (c *Client) onMutation(msg mutationResponse) {
+// onMutation hands msg.Result over as is: json.Unmarshal gave it its own bytes.
+func (c *Client) onMutation(msg *serverMessage) {
 	ch := c.pending[msg.RequestID]
 	delete(c.pending, msg.RequestID)
 	if ch == nil {
@@ -699,10 +749,10 @@ func (c *Client) onMutation(msg mutationResponse) {
 		if ts, ok := parseTS(msg.TS); ok {
 			c.observeTs(ts)
 		}
-		ch <- mutationResult{value: cloneRaw(msg.Result)}
+		ch <- mutationResult{value: msg.Result}
 		return
 	}
-	ch <- mutationResult{err: &OutcomeError{Outcome: cloneRaw(msg.Result)}}
+	ch <- mutationResult{err: &OutcomeError{Outcome: msg.Result}}
 }
 
 func (c *Client) onDown() {
@@ -736,7 +786,7 @@ func (c *Client) onDown() {
 		return
 	}
 	c.conn = conn
-	go c.read(conn, c.gen)
+	c.start(conn, c.gen)
 	if !c.resume() {
 		c.session = ""
 		c.version = 0
@@ -843,7 +893,7 @@ func (c *Client) dialSocket(ctx context.Context) (*websocket.Conn, error) {
 	if err != nil {
 		return nil, &tokenError{err}
 	}
-	conn, err := dialSocket(ctx, c.http, c.wsURL, token)
+	conn, err := dialSocket(ctx, c.http, c.wsURL, token, c.timing.dialTimeout)
 	var refused *UpgradeError
 	if err == nil || !errors.As(err, &refused) || refused.Status != http.StatusUnauthorized {
 		return conn, err
@@ -855,22 +905,34 @@ func (c *Client) dialSocket(ctx context.Context) (*websocket.Conn, error) {
 	if fresh == token {
 		return nil, err
 	}
-	return dialSocket(ctx, c.http, c.wsURL, fresh)
+	return dialSocket(ctx, c.http, c.wsURL, fresh, c.timing.dialTimeout)
+}
+
+// backoff is how long to wait after failed dial number attempt, counted from 0: a random time up to
+// base*2^attempt, capped (full jitter), so that clients dropped together do not dial together.
+func (t timing) backoff(attempt int) time.Duration {
+	window := t.backoffCap
+	if attempt < 32 {
+		window = min(t.backoffCap, t.backoffBase<<attempt)
+	}
+	if window <= 0 {
+		return 0
+	}
+	return rand.N(window + 1)
 }
 
 func (c *Client) dialUntilCancelled() (*websocket.Conn, error) {
-	backoff := 50 * time.Millisecond
-	for {
+	for attempt := 0; ; attempt++ {
 		if c.root.Err() != nil {
 			return nil, errClosed
 		}
-		ctx, cancel := context.WithTimeout(c.root, 10*time.Second)
+		ctx, cancel := context.WithTimeout(c.root, c.timing.dialTimeout)
 		conn, err := c.dialSocket(ctx)
 		cancel()
 		if err == nil {
 			return conn, nil
 		}
-		wait := backoff
+		wait := c.timing.backoff(attempt)
 		if refused, ok := errors.AsType[*UpgradeError](err); ok {
 			// A token the server does not accept, even one the source has just renewed, will not be
 			// accepted by asking again.
@@ -885,9 +947,6 @@ func (c *Client) dialUntilCancelled() (*websocket.Conn, error) {
 			timer.Stop()
 			return nil, errClosed
 		case <-timer.C:
-		}
-		if backoff < time.Second {
-			backoff *= 2
 		}
 	}
 }
@@ -919,6 +978,17 @@ func (c *Client) writeJSON(value any) error {
 	return c.conn.Write(ctx, websocket.MessageText, data)
 }
 
+// start runs the reader and the heartbeat of a new socket.
+func (c *Client) start(conn *websocket.Conn, gen int) {
+	ctx, stop := context.WithCancel(c.root)
+	go func() {
+		defer stop()
+		c.read(conn, gen)
+	}()
+	go c.heartbeat(ctx, conn)
+}
+
+// read hands each frame to the session as conn.Read returns it: Read gives a new slice each time.
 func (c *Client) read(conn *websocket.Conn, gen int) {
 	for {
 		_, data, err := conn.Read(c.root)
@@ -926,9 +996,30 @@ func (c *Client) read(conn *websocket.Conn, gen int) {
 			c.sendEvent(sessionEvent{gen: gen, down: true})
 			return
 		}
-		buf := make([]byte, len(data))
-		copy(buf, data)
-		if !c.sendEvent(sessionEvent{gen: gen, data: buf}) {
+		if !c.sendEvent(sessionEvent{gen: gen, data: data}) {
+			return
+		}
+	}
+}
+
+// heartbeat pings the server and closes a socket whose pong does not come in time, so that a
+// connection that died without a close is noticed and dialled again. It ends when ctx does.
+func (c *Client) heartbeat(ctx context.Context, conn *websocket.Conn) {
+	ticker := time.NewTicker(c.timing.pingInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+		pingCtx, cancel := context.WithTimeout(ctx, c.timing.pongTimeout)
+		err := conn.Ping(pingCtx)
+		cancel()
+		if err != nil {
+			if ctx.Err() == nil {
+				conn.CloseNow()
+			}
 			return
 		}
 	}
@@ -943,7 +1034,9 @@ func (c *Client) sendEvent(ev sessionEvent) bool {
 	}
 }
 
-func dialSocket(ctx context.Context, client *http.Client, wsURL, token string) (*websocket.Conn, error) {
+func dialSocket(ctx context.Context, client *http.Client, wsURL, token string, timeout time.Duration) (*websocket.Conn, error) {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 	header := make(http.Header)
 	if token != "" {
 		header.Set("Authorization", "Bearer "+token)
@@ -1000,6 +1093,48 @@ func splitBase(baseURL string) (httpBase, wsURL string, err error) {
 	}
 	httpURL.Path = strings.TrimSuffix(ws.Path, "/sync")
 	return strings.TrimRight(httpURL.String(), "/"), ws.String(), nil
+}
+
+// secureURL reports whether u uses TLS or goes to a loopback host: localhost, *.localhost,
+// 127.0.0.0/8, or ::1.
+func secureURL(u *url.URL) bool {
+	if u == nil {
+		return false
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "https", "wss":
+		return true
+	}
+	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+// guardRedirects is a copy of client that refuses to follow a redirect to cleartext on a host that
+// is not loopback, unless insecure. net/http keeps the Authorization header on a redirect to the
+// same host or a subdomain, whatever the scheme.
+func guardRedirects(client *http.Client, insecure bool) *http.Client {
+	if insecure {
+		return client
+	}
+	guarded := *client
+	next := client.CheckRedirect
+	guarded.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if !secureURL(req.URL) {
+			return ErrInsecureTransport
+		}
+		if next != nil {
+			return next(req, via)
+		}
+		if len(via) >= 10 {
+			return errors.New("refhir: stopped after 10 redirects")
+		}
+		return nil
+	}
+	return &guarded
 }
 
 func dropQuery(mods []modification, id uint64) []modification {

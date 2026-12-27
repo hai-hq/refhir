@@ -99,13 +99,14 @@ func (w *Watch) assign(id uint64) bool {
 	return true
 }
 
+// deliver keeps value as is: json.Unmarshal gave it its own bytes, and nothing else holds them.
 func (w *Watch) deliver(value json.RawMessage) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.closed {
 		return
 	}
-	w.latest = cloneRaw(value)
+	w.latest = value
 	w.seq++
 	w.wakeLocked()
 }
