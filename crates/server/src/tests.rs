@@ -5109,26 +5109,6 @@ async fn sdc_archiver_hides_responses_and_receiver_reads_them() {
     )
     .await;
     assert_eq!(compartment.status, StatusCode::FORBIDDEN);
-    for (criteria, expected) in [
-        ("QuestionnaireResponse?status=completed", StatusCode::BAD_REQUEST),
-        ("Patient", StatusCode::CREATED),
-    ] {
-        let subscription = send(
-            &archiver,
-            "POST",
-            "/Subscription",
-            Some(json!({
-                "resourceType": "Subscription",
-                "status": "requested",
-                "reason": "test",
-                "criteria": criteria,
-                "channel": {"type": "websocket"}
-            })),
-            None,
-        )
-        .await;
-        assert_eq!(subscription.status, expected, "{criteria}: {}", subscription.body);
-    }
     let bundled = send(
         &archiver,
         "POST",

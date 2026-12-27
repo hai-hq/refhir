@@ -452,3 +452,32 @@ async fn a_subscription_that_is_turned_off_is_not_sent_what_waited_for_it() {
     let told: Vec<Value> = requests.try_iter().map(|request| body(&request)).collect();
     assert_eq!(ids(&told), ["p2"], "{told:?}");
 }
+
+#[tokio::test]
+async fn an_archiving_server_refuses_a_subscription_to_questionnaire_responses() {
+    let (db, catalog, store) = crate::tests::subscription_parts();
+    let app = crate::app_with(
+        db,
+        catalog,
+        store,
+        crate::ServerConfig {
+            sdc_archiver: true,
+            ..Default::default()
+        },
+    );
+    for (criteria, expected) in [
+        (
+            "QuestionnaireResponse?status=completed",
+            StatusCode::BAD_REQUEST,
+        ),
+        ("Patient", StatusCode::CREATED),
+    ] {
+        let subscription = json!({"resourceType": "Subscription", "status": "requested",
+            "criteria": criteria, "channel": {"type": "websocket"}});
+        let made = send(&app, "POST", "/Subscription", Some(subscription), None).await;
+        assert_eq!(made.status, expected, "{criteria}: {}", made.body);
+        if expected == StatusCode::BAD_REQUEST {
+            assert!(made.body.to_string().contains("archives"), "{}", made.body);
+        }
+    }
+}
