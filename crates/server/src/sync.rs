@@ -4,6 +4,7 @@
 //! `udfPath` is a FHIR operation name such as `Patient/read`.
 
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::sync::{Arc, RwLock};
 
 use axum::extract::ws::{Message, WebSocket};
@@ -449,6 +450,15 @@ impl Live {
     }
 }
 
+/// A socket that ends, also one whose server stops while it waits, leaves every run it watches.
+impl Drop for Live {
+    fn drop(&mut self) {
+        for (id, query) in self.queries.drain() {
+            query.run.leave(self.socket, id);
+        }
+    }
+}
+
 /// When an open socket looks at its token again: now and then, and when the token runs out of its
 /// own accord. A socket with no token never does.
 struct TokenWatch {
@@ -622,8 +632,8 @@ pub async fn handle_socket(
         }
     }
 
-    for (id, query) in &live.queries {
-        query.run.leave(live.socket, *id);
+    for (id, query) in live.queries.drain() {
+        query.run.leave(live.socket, id);
     }
     if let Some(name) = live.session.take() {
         let parked = resume::Parked::new(
@@ -845,6 +855,11 @@ async fn handle_text(
                     .await
                     .map_err(OperationError::Run)
             };
+            if let (Ok(result), Some(storage)) = (&outcome, storage.as_ref()) {
+                if result.wrote {
+                    storage.note(&udf_path, text.len());
+                }
+            }
             let (response, status) = match outcome {
                 Ok(result) => (
                     json!({
@@ -895,8 +910,9 @@ async fn handle_text(
                     err.status().as_u16(),
                 ),
             };
-            message.done(status, || json_len(&response));
-            send_json(sink, &response).await
+            let text = response.to_string();
+            message.done(status, || text.len());
+            send_text(sink, text).await
         }
     }
 }
@@ -1014,7 +1030,12 @@ async fn watch_query(
         &udf_path,
         scope.map_or(0, |_| udf_path.len() + json_len(&args)),
     );
-    if let Some(cap) = scope.and_then(|scope| scope.governance().live_query_cap()) {
+    // Held whether or not the rate limiter is on: each query is work the server repeats.
+    let cap = match scope {
+        Some(scope) => scope.governance().live_query_cap(),
+        None => Some(crate::governance::DEFAULT_LIVE_QUERIES),
+    };
+    if let Some(cap) = cap {
         // Replacing a query is not holding another one.
         let others = live.queries.len() - usize::from(live.queries.contains_key(&query_id));
         if others >= cap {
@@ -1207,6 +1228,10 @@ async fn add_query(
                 }
             };
             if Run::is_current(&source.db, &told) {
+                // Served without the engine, so recorded here.
+                if let Some(scope) = crate::governance::current() {
+                    crate::governance::audit_joined_read(&scope, path, args, &told.value);
+                }
                 tracing::debug!(
                     target: ENGINE,
                     query_id,
@@ -1349,10 +1374,13 @@ fn transition_text(start: u64, end: u64, items: &[Item], extra: Option<Value>) -
         match item {
             Item::Json(value) => text.push_str(&value.to_string()),
             Item::Updated { query_id, told } => {
-                text.push_str(&format!(
-                    r#"{{"type":"QueryUpdated","queryId":{query_id},"value":{},"logLines":[]}}"#,
-                    told.text
-                ));
+                text.reserve(told.text.len() + 64);
+                let _ = write!(
+                    text,
+                    r#"{{"type":"QueryUpdated","queryId":{query_id},"value":"#
+                );
+                text.push_str(&told.text);
+                text.push_str(r#","logLines":[]}"#);
             }
         }
     }
