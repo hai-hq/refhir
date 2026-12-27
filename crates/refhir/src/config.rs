@@ -302,6 +302,9 @@ pub struct ServerSection {
     /// The most assumptions one write may carry. See `[server] max_assumptions` in
     /// `refhir.toml.example`.
     pub max_assumptions: Option<usize>,
+    /// The most entries one transaction or batch Bundle may hold. See `[server]
+    /// max_bundle_entries` in `refhir.toml.example`.
+    pub max_bundle_entries: Option<usize>,
     /// Serve without SMART on an address other than loopback. See `[server]
     /// allow_unauthenticated` in `refhir.toml.example`.
     pub allow_unauthenticated: Option<bool>,
@@ -1292,6 +1295,12 @@ impl ResolvedConfig {
 
     fn apply_governance(&mut self, file: &FileConfig) -> Result<(), String> {
         let governance = &mut self.governance;
+        if let Some(entries) = file.server.max_bundle_entries {
+            if entries == 0 {
+                return Err("[server] max_bundle_entries must be at least 1".into());
+            }
+            governance.max_bundle_entries = entries;
+        }
         if let Some(hops) = file.server.trusted_proxy_hops {
             governance.proxy.trusted_hops = hops;
         }

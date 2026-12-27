@@ -851,6 +851,7 @@ async fn run_engine(
     }
     // The pseudonym key is the server's; see `crate::view`.
     crate::view::stamp(&mut args);
+    let charge = crate::governance::admit_operation(path, &args)?;
     // Whoever is running this is attributed in the audit trail by what the engine reports it
     // did, not by what the request said it would.
     let mut audit = crate::governance::begin_audit(path, &args);
@@ -903,6 +904,7 @@ async fn run_engine(
     if let Some(audit) = audit {
         audit.finish(&outcome);
     }
+    charge.settle(&outcome);
     outcome
 }
 
@@ -3629,29 +3631,36 @@ async fn binary_file(
         return binary_content(value);
     };
     let key = objects.binary_key(&sha256);
-    let store = objects.clone();
-    let redirect = objects.redirects();
-    let opened = tokio::task::spawn_blocking(move || {
-        let signed = redirect
-            .then(|| store.store().signed_url(&key, refhir_fhir::BINARY_URL_TTL))
-            .flatten();
-        match signed {
-            Some(url) => Ok(Err(url)),
-            None => store.store().get(&key).map(Ok),
+    // The store sends the content as a download of the Binary's own type: objects are keyed by
+    // their bytes, and another Binary with the same bytes may have stored them as another type.
+    if objects.redirects() {
+        let content_type = value
+            .get("contentType")
+            .and_then(Value::as_str)
+            .unwrap_or("application/octet-stream");
+        if let Some(url) =
+            objects
+                .store()
+                .signed_download(&key, refhir_fhir::BINARY_URL_TTL, content_type)
+        {
+            return crate::jobs::redirect(&url);
         }
-    })
-    .await;
+    }
+    let store = objects.clone();
+    let opened = tokio::task::spawn_blocking(move || store.store().get(&key)).await;
     match opened {
-        Ok(Ok(Err(url))) => crate::jobs::redirect(&url),
-        Ok(Ok(Ok(reader))) => binary_response(
+        Ok(Ok(reader)) => binary_response(
             &value,
             axum::body::Body::from_stream(crate::jobs::read_stream(reader)),
         ),
-        Ok(Err(err)) => outcome(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "transient",
-            &format!("{}: {err}", refhir_fhir::UNAVAILABLE),
-        ),
+        Ok(Err(err)) => {
+            tracing::error!(error = %err, "could not read Binary content from the object store");
+            outcome(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "transient",
+                refhir_fhir::UNAVAILABLE,
+            )
+        }
         Err(_) => outcome(
             StatusCode::INTERNAL_SERVER_ERROR,
             "exception",

@@ -197,7 +197,8 @@ impl Kept {
 
 /// A step that gave the result a full run would give, at `ts`.
 pub(super) struct Step {
-    pub value: Value,
+    /// The new result, or `None` when nothing it depends on changed.
+    pub value: Option<Value>,
     pub ts: Timestamp,
     pub reads: ReadSet,
 }
@@ -273,7 +274,7 @@ pub(super) async fn step(
         #[cfg(test)]
         APPLIED.set(APPLIED.get() + 1);
         return Some(Step {
-            value: kept.value.clone(),
+            value: None,
             ts: latest,
             reads: kept.reads.clone(),
         });
@@ -332,7 +333,7 @@ pub(super) async fn step(
         #[cfg(test)]
         APPLIED.set(APPLIED.get() + 1);
         return Some(Step {
-            value,
+            value: Some(value),
             ts: result.ts,
             reads,
         });

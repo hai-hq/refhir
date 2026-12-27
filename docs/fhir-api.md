@@ -148,10 +148,15 @@ reference. Clients see no change:
   `data`. ReFHIR may write the base64 in its standard form, with padding and no line breaks.
 - A read of the file (`Accept: application/pdf`) is a `307 Temporary Redirect` to a signed URL of
   the store, which works for 5 minutes. ReFHIR checks the scopes and the `securityContext` first,
-  as for any read. With `redirect = false`, or a store that cannot sign URLs, ReFHIR sends the
-  bytes itself.
+  as for any read. The signed URL makes the store send the file as a download
+  (`Content-Disposition: attachment`) with the `contentType` of the `Binary`. With
+  `redirect = false`, or a store that cannot sign URLs, ReFHIR sends the bytes itself.
 - If the store does not answer, a write of large content fails with `503` (`transient`), and
-  nothing is written. A read of such content also fails with `503`.
+  nothing is written. A read of such content also fails with `503`. A scan of the log, such as
+  Subscription delivery or the change feed, carries such a `Binary` without `data`, and the server
+  logs a warning.
+- The object store reference is the server's own. ReFHIR removes it from any `Binary` that a client
+  sends.
 
 **`securityContext` decides who reaches a `Binary`** (R4 binary.html#security). With SMART, a
 `Binary` whose `securityContext` names a resource here is read (`read`, `vread`, history) only by a
@@ -1090,7 +1095,11 @@ the failed one wait for it, so the order stays the same.
 
 Before each retry, the server reads the Subscription again. If the Subscription is deleted, is
 `off`, or has another endpoint, the server drops the notification. A changed header is the one that
-the server sends. After the last attempt, the server drops the notification and goes to the next
+the server sends.
+
+A change to `channel.type`, `channel.endpoint`, or `criteria` also drops every notification that
+waits for the Subscription. The server sends only the notifications that it matches after the
+change. With `--sdc-archiver`, no notification carries a `QuestionnaireResponse`. After the last attempt, the server drops the notification and goes to the next
 one. It updates the Subscription as R4 describes:
 
 - `status` becomes `error` and `error` holds the time and what went wrong, at most 500

@@ -296,9 +296,16 @@ async fn pump(
             return;
         };
         let recorded = db.recorded_published();
+        // With no replica connected, no frame is built. One that connects later catches up from
+        // the log.
+        let followed = !feed.conns.lock().expect("conns").is_empty();
         while waiting.front().is_some_and(|note| note.ts <= recorded) {
             let note = waiting.pop_front().expect("front");
-            feed.send(commit_frame(&feed.tenant, &note));
+            if followed {
+                feed.send(commit_frame(&feed.tenant, &note));
+            } else {
+                feed.sent.fetch_add(1, Ordering::Relaxed);
+            }
         }
         if announce_check.elapsed() >= PING {
             announce_check = Instant::now();

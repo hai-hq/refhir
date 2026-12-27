@@ -337,8 +337,8 @@ and in its own `limits`, when it is created or [later](#a-tenants-limits):
 
 | Limit | Effect |
 |-------|--------|
-| `requests_per_second`, `burst` | Past it, a request is refused with `429` and `Retry-After`. Each process counts its own, so a deployment of several allows up to that many times the rate. A tenant's own [rate limits and quotas](operations.md) (`[rate_limit]`, `[quota]`) apply as well, on top |
-| `storage_bytes` | The rows of the tenant's document log and search index, and [the files it keeps in the object store](#files-in-the-object-store), measured every `storage_check_interval` (5 minutes). Past it, requests that could store more are refused with `507` until it is under again; reads and deletes are not. A `/sync` mutation that could store more is refused the same way, on a socket that is already open too, with a `too-costly` outcome. So is a create or an update by an [MCP](mcp.md#writes) tool, and a GraphQL mutation other than a delete is a `507` |
+| `requests_per_second`, `burst` | Past it, a request is refused with `429` and `Retry-After`. Each process counts its own, so a deployment of several allows up to that many times the rate. A tenant's own [rate limits and quotas](operations.md) (`[rate_limit]`, `[quota]`) apply as well, on top. With SMART on, a request without a credential, or with one that fails, is charged to a separate bucket for each address, so it cannot use up the tenant's limit |
+| `storage_bytes` | The rows of the tenant's document log and search index, and [the files it keeps in the object store](#files-in-the-object-store), measured when the tenant opens and every `storage_check_interval` (5 minutes). Between two measurements, the size of each request that stores more is added to the last measurement. Past it, requests that could store more are refused with `507` until it is under again; reads and deletes are not. A `/sync` mutation that could store more is refused the same way, on a socket that is already open too, with a `too-costly` outcome. So is a create or an update by an [MCP](mcp.md#writes) tool, and a GraphQL mutation other than a delete is a `507` |
 | `connections` | The tenant's share of the pool, above |
 
 Counters for each tenant (responses by class, throttled and refused requests, requests in flight,
@@ -350,8 +350,10 @@ in the Prometheus text format, with a `tenant` label.
 The admin API is authenticated apart from FHIR, with a bearer token of its own: `REFHIR_ADMIN_TOKEN`
 (or `[tenants] admin_token`). No SMART token stands in for it, and without a token the API refuses
 everything (`403`); a wrong or missing one is a `401`. Treat the token as a database password: it
-must have 16 characters or more (`openssl rand -hex 32` makes a good one), and after 60 wrong tokens
-in a minute the API answers `429` to everyone for the rest of that minute.
+must have 16 characters or more (`openssl rand -hex 32` makes a good one). After 60 wrong tokens
+in a minute from one address, the API answers `429` to that address for the rest of that minute.
+A wrong token sent to `/healthz` counts too. The log records the address of each wrong token. The
+audit trail of a tenant records its creation, deletion, and restore, with the address they came from.
 `--admin-bind host:port` (or `[tenants] admin_bind`) serves the admin API and the probes on a
 listener of their own, so that only the network that manages tenants reaches them; the public
 listener then answers `404` for `/admin`. Put a proxy that requires client certificates in front of

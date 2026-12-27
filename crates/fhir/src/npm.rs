@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, RwLock, TryLockError};
+use std::sync::{Mutex, RwLock};
 use std::time::Duration;
 
 use flate2::read::GzDecoder;
@@ -32,18 +32,77 @@ const MAX_UNCOMPRESSED: u64 = 512 * 1024 * 1024;
 const MAX_ENTRIES: u64 = 20_000;
 const COMPLETE: &str = ".complete";
 
-fn install_lock() -> &'static Mutex<()> {
-    static LOCK: Mutex<()> = Mutex::new(());
-    &LOCK
+/// Whether an install runs into a store, and what waits for it to end.
+#[derive(Default)]
+struct Installing {
+    busy: Mutex<bool>,
+    ended: std::sync::Condvar,
+}
+
+/// The [`Installing`] of each server, by the address of its catalog: one catalog serves one store.
+/// Tenants have stores of their own, so an install into one does not hold up another.
+fn installing(catalog: &RwLock<Catalog>) -> std::sync::Arc<Installing> {
+    use std::sync::{Arc, Weak};
+    static STORES: Mutex<BTreeMap<usize, Weak<Installing>>> = Mutex::new(BTreeMap::new());
+    let key = catalog as *const RwLock<Catalog> as usize;
+    let mut stores = STORES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(found) = stores.get(&key).and_then(Weak::upgrade) {
+        return found;
+    }
+    stores.retain(|_, found| found.strong_count() > 0);
+    let found = Arc::new(Installing::default());
+    stores.insert(key, Arc::downgrade(&found));
+    found
 }
 
 /// Held while packages are installed into a running server: `$install` holds it, and so must any
-/// other caller, so that two installs into one store never run at once. Waits for an install that
-/// is running.
-pub fn install_guard() -> std::sync::MutexGuard<'static, ()> {
-    install_lock()
+/// other caller, so that two installs into one store never run at once.
+pub struct InstallGuard(std::sync::Arc<Installing>);
+
+impl Drop for InstallGuard {
+    fn drop(&mut self) {
+        *self
+            .0
+            .busy
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = false;
+        self.0.ended.notify_one();
+    }
+}
+
+/// Waits for an install into the server of `catalog` that is running, then holds it.
+pub fn install_guard(catalog: &RwLock<Catalog>) -> InstallGuard {
+    let installing = installing(catalog);
+    let mut busy = installing
+        .busy
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    while *busy {
+        busy = installing
+            .ended
+            .wait(busy)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    }
+    *busy = true;
+    drop(busy);
+    InstallGuard(installing)
+}
+
+/// Holds the server of `catalog`, or `None` when an install into it is running.
+fn try_install_guard(catalog: &RwLock<Catalog>) -> Option<InstallGuard> {
+    let installing = installing(catalog);
+    let mut busy = installing
+        .busy
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if *busy {
+        return None;
+    }
+    *busy = true;
+    drop(busy);
+    Some(InstallGuard(installing))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -143,6 +202,14 @@ impl PackageFetcher for NpmRegistry {
             }
         };
         extract_tarball(&bytes, dest)?;
+        // A registry answers for the name and version it was asked for, or not at all.
+        let (found_name, found_version) = package_identity(dest)?;
+        if !found_name.eq_ignore_ascii_case(name) || found_version != version {
+            let _ = fs::remove_dir_all(dest);
+            return Err(FhirError::Invalid(format!(
+                "the registry sent {found_name}@{found_version} for {name}@{version}"
+            )));
+        }
         write_complete(dest, &sha256_hex(&bytes))
     }
 }
@@ -277,14 +344,10 @@ pub fn install_operation(
     catalog: &RwLock<Catalog>,
     args: &Value,
 ) -> Result<RunResult, FhirError> {
-    let _guard = match install_lock().try_lock() {
-        Ok(guard) => guard,
-        Err(TryLockError::WouldBlock) => {
-            return Err(FhirError::Conflict(
-                "another package install is running".into(),
-            ));
-        }
-        Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+    let Some(_guard) = try_install_guard(catalog) else {
+        return Err(FhirError::Conflict(
+            "another package install is running".into(),
+        ));
     };
     let (name, version) = npm_spec_from_args(args)?;
     let fetcher = NpmRegistry::from_env()?;
@@ -1086,6 +1149,9 @@ fn retries_download(err: &FhirError) -> bool {
 fn download_once(url: &str, headers: &[(String, String)]) -> Result<Vec<u8>, FhirError> {
     let mut request = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(120))
+        .resolver(RegistryResolver {
+            registry: netloc_of(url),
+        })
         .build()
         .get(url)
         .set("User-Agent", "refhir/0.1");
@@ -1118,6 +1184,100 @@ fn download_once(url: &str, headers: &[(String, String)]) -> Result<Vec<u8>, Fhi
         )));
     }
     Ok(bytes)
+}
+
+/// Resolves the configured registry's own name as it is, and any other name, which only a
+/// redirect leads to, to its public addresses only.
+struct RegistryResolver {
+    registry: Option<String>,
+}
+
+impl ureq::Resolver for RegistryResolver {
+    fn resolve(&self, netloc: &str) -> std::io::Result<Vec<std::net::SocketAddr>> {
+        let addresses = std::net::ToSocketAddrs::to_socket_addrs(netloc)?;
+        if self
+            .registry
+            .as_deref()
+            .is_some_and(|registry| registry.eq_ignore_ascii_case(netloc))
+        {
+            return Ok(addresses.collect());
+        }
+        let public: Vec<_> = addresses
+            .filter(|address| is_public(address.ip()))
+            .collect();
+        if public.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "a package redirect leads to an address that is not public",
+            ));
+        }
+        Ok(public)
+    }
+}
+
+/// `host:port` of an `http` or `https` URL, as the resolver is asked for it.
+fn netloc_of(url: &str) -> Option<String> {
+    let (scheme, rest) = url.split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let authority = authority.rsplit('@').next()?;
+    let has_port = match authority.rfind(']') {
+        Some(close) => authority[close..].contains(':'),
+        None => authority.contains(':'),
+    };
+    if has_port {
+        return Some(authority.to_string());
+    }
+    let port = if scheme.eq_ignore_ascii_case("https") {
+        443
+    } else {
+        80
+    };
+    Some(format!("{authority}:{port}"))
+}
+
+/// Whether `ip` is an address on the public internet.
+fn is_public(ip: std::net::IpAddr) -> bool {
+    use std::net::IpAddr;
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, c, _] = v4.octets();
+            !(v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || a == 0
+                || a >= 240
+                || (a == 100 && (64..128).contains(&b))
+                || (a == 192 && b == 0 && c == 0)
+                || (a == 198 && (18..20).contains(&b)))
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_public(IpAddr::V4(v4));
+            }
+            let segments = v6.segments();
+            if segments[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
+                let [_, _, _, _, _, _, high, low] = segments;
+                let v4 = std::net::Ipv4Addr::new(
+                    (high >> 8) as u8,
+                    high as u8,
+                    (low >> 8) as u8,
+                    low as u8,
+                );
+                return is_public(IpAddr::V4(v4));
+            }
+            !(v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (segments[0] & 0xfe00) == 0xfc00
+                || (segments[0] & 0xffc0) == 0xfe80
+                || (segments[0] == 0x2001 && segments[1] == 0x0db8)
+                || segments[..6] == [0, 0, 0, 0, 0, 0])
+        }
+    }
 }
 
 struct BoundedReader<R> {
@@ -1301,6 +1461,36 @@ fn optional<'a>(args: &'a Value, names: &[&str]) -> Option<&'a str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_registry_itself_may_resolve_to_a_private_address() {
+        assert_eq!(
+            netloc_of("http://127.0.0.1:4873/pkgs").as_deref(),
+            Some("127.0.0.1:4873")
+        );
+        assert_eq!(
+            netloc_of("https://packages.fhir.org").as_deref(),
+            Some("packages.fhir.org:443")
+        );
+        let resolver = RegistryResolver {
+            registry: netloc_of("http://registry.example:80/"),
+        };
+        let refused = ureq::Resolver::resolve(&resolver, "127.0.0.1:80").unwrap_err();
+        assert_eq!(refused.kind(), std::io::ErrorKind::PermissionDenied);
+        let local = RegistryResolver {
+            registry: netloc_of("http://127.0.0.1:80/"),
+        };
+        assert!(ureq::Resolver::resolve(&local, "127.0.0.1:80").is_ok());
+    }
+
+    #[test]
+    fn installs_into_two_servers_do_not_wait_for_each_other() {
+        let one = RwLock::new(Catalog::empty());
+        let two = RwLock::new(Catalog::empty());
+        let _held = try_install_guard(&one).expect("free");
+        assert!(try_install_guard(&one).is_none(), "the same server");
+        assert!(try_install_guard(&two).is_some(), "another server");
+    }
 
     #[test]
     fn parse_name_version_and_local_dir() {

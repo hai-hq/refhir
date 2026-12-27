@@ -101,6 +101,8 @@ If `remoteIp` is a proxy's address, the number is too low. If it is whatever you
 
 Start by observing: leave `[rate_limit]` and `[quota]` off, run for a week, and read `GET /_usage?client=...` for what each client actually uses (`requests`, `bytesOut`, and by class). Set a client's rate at a few times its busiest period, and the burst for the largest batch it sends at once. A cost is in the same units as the rate: with `requests_per_second = 50` and `export = 20`, a caller can start two exports a second at most, and one in a burst of 100 leaves room for 80 reads.
 
+A transaction or batch is charged for each of its entries, at the cost of each entry's class. A large Bundle can take a caller's bucket below zero, and the caller then waits until the bucket refills. To bound that, lower `[server] max_bundle_entries` (10,000 by default) to the largest Bundle you accept. `max_sync_connections` and `max_live_queries` hold even with `[rate_limit]` off.
+
 `burst` must be at least the cost of the dearest request a caller can make, or that request could never be served; ReFHIR refuses to start otherwise. It also refuses a `[quota]` without `--smart` (a quota is per client, and without SMART there is none) and a `[rate_limit.clients.*]` for the same reason.
 
 ### Several servers

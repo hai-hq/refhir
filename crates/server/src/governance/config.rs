@@ -29,7 +29,15 @@ pub struct GovernanceConfig {
     /// How often buffered usage, request-log and audit rows are written. A crash loses at most
     /// this much; a clean shutdown loses nothing.
     pub flush_interval: Duration,
+    /// The most entries one batch or transaction Bundle may hold. `0` is no limit.
+    pub max_bundle_entries: usize,
 }
+
+/// The default of [`RateLimitConfig::max_live_queries`].
+pub const DEFAULT_LIVE_QUERIES: usize = 100;
+
+/// The default of [`GovernanceConfig::max_bundle_entries`].
+pub const DEFAULT_MAX_BUNDLE_ENTRIES: usize = 10_000;
 
 impl Default for GovernanceConfig {
     fn default() -> Self {
@@ -41,6 +49,7 @@ impl Default for GovernanceConfig {
             quota: QuotaConfig::default(),
             proxy: ProxyConfig::default(),
             flush_interval: Duration::from_secs(2),
+            max_bundle_entries: DEFAULT_MAX_BUNDLE_ENTRIES,
         }
     }
 }
@@ -324,11 +333,12 @@ pub struct RateLimitConfig {
     pub costs: Costs,
     /// Per client id (the `client_id` of the token).
     pub clients: BTreeMap<String, ClientRate>,
-    /// `/sync` connections one caller may hold open at once. `0` is no limit.
+    /// `/sync` connections one caller may hold open at once. `0` is no limit. Held whether or not
+    /// the rate limit is on.
     pub max_sync_connections: u32,
     /// Live queries one `/sync` connection may hold. Each one is re-run whenever a write
     /// overlaps it, so this bounds the work a caller can make the server do by itself.
-    /// `0` is no limit.
+    /// `0` is no limit. Held whether or not the rate limit is on.
     pub max_live_queries: u32,
     /// How many servers share this limit between them, each taking an equal part. Unset, a
     /// server counts the others that share its database, by a heartbeat every ten seconds that
@@ -349,7 +359,7 @@ impl Default for RateLimitConfig {
             costs: Costs::default(),
             clients: BTreeMap::new(),
             max_sync_connections: 10,
-            max_live_queries: 100,
+            max_live_queries: DEFAULT_LIVE_QUERIES as u32,
             servers: None,
         }
     }

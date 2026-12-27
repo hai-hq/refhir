@@ -833,7 +833,7 @@ async fn an_export_is_stored_and_listed_with_a_signed_url() {
     assert_eq!(status["output"][0]["type"], "Binary", "{status}");
     let url = status["output"][0]["url"].as_str().unwrap().to_string();
     assert!(url.contains(&format!("acme/export/{job}.ndjson?")), "{url}");
-    assert!(url.contains("X-Amz-Expires=86400"), "{url}");
+    assert!(url.contains("X-Amz-Expires=3600"), "{url}");
 
     let key = format!("acme/export/{job}.ndjson");
     let stored = served
