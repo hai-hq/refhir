@@ -380,9 +380,8 @@ impl PostgresPersistence {
     /// other tenant's rows and no table from end to end. It gives up after 30 seconds. For a
     /// database with no tenants it is the size Postgres gives.
     pub fn disk_usage(&self) -> Result<DiskUsage, PersistError> {
-        crate::off_runtime(|| {
-            let mut guard = self.inner.lock()?;
-            let mut tx = guard.client.transaction().map_err(definite)?;
+        self.measuring(|client| {
+            let mut tx = client.transaction().map_err(definite)?;
             let usage = measure(&mut tx, self.scope)?;
             tx.rollback().map_err(definite)?;
             Ok(usage)

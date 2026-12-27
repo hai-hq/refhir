@@ -147,15 +147,35 @@ impl<T> Pool<T> {
 
     /// Takes a connection, waiting if every one is in use, or every one but those reserved.
     pub fn get(&self) -> Result<PoolGuard<'_, T>, PersistError> {
-        self.checkout(self.reserved.load(Ordering::Relaxed))
+        self.checkout(self.reserved.load(Ordering::Relaxed), None)
     }
 
     /// Takes a connection, the reserved ones included.
     pub fn get_priority(&self) -> Result<PoolGuard<'_, T>, PersistError> {
-        self.checkout(0)
+        self.checkout(0, None)
     }
 
-    fn checkout(&self, reserved: usize) -> Result<PoolGuard<'_, T>, PersistError> {
+    /// [`Pool::get`], taking the most recently used idle connection that `prefer` accepts, if any.
+    pub fn get_preferring(
+        &self,
+        prefer: &dyn Fn(&T) -> bool,
+    ) -> Result<PoolGuard<'_, T>, PersistError> {
+        self.checkout(self.reserved.load(Ordering::Relaxed), Some(prefer))
+    }
+
+    /// [`Pool::get_priority`], preferring as [`Pool::get_preferring`] does.
+    pub fn get_priority_preferring(
+        &self,
+        prefer: &dyn Fn(&T) -> bool,
+    ) -> Result<PoolGuard<'_, T>, PersistError> {
+        self.checkout(0, Some(prefer))
+    }
+
+    fn checkout(
+        &self,
+        reserved: usize,
+        prefer: Option<&dyn Fn(&T) -> bool>,
+    ) -> Result<PoolGuard<'_, T>, PersistError> {
         let started = Instant::now();
         let deadline = match self.timeout_ms.load(Ordering::Relaxed) {
             0 => None,
@@ -166,7 +186,12 @@ impl<T> Pool<T> {
         loop {
             let free = state.in_use + reserved < self.max;
             if free {
-                if let Some(conn) = state.idle.pop() {
+                let preferred = prefer.and_then(|prefer| state.idle.iter().rposition(prefer));
+                let conn = match preferred {
+                    Some(at) => Some(state.idle.remove(at)),
+                    None => state.idle.pop(),
+                };
+                if let Some(conn) = conn {
                     state.in_use += 1;
                     self.note_checkout(state.in_use, waited, started);
                     return Ok(PoolGuard {
@@ -414,6 +439,17 @@ mod tests {
         let (single, _) = counter_pool(1);
         single.set_reserved(1);
         assert!(single.get().is_ok());
+    }
+
+    #[test]
+    fn a_preferred_idle_connection_is_taken_before_the_newest() {
+        let (pool, _) = counter_pool(3);
+        let held: Vec<_> = (0..3).map(|_| pool.get().unwrap()).collect();
+        drop(held);
+        let first = pool.get_preferring(&|conn| *conn == 0).unwrap();
+        let second = pool.get_priority_preferring(&|conn| *conn == 1).unwrap();
+        let newest = pool.get_preferring(&|_| false).unwrap();
+        assert_eq!((*first, *second, *newest), (0, 1, 2));
     }
 
     #[test]

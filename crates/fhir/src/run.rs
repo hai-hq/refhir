@@ -212,18 +212,17 @@ fn run_in_transaction(
         let reads = tx.read_set().clone();
         let written = tx.written_ids();
         let wrote = tx.has_writes();
-        let writes = tx.document_writes();
         tracing::debug!(
             target: ENGINE,
             operation = path,
             attempt,
             wrote,
             reads = reads.summary(),
-            documents_written = writes.len(),
+            documents_written = tx.document_write_count(),
             "operation dispatched, committing"
         );
-        match db.commit_with(tx, stamp_stored_json) {
-            Ok(ts) => {
+        match db.commit_writes(tx, stamp_stored_json) {
+            Ok((ts, writes)) => {
                 if wrote {
                     bundle::finalize(&mut value, &written, ts);
                     log_work(path, attempt, &written, started);
@@ -298,16 +297,9 @@ fn log_work(
     );
 }
 
-pub fn stamp_stored_json(json: &mut String, ts: Timestamp) {
-    let Ok(mut value) = serde_json::from_str::<Value>(json) else {
-        return;
-    };
-    if value.get("resourceType").is_none() {
-        return;
-    }
-    ops::set_version(&mut value, ts);
-    if let Ok(text) = serde_json::to_string(&value) {
-        *json = text;
+pub fn stamp_stored_json(json: &mut Value, ts: Timestamp) {
+    if json.get("resourceType").is_some() {
+        ops::set_version(json, ts);
     }
 }
 

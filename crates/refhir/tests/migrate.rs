@@ -64,7 +64,7 @@ fn status_and_dry_run_of_a_current_database() {
     let status = migrate(&["--status", "--sqlite", file]);
     assert!(status.status.success(), "{}", stderr(&status));
     let text = stdout(&status);
-    assert!(text.contains("up to date at version 9"), "{text}");
+    assert!(text.contains("up to date at version 10"), "{text}");
     assert!(text.contains("baseline"), "{text}");
     assert!(
         !text.contains("would run"),

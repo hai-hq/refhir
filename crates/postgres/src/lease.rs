@@ -667,9 +667,38 @@ pub(crate) fn check_epoch(
             &[&key],
         )
         .map_err(definite)?;
-    let current = row
-        .map(|row| row.get::<_, String>(0))
-        .and_then(|text| text.trim().parse::<u64>().ok());
+    held(row.map(|row| row.get::<_, String>(0)).as_deref(), epoch)
+}
+
+/// Begins a transaction and checks the epoch as `check_epoch` does, in one round trip. After an
+/// error the caller rolls the transaction back.
+pub(crate) fn begin_checked(
+    client: &mut Client,
+    scope: Scope,
+    epoch: Option<u64>,
+) -> Result<(), PersistError> {
+    let Some(epoch) = epoch else {
+        return client.batch_execute("BEGIN").map_err(definite);
+    };
+    // The key is a constant and the tenant an `i32`, so the literals are safe.
+    let messages = client
+        .simple_query(&format!(
+            "BEGIN; SELECT json_value FROM persistence_globals WHERE {}key = '{}' {}",
+            scope.and(),
+            PersistenceGlobalKey::WriterEpoch.as_str(),
+            epoch_lock_clause()
+        ))
+        .map_err(definite)?;
+    let text = messages.iter().find_map(|message| match message {
+        postgres::SimpleQueryMessage::Row(row) => Some(row.get(0)),
+        _ => None,
+    });
+    held(text.flatten(), epoch)
+}
+
+/// Whether the epoch row's `text` is still `epoch`.
+fn held(text: Option<&str>, epoch: u64) -> Result<(), PersistError> {
+    let current = text.and_then(|text| text.trim().parse::<u64>().ok());
     match current {
         Some(current) if current == epoch => Ok(()),
         Some(current) => Err(PersistError::Fenced(format!(
