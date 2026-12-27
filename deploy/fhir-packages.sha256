@@ -1,0 +1,10 @@
+# The SHA-256 of each FHIR package tarball that `refhir package-bundle` downloads for a release.
+# The Dockerfile and the release workflow stop when a download differs
+# (scripts/verify-package-bundle.sh). To change a package, download it from packages.fhir.org,
+# check it, and put its `sha256sum` here.
+ebd7731df7d36b5b7d39d5fb6c9d77b44bb7fe5742f1a2e87f164738c3289d44  hl7.fhir.r4.core@4.0.1
+1cb0cd5601972925fcd04f2c175d9cc63a9ecd9346a91a6e735f1a865dc5fba1  hl7.terminology.r4@7.1.0
+5f5d1e88052d615453e6b7a1eb4f885df36590f14b52974e5860485d16819bd9  hl7.fhir.uv.extensions.r4@5.3.0-ballot-tc1
+a1f166f8808629a40c4acabc16a4fbfd164d9f38f9db95b6f4b38bb69155dfe4  hl7.fhir.uv.tools.r4@1.1.2
+7ee6f04d78ced803dd567559a0d178bafbd2d3b71db61bbbf6b15c796a1a664d  hl7.fhir.uv.xver-r5.r4@0.1.0
+d785be8474c7ec7988e32e326430d9ca4aeb2cac4a1f195022e4d6f7dc5c5291  hl7.fhir.uv.sdc@4.0.0
