@@ -101,8 +101,90 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   switch is off by default, and with it off nothing changes. When it is turned on, the server
   builds the rows at start
   ([Searching text](docs/fhir-api.md#searching-text)).
+- **Secrets from files.** Each secret environment variable has a `_FILE` form, such as
+  `REFHIR_POSTGRES_URL_FILE`, that names a file with the secret. The new flags `--postgres-file`,
+  `--smart-dcr-token-file`, and `--smart-confidential-secret-file` do the same. `refhir migrate`
+  and `refhir tenant` take `--postgres-file` too. The server warns when other users can read a
+  secrets file. See [Configuration](docs/configuration.md).
+- **`[smart] public_client_scopes`.** This sets the scopes that the built-in `public` client can
+  get. An empty list turns the client off.
+- **`[server] max_bundle_entries`.** This sets the most entries in one batch or transaction. The
+  default is 10000.
+- **`[server] max_blocking_threads` and `blocking_keep_alive_seconds`.** These size the pool of
+  threads that run database work.
+- **An optional `mimalloc` allocator.** Build with `--features mimalloc` to use it.
+- **link-host: `MAX_CONCURRENT_UPLOADS`.** This sets the most file uploads that link-host reads at
+  once. The default is 8.
+- **A Helm values schema.** `helm install` refuses a value that the chart does not know.
+- **`REFHIR_DB_CHECKOUT_TIMEOUT` and `REFHIR_DB_STATEMENT_TIMEOUT`.** These limit the wait for a
+  free database connection (default 30 seconds) and the run time of one Postgres statement
+  (default 300 seconds). See [Configuration](docs/configuration.md).
 
 ### Changed
+
+- **Configuration files refuse unknown keys.** A misspelled key stops the start with an error.
+  `[smart.oidc]` stops the start when SMART is off.
+- **A token for one patient reaches only that patient.** The engine applies the patient compartment
+  to every read, search, history, conditional write, form, and operation. A `patient/` scope with
+  no patient grants nothing. A scope with no suffix, such as `patient/Observation`, grants nothing.
+- **The `public` client cannot get `user/` scopes** by default. Set `[smart] public_client_scopes`
+  to change the list.
+- **Refresh tokens rotate in families.** A refresh token that is used twice revokes its grant. A
+  refresh token for `online_access` lives 12 hours.
+- **`$websocket` takes its token in the `refhir.bearer.<token>` subprotocol.** The socket checks its
+  token again while it is open, and closes when the token ends. One Subscription can have several
+  sockets.
+- **A write sent as a form or as plain text is refused with `415`.**
+- **A server on a bind other than loopback needs `REFHIR_SIGNING_KEY_PASSPHRASE`** when it keeps
+  SMART signing keys in the database. Set `allow_unencrypted_signing_key` to start without it.
+- **Proxy hops need trusted peers on a public bind.** `[server.proxy] trusted_hops` without
+  `trusted_peers` stops a start on a bind other than loopback.
+- **A host on a public bind does not serve an existing tenant without SMART.** Such a tenant answers
+  `503` until you set `allow_unauthenticated`.
+- **MCP without a token checks `Host`.** A request whose `Host` is not the server's own is refused
+  with `403`. To serve `/mcp` without SMART on a domain name, set `public_url`.
+- **Searches have limits.** A `_filter` is at most 4096 bytes and 32 levels deep. A chain or `_has`
+  has at most 4 links. `_offset` is at most 100000. A page includes at most 5000 resources. A
+  FHIRPath expression is at most 64 KB and has a work budget. See
+  [Limits on expressions](docs/fhir-api.md).
+- **Compartments use relative references only.** A reference to another server does not put a
+  resource in a patient's compartment.
+- **The de-identified view hides more.** It masks element ids and Bundle identifiers, removes
+  `meta.source` and signatures, and refuses `_source` and long chains. See
+  [De-identified view](docs/fhir-api.md).
+- **Each Bundle entry counts against the rate and the quota.** Before, a Bundle counted as one
+  request. GraphQL and MCP writes count against the write quota too.
+- **`max_sync_connections` (10) and `max_live_queries` (100) apply by default,** also with the rate
+  limit off.
+- **`$export` files are in key order.** The files are read at one snapshot, and other users cannot
+  read them.
+- **A page reads at most about 32 MiB of `Binary` content from the object store.** After that, each
+  `Binary` on the page has no `data` and has the `SUBSETTED` tag. Read it by its id.
+- **A downloaded FHIR package must match what you asked for.** Its name and version must be the ones
+  you asked for. When the registry publishes a digest, the package must match it.
+- **A history comes in pages.** A page holds at most 1000 versions and has a `next` link while
+  more remain. See [Pages of a history](docs/fhir-api.md#pages-of-a-history).
+- **A database error shows no database text.** The response says that the database failed and
+  gives the request id. The server log has the details.
+- **The server warns once about a plain-text Postgres connection** to a host that is not on this
+  machine. Set `sslmode` to stop the warning.
+- **New SQLite files are for their owner only** (mode 0600).
+- **New migrations.** SQLite 9, Postgres 10, and shared layout 14 add a history index. Shared
+  layout 15 adds a key for each tenant. SQLite 10 stores the search index without row ids. It
+  copies the index table once at startup, so make sure that the disk has room for a second copy.
+  See [Migrations](docs/migrations.md).
+- **Terminology servers are fetched at most once a minute** after commits.
+- **A `$websocket` client that falls behind is disconnected at once.** Before, delivery waited up to
+  1 second for it.
+- **A replica keeps one connection to the primary for each `/sync` socket** that sends writes. The
+  connection closes after 30 seconds idle.
+- **Faster storage.** A Postgres commit takes 3 round trips instead of 6 or 7. Governance rows go to
+  Postgres in one statement for each table. Large raw `Binary` uploads go to the object store as
+  they arrive.
+- **The compose files publish ports on `127.0.0.1` only,** and the image runs as user 10001.
+- **Release builds use thin LTO and one code generation unit.**
+- **TypeScript client: the `/sync` token goes in the subprotocol.** Set `tokenInQuery` to send it in
+  the URL. The client refuses `http://` addresses unless you allow them.
 
 - **Tantivy search support is experimental.** The server logs a warning at start when
   `search.backend = "tantivy"`. Its settings and behavior can change in a minor release.
@@ -253,6 +335,31 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   (8 patients, 7,224 Observations), it decodes 476 of the 24,378.
 - **A chain compares the type of a reference, not only its id.** A chain that found `Patient/1` also
   matched a reference to `Group/1`. Now it matches `Patient/1` only.
+
+### Security
+
+- **This release closes gaps in access control and in resource limits found in an audit.** Upgrade
+  every deployment. The fixes:
+  - The patient compartment holds for every path into the engine, also for a token that ends while
+    its request runs.
+  - Ids are checked after percent-decoding.
+  - SMART pages refuse framing and send `Cache-Control: no-store`. Consent needs the browser that
+    started the sign-in.
+  - Origins are checked for MCP, `$websocket`, and form posts. DNS rebinding does not reach `/mcp`.
+  - Parsers and evaluators for FHIRPath, CQL, ELM, UCUM, FHIR mapping, and `_filter` have depth,
+    size, and work limits, so a request cannot exhaust the stack or the processor.
+  - Unauthenticated requests do not spend a tenant's rate. Wrong admin tokens lock out only their
+    own address.
+  - The audit log keeps a row for each read in a batch, and records when its buffer drops rows.
+    The request log keeps parameter names only.
+  - Audit and request log ids do not show how many rows other tenants wrote.
+  - A tenant purge checks that the database role may delete before it removes anything.
+  - Database errors, object store keys, and object store errors do not reach clients.
+  - A client cannot send a reference to an object in the object store.
+  - A Subscription to QuestionnaireResponse is refused on an archiving server.
+  - link-host caps embedded and stored bytes for each client.
+  - The release workflow publishes only from `main`, in a protected environment, with pinned
+    actions and build attestations.
 
 ## [0.2.1] - 2026-12-23
 
