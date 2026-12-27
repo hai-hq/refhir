@@ -1178,8 +1178,8 @@ resource as a raw JSON text frame. There is no handshake (R4's `bind` and `bound
 implemented) and frames from the client are ignored. The route does not check that `{id}` names a
 Subscription or that `{type}` is right, and keeps one socket per id: a second connection for the
 same id replaces the first, which is closed. A notification made while no socket is connected is
-lost, and a client that falls more than 1024 notifications behind and does not catch up is
-disconnected. `status` never changes for this channel, since there is no delivery to fail.
+lost. A client that is more than 1024 notifications behind when the server makes more is
+disconnected. Delivery does not wait for a slow client. `status` never changes for this channel, since there is no delivery to fail.
 
 R5 topic-based Subscriptions (`SubscriptionTopic`) are not supported.
 

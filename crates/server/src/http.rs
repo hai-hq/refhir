@@ -2664,7 +2664,7 @@ async fn subscription_socket(
                     {
                         break;
                     }
-                    if sink.send(Message::Text(payload)).await.is_err() {
+                    if sink.send(Message::Text(payload.to_string())).await.is_err() {
                         break;
                     }
                 }

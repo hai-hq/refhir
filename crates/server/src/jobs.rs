@@ -17,7 +17,7 @@ use std::fs;
 use std::io::Write;
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -34,7 +34,6 @@ use refhir_persistence::{
 };
 use refhir_types::{rfc3339, Interval, Order, Timestamp};
 use serde_json::{json, Value};
-use tokio::sync::mpsc::error::TrySendError;
 use uuid::Uuid;
 
 use crate::http::{fhir_json_public, AppState, ServerConfig};
@@ -1914,67 +1913,81 @@ fn notification_body(type_name: &str, resource: &Value, text: &str) -> Arc<str> 
 /// (each tenant of a process that serves many) has its own, so a Subscription is only ever told
 /// about the commits of the server it belongs to, whatever id another tenant gives its own.
 #[derive(Default)]
-pub struct Sockets(Mutex<BTreeMap<String, Vec<tokio::sync::mpsc::Sender<String>>>>);
+pub struct Sockets(Mutex<BTreeMap<String, Vec<SocketSender>>>);
 
-/// How many notifications wait for a `$websocket` client that is slow to read them. A client
-/// that falls this far behind is let go: its socket closes, and it may open another.
+/// How many notifications may wait for a `$websocket` client that is slow to read them. A client
+/// this far behind when more are made is let go: its socket closes, and it may open another.
+/// Delivery never waits for a client.
 const SOCKET_QUEUE: usize = 1024;
 
-/// How long one step of delivery waits in all for room in the queue of a client that does read. A
-/// step can hold more notifications than the queue does, and they are made faster than any client
-/// takes them. Past this the client is too slow, and is let go.
-const SOCKET_PATIENCE: Duration = Duration::from_secs(1);
+/// Where delivery puts one listener's notifications.
+struct SocketSender {
+    tx: tokio::sync::mpsc::UnboundedSender<Arc<str>>,
+    waiting: Arc<AtomicUsize>,
+}
+
+/// One `$websocket` client's notifications, in order.
+pub struct SocketListener {
+    rx: tokio::sync::mpsc::UnboundedReceiver<Arc<str>>,
+    waiting: Arc<AtomicUsize>,
+}
+
+impl SocketListener {
+    /// The next notification; `None` once the listener has been let go.
+    pub async fn recv(&mut self) -> Option<Arc<str>> {
+        let next = self.rx.recv().await;
+        if next.is_some() {
+            self.waiting.fetch_sub(1, Ordering::Relaxed);
+        }
+        next
+    }
+
+    #[cfg(test)]
+    fn try_recv(&mut self) -> Option<Arc<str>> {
+        let next = self.rx.try_recv().ok();
+        if next.is_some() {
+            self.waiting.fetch_sub(1, Ordering::Relaxed);
+        }
+        next
+    }
+}
 
 impl Sockets {
-    pub fn register(&self, id: String) -> tokio::sync::mpsc::Receiver<String> {
-        let (tx, rx) = tokio::sync::mpsc::channel(SOCKET_QUEUE);
+    pub fn register(&self, id: String) -> SocketListener {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let waiting = Arc::new(AtomicUsize::new(0));
         let mut sockets = self.0.lock().expect("sockets");
         let listeners = sockets.entry(id).or_default();
-        listeners.retain(|sender| !sender.is_closed());
-        listeners.push(tx);
-        rx
+        listeners.retain(|sender| !sender.tx.is_closed());
+        listeners.push(SocketSender {
+            tx,
+            waiting: waiting.clone(),
+        });
+        SocketListener { rx, waiting }
     }
 
     fn notify(&self, id: &str, notes: &[Note]) {
-        // Not held while waiting for one client, which other sockets have no part in.
-        let Some(senders) = self.0.lock().expect("sockets").get(id).cloned() else {
+        let mut sockets = self.0.lock().expect("sockets");
+        let Some(listeners) = sockets.get_mut(id) else {
             return;
         };
-        for sender in senders {
-            if !Self::deliver(&sender, notes) {
-                // Full (the client stopped reading) or closed: either way it is not listening,
-                // and what would wait for it must not grow without end.
-                let mut sockets = self.0.lock().expect("sockets");
-                if let Some(listeners) = sockets.get_mut(id) {
-                    listeners.retain(|now| !now.same_channel(&sender));
-                    if listeners.is_empty() {
-                        sockets.remove(id);
-                    }
-                }
-            }
+        // Closed, or too far behind: either way not listening, and what would wait for it must
+        // not grow without end.
+        listeners.retain(|sender| Self::deliver(sender, notes));
+        if listeners.is_empty() {
+            sockets.remove(id);
         }
     }
 
-    /// Send `notes` to one listener. `false` when it is not listening.
-    fn deliver(sender: &tokio::sync::mpsc::Sender<String>, notes: &[Note]) -> bool {
-        let mut patience = None;
-        for note in notes {
-            let mut message = note.body.to_string();
-            loop {
-                message = match sender.try_send(message) {
-                    Ok(()) => break,
-                    Err(TrySendError::Full(message))
-                        if patience.get_or_insert_with(Instant::now).elapsed()
-                            < SOCKET_PATIENCE =>
-                    {
-                        message
-                    }
-                    Err(_) => return false,
-                };
-                std::thread::sleep(Duration::from_millis(2));
-            }
+    /// Queues `notes` for one listener without waiting. `false` when it is not listening.
+    fn deliver(sender: &SocketSender, notes: &[Note]) -> bool {
+        if sender.tx.is_closed() || sender.waiting.load(Ordering::Relaxed) >= SOCKET_QUEUE {
+            return false;
         }
-        true
+        sender.waiting.fetch_add(notes.len(), Ordering::Relaxed);
+        notes
+            .iter()
+            .all(|note| sender.tx.send(note.body.clone()).is_ok())
     }
 }
 
