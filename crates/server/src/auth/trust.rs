@@ -570,4 +570,34 @@ mod tests {
         assert!(!looks_like_jwt("a.b"));
         assert!(!looks_like_jwt(".eyJzdWIiOiJ4In0.c2ln"));
     }
+
+    #[test]
+    fn a_key_set_that_cannot_be_fetched_is_not_fetched_again_at_once() {
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let asked = Arc::new(AtomicUsize::new(0));
+        let counted = asked.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                counted.fetch_add(1, Ordering::SeqCst);
+                let mut request = [0u8; 1024];
+                let _ = stream.read(&mut request);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                );
+            }
+        });
+        let issuer = TrustedIssuer::new(SmartTrust {
+            jwks_uri: format!("http://127.0.0.1:{port}/jwks"),
+            ..settings()
+        });
+        assert!(issuer.keys_for(Some("k1")).is_err());
+        for _ in 0..5 {
+            assert!(issuer.keys_for(Some("k1")).is_err());
+        }
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+    }
 }
