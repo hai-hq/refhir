@@ -489,6 +489,9 @@ pub fn attach(
         saved: Mutex::new(Saved::default()),
         health,
         terminology_seen: Mutex::new(BTreeMap::new()),
+        terminology_at: Mutex::new(None),
+        #[cfg(test)]
+        commit_reads: AtomicUsize::new(0),
     });
     #[cfg(test)]
     let probe = config.delivery.clone();
@@ -614,6 +617,12 @@ impl DeliveryProbe {
     pub(crate) async fn caught_up(&self) {
         self.until("caught up", |relay| relay.outbox.is_idle())
             .await;
+    }
+
+    /// How many delivery steps read commits from the log.
+    pub(crate) fn commit_reads(&self) -> usize {
+        let relay = self.relay.get().and_then(std::sync::Weak::upgrade);
+        relay.map_or(0, |relay| relay.commit_reads.load(Ordering::Relaxed))
     }
 
     /// Whether some Subscription has more to be sent than is held for it.
@@ -1479,13 +1488,22 @@ fn watch(watches: &mut Watches, id: &str, subscription: Option<Value>) {
 /// Subscription as it is now, as it is for a retry.
 fn deliver_subscriptions(relay: &Relay) -> bool {
     let latest = relay.db.latest_ts();
-    let (from, watches) = {
-        let mut progress = relay.progress.lock().expect("progress");
+    let (from, none_watched) = {
+        let progress = relay.progress.lock().expect("progress");
         if progress.done >= latest {
             return false;
         }
-        (progress.done, progress.watches.take())
+        let none_watched = progress.watches.as_ref().is_some_and(BTreeMap::is_empty);
+        (progress.done, none_watched)
     };
+    // No Subscription before, and none written since: nothing to match, so no body is read.
+    if none_watched && no_subscription_written(relay, from, latest) {
+        relay.progress.lock().expect("progress").done = latest;
+        return true;
+    }
+    let watches = relay.progress.lock().expect("progress").watches.take();
+    #[cfg(test)]
+    relay.commit_reads.fetch_add(1, Ordering::Relaxed);
     let (changes, to) = match read_commits(&relay.db, from, latest) {
         Ok(read) => read,
         Err(error) => {
@@ -1509,6 +1527,18 @@ fn deliver_subscriptions(relay: &Relay) -> bool {
             false
         }
     }
+}
+
+/// Whether the commits in `(from, to]` are known to write no Subscription.
+fn no_subscription_written(relay: &Relay, from: Timestamp, to: Timestamp) -> bool {
+    let tablet = match relay.catalog.read().expect("catalog").get("Subscription") {
+        Ok(model) => model.tablet(),
+        Err(_) => return false,
+    };
+    relay
+        .db
+        .changed_ids(&tablet, from, to)
+        .is_some_and(|ids| ids.is_empty())
 }
 
 /// Reads back, once, where delivery got to before this process: the commit it had matched, and
@@ -2006,8 +2036,19 @@ pub(crate) fn jobs_query(query: &str) -> BTreeMap<String, String> {
     params
 }
 
+/// The least time between two fetches of the terminology URLs.
+const TERMINOLOGY_EVERY: Duration = Duration::from_secs(60);
+
 /// Stores what each URL answers, and repairs the conformance resources once if any answer changed.
+/// Runs at most once each [`TERMINOLOGY_EVERY`].
 fn fetch_terminology(relay: &Relay, urls: &[String]) {
+    {
+        let mut at = relay.terminology_at.lock().expect("terminology");
+        if at.is_some_and(|at| at.elapsed() < TERMINOLOGY_EVERY) {
+            return;
+        }
+        *at = Some(Instant::now());
+    }
     let store = relay.store.as_ref();
     let mut changed = false;
     for url in urls {
@@ -2051,7 +2092,7 @@ fn fetch_terminology(relay: &Relay, urls: &[String]) {
         changed = true;
     }
     if changed && refhir_fhir::repair_conformance(store, &relay.db, &relay.catalog).is_err() {
-        // Fetched again, and repaired, at the next step.
+        // Fetched again, and repaired, at the next fetch.
         relay.terminology_seen.lock().expect("terminology").clear();
     }
 }
@@ -2103,6 +2144,11 @@ struct Relay {
     health: Arc<DeliveryHealth>,
     /// A hash of what each terminology URL last answered.
     terminology_seen: Mutex<BTreeMap<String, u64>>,
+    /// When the terminology URLs were last fetched.
+    terminology_at: Mutex<Option<Instant>>,
+    /// How many steps read commits from the log.
+    #[cfg(test)]
+    commit_reads: AtomicUsize,
 }
 
 #[derive(Default)]

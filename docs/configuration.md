@@ -148,7 +148,7 @@ Installing the same version again, or a version older than the one the server ho
 | `--smart-demo-login` | Testing only: accept any username, verify nothing |
 | `--references strict\|fhir` | How references are checked on write (default `strict`; `reference_policy` under `[conformance]`). See [FHIR API](fhir-api.md#reference-checking) |
 | `--export-dir path` | Where `$export` writes its NDJSON files (`[export].dir`) |
-| `--terminology url` | Pull terminology from this URL into the internal index (`[terminology].urls`). Not consulted per request |
+| `--terminology url` | Pull terminology from this URL into the internal index (`[terminology].urls`), after a commit and at most once a minute. Not consulted per request |
 | `--sdc-archiver` | Store completed `QuestionnaireResponse` resources unchanged instead of validating them first (the SDC form archiver role; `[features].sdc_archiver`) |
 | `--smart-dcr-token token`, `--smart-confidential-secret secret` | Dynamic client registration token and the `confidential` client's secret. Prefer `REFHIR_SMART_DCR_TOKEN` and `REFHIR_SMART_CONFIDENTIAL_SECRET` in production |
 | `--smart-dcr-token-file path`, `--smart-confidential-secret-file path` | The same two secrets, read from files, so they are not in the process list |

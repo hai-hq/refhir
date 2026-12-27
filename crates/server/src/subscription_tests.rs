@@ -481,3 +481,26 @@ async fn an_archiving_server_refuses_a_subscription_to_questionnaire_responses()
         }
     }
 }
+
+#[tokio::test]
+async fn with_no_subscription_delivery_reads_no_commit_until_one_is_written() {
+    let (app, delivery) = probed_subscription_app();
+    put(&app, person("first", true, "One")).await;
+    delivery.matched().await;
+    let reads = delivery.commit_reads();
+    for index in 0..3 {
+        put(&app, person(&format!("p{index}"), true, "More")).await;
+        delivery.matched().await;
+    }
+    assert_eq!(
+        delivery.commit_reads(),
+        reads,
+        "commits read with nothing to match"
+    );
+
+    let (port, requests) = hook_receiver("200 OK");
+    put(&app, subscription("all", "Patient", port)).await;
+    put(&app, person("after", true, "Last")).await;
+    let seen = up_to(requests, "after").await;
+    assert_eq!(ids(&seen), ["after"]);
+}
