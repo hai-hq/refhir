@@ -365,6 +365,8 @@ pub struct SmartSection {
     pub confidential_secret: Option<String>,
     /// Accept any username with no credential check. Testing only.
     pub demo_login: Option<bool>,
+    /// The scopes the built-in `public` client may be granted; empty turns it off.
+    pub public_client_scopes: Option<Vec<String>>,
     /// Sign users in through an OpenID Connect provider.
     pub oidc: Option<OidcSection>,
 }
@@ -803,6 +805,7 @@ pub struct ResolvedConfig {
     pub smart_fhir_user: Option<String>,
     pub smart_dcr_token: Option<String>,
     pub smart_confidential_secret: Option<String>,
+    pub smart_public_client_scopes: Option<Vec<String>>,
     pub smart_demo_login: bool,
     /// The PEM file with the key that signs SMART Health Cards; `None` issues none.
     pub health_cards_key_file: Option<String>,
@@ -871,6 +874,7 @@ impl ResolvedConfig {
             smart_fhir_user: None,
             smart_dcr_token: None,
             smart_confidential_secret: None,
+            smart_public_client_scopes: None,
             smart_demo_login: false,
             health_cards_key_file: None,
             health_cards_issuer: None,
@@ -1039,6 +1043,9 @@ impl ResolvedConfig {
         }
         if let Some(v) = file.smart.demo_login {
             self.smart_demo_login = v;
+        }
+        if file.smart.public_client_scopes.is_some() {
+            self.smart_public_client_scopes = file.smart.public_client_scopes.clone();
         }
         if file.health_cards.key_file.is_some() {
             self.health_cards_key_file = file.health_cards.key_file.clone();

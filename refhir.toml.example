@@ -114,6 +114,8 @@ enabled = false
 # encounter = "example-encounter"
 # fhir_user = "Practitioner/example"   # demo login only
 # REFHIR_SMART_DCR_TOKEN / REFHIR_SMART_CONFIDENTIAL_SECRET in production
+# The scopes the built-in `public` client can get. An empty list turns the client off.
+# public_client_scopes = ["launch/patient", "openid", "fhirUser", "patient/*.rs"]
 #
 # SMART needs a login. Use an OpenID Connect provider for real deployments:
 # [smart.oidc]

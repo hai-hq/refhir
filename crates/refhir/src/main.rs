@@ -649,6 +649,7 @@ fn serve(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
         smart_fhir_user: cfg.smart_fhir_user,
         smart_dcr_token,
         smart_confidential_secret,
+        smart_public_client_scopes: cfg.smart_public_client_scopes.clone(),
         oidc: cfg.oidc,
         smart_demo_login: cfg.smart_demo_login,
         health_cards,

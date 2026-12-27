@@ -10,8 +10,6 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use base64::Engine;
 use jsonwebtoken::jwk::{AlgorithmParameters, EllipticCurve, Jwk, KeyAlgorithm, PublicKeyUse};
 use jsonwebtoken::{Algorithm, DecodingKey, Validation};
 use serde::{Deserialize, Serialize};
@@ -175,22 +173,33 @@ impl TrustCell {
 /// A trusted authorization server, its key set, and the tokens it issued that were verified.
 pub(crate) struct TrustedIssuer {
     pub(crate) settings: SmartTrust,
-    keys: Mutex<KeySet>,
+    keys: RwLock<KeySet>,
+    /// Held while the key set is fetched, so only one request fetches it at a time.
+    fetching: Mutex<()>,
     /// By the SHA-256 of the token: what it was verified as, and for which audience.
     verified: Mutex<HashMap<[u8; 32], (Token, String)>>,
 }
 
 #[derive(Default)]
 struct KeySet {
-    keys: Vec<Jwk>,
+    keys: Arc<Vec<PreparedKey>>,
     fetched: Option<Instant>,
+    /// When a fetch last failed, so the next waits [`REFETCH_MIN`].
+    failed: Option<Instant>,
+}
+
+/// A key of the set, with the decoding key built once when the set is fetched.
+struct PreparedKey {
+    jwk: Jwk,
+    key: DecodingKey,
 }
 
 impl TrustedIssuer {
     fn new(settings: SmartTrust) -> Self {
         Self {
             settings,
-            keys: Mutex::default(),
+            keys: RwLock::default(),
+            fetching: Mutex::default(),
             verified: Mutex::default(),
         }
     }
@@ -246,8 +255,11 @@ impl TrustedIssuer {
         ) {
             return Err(format!("{:?} is not an accepted algorithm", header.alg));
         }
-        let keys = self.keys_for(header.kid.as_deref(), header.alg)?;
-        if keys.is_empty() {
+        let keys = self.keys_for(header.kid.as_deref())?;
+        if !keys.iter().any(|prepared| {
+            (header.kid.is_none() || prepared.jwk.common.key_id == header.kid)
+                && fits(&prepared.jwk, header.alg)
+        }) {
             return Err("no key of the trusted issuer matches the token".into());
         }
         let mut validation = Validation::new(header.alg);
@@ -260,8 +272,11 @@ impl TrustedIssuer {
         validation.set_issuer(&[&self.settings.issuer]);
         validation.set_audience(&[audience.to_string(), format!("{audience}/")]);
         let mut claims = None;
-        for key in &keys {
-            if let Ok(data) = jsonwebtoken::decode::<Value>(token, key, &validation) {
+        for prepared in keys.iter().filter(|prepared| {
+            (header.kid.is_none() || prepared.jwk.common.key_id == header.kid)
+                && fits(&prepared.jwk, header.alg)
+        }) {
+            if let Ok(data) = jsonwebtoken::decode::<Value>(token, &prepared.key, &validation) {
                 claims = Some(data.claims);
                 break;
             }
@@ -270,37 +285,65 @@ impl TrustedIssuer {
         token_of(&claims)
     }
 
-    /// The keys that may have signed a token with this `kid` and `alg`. An unknown `kid` fetches
-    /// the key set again, at most once in [`REFETCH_MIN`].
-    fn keys_for(&self, kid: Option<&str>, alg: Algorithm) -> Result<Vec<DecodingKey>, String> {
-        let mut set = self.keys.lock().expect("keys");
-        let stale = set.fetched.is_none_or(|at| at.elapsed() >= JWKS_TTL);
-        let unknown = kid.is_some_and(|kid| {
-            !set.keys
-                .iter()
-                .any(|key| key.common.key_id.as_deref() == Some(kid))
-        });
-        let may_refetch = set.fetched.is_none_or(|at| at.elapsed() >= REFETCH_MIN);
-        if stale || (unknown && may_refetch) {
-            match fetch_jwks(&self.settings.jwks_uri) {
-                Ok(keys) => {
-                    set.keys = keys;
-                    set.fetched = Some(Instant::now());
-                }
-                // A key set that cannot be fetched now leaves the one fetched before.
-                Err(err) if set.fetched.is_some() => {
-                    tracing::warn!("cannot fetch {}: {err}", self.settings.jwks_uri)
-                }
-                Err(err) => return Err(format!("the trusted issuer's keys: {err}")),
+    /// The key set, fetched again when it is stale or does not know `kid`: at most once in
+    /// [`REFETCH_MIN`], and not again for [`REFETCH_MIN`] after a fetch fails. The fetch runs with
+    /// no lock on the set, so requests the set can answer do not wait for it.
+    fn keys_for(&self, kid: Option<&str>) -> Result<Arc<Vec<PreparedKey>>, String> {
+        let wanted = |set: &KeySet| {
+            let stale = set.fetched.is_none_or(|at| at.elapsed() >= JWKS_TTL);
+            let unknown = kid.is_some_and(|kid| {
+                !set.keys
+                    .iter()
+                    .any(|prepared| prepared.jwk.common.key_id.as_deref() == Some(kid))
+            });
+            let may_refetch = set.fetched.is_none_or(|at| at.elapsed() >= REFETCH_MIN)
+                && set.failed.is_none_or(|at| at.elapsed() >= REFETCH_MIN);
+            (stale || unknown) && may_refetch
+        };
+        {
+            let set = self.keys.read().expect("keys");
+            if !wanted(&set) {
+                return Self::answer(&set);
             }
         }
-        Ok(set
-            .keys
-            .iter()
-            .filter(|key| kid.is_none() || key.common.key_id.as_deref() == kid)
-            .filter(|key| fits(key, alg))
-            .filter_map(|key| DecodingKey::from_jwk(key).ok())
-            .collect())
+        let _fetching = self.fetching.lock().expect("fetching");
+        // Another request may have fetched it while this one waited.
+        if !wanted(&self.keys.read().expect("keys")) {
+            return Self::answer(&self.keys.read().expect("keys"));
+        }
+        let fetched = fetch_jwks(&self.settings.jwks_uri);
+        let mut set = self.keys.write().expect("keys");
+        match fetched {
+            Ok(keys) => {
+                set.keys = Arc::new(
+                    keys.into_iter()
+                        .filter_map(|jwk| {
+                            let key = DecodingKey::from_jwk(&jwk).ok()?;
+                            Some(PreparedKey { jwk, key })
+                        })
+                        .collect(),
+                );
+                set.fetched = Some(Instant::now());
+                set.failed = None;
+            }
+            Err(err) => {
+                set.failed = Some(Instant::now());
+                // A key set that cannot be fetched now leaves the one fetched before.
+                if set.fetched.is_some() {
+                    tracing::warn!("cannot fetch {}: {err}", self.settings.jwks_uri);
+                } else {
+                    return Err(format!("the trusted issuer's keys: {err}"));
+                }
+            }
+        }
+        Self::answer(&set)
+    }
+
+    fn answer(set: &KeySet) -> Result<Arc<Vec<PreparedKey>>, String> {
+        if set.fetched.is_none() {
+            return Err("the trusted issuer's keys could not be fetched; try again later".into());
+        }
+        Ok(set.keys.clone())
     }
 }
 
@@ -420,11 +463,23 @@ fn token_of(claims: &Value) -> Result<Token, String> {
 
 /// Whether `token` is shaped as a JWS: three base64url parts.
 pub(crate) fn looks_like_jwt(token: &str) -> bool {
-    let parts: Vec<&str> = token.split('.').collect();
-    parts.len() == 3
-        && parts[..2]
-            .iter()
-            .all(|part| !part.is_empty() && URL_SAFE_NO_PAD.decode(part).is_ok())
+    let mut parts = token.split('.');
+    let (Some(header), Some(payload), Some(signature), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    let base64url = |part: &str| {
+        part.len() % 4 != 1
+            && part
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+    };
+    !header.is_empty()
+        && !payload.is_empty()
+        && base64url(header)
+        && base64url(payload)
+        && base64url(signature)
 }
 
 fn digest(token: &str) -> [u8; 32] {
