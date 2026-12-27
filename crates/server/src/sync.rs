@@ -812,13 +812,7 @@ async fn handle_text(
             }
             // Only a replica that can reach a primary may need the arguments again, to forward.
             let replay = upstream.map(|_| args.clone());
-            // A batch has no commit of its own to be refused: each entry commits, or fails, by
-            // itself, so a replica would report its refusals one entry at a time inside a
-            // success. A batch that writes belongs to the primary, like any other write.
-            let outcome = if udf_path == "Bundle/batch" && db.is_read_only() && batch_writes(&args)
-            {
-                Err(OperationError::Run(RunError::Commit(CommitError::ReadOnly)))
-            } else if let Some(resource_type) = health_cards_issue(&udf_path) {
+            let outcome = if let Some(resource_type) = health_cards_issue(&udf_path) {
                 // Signed as REST signs it, by the same function, with this server's key.
                 message
                     .run(http::issue_health_cards(
@@ -899,22 +893,6 @@ async fn handle_text(
             send_json(sink, &response).await
         }
     }
-}
-
-/// Whether a batch has an entry that is not a read.
-fn batch_writes(args: &Value) -> bool {
-    let bundle = args.get("resource").unwrap_or(args);
-    bundle
-        .get("entry")
-        .and_then(Value::as_array)
-        .is_some_and(|entries| {
-            entries.iter().any(|entry| {
-                entry
-                    .pointer("/request/method")
-                    .and_then(Value::as_str)
-                    .is_none_or(|method| !method.eq_ignore_ascii_case("GET"))
-            })
-        })
 }
 
 /// Why a query could not be run, or run again: the plain text a person reads, and the FHIR

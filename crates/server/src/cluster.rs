@@ -470,6 +470,14 @@ pub(crate) async fn forward(
     let Some(base) = app.config.primary_url.clone() else {
         return read_only_response(READ_ONLY_MESSAGE);
     };
+    // Below, a header that is not ASCII is left out, and of one sent twice only the last goes on.
+    // An If-None-Match lost that way would let the primary write over what it protects, so it goes
+    // on whole, or the write is refused here.
+    let none_match = match crate::http::none_match(&headers) {
+        Ok(tags) => tags,
+        Err(_) if matches!(method, Method::GET | Method::HEAD) => None,
+        Err(err) => return crate::http::error_response(err),
+    };
     let target = format!(
         "{}{}",
         base.trim_end_matches('/'),
@@ -486,7 +494,12 @@ pub(crate) async fn forward(
         let mut request = forward_agent().request(method.as_str(), &target);
         for (name, value) in &headers {
             let name = name.as_str();
-            if is_hop_by_hop(name) || name == MIN_TS || name == FORWARDED || name == TENANT {
+            if is_hop_by_hop(name)
+                || name == MIN_TS
+                || name == FORWARDED
+                || name == TENANT
+                || name == header::IF_NONE_MATCH
+            {
                 continue;
             }
             if let Ok(value) = value.to_str() {
@@ -494,6 +507,9 @@ pub(crate) async fn forward(
             }
         }
         request = request.set(FORWARDED, "1");
+        if let Some(tags) = &none_match {
+            request = request.set(header::IF_NONE_MATCH.as_str(), tags);
+        }
         if let Some(tenant) = &tenant {
             request = request.set(TENANT, tenant);
         }

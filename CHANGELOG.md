@@ -12,6 +12,10 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
 
 ### Added
 
+- **A read answers `304` for a version the client has.** `GET [type]/[id]`, or a version of it, with
+  an `If-None-Match` that names its version (or `*`) answers `304 Not Modified` with the `ETag` and
+  no body, as FHIR R4's conditional read. `/metadata` says `conditionalRead: not-match`. See
+  [Create only where nothing is](docs/fhir-api.md#create-only-where-nothing-is-if-none-match).
 - **`/healthz?verbose=1` shows the state of the search index.** With `backend = "tantivy"`, the
   `search` part says whether the index is ready, its lag, the plain searches that the index and
   the database answered, and how long the first build took
@@ -158,6 +162,19 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
 
 ### Fixed
 
+- **A write with `If-None-Match: *` does not replace a resource that is there.** The header, and a
+  Bundle entry's `request.ifNoneMatch`, were ignored, so a client that asked to create a resource
+  only if nothing had its id wrote over the one that did. Now such a `PUT` answers `412` and writes
+  nothing. In a `transaction` that fails the whole Bundle, and in a `batch` only that entry. A new
+  id, or a deleted one, is created. Of two requests at once for one new id, one gets `201` and the
+  other `412`. An ETag refuses the write when the resource is at that version. `PATCH`, `DELETE`, and
+  `/sync` take it too (`ifNoneMatch`). A value that cannot be read, one sent with `If-Match`, and one
+  on a conditional update or delete are a `400`. See
+  [Create only where nothing is](docs/fhir-api.md#create-only-where-nothing-is-if-none-match).
+- **A replica sends a REST batch that writes to the primary.** It ran the batch itself, and each entry
+  that writes failed with `500` inside a `200`. `/sync` already sent it on. A replica also leaves an
+  `If-Match` in a Bundle or over `/sync` to the primary, and does not judge it on a snapshot that
+  can be behind.
 - **A full tenant refuses writes over `/sync` too.** A tenant over its `storage_bytes` limit refused
   REST writes with `507`, but took every write a `/sync` socket sent. Now such a mutation fails with
   a `too-costly` outcome, also on a socket that was open before. Reads and deletes go on. See

@@ -186,9 +186,9 @@ Names you may send as a `Mutation`:
 | Operation | Arguments |
 |-----------|-----------|
 | `{Type}/create` | `resource`. The server assigns the id and ignores one in the body. |
-| `{Type}/update` | `id`, `resource`, optional `ifMatch` |
-| `{Type}/delete` | `id`, optional `ifMatch` |
-| `{Type}/patch` | `id`, `patch`, optional `ifMatch` |
+| `{Type}/update` | `id`, `resource`, optional `ifMatch` or `ifNoneMatch` (`"*"` to [create only where nothing is](fhir-api.md#create-only-where-nothing-is-if-none-match)) |
+| `{Type}/delete` | `id`, optional `ifMatch` or `ifNoneMatch` |
+| `{Type}/patch` | `id`, `patch`, optional `ifMatch` or `ifNoneMatch` |
 | `{Type}/conditional-create`, `conditional-update`, `conditional-delete` | Respectively: `resource` with `ifNoneExist`; `resource` with `query`; `query` |
 | `{Type}/$meta-add`, `$meta-delete` | `id`, `resource` |
 | `Bundle/transaction`, `Bundle/batch` | `resource` (the Bundle), or the Bundle itself as `args` |

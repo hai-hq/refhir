@@ -1007,6 +1007,8 @@ impl Catalog {
                     }).collect::<Vec<_>>(),
                     "versioning": "versioned",
                     "readHistory": true,
+                    // `If-None-Match` on a read answers 304; `If-Modified-Since` is not read.
+                    "conditionalRead": "not-match",
                     // The server assigns ids. A PUT to an id that does not exist is a 405 unless
                     // the deployment turned update-as-create on. The conditional interactions
                     // are implemented (`If-None-Exist`, `PUT [type]?query`, `DELETE [type]?query`

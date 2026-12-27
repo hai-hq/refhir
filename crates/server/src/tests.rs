@@ -872,6 +872,7 @@ async fn the_server_assigns_ids_and_put_to_a_new_id_is_off_by_default() {
     for resource in metadata.body["rest"][0]["resource"].as_array().unwrap() {
         assert_eq!(resource["updateCreate"], false);
         assert_eq!(resource["conditionalCreate"], true);
+        assert_eq!(resource["conditionalRead"], "not-match");
     }
 }
 
@@ -900,6 +901,221 @@ async fn put_to_a_new_id_creates_it_when_the_deployment_allows() {
     )
     .await;
     assert_eq!(missing.status, StatusCode::PRECONDITION_FAILED);
+}
+
+fn named(id: &str, family: &str) -> Value {
+    let mut resource = patient(id);
+    resource["name"] = json!([{"family": family}]);
+    resource
+}
+
+/// `Patient/[id]` as `version family`, or the status of a read that finds none.
+async fn stored(app: &axum::Router, id: &str) -> String {
+    let read = send(app, "GET", &format!("/Patient/{id}"), None, None).await;
+    if read.status != StatusCode::OK {
+        return read.status.as_u16().to_string();
+    }
+    let version = read.body["meta"]["versionId"].as_str().unwrap();
+    let family = read.body["name"][0]["family"].as_str().unwrap();
+    format!("{version} {family}")
+}
+
+/// `If-None-Match` on a write (RFC 9110, section 13.1.2): `*` is for a client that names the id of
+/// a new resource and must not write over one that is there, which may be someone else's.
+#[tokio::test]
+async fn if_none_match_keeps_a_write_from_what_is_there() {
+    let (db, catalog, store) = memory();
+    let app = app(db, catalog, store);
+    let write =
+        |method: &'static str, uri: &'static str, body: Value, headers: &[(&str, &[u8])]| {
+            let mut request = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("content-type", "application/fhir+json");
+            for (name, value) in headers {
+                request = request.header(*name, *value);
+            }
+            let request = request.body(Body::from(body.to_string())).unwrap();
+            let app = app.clone();
+            async move {
+                let response = app.oneshot(request).await.unwrap();
+                let status = response.status().as_u16();
+                let bytes = response.into_body().collect().await.unwrap().to_bytes();
+                let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+                (status, body)
+            }
+        };
+    let any: &[(&str, &[u8])] = &[("if-none-match", b"*")];
+
+    let (status, body) = write("PUT", "/Patient/x", named("x", "Ann"), any).await;
+    assert_eq!(status, 201, "{body}");
+    let first = stored(&app, "x").await;
+    let (version, _) = first.split_once(' ').unwrap();
+    let current = format!("W/\"{version}\"");
+
+    // Each is refused and writes nothing.
+    let patch = json!([{"op": "replace", "path": "/active", "value": false}]);
+    let changed = named("x", "Changed");
+    let listed = format!("W/\"999\", {current}");
+    let none = "if-none-match";
+    for (name, method, uri, body, headers, expected) in [
+        ("PUT", "PUT", "/Patient/x", &changed, any, 412),
+        ("DELETE", "DELETE", "/Patient/x", &Value::Null, any, 412),
+        ("PATCH", "PATCH", "/Patient/x", &patch, any, 412),
+        (
+            "the version it is at",
+            "PUT",
+            "/Patient/x",
+            &changed,
+            &[(none, current.as_bytes())],
+            412,
+        ),
+        (
+            "a list with it",
+            "PUT",
+            "/Patient/x",
+            &changed,
+            &[(none, listed.as_bytes())],
+            412,
+        ),
+        (
+            "the header twice",
+            "PUT",
+            "/Patient/x",
+            &changed,
+            &[(none, b"W/\"999\""), (none, current.as_bytes())],
+            412,
+        ),
+        (
+            "with If-Match",
+            "PUT",
+            "/Patient/x",
+            &changed,
+            &[(none, b"*"), ("if-match", current.as_bytes())],
+            400,
+        ),
+        (
+            "not an ETag",
+            "PUT",
+            "/Patient/x",
+            &changed,
+            &[(none, b"nothing")],
+            400,
+        ),
+        (
+            "not ASCII",
+            "PUT",
+            "/Patient/x",
+            &changed,
+            &[(none, b"\xff")],
+            400,
+        ),
+        (
+            "a conditional update",
+            "PUT",
+            "/Patient?name=Ann",
+            &changed,
+            any,
+            400,
+        ),
+        (
+            "a conditional delete",
+            "DELETE",
+            "/Patient?name=Ann",
+            &Value::Null,
+            any,
+            400,
+        ),
+    ] {
+        let (status, answer) = write(method, uri, body.clone(), headers).await;
+        assert_eq!(status, expected, "{name}: {answer}");
+        assert_eq!(answer["resourceType"], "OperationOutcome", "{name}");
+        let code = if expected == 412 {
+            "conflict"
+        } else {
+            "invalid"
+        };
+        assert_eq!(answer["issue"][0]["code"], code, "{name}: {answer}");
+        assert_eq!(stored(&app, "x").await, first, "{name}");
+    }
+
+    // A transaction with such an entry writes none of its entries; a batch, all the others.
+    let bundle = |kind: &str| {
+        json!({"resourceType": "Bundle", "type": kind, "entry": [
+            {"request": {"method": "PUT", "url": "Patient/y", "ifNoneMatch": "*"},
+             "resource": named("y", "Other")},
+            {"request": {"method": "PUT", "url": "Patient/x", "ifNoneMatch": "*"},
+             "resource": named("x", "Changed")}
+        ]})
+    };
+    let (status, answer) = write("POST", "/", bundle("transaction"), &[]).await;
+    assert_eq!(status, 412, "{answer}");
+    assert_eq!(answer["issue"][0]["code"], "conflict", "{answer}");
+    assert_eq!(stored(&app, "y").await, "404");
+    let (status, answer) = write("POST", "/", bundle("batch"), &[]).await;
+    assert_eq!(status, 200, "{answer}");
+    let entries = &answer["entry"];
+    assert_eq!(entries[0]["response"]["status"], "201 Created");
+    let refused = &entries[1]["response"];
+    assert_eq!(refused["status"], "412 Precondition Failed", "{answer}");
+    assert_eq!(refused["outcome"]["issue"][0]["code"], "conflict");
+    assert!(stored(&app, "y").await.ends_with("Other"));
+    assert_eq!(stored(&app, "x").await, first);
+    for kind in ["transaction", "batch"] {
+        let mut both = bundle(kind);
+        both["entry"][1]["request"]["ifMatch"] = json!(current);
+        both["entry"].as_array_mut().unwrap().remove(0);
+        let (status, answer) = write("POST", "/", both, &[]).await;
+        let status = answer["entry"][0]["response"]["status"]
+            .as_str()
+            .map_or(status.to_string(), str::to_string);
+        assert!(status.starts_with("400"), "{kind}: {answer}");
+    }
+
+    // A version it is not at does not stop the write, and neither does one that was deleted.
+    let (status, body) = write(
+        "PUT",
+        "/Patient/x",
+        named("x", "Bee"),
+        &[(none, b"W/\"999\"")],
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let deleted = send(&app, "DELETE", "/Patient/x", None, None).await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT);
+    let (status, body) = write("PUT", "/Patient/x", named("x", "Cee"), any).await;
+    assert_eq!(status, 201, "{body}");
+    assert!(stored(&app, "x").await.ends_with("Cee"));
+}
+
+/// R4's conditional read: `304` and no body for a version the caller has.
+#[tokio::test]
+async fn a_read_with_if_none_match_answers_304_for_the_version_the_caller_has() {
+    let (db, catalog, store) = memory();
+    let app = app(db, catalog, store);
+    put(&app, patient("p1")).await;
+    for (uri, tag, expected) in [
+        ("/Patient/p1", "W/\"1\"", 304),
+        ("/Patient/p1", "\"other\", W/\"1\"", 304),
+        ("/Patient/p1", "*", 304),
+        ("/Patient/p1/_history/1", "W/\"1\"", 304),
+        ("/Patient/p1", "W/\"999\"", 200),
+        ("/Patient/p1", "not-a-version", 200),
+        ("/Patient/missing", "*", 404),
+    ] {
+        let request = Request::builder()
+            .uri(uri)
+            .header("if-none-match", tag)
+            .body(Body::empty())
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status().as_u16(), expected, "{uri} {tag}");
+        if expected != 404 {
+            assert_eq!(response.headers()["etag"], "W/\"1\"", "{uri} {tag}");
+        }
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(body.is_empty(), expected == 304, "{uri} {tag}");
+    }
 }
 
 #[tokio::test]
@@ -7784,6 +8000,125 @@ mod cluster {
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+    }
+
+    /// The primary judges an `If-None-Match`, on what is there when it commits: a replica's snapshot
+    /// may have missed a resource that was made, or still have one that was deleted.
+    #[tokio::test]
+    async fn a_replica_leaves_if_none_match_to_the_primary() {
+        let cluster = pair(|_| {}).await;
+        for catalog in [&cluster.primary_catalog, &cluster.replica_catalog] {
+            catalog.write().unwrap().set_update_create(true);
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sync = format!("ws://{}/sync", listener.local_addr().unwrap());
+        let served = cluster.replica_app.clone();
+        tokio::spawn(async move {
+            axum::serve(listener, served).await.unwrap();
+        });
+        let on_primary = |path: &str, id: &str| {
+            let loaded = cluster.primary_catalog.read().unwrap();
+            refhir_fhir::run(&cluster.primary_db, &loaded, path, &json!({"id": id}))
+                .map(|result| result.value["name"][0]["family"].clone())
+        };
+        let bundle = |kind: &str, ids: &[&str]| {
+            let entries: Vec<Value> = ids
+                .iter()
+                .map(|id| {
+                    json!({
+                        "request": {"method": "PUT", "url": format!("Patient/{id}"), "ifNoneMatch": "*"},
+                        "resource": named(id, "Changed")
+                    })
+                })
+                .collect();
+            json!({"resourceType": "Bundle", "type": kind, "entry": entries})
+        };
+        let replica = &cluster.replica_app;
+        let any = [("if-none-match", "*")];
+
+        // The replica has not seen p1 yet.
+        create_on_primary(&cluster, "p1");
+        let body = Some(named("p1", "Changed"));
+        let refused = call(replica, "PUT", "/Patient/p1", body, &any).await;
+        assert_eq!(refused.status, StatusCode::PRECONDITION_FAILED);
+        assert_eq!(refused.body["issue"][0]["code"], "conflict");
+        assert_eq!(header(&refused, "x-refhir-role"), "primary");
+        // Two headers reach the primary as the one list they are.
+        let body = Some(named("p1", "Changed"));
+        let current = on_primary_version(&cluster, "p1");
+        let twice = [
+            ("if-none-match", current.as_str()),
+            ("if-none-match", "W/\"999\""),
+        ];
+        let refused = call(replica, "PUT", "/Patient/p1", body, &twice).await;
+        assert_eq!(refused.status, StatusCode::PRECONDITION_FAILED);
+        // One that cannot be sent on is refused, not left out.
+        let request = Request::builder()
+            .method("PUT")
+            .uri("/Patient/p1")
+            .header("content-type", "application/fhir+json")
+            .header("if-none-match", b"\xff".as_slice())
+            .body(Body::from(named("p1", "Changed").to_string()))
+            .unwrap();
+        let refused = replica.clone().oneshot(request).await.unwrap();
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+
+        let transaction = bundle("transaction", &["p2", "p1"]);
+        let refused = call(replica, "POST", "/", Some(transaction.clone()), &[]).await;
+        assert_eq!(refused.status, StatusCode::PRECONDITION_FAILED);
+        let batch = bundle("batch", &["p3", "p1"]);
+        let answered = call(replica, "POST", "/", Some(batch), &[]).await;
+        assert_eq!(answered.status, StatusCode::OK);
+        let entries = &answered.body["entry"];
+        assert_eq!(entries[0]["response"]["status"], "201 Created");
+        assert_eq!(entries[1]["response"]["status"], "412 Precondition Failed");
+
+        let update = json!({"id": "p1", "resource": named("p1", "Changed"), "ifNoneMatch": "*"});
+        for (path, args) in [
+            ("Patient/update", update),
+            ("Bundle/transaction", json!({"resource": transaction})),
+        ] {
+            let refused = sync_mutation(&sync, path, args).await;
+            assert_eq!(refused["success"], false, "{path}: {refused}");
+            assert_eq!(refused["result"]["issue"][0]["code"], "conflict", "{path}");
+        }
+        let batch = json!({"resource": bundle("batch", &["p4", "p1"])});
+        let answered = sync_mutation(&sync, "Bundle/batch", batch).await;
+        let entries = &answered["result"]["entry"];
+        assert_eq!(entries[0]["response"]["status"], "201 Created");
+        assert_eq!(entries[1]["response"]["status"], "412 Precondition Failed");
+
+        assert_eq!(on_primary("Patient/read", "p1").unwrap(), "Ann");
+        assert!(on_primary("Patient/read", "p2").is_err());
+
+        // The replica still has p1, which the primary has deleted since.
+        let db = cluster.replica_db.clone();
+        tokio::task::spawn_blocking(move || db.refresh().unwrap())
+            .await
+            .unwrap();
+        on_primary("Patient/delete", "p1").unwrap();
+        let seen = call(replica, "GET", "/Patient/p1", None, &[]).await;
+        assert_eq!(seen.status, StatusCode::OK);
+        let transaction = bundle("transaction", &["p1"]);
+        let made = call(replica, "POST", "/", Some(transaction), &[]).await;
+        assert_eq!(made.status, StatusCode::OK, "{}", made.body);
+        assert_eq!(on_primary("Patient/read", "p1").unwrap(), "Changed");
+    }
+
+    /// The `ETag` of `Patient/[id]` as the primary has it.
+    fn on_primary_version(cluster: &Pair, id: &str) -> String {
+        let loaded = cluster.primary_catalog.read().unwrap();
+        let read = refhir_fhir::run(
+            &cluster.primary_db,
+            &loaded,
+            "Patient/read",
+            &json!({"id": id}),
+        )
+        .unwrap();
+        format!(
+            "W/\"{}\"",
+            read.value["meta"]["versionId"].as_str().unwrap()
+        )
     }
 
     #[tokio::test]

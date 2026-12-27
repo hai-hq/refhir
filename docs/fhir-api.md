@@ -37,6 +37,51 @@ written. A `409` or `412` is always about the versions that the client sent.
 `PUT` does not create a resource under an id the client chooses unless you opt in; see
 [Resource ids](#resource-ids).
 
+### Create only where nothing is: `If-None-Match`
+
+With update-as-create, a `PUT` to an id that is in use replaces the resource that is there. To
+create a resource under an id and never write over one, send `If-None-Match: *`:
+
+```bash
+curl -X PUT http://127.0.0.1:8080/Patient/p1 \
+  -H 'Content-Type: application/fhir+json' \
+  -H 'If-None-Match: *' \
+  -d @patient.json
+```
+
+In a Bundle, the entry's `request.ifNoneMatch` is the same header:
+`{"method": "PUT", "url": "Patient/p1", "ifNoneMatch": "*"}`. Over [`/sync`](sync-protocol.md) it is
+the argument `ifNoneMatch`.
+
+| What is at the id | Answer |
+|-------------------|--------|
+| A resource | `412` with an `OperationOutcome` whose code is `conflict`, as for a stale `If-Match`. Nothing is written |
+| Nothing | `201`: the resource is created. Without update-as-create, `405`, as for any `PUT` to a new id |
+| A resource that was deleted | `201`: a deleted resource has no current version, so there is nothing to write over. Its history goes on |
+
+- In a `transaction`, one such entry fails the whole Bundle with `412`, and no entry is written. In a
+  `batch`, only that entry fails, with `response.status` `412 Precondition Failed`.
+- The check and the write are one step. Of two requests at the same moment for one new id, one
+  creates it and the other gets `412`.
+- An ETag instead of `*` refuses the write with `412` when the resource is at that version, and lets
+  it go ahead at any other. The header can list several: `W/"3", W/"5"`. A value that is not `*` or
+  the ETags of versions is a `400`.
+- `PATCH` and `DELETE` take it as `PUT` does.
+- `If-Match` and `If-None-Match` on one write are a `400`.
+- On a conditional update or delete (`PUT [type]?...`, `DELETE [type]?...`), which names no id,
+  `If-None-Match` is a `400`. To create a resource only when a search finds none, send a create
+  with `If-None-Exist`. A create takes a new id, so there it changes nothing.
+- A replica sends a write that carries `If-Match` or `If-None-Match` to the primary, which judges it
+  on what is there when it commits.
+
+This follows HTTP (RFC 9110, section 13.1.2), which FHIR is built on. FHIR R4 itself describes
+`If-None-Match`, and a Bundle's `ifNoneMatch`, only for the conditional read below.
+
+**Conditional read.** `GET [type]/[id]` and `GET [type]/[id]/_history/[vid]` with an
+`If-None-Match` that names the version found, or `*`, answer `304 Not Modified` with the `ETag` and
+no body. The read is authorized and audited as any other. `If-Modified-Since` is not read, and a
+`GET` entry of a Bundle is answered in full. `/metadata` says so (`conditionalRead: not-match`).
+
 ### Writes that rest on what a query returned: assumptions
 
 `If-Match` protects the one resource a write changes. A decision usually rests on more than that:
@@ -1408,7 +1453,7 @@ The server assigns the id of every resource it creates. `POST [type]` ignores an
 - **`PUT [type]/[id]`** updates a resource that exists. For an id that does not, it answers `405` with an `OperationOutcome`, because update-as-create is off. `GET /metadata` says so (`updateCreate: false` on every resource), and also reports the conditional interactions that are implemented (`conditionalCreate`, `conditionalUpdate`, `conditionalDelete: single`).
 - **Transactions** give entries that create resources their ids up front. Entries that refer to one another name each other by `fullUrl`, as FHIR defines: give the creating entry `"fullUrl": "urn:uuid:..."` and use that string in the references. A `Patient/p1` written in the bundle by hand does not name the resource the server creates.
 - **Conditional references.** In a transaction, a reference can be a search instead of an address: `"subject": {"reference": "Patient?identifier=http://hospital.example|123"}`. The server runs the search and stores the reference to the resource it finds. The search must find exactly one resource that was stored before the transaction. If not, the server stores nothing and answers `412`. With SMART, the token needs a scope that can search all resources of that type, and a token limited to one patient cannot send one.
-- **Update-as-create** is a deployment choice in FHIR. Start with `--update-as-create` (or `update_as_create = true` under `[conformance]`) to let `PUT [type]/[id]` create the resource under that id (`201`); `/metadata` then reports `updateCreate: true`. Data that has ids of its own, such as the demo data, is loaded this way. The environment variable `REFHIR_UPDATE_AS_CREATE=true` turns it on too. With SMART enabled, a `PUT` then needs the `create` permission as well as `update`, since it may create. An SDC `$extract` whose templates name a `resourceId` (or an `id`) returns those entries as `PUT [type]/[id]`, so the bundle it returns needs this setting to be accepted by a server that has not got it, which answers each such entry with `405`.
+- **Update-as-create** is a deployment choice in FHIR. Start with `--update-as-create` (or `update_as_create = true` under `[conformance]`) to let `PUT [type]/[id]` create the resource under that id (`201`); `/metadata` then reports `updateCreate: true`. A `PUT` to an id that is in use still replaces what is there, unless it carries [`If-None-Match: *`](#create-only-where-nothing-is-if-none-match). Data that has ids of its own, such as the demo data, is loaded this way. The environment variable `REFHIR_UPDATE_AS_CREATE=true` turns it on too. With SMART enabled, a `PUT` then needs the `create` permission as well as `update`, since it may create. An SDC `$extract` whose templates name a `resourceId` (or an `id`) returns those entries as `PUT [type]/[id]`, so the bundle it returns needs this setting to be accepted by a server that has not got it, which answers each such entry with `405`.
 
 ## Terminology
 

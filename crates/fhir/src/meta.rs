@@ -79,7 +79,7 @@ fn merge(
             }
         }
     }
-    let updated = ops::update(tx, catalog, model, id, resource, None)?;
+    let updated = ops::update(tx, catalog, model, id, resource, &Default::default())?;
     Ok(parameters(
         updated.get("meta").cloned().unwrap_or_else(|| json!({})),
     ))
