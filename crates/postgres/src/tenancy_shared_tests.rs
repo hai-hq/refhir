@@ -144,6 +144,71 @@ fn a_tenant_holds_no_more_than_its_share_of_the_pool() {
     assert!(stats.waits >= 1);
 }
 
+/// A role that may not delete audit rows removes a tenant and leaves its audit rows, and one that
+/// may not delete from another table removes nothing.
+#[test]
+fn a_purge_checks_what_the_role_may_delete_before_it_removes_anything() {
+    let Some(admin) = test_url("tenancy: purge privileges") else {
+        return;
+    };
+    use refhir_persistence::{AuditRow, GovernanceStore as _};
+    let url = shared(&admin, "tshpurgepriv", &["acme"]);
+    let app = app_url(&url);
+    let acme = PostgresPersistence::open_tenant(&connections(&app, 2), "acme", 1).unwrap();
+    acme.write(&[doc("p1", 5, "x")], &[], ConflictStrategy::Error)
+        .unwrap();
+    let row = AuditRow {
+        ts_ms: 1,
+        request_id: "r1".into(),
+        source: "http".into(),
+        action: "R".into(),
+        subtype: "read".into(),
+        ..AuditRow::default()
+    };
+    acme.audit_append(&[row], None).unwrap();
+    drop(acme);
+    let rows = |table: &str| crate::tenancy_tests::rows_of(&url, "acme", table);
+    let (documents, audit) = (rows("documents"), rows("audit_log"));
+    assert!(documents > 0 && audit == 1);
+    let id = crate::tenancy_tests::tenant_id(&url, "acme");
+    let role = crate::tenancy_tests::APP_ROLE;
+    let mut admin_client = client(&url);
+    let shared = connections(&app, 2);
+    shared.delete_tenant("acme", 0).unwrap();
+
+    admin_client
+        .batch_execute(&format!("REVOKE DELETE ON indexes FROM {role}"))
+        .unwrap();
+    let refused = shared
+        .purge_tenant("acme", &|_, _| Ok(()))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        refused.contains("indexes") && refused.contains("Nothing was removed"),
+        "{refused}"
+    );
+    assert_eq!((rows("documents"), rows("audit_log")), (documents, audit));
+    admin_client
+        .batch_execute(&format!(
+            "GRANT DELETE ON indexes TO {role}; REVOKE DELETE ON audit_log FROM {role}"
+        ))
+        .unwrap();
+
+    shared.purge_tenant("acme", &|_, _| Ok(())).unwrap();
+    assert!(shared.get_tenant("acme").unwrap().is_none());
+    let mut id_rows = |table: &str| -> i64 {
+        admin_client
+            .query_one(
+                &format!("SELECT count(*) FROM {table} WHERE instance_id = {id}"),
+                &[],
+            )
+            .unwrap()
+            .get(0)
+    };
+    assert_eq!(id_rows("documents"), 0);
+    assert_eq!(id_rows("audit_log"), 1, "the audit rows stay");
+}
+
 /// A tenant's share can be changed while it is open: a higher one lets go on whoever waits, and a
 /// lower one takes nothing away and holds once what is in use comes back.
 #[test]

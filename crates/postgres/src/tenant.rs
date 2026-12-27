@@ -749,6 +749,9 @@ fn purge_rows(
                 "tenant `{name}` is not deleted, or its grace period is not over"
             )));
         }
+        // Every table is checked before anything is removed, so that a role that may not delete
+        // from one of them leaves the tenant whole instead of half removed.
+        let keep_audit = audit_rows_stay(&mut client, name)?;
         // Before the rows: the files are found by the tenant's name, which is gone with them.
         let recorded: i64 = client
             .query_one(
@@ -769,6 +772,9 @@ fn purge_rows(
             .collect();
         let mut removed: u64 = 0;
         for table in TENANT_TABLES {
+            if keep_audit && *table == "audit_log" {
+                continue;
+            }
             let batch = format!(
                 "DELETE FROM {table} WHERE ctid IN \
                  (SELECT ctid FROM {table} WHERE instance_id = $1 LIMIT {DELETE_BATCH})"
@@ -795,6 +801,46 @@ fn purge_rows(
         // The lease is the session's, and goes with it.
         Ok(removed)
     })
+}
+
+/// Whether the tenant's audit rows stay when it is removed: they do when this role may not delete
+/// them, as in a deployment where only the table's owner may (docs/governance.md). The owner then
+/// deletes them as it deletes rows past their retention. Fails, before anything is removed, when
+/// the role may not delete from another table.
+fn audit_rows_stay(client: &mut postgres::Client, name: &str) -> Result<bool, PersistError> {
+    let mut tables: Vec<&str> = TENANT_TABLES.to_vec();
+    tables.push(REGISTRY);
+    let refused: Vec<String> = client
+        .query(
+            "SELECT t FROM unnest($1::text[]) AS t WHERE NOT has_table_privilege(t, 'DELETE')",
+            &[&tables],
+        )
+        .map_err(definite)?
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    let keep_audit = refused.iter().any(|table| table == "audit_log");
+    let others: Vec<&str> = refused
+        .iter()
+        .map(String::as_str)
+        .filter(|table| *table != "audit_log")
+        .collect();
+    if !others.is_empty() {
+        return Err(definite(format!(
+            "tenant `{name}` was not removed: this database role may not delete from {}. \
+             Nothing was removed. Remove it as a role that may, such as the database's owner",
+            others.join(", ")
+        )));
+    }
+    if keep_audit {
+        tracing::warn!(
+            target: "refhir",
+            tenant = name,
+            "the tenant's audit rows stay: this database role may not delete them. Delete them as \
+             the table's owner"
+        );
+    }
+    Ok(keep_audit)
 }
 
 #[cfg(test)]

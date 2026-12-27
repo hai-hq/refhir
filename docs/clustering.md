@@ -178,7 +178,11 @@ refhir --postgres $URL --tenant acme --role replica --primary-url http://acme:80
   period (7 days unless `--grace` says otherwise), and `refhir tenant restore NAME` undoes it until
   then. `--grace 0` removes it and everything it holds at once; that refuses while a primary of
   the tenant runs and cannot be undone, so take a backup first. `refhir tenant purge` removes the
-  tenants whose grace period is over, and exits with status 1 if one could not be removed. The same
+  tenants whose grace period is over, and exits with status 1 if one could not be removed. Before
+  it removes a row, it checks that the database role may delete from each table. If the role may
+  not delete from a table, the tenant stays whole. The one exception is `audit_log`: when only the
+  table's owner may delete audit rows (see [Governance](governance.md)), the tenant is removed and
+  its audit rows stay. To delete them, connect as the owner. The same
   can be done over HTTP: see
   [the admin API](#the-admin-api).
 - **Connections.** Every process opens its pool. A primary also keeps a connection that holds the
