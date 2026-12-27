@@ -153,7 +153,7 @@ impl JobStore for SqlitePersistence {
     }
 
     fn job_get(&self, id: &str) -> Result<Option<StoredJob>, PersistError> {
-        let guard = self.inner.lock()?;
+        let guard = self.read()?;
         guard
             .connection
             .query_row(

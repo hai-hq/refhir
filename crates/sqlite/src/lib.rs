@@ -1618,6 +1618,44 @@ mod tests {
         assert_eq!(counters(), (1, 2, 1));
     }
 
+    /// Reads of the catalog, jobs, and governance rows leave the writer free, so a package install
+    /// that holds it for minutes does not hold them up.
+    #[test]
+    fn catalog_job_and_governance_reads_leave_the_writer_alone() {
+        use refhir_persistence::{
+            AuditFilter, GovernanceStore as _, JobStore as _, RequestLogFilter, UsageFilter,
+        };
+        let path = temp_db("reads-off-writer");
+        let p = SqlitePersistence::open_with(
+            &path,
+            &SqliteOptions {
+                read_connections: 2,
+            },
+        )
+        .unwrap();
+        let before = p.inner.stats().acquires;
+        p.load_packages().unwrap();
+        p.load_structure_definitions().unwrap();
+        p.load_search_parameters().unwrap();
+        p.load_terminology().unwrap();
+        p.load_terminology_for(&["http://example.org".to_string()])
+            .unwrap();
+        p.load_terminology_of(1).unwrap();
+        p.load_search_parameters_of(1).unwrap();
+        p.load_expansions().unwrap();
+        p.retired_parameters().unwrap();
+        p.load_backfills().unwrap();
+        p.visit_terminology(&mut |_| Ok(())).unwrap();
+        p.job_get("none").unwrap();
+        p.usage_query(&UsageFilter::default()).unwrap();
+        p.request_log_query(&RequestLogFilter::default()).unwrap();
+        p.audit_query(&AuditFilter::default()).unwrap();
+        p.audit_scan(0, 10).unwrap();
+        p.audit_head().unwrap();
+        assert_eq!(p.inner.stats().acquires, before);
+        remove_db(&path);
+    }
+
     #[test]
     fn file_reopen_keeps_the_log() {
         let path = std::env::temp_dir().join(format!(

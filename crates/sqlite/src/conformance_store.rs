@@ -50,7 +50,7 @@ fn and_not_in(ids: &[i64]) -> String {
 impl SqlitePersistence {
     /// Every package stored, the ones a newer version of the same name has replaced included.
     fn all_packages(&self) -> Result<Vec<StoredPackage>, PersistError> {
-        let guard = self.inner.lock()?;
+        let guard = self.read()?;
         let mut stmt = guard
             .connection
             .prepare("SELECT id, name, version, fhir_version FROM packages ORDER BY id")
@@ -106,7 +106,7 @@ impl SqlitePersistence {
         let mut after: Option<(i64, String)> = None;
         loop {
             let page = {
-                let guard = self.inner.lock()?;
+                let guard = self.read()?;
                 let rows = match &after {
                     None => {
                         let mut stmt = guard.connection.prepare(&first).map_err(definite)?;
@@ -259,7 +259,7 @@ impl ConformanceStore for SqlitePersistence {
 
     fn load_structure_definitions(&self) -> Result<Vec<StoredStructureDefinition>, PersistError> {
         let (wher, _) = self.only_in_force()?;
-        let guard = self.inner.lock()?;
+        let guard = self.read()?;
         let mut stmt = guard
             .connection
             .prepare(&format!(
@@ -317,7 +317,7 @@ impl ConformanceStore for SqlitePersistence {
 
     fn load_search_parameters(&self) -> Result<Vec<StoredSearchParameter>, PersistError> {
         let (wher, _) = self.only_in_force()?;
-        let guard = self.inner.lock()?;
+        let guard = self.read()?;
         let mut stmt = guard
             .connection
             .prepare(&format!(
@@ -362,7 +362,7 @@ impl ConformanceStore for SqlitePersistence {
 
     fn load_terminology(&self) -> Result<Vec<StoredTerminology>, PersistError> {
         let (wher, _) = self.only_in_force()?;
-        let guard = self.inner.lock()?;
+        let guard = self.read()?;
         let mut stmt = guard
             .connection
             .prepare(&format!(
@@ -395,7 +395,7 @@ impl ConformanceStore for SqlitePersistence {
         urls: &[String],
     ) -> Result<Vec<StoredTerminology>, PersistError> {
         let (_, and) = self.only_in_force()?;
-        let guard = self.inner.lock()?;
+        let guard = self.read()?;
         let mut rows = Vec::new();
         // SQLite caps the number of bound parameters, so a long list goes in pieces.
         for chunk in urls.chunks(500) {
@@ -457,7 +457,7 @@ impl ConformanceStore for SqlitePersistence {
     }
 
     fn load_terminology_of(&self, package_id: i64) -> Result<Vec<StoredTerminology>, PersistError> {
-        let guard = self.inner.lock()?;
+        let guard = self.read()?;
         let mut stmt = guard
             .connection
             .prepare(
@@ -484,7 +484,7 @@ impl ConformanceStore for SqlitePersistence {
         &self,
         package_id: i64,
     ) -> Result<Vec<StoredSearchParameter>, PersistError> {
-        let guard = self.inner.lock()?;
+        let guard = self.read()?;
         let mut stmt = guard
             .connection
             .prepare(
@@ -529,7 +529,7 @@ impl ConformanceStore for SqlitePersistence {
 
     fn load_expansions(&self) -> Result<Vec<StoredExpansion>, PersistError> {
         let (wher, _) = self.only_in_force()?;
-        let guard = self.inner.lock()?;
+        let guard = self.read()?;
         let mut stmt = guard
             .connection
             .prepare(&format!(
@@ -564,7 +564,7 @@ impl ConformanceStore for SqlitePersistence {
         }
         let list: Vec<String> = replaced.iter().map(i64::to_string).collect();
         let list = list.join(", ");
-        let guard = self.inner.lock()?;
+        let guard = self.read()?;
         let mut stmt = guard
             .connection
             .prepare(&format!(
@@ -907,7 +907,7 @@ impl ConformanceStore for SqlitePersistence {
     }
 
     fn load_backfills(&self) -> Result<Vec<StoredBackfill>, PersistError> {
-        let guard = self.inner.lock()?;
+        let guard = self.read()?;
         let mut stmt = guard
             .connection
             .prepare(
