@@ -27,9 +27,9 @@ use std::time::Duration;
 use base64::Engine as _;
 use refhir_database::{BeforeCommit, CommitError, Transaction};
 use refhir_persistence::{
-    ConflictStrategy, DocumentLogEntry, IndexScanEntry, IndexScanRow, Lease, PersistError,
-    Persistence, PersistenceGlobalKey, PersistenceIndexEntry, PersistenceReader, PoolStats,
-    TimestampRange,
+    ConflictStrategy, DocumentLogEntry, IndexScanEntry, IndexScanRow, Lease, LogFilter,
+    PersistError, Persistence, PersistenceGlobalKey, PersistenceIndexEntry, PersistenceReader,
+    PoolStats, TimestampRange,
 };
 use refhir_types::{DocumentId, IndexId, Interval, Order, Timestamp};
 use serde_json::{json, Value};
@@ -1153,6 +1153,32 @@ impl PersistenceReader for ObjectsReader {
         self.entries(self.inner.document_history(id, snapshot)?)
     }
 
+    fn document_history_page(
+        &self,
+        id: &DocumentId,
+        snapshot: Timestamp,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Vec<DocumentLogEntry>, PersistError> {
+        self.entries(
+            self.inner
+                .document_history_page(id, snapshot, offset, limit)?,
+        )
+    }
+
+    fn load_documents_page(
+        &self,
+        range: TimestampRange,
+        filter: LogFilter<'_>,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Vec<DocumentLogEntry>, PersistError> {
+        self.entries(
+            self.inner
+                .load_documents_page(range, filter, offset, limit)?,
+        )
+    }
+
     fn index_scan(
         &self,
         index_id: &IndexId,
@@ -1281,6 +1307,28 @@ impl PersistenceReader for ObjectsPersistence {
         snapshot: Timestamp,
     ) -> Result<Vec<DocumentLogEntry>, PersistError> {
         self.direct.document_history(id, snapshot)
+    }
+
+    fn document_history_page(
+        &self,
+        id: &DocumentId,
+        snapshot: Timestamp,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Vec<DocumentLogEntry>, PersistError> {
+        self.direct
+            .document_history_page(id, snapshot, offset, limit)
+    }
+
+    fn load_documents_page(
+        &self,
+        range: TimestampRange,
+        filter: LogFilter<'_>,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Vec<DocumentLogEntry>, PersistError> {
+        self.direct
+            .load_documents_page(range, filter, offset, limit)
     }
 
     fn index_scan(

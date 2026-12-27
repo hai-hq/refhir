@@ -139,7 +139,7 @@ impl GovernanceStore for SqlitePersistence {
             clause.sql(false, 1),
             filter.limit.clamp(1, 10_000)
         );
-        let guard = self.inner.lock()?;
+        let guard = self.read()?;
         let mut stmt = guard.connection.prepare(&sql).map_err(definite)?;
         let rows = stmt
             .query_map(params_from_iter(bind(&clause)), usage_from_row)
@@ -194,7 +194,7 @@ impl GovernanceStore for SqlitePersistence {
             clause.sql(false, 1),
             filter.limit.clamp(1, 10_000)
         );
-        let guard = self.inner.lock()?;
+        let guard = self.read()?;
         let mut stmt = guard.connection.prepare(&sql).map_err(definite)?;
         let rows = stmt
             .query_map(params_from_iter(bind(&clause)), request_from_row)
@@ -272,7 +272,7 @@ impl GovernanceStore for SqlitePersistence {
             clause.sql(false, 1),
             filter.limit.clamp(1, 10_000)
         );
-        let guard = self.inner.lock()?;
+        let guard = self.read()?;
         let mut stmt = guard.connection.prepare(&sql).map_err(definite)?;
         let rows = stmt
             .query_map(params_from_iter(bind(&clause)), audit_from_row)
@@ -283,7 +283,7 @@ impl GovernanceStore for SqlitePersistence {
     }
 
     fn audit_scan(&self, after_id: u64, limit: u32) -> Result<Vec<ChainedRow>, PersistError> {
-        let guard = self.inner.lock()?;
+        let guard = self.read()?;
         let mut stmt = guard
             .connection
             .prepare_cached(&format!(
@@ -306,7 +306,7 @@ impl GovernanceStore for SqlitePersistence {
     }
 
     fn audit_head(&self) -> Result<Option<(u64, Vec<u8>)>, PersistError> {
-        let guard = self.inner.lock()?;
+        let guard = self.read()?;
         guard
             .connection
             .query_row(

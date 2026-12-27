@@ -7,9 +7,9 @@ use std::sync::Arc;
 
 use refhir_persistence::{
     document_from_parts, index_target, spread_rows, work, ConflictStrategy, DocumentLogEntry,
-    IndexScanEntry, IndexScanRow, LatestDocument, Lease, LiveEntries, PersistError, Persistence,
-    PersistenceGlobalKey, PersistenceIndexEntry, PersistenceReader, Pool, PoolGuard, PoolStats,
-    TimestampRange, RANGES_PER_STATEMENT,
+    IndexScanEntry, IndexScanRow, LatestDocument, Lease, LiveEntries, LogFilter, PersistError,
+    Persistence, PersistenceGlobalKey, PersistenceIndexEntry, PersistenceReader, Pool, PoolGuard,
+    PoolStats, TimestampRange, RANGES_PER_STATEMENT,
 };
 use refhir_types::{DocumentId, IndexId, Interval, Order, TabletId, Timestamp};
 use rusqlite::{
@@ -71,19 +71,21 @@ impl SqlitePersistence {
     }
 
     pub fn open_with(path: &Path, options: &SqliteOptions) -> Result<Self, PersistError> {
-        let connection = Connection::open(path).map_err(definite)?;
+        create_private(path)?;
+        let connection = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE | OPEN_FLAGS,
+        )
+        .map_err(definite)?;
         let mut this = Self::from_connection(connection)?;
         this.path = Some(Arc::new(path.to_path_buf()));
         if options.read_connections > 0 {
             let reader_path = path.to_path_buf();
             let make = move || open_reader(&reader_path);
             let first = make()?;
-            this.readers = Some(Arc::new(Pool::new(
-                options.read_connections,
-                vec![first],
-                make,
-                |_| true,
-            )));
+            let readers = Pool::new(options.read_connections, vec![first], make, |_| true);
+            readers.set_timeout(refhir_persistence::checkout_timeout());
+            this.readers = Some(Arc::new(readers));
         }
         Ok(this)
     }
@@ -115,6 +117,14 @@ impl SqlitePersistence {
             path: None,
             bulk: Arc::new(std::sync::Mutex::new(None)),
         })
+    }
+
+    /// How long a read waits for a free read connection before it fails as unavailable. `None`
+    /// waits for as long as it takes. The writer always waits.
+    pub fn set_checkout_timeout(&self, timeout: Option<std::time::Duration>) {
+        if let Some(readers) = &self.readers {
+            readers.set_timeout(timeout);
+        }
     }
 
     /// Gives up the writer lease (the lock file is closed). For an orderly shutdown, and for a
@@ -197,12 +207,42 @@ fn page_counts(connection: &Connection) -> (i32, i32) {
     (read, written)
 }
 
+/// How the writer and the readers open the file, the same for both, so that a path names one file
+/// for all of them. The bundled SQLite reads a `file:` path as a URI whatever the flags say.
+const OPEN_FLAGS: OpenFlags = OpenFlags::SQLITE_OPEN_URI.union(OpenFlags::SQLITE_OPEN_NO_MUTEX);
+
+/// Creates the database file, if it is not there, readable and writable by its owner alone: it
+/// holds every resource and the server's signing key. SQLite gives the `-wal` and `-shm` files it
+/// makes the database file's mode. A file that is there already keeps its mode, and a `file:` URI
+/// is left to SQLite.
+#[cfg(unix)]
+pub(crate) fn create_private(path: &Path) -> Result<(), PersistError> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let text = path.to_string_lossy();
+    if text.is_empty() || text == ":memory:" || text.starts_with("file:") {
+        return Ok(());
+    }
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+    {
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(err) => Err(definite(format!("create {}: {err}", path.display()))),
+    }
+}
+
+#[cfg(not(unix))]
+pub(crate) fn create_private(_path: &Path) -> Result<(), PersistError> {
+    Ok(())
+}
+
 fn open_reader(path: &Path) -> Result<Inner, PersistError> {
-    let connection = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .map_err(definite)?;
+    let connection =
+        Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE | OPEN_FLAGS)
+            .map_err(definite)?;
     // `query_only` makes a stray write on a reader an error instead of a second writer.
     connection
         .execute_batch("PRAGMA busy_timeout=5000; PRAGMA query_only=ON;")
@@ -251,6 +291,34 @@ impl PersistenceReader for SqlitePersistence {
         )
     }
 
+    /// One connection and one statement for all of `ids`.
+    fn latest_documents(
+        &self,
+        ids: &[DocumentId],
+        snapshot: Timestamp,
+    ) -> Result<Vec<Option<DocumentLogEntry>>, PersistError> {
+        let snapshot = i64_ts(snapshot)?;
+        let guard = self.read()?;
+        let mut stmt = guard
+            .connection
+            .prepare_cached(
+                "SELECT id, ts, table_id, json_value, deleted, prev_ts FROM documents \
+                 WHERE table_id = ?1 AND id = ?2 AND ts <= ?3 ORDER BY ts DESC LIMIT 1",
+            )
+            .map_err(definite)?;
+        ids.iter()
+            .map(|id| {
+                stmt.query_row(
+                    params![id.tablet.as_bytes(), id.id, snapshot],
+                    read_document_row,
+                )
+                .optional()
+                .map_err(definite)?
+                .transpose()
+            })
+            .collect()
+    }
+
     fn previous_revision(
         &self,
         id: &DocumentId,
@@ -295,6 +363,93 @@ impl PersistenceReader for SqlitePersistence {
                 params![id.tablet.as_bytes(), id.id, i64_ts(snapshot)?],
                 read_document_row,
             )
+            .map_err(definite)?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(definite)?
+            .into_iter()
+            .collect()
+    }
+
+    fn document_history_page(
+        &self,
+        id: &DocumentId,
+        snapshot: Timestamp,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Vec<DocumentLogEntry>, PersistError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let guard = self.read()?;
+        let mut stmt = guard
+            .connection
+            .prepare_cached(
+                "SELECT id, ts, table_id, json_value, deleted, prev_ts FROM documents \
+                 WHERE table_id = ?1 AND id = ?2 AND ts <= ?3 ORDER BY ts DESC LIMIT ?4 OFFSET ?5",
+            )
+            .map_err(definite)?;
+        let rows = stmt
+            .query_map(
+                params![
+                    id.tablet.as_bytes(),
+                    id.id,
+                    i64_ts(snapshot)?,
+                    clamp_i64(limit),
+                    clamp_i64(offset)
+                ],
+                read_document_row,
+            )
+            .map_err(definite)?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(definite)?
+            .into_iter()
+            .collect()
+    }
+
+    /// One table is read along `documents_by_table_and_ts`; the whole log along the primary key.
+    fn load_documents_page(
+        &self,
+        range: TimestampRange,
+        filter: LogFilter<'_>,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Vec<DocumentLogEntry>, PersistError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let (sql, table) = match (filter.only, filter.except) {
+            (Some(only), _) if filter.keeps(only) => (
+                "SELECT id, ts, table_id, json_value, deleted, prev_ts FROM documents \
+                 WHERE table_id = ?5 AND ts >= ?1 AND ts < ?2 \
+                 ORDER BY ts DESC, id DESC LIMIT ?3 OFFSET ?4",
+                Some(only),
+            ),
+            (Some(_), _) => return Ok(Vec::new()),
+            (None, Some(except)) => (
+                "SELECT id, ts, table_id, json_value, deleted, prev_ts FROM documents \
+                 WHERE ts >= ?1 AND ts < ?2 AND table_id <> ?5 \
+                 ORDER BY ts DESC, table_id DESC, id DESC LIMIT ?3 OFFSET ?4",
+                Some(except),
+            ),
+            (None, None) => (
+                "SELECT id, ts, table_id, json_value, deleted, prev_ts FROM documents \
+                 WHERE ts >= ?1 AND ts < ?2 \
+                 ORDER BY ts DESC, table_id DESC, id DESC LIMIT ?3 OFFSET ?4",
+                None,
+            ),
+        };
+        let guard = self.read()?;
+        let mut stmt = guard.connection.prepare_cached(sql).map_err(definite)?;
+        let start = i64_ts(range.start_inclusive)?;
+        let end = i64_ts(range.end_exclusive)?;
+        let (limit, offset) = (clamp_i64(limit), clamp_i64(offset));
+        let table = table.map(|table| table.as_bytes());
+        let mut args: Vec<&dyn rusqlite::ToSql> = vec![&start, &end, &limit, &offset];
+        if let Some(table) = &table {
+            args.push(table);
+        }
+        let rows = stmt
+            .query_map(args.as_slice(), read_document_row)
             .map_err(definite)?;
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(definite)?
@@ -667,7 +822,7 @@ impl SqlitePersistence {
         ts: Timestamp,
     ) -> Result<Option<DocumentLogEntry>, PersistError> {
         let guard = self.read()?;
-        let mut stmt = guard.connection.prepare(sql).map_err(definite)?;
+        let mut stmt = guard.connection.prepare_cached(sql).map_err(definite)?;
         let row = stmt
             .query_row(
                 params![id.tablet.as_bytes(), id.id, i64_ts(ts)?],
@@ -797,18 +952,36 @@ impl Persistence for SqlitePersistence {
 
     fn advance_published_ts(&self, ts: Timestamp) -> Result<(), PersistError> {
         let guard = self.inner.lock()?;
-        guard
-            .connection
-            .execute(
+        let connection = &guard.connection;
+        // Not synced, as on Postgres: the next commit's sync covers it in the WAL, and a crash
+        // that loses it loses nothing, since opening the database publishes `max_ts` again.
+        let synchronous: i64 = connection
+            .query_row("PRAGMA synchronous", [], |row| row.get(0))
+            .map_err(definite)?;
+        let relaxed = synchronous > 1;
+        if relaxed {
+            connection
+                .execute_batch("PRAGMA synchronous = NORMAL")
+                .map_err(definite)?;
+        }
+        let written = connection
+            .prepare_cached(
                 "INSERT INTO persistence_globals (key, json_value) VALUES (?1, ?2)
                  ON CONFLICT (key) DO UPDATE SET json_value = MAX(
                      CAST(json_value AS INTEGER), CAST(excluded.json_value AS INTEGER))",
-                params![
+            )
+            .and_then(|mut stmt| {
+                stmt.execute(params![
                     PersistenceGlobalKey::PublishedTimestamp.as_str(),
                     ts.as_u64().to_string()
-                ],
-            )
-            .map_err(definite)?;
+                ])
+            });
+        if relaxed {
+            connection
+                .execute_batch(&format!("PRAGMA synchronous = {synchronous}"))
+                .map_err(definite)?;
+        }
+        written.map_err(definite)?;
         Ok(())
     }
 
@@ -1079,7 +1252,7 @@ fn write_in_tx(
         ConflictStrategy::Overwrite => INSERT_OVERWRITE_INDEX,
     };
     {
-        let mut stmt = tx.prepare(document_sql).map_err(definite)?;
+        let mut stmt = tx.prepare_cached(document_sql).map_err(definite)?;
         for document in documents {
             let deleted: i64 = if document.value.is_none() { 1 } else { 0 };
             stmt.execute(params![
@@ -1094,7 +1267,7 @@ fn write_in_tx(
         }
     }
     {
-        let mut stmt = tx.prepare(index_sql).map_err(definite)?;
+        let mut stmt = tx.prepare_cached(index_sql).map_err(definite)?;
         for index in indexes {
             let (deleted, table_id, document_id): (i64, Option<&[u8]>, Option<&[u8]>) =
                 match &index.value {
@@ -1112,23 +1285,25 @@ fn write_in_tx(
             .map_err(definite)?;
         }
     }
-    if let Some(ts) = commit_timestamp(documents, indexes) {
-        let current = read_global(tx, PersistenceGlobalKey::MaxRepeatableTimestamp)?;
-        let current_ts = current
-            .and_then(|value| value.as_u64())
-            .and_then(|value| Timestamp::from_u64(value).ok());
-        let stored = match current_ts {
-            Some(existing) if existing > ts => existing,
-            _ => ts,
-        };
-        tx.execute(
-            "INSERT OR REPLACE INTO persistence_globals (key, json_value) VALUES (?1, ?2)",
-            params![
-                PersistenceGlobalKey::MaxRepeatableTimestamp.as_str(),
-                serde_json::json!(stored.as_u64()).to_string()
-            ],
-        )
-        .map_err(definite)?;
+    // As on Postgres: `max_ts` finds a commit with documents by `MAX(documents.ts)`, so only an
+    // index-only commit needs the global, and one statement keeps the larger value.
+    if documents.is_empty() {
+        if let Some(ts) = commit_timestamp(documents, indexes) {
+            tx.prepare_cached(
+                "INSERT INTO persistence_globals (key, json_value) VALUES (?1, ?2)
+                 ON CONFLICT (key) DO UPDATE SET json_value = CASE
+                     WHEN json_value GLOB '[0-9]*'
+                          AND CAST(json_value AS INTEGER) > CAST(excluded.json_value AS INTEGER)
+                     THEN json_value ELSE excluded.json_value END",
+            )
+            .and_then(|mut stmt| {
+                stmt.execute(params![
+                    PersistenceGlobalKey::MaxRepeatableTimestamp.as_str(),
+                    ts.as_u64().to_string()
+                ])
+            })
+            .map_err(definite)?;
+        }
     }
     Ok(())
 }
@@ -1183,6 +1358,10 @@ fn read_document_row(
     ))
 }
 
+fn clamp_i64(value: usize) -> i64 {
+    i64::try_from(value).unwrap_or(i64::MAX)
+}
+
 fn i64_ts(ts: Timestamp) -> Result<i64, PersistError> {
     ts.to_i64()
         .map_err(|_| PersistError::Definite(format!("timestamp {ts} does not fit in i64")))
@@ -1216,6 +1395,7 @@ mod tests {
         conformance::exercise_index_scan_ranges(&persistence);
         conformance::exercise_older_snapshots(&persistence);
         conformance::exercise_index_scan_ids_counted(&persistence);
+        conformance::exercise_log_pages(&persistence);
     }
 
     fn temp_db(tag: &str) -> PathBuf {
@@ -1254,6 +1434,87 @@ mod tests {
             }],
             ConflictStrategy::Error,
         )
+    }
+
+    /// Commit cost: `cargo test -p refhir-sqlite --release -- --ignored --nocapture commit_cost`.
+    #[test]
+    #[ignore]
+    fn commit_cost() {
+        let commits = 20_000u64;
+        let run = |p: &SqlitePersistence, label: &str| {
+            let started = std::time::Instant::now();
+            for n in 1..=commits {
+                let ts = Timestamp::from_u64(n).unwrap();
+                let id = DocumentId::new(TabletId::new("bench"), n.to_be_bytes());
+                let indexes: Vec<_> = (0..5u8)
+                    .map(|i| PersistenceIndexEntry {
+                        ts,
+                        index_id: IndexId::new(format!("bench/{i}")),
+                        key: [&[i][..], &n.to_be_bytes()].concat(),
+                        value: Some(id.clone()),
+                    })
+                    .collect();
+                p.write(
+                    &[DocumentLogEntry {
+                        ts,
+                        id,
+                        value: Some(r#"{"resourceType":"Patient"}"#.into()),
+                        prev_ts: None,
+                    }],
+                    &indexes,
+                    ConflictStrategy::Error,
+                )
+                .unwrap();
+            }
+            let per = started.elapsed() / commits as u32;
+            eprintln!("{label}: {per:?} per commit of 1 document and 5 index entries");
+        };
+        run(&SqlitePersistence::open_in_memory().unwrap(), "memory");
+        let path = temp_db("bench");
+        run(&SqlitePersistence::open(&path).unwrap(), "file");
+        remove_db(&path);
+    }
+
+    /// Point reads: `cargo test -p refhir-sqlite --release -- --ignored --nocapture
+    /// point_read_cost`.
+    #[test]
+    #[ignore]
+    fn point_read_cost() {
+        let path = temp_db("reads");
+        let p = SqlitePersistence::open(&path).unwrap();
+        let docs = 10_000u64;
+        let id = |n: u64| DocumentId::new(TabletId::new("bench"), n.to_be_bytes());
+        let entries: Vec<_> = (1..=docs)
+            .map(|n| DocumentLogEntry {
+                ts: Timestamp::from_u64(n).unwrap(),
+                id: id(n),
+                value: Some(r#"{"resourceType":"Patient"}"#.into()),
+                prev_ts: None,
+            })
+            .collect();
+        p.write(&entries, &[], ConflictStrategy::Error).unwrap();
+        let snapshot = Timestamp::from_u64(docs).unwrap();
+        let reads = 100_000u64;
+        let started = std::time::Instant::now();
+        for n in 0..reads {
+            std::hint::black_box(p.latest_document(&id(1 + n % docs), snapshot).unwrap());
+        }
+        eprintln!(
+            "latest_document: {:?} each",
+            started.elapsed() / reads as u32
+        );
+        let batches = 2_000u64;
+        let started = std::time::Instant::now();
+        for b in 0..batches {
+            let ids: Vec<_> = (0..50).map(|i| id(1 + (b * 50 + i) % docs)).collect();
+            std::hint::black_box(p.latest_documents(&ids, snapshot).unwrap());
+        }
+        eprintln!(
+            "latest_documents of 50: {:?} each",
+            started.elapsed() / batches as u32
+        );
+        drop(p);
+        remove_db(&path);
     }
 
     #[test]
@@ -1298,6 +1559,53 @@ mod tests {
         remove_db(&path);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn the_database_and_its_files_are_for_the_owner_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = temp_db("private");
+        let p = SqlitePersistence::open(&path).unwrap();
+        p.try_acquire_writer_lease().unwrap();
+        write_doc(&p, 1, "a").unwrap();
+        for suffix in ["", "-wal", "-shm", ".lock"] {
+            let mut name = path.as_os_str().to_owned();
+            name.push(suffix);
+            let mode = std::fs::metadata(&name).unwrap().permissions().mode();
+            assert_eq!(mode & 0o077, 0, "{suffix:?} has mode {mode:o}");
+        }
+        drop(p);
+        remove_db(&path);
+    }
+
+    /// A path that starts with `file:` is one file for the writer and for the readers.
+    #[cfg(unix)]
+    #[test]
+    fn a_path_that_looks_like_a_uri_is_one_file_for_the_writer_and_the_readers() {
+        let name = format!("file:refhir-uri-{}.sqlite", std::process::id());
+        let path = PathBuf::from(&name);
+        let p = SqlitePersistence::open(&path).unwrap();
+        write_doc(&p, 1, "a").unwrap();
+        let file_of = |connection: &Connection| -> String {
+            connection
+                .query_row(
+                    "SELECT file FROM pragma_database_list WHERE name = 'main'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        let writer = file_of(&p.inner.get().unwrap().connection);
+        let reader = file_of(&p.readers.as_ref().unwrap().get().unwrap().connection);
+        assert_eq!(writer, reader);
+        assert!(
+            writer.ends_with(name.trim_start_matches("file:")),
+            "{writer}"
+        );
+        drop(p);
+        remove_db(&path);
+        remove_db(Path::new(name.trim_start_matches("file:")));
+    }
+
     #[test]
     fn an_in_memory_database_has_nothing_to_lease() {
         let memory = SqlitePersistence::open_in_memory().unwrap();
@@ -1337,6 +1645,44 @@ mod tests {
             .execute("DELETE FROM documents", [])
             .is_err());
         drop(reader);
+        remove_db(&path);
+    }
+
+    /// Reads of the catalog, jobs, and governance rows leave the writer free, so a package install
+    /// that holds it for minutes does not hold them up.
+    #[test]
+    fn catalog_job_and_governance_reads_leave_the_writer_alone() {
+        use refhir_persistence::{
+            AuditFilter, GovernanceStore as _, JobStore as _, RequestLogFilter, UsageFilter,
+        };
+        let path = temp_db("reads-off-writer");
+        let p = SqlitePersistence::open_with(
+            &path,
+            &SqliteOptions {
+                read_connections: 2,
+            },
+        )
+        .unwrap();
+        let before = p.inner.stats().acquires;
+        p.load_packages().unwrap();
+        p.load_structure_definitions().unwrap();
+        p.load_search_parameters().unwrap();
+        p.load_terminology().unwrap();
+        p.load_terminology_for(&["http://example.org".to_string()])
+            .unwrap();
+        p.load_terminology_of(1).unwrap();
+        p.load_search_parameters_of(1).unwrap();
+        p.load_expansions().unwrap();
+        p.retired_parameters().unwrap();
+        p.load_backfills().unwrap();
+        p.visit_terminology(&mut |_| Ok(())).unwrap();
+        p.job_get("none").unwrap();
+        p.usage_query(&UsageFilter::default()).unwrap();
+        p.request_log_query(&RequestLogFilter::default()).unwrap();
+        p.audit_query(&AuditFilter::default()).unwrap();
+        p.audit_scan(0, 10).unwrap();
+        p.audit_head().unwrap();
+        assert_eq!(p.inner.stats().acquires, before);
         remove_db(&path);
     }
 

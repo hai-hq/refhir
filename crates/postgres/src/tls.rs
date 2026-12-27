@@ -99,7 +99,13 @@ pub(crate) struct TlsSettings {
 
 /// Splits a connection string (URL or `key=value` form) into what the driver parses and the
 /// TLS settings. Nothing from `url` is put into an error: it can hold a password.
+#[cfg(test)]
 pub(crate) fn split(url: &str) -> Result<(String, TlsSettings), String> {
+    split_noting_mode(url).map(|(rest, settings, _)| (rest, settings))
+}
+
+/// [`split`], and whether the connection string names an `sslmode`.
+pub(crate) fn split_noting_mode(url: &str) -> Result<(String, TlsSettings, bool), String> {
     let is_url = url.starts_with("postgres://") || url.starts_with("postgresql://");
     let (head, pairs) = if is_url {
         url_pairs(url)
@@ -127,6 +133,7 @@ pub(crate) fn split(url: &str) -> Result<(String, TlsSettings), String> {
         *slot = Some(pair.value).filter(|value| !value.is_empty());
     }
 
+    let given = mode.is_some();
     let settings = TlsSettings {
         mode: mode.unwrap_or(SslMode::Disable),
         root_cert,
@@ -144,7 +151,28 @@ pub(crate) fn split(url: &str) -> Result<(String, TlsSettings), String> {
     } else {
         kept.join(" ")
     };
-    Ok((rest, settings))
+    Ok((rest, settings, given))
+}
+
+/// Whether a connection with no `sslmode` crosses a network: some host is neither a Unix socket
+/// nor a loopback address. Such a connection sends passwords and clinical data in the clear.
+pub(crate) fn plaintext_over_network(config: &postgres::Config, mode_given: bool) -> bool {
+    if mode_given {
+        return false;
+    }
+    config.get_hosts().iter().any(|host| match host {
+        postgres::config::Host::Tcp(name) => !is_loopback(name),
+        #[cfg(unix)]
+        postgres::config::Host::Unix(_) => false,
+    })
+}
+
+fn is_loopback(host: &str) -> bool {
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
 }
 
 impl TlsSettings {
@@ -468,6 +496,24 @@ mod tests {
 
     fn settings(url: &str) -> TlsSettings {
         split(url).unwrap().1
+    }
+
+    #[test]
+    fn a_connection_over_the_network_with_no_sslmode_is_noticed() {
+        let noticed = |url: &str| {
+            let (rest, _, given) = split_noting_mode(url).unwrap();
+            let config: postgres::Config = rest.parse().unwrap();
+            plaintext_over_network(&config, given)
+        };
+        assert!(noticed("postgres://u@db.example.com/x"));
+        assert!(noticed("host=10.0.0.5 dbname=x"));
+        assert!(noticed("postgres://u@localhost,db.example.com/x"));
+        assert!(!noticed("postgres://u@db.example.com/x?sslmode=disable"));
+        assert!(!noticed("postgres://u@db.example.com/x?sslmode=require"));
+        assert!(!noticed("postgres://u@localhost/x"));
+        assert!(!noticed("postgres://u@127.0.0.1:5432/x"));
+        assert!(!noticed("postgres://u@[::1]:5432/x"));
+        assert!(!noticed("host=/var/run/postgresql dbname=x"));
     }
 
     #[test]

@@ -47,10 +47,14 @@ impl LeaseState {
             // In memory: nobody else can open this database.
             return Ok(Lease::Held { epoch: 0 });
         };
-        let file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
+        let mut options = OpenOptions::new();
+        options.create(true).truncate(false).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = options
             .open(lock_path)
             .map_err(|err| definite(format!("open {}: {err}", lock_path.display())))?;
         if !try_lock_exclusive(&file)? {

@@ -18,6 +18,10 @@ refhir --postgres $URL --role replica --primary-url http://primary:8080 # reads
 - **Writer lease.** The primary holds a lease on the database (a Postgres advisory lock, or a file
   lock `<db>.lock` for SQLite). If it loses the lease the process exits, and a paused primary that
   wakes up after a standby took over is fenced off and exits instead of writing.
+  On Postgres, both ends of the lease session send TCP keepalives: after 30 seconds idle, then
+  every 10 seconds, three times. A TCP user timeout of 30 seconds also applies. If a network
+  failure drops the link without a reset, Postgres ends the session and frees the lock in about a
+  minute. A standby can then take over.
 - **Conformance changes.** Installing a package, or writing a SearchParameter, CodeSystem,
   ValueSet or ConceptMap, changes the catalog the processes serve from. A replica notices within a
   moment and reloads it in the background, answering from the old catalog until the new one is
@@ -174,7 +178,11 @@ refhir --postgres $URL --tenant acme --role replica --primary-url http://acme:80
   period (7 days unless `--grace` says otherwise), and `refhir tenant restore NAME` undoes it until
   then. `--grace 0` removes it and everything it holds at once; that refuses while a primary of
   the tenant runs and cannot be undone, so take a backup first. `refhir tenant purge` removes the
-  tenants whose grace period is over, and exits with status 1 if one could not be removed. The same
+  tenants whose grace period is over, and exits with status 1 if one could not be removed. Before
+  it removes a row, it checks that the database role may delete from each table. If the role may
+  not delete from a table, the tenant stays whole. The one exception is `audit_log`: when only the
+  table's owner may delete audit rows (see [Governance](governance.md)), the tenant is removed and
+  its audit rows stay. To delete them, connect as the owner. The same
   can be done over HTTP: see
   [the admin API](#the-admin-api).
 - **Connections.** Every process opens its pool. A primary also keeps a connection that holds the
@@ -261,7 +269,7 @@ before the server's CPU was. It keeps:
 
 | What | How many | Shared by |
 |------|----------|-----------|
-| The pool | `--db-pool` (default 16) | every tenant. A connection says which tenant it serves, for row-level security, when it is checked out for a tenant other than the one it served last |
+| The pool | `--db-pool` (default 16) | every tenant. A connection says which tenant it serves, for row-level security, when it is checked out for a tenant other than the one it served last. One connection is kept for commits, so reads cannot hold every connection |
 | The writer leases | 1 session | every tenant the process is the primary of. An advisory lock lives as long as its session, and one session can hold any number |
 | Announcements | 1 connection | every tenant's commits. `NOTIFY` names its channel and needs no tenant |
 | Listening (replicas) | 1 connection | every tenant's channel |

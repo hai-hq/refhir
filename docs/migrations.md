@@ -104,6 +104,7 @@ To go back, restore the backup taken in step 1.
 | 6 (SQLite), 7 (Postgres) | `quantity_canonical` | Changes no table. A quantity index now holds each value whose code is a known UCUM unit in the canonical unit of its dimension, in place of its own unit. A search in a UCUM unit then reads the values stored in other units of that dimension (see [FHIR API](fhir-api.md#searching-by-a-quantity)). The migration puts each `quantity` search parameter back to pending and queues a backfill for each type that has one. The server runs the backfills as it starts, before it answers requests. The backfill removes the old key of each resource and writes the new one. |
 | 7 (SQLite), 8 (Postgres) | `feed_checkpoints` | Adds the `feed_checkpoints` table. It holds where each follower of the change log got to. R4 Subscription delivery stores its checkpoint there, so a restart or a failover sends the notifications that the old process did not send. Purely additive. |
 | 8 (SQLite), 9 (Postgres) | `binary_objects` | Adds the `binary_objects` table. It holds the size of each `Binary` object in the [object store](configuration.md#object-storage-objects), and is empty without one. With one, the server lists the objects that are there already once after it starts, and records their sizes. Purely additive. |
+| 9 (SQLite), 10 (Postgres) | `history_by_table` | Adds the index `documents_by_table_and_ts`. A page of a type's history then reads only that page. The migration builds the index in its transaction, and on Postgres writes to `documents` wait until it is done. The time grows with the number of versions the database holds. |
 
 A replica on a database that a previous release's primary still owns waits for the primary to
 apply the migrations this build knows, as it would for any later one: it never runs DDL itself.
@@ -123,3 +124,4 @@ above. A shared `quantity` parameter that a tenant has indexed gets a pending ro
 own until its backfill is done.
 Its version 12 is `feed_checkpoints`, which adds the table with `instance_id` and row-level security.
 Its version 13 is `binary_objects`, which adds that table in the same way.
+Its version 14 is `history_by_table`, which adds the same index with `instance_id` first.

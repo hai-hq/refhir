@@ -1,11 +1,12 @@
 use refhir_database::{Revision, Transaction};
-use refhir_persistence::DocumentLogEntry;
-use refhir_types::{Interval, Timestamp};
+use refhir_persistence::{DocumentLogEntry, LogFilter};
+use refhir_types::{Interval, TabletId, Timestamp};
 use serde_json::{json, Value};
 
 use crate::catalog::{Catalog, ResourceModel};
 use crate::error::FhirError;
 use crate::ops::decorate;
+use crate::run::MAX_PAGE;
 
 pub fn vread(
     tx: &Transaction,
@@ -31,24 +32,42 @@ pub fn vread(
     }
 }
 
-pub fn history(tx: &mut Transaction, model: &ResourceModel, id: &str) -> Result<Value, FhirError> {
-    let revisions = tx.history(&model.tablet(), id, &model.by_id())?;
-    if revisions.is_empty() {
+/// The versions of one resource, newest first: a page of `count` (the largest page when not given)
+/// after the first `offset`.
+pub fn history(
+    tx: &mut Transaction,
+    model: &ResourceModel,
+    id: &str,
+    count: Option<usize>,
+    offset: usize,
+) -> Result<Value, FhirError> {
+    let count = page_size(count);
+    let mut revisions = tx.history_page(
+        &model.tablet(),
+        id,
+        &model.by_id(),
+        offset,
+        count.saturating_add(1),
+    )?;
+    let exists = !revisions.is_empty()
+        || (offset > 0
+            && !tx
+                .history_page(&model.tablet(), id, &model.by_id(), 0, 1)?
+                .is_empty());
+    if !exists {
         return Err(FhirError::NotFound(format!(
             "{}/{} not found",
             model.name, id
         )));
     }
+    let more = revisions.len() > count;
+    revisions.truncate(count);
     let entries: Vec<Value> = revisions
         .into_iter()
         .map(|rev| history_entry(model, id, rev))
         .collect();
-    Ok(json!({
-        "resourceType": "Bundle",
-        "type": "history",
-        "total": entries.len(),
-        "entry": entries
-    }))
+    let path = format!("{}/{id}/_history", model.name);
+    Ok(page_bundle(entries, &path, None, count, offset, more))
 }
 
 /// What a history's `_since` names: a version of the server's log, or a moment in time.
@@ -67,7 +86,13 @@ pub fn type_history(
     offset: usize,
 ) -> Result<Value, FhirError> {
     tx.record_span(model.by_id(), Interval::all());
-    log_bundle(tx, Some(model), since, count, offset, None)
+    let tablet = model.tablet();
+    let filter = LogFilter {
+        only: Some(&tablet),
+        except: None,
+    };
+    let path = format!("{}/_history", model.name);
+    log_bundle(tx, Some(model), filter, &path, since, count, offset)
 }
 
 pub fn system_history(
@@ -80,100 +105,168 @@ pub fn system_history(
     for model in catalog.resource_models() {
         tx.record_span(model.by_id(), Interval::all());
     }
-    let hide = catalog.sdc_archiver().then_some("QuestionnaireResponse");
-    log_bundle(tx, None, since, count, offset, hide)
+    let hidden = catalog
+        .sdc_archiver()
+        .then(|| TabletId::new("QuestionnaireResponse"));
+    let filter = LogFilter {
+        only: None,
+        except: hidden.as_ref(),
+    };
+    log_bundle(tx, None, filter, "_history", since, count, offset)
 }
 
+/// The largest page when a request names no `_count`, and never more than that.
+fn page_size(count: Option<usize>) -> usize {
+    count.unwrap_or(MAX_PAGE).min(MAX_PAGE)
+}
+
+/// Fewest and most rows read from the log at a time while looking for where a `_since` moment
+/// starts.
+const LOG_BATCH: (usize, usize) = (32, 4 * MAX_PAGE);
+
+/// A page of the log, newest first, read a page at a time from storage. With a moment for
+/// `_since`, the log is read from the end and stops at the newest version written before the
+/// moment: everything after that version is listed, and a deletion after it is listed whether it
+/// came before the moment or after, as a deletion says nothing of when. Listing a deletion early is
+/// a harm no one is done by, where leaving one out would leave a client holding a resource that has
+/// gone.
+#[allow(clippy::too_many_arguments)]
 fn log_bundle(
     tx: &Transaction,
     model: Option<&ResourceModel>,
+    filter: LogFilter<'_>,
+    path: &str,
     since: Option<Since>,
     count: Option<usize>,
     offset: usize,
-    hide: Option<&str>,
 ) -> Result<Value, FhirError> {
-    let (start, from) = match since {
-        None => (Timestamp::ZERO, None),
-        Some(Since::Version(ts)) => (ts, None),
-        Some(Since::Instant(ms)) => (starting_point(tx, ms)?, Some(ms)),
-    };
-    let rows = tx.log_since(start)?;
-    let mut entries = Vec::new();
-    for row in rows {
-        let type_name = row.id.tablet.as_str();
-        if model.is_some_and(|item| item.name != type_name) || hide == Some(type_name) {
-            continue;
+    let count = page_size(count);
+    let wanted = count.saturating_add(1);
+    let mut page: Vec<(DocumentLogEntry, Option<Value>)> = Vec::new();
+    match since {
+        None | Some(Since::Version(_)) => {
+            let start = match since {
+                Some(Since::Version(ts)) => ts,
+                _ => Timestamp::ZERO,
+            };
+            for row in tx.log_page(start, filter, offset, wanted)? {
+                let json = parsed(&row);
+                page.push((row, json));
+            }
         }
+        Some(Since::Instant(moment)) => {
+            let mut kept = 0usize;
+            let mut read = 0usize;
+            'log: loop {
+                let batch = offset
+                    .saturating_add(wanted)
+                    .saturating_sub(kept)
+                    .clamp(LOG_BATCH.0, LOG_BATCH.1);
+                let rows = tx.log_page(Timestamp::ZERO, filter, read, batch)?;
+                let last = rows.len() < batch;
+                read += rows.len();
+                for row in rows {
+                    let json = parsed(&row);
+                    if json
+                        .as_ref()
+                        .and_then(written_at)
+                        .is_some_and(|at| at < moment)
+                    {
+                        break 'log;
+                    }
+                    kept += 1;
+                    if kept > offset {
+                        page.push((row, json));
+                        if page.len() == wanted {
+                            break 'log;
+                        }
+                    }
+                }
+                if last {
+                    break;
+                }
+            }
+        }
+    }
+    let more = page.len() > count;
+    page.truncate(count);
+    let mut entries = Vec::with_capacity(page.len());
+    for (row, json) in page {
+        let type_name = row.id.tablet.as_str();
         let Some(id) = row.id.id_str() else {
             continue;
         };
-        // A version that says it was written before the moment is not part of what came after it.
-        // A deletion says nothing of when, and stays: see `starting_point`.
-        if from.is_some_and(|from| written_at(&row).is_some_and(|at| at < from)) {
-            continue;
-        }
-        let deleted = row.value.is_none();
         let rev = Revision {
             ts: row.ts,
             prev_ts: row.prev_ts,
-            deleted,
-            json: row
-                .value
-                .as_deref()
-                .and_then(|text| serde_json::from_str(text).ok()),
+            deleted: row.value.is_none(),
+            json,
         };
-        let placeholder = ResourceModel::new(type_name.to_string());
-        let model = model.unwrap_or(&placeholder);
+        let placeholder;
+        let model = match model {
+            Some(model) => model,
+            None => {
+                placeholder = ResourceModel::new(type_name.to_string());
+                &placeholder
+            }
+        };
         entries.push(history_entry(model, id, rev));
     }
-    let total = entries.len();
-    let page: Vec<_> = entries
-        .into_iter()
-        .skip(offset)
-        .take(count.unwrap_or(usize::MAX))
-        .collect();
-    Ok(json!({
+    Ok(page_bundle(entries, path, since, count, offset, more))
+}
+
+/// A history bundle of one page, with a `next` link while more remain. `total` is given only when
+/// this page shows where the history ends, as counting all of it would read all of it, and FHIR
+/// does not ask a history for one.
+fn page_bundle(
+    entries: Vec<Value>,
+    path: &str,
+    since: Option<Since>,
+    count: usize,
+    offset: usize,
+    more: bool,
+) -> Value {
+    let url = |at: usize| {
+        let mut query = format!("{path}?_count={count}");
+        match since {
+            Some(Since::Version(ts)) => query.push_str(&format!("&_since={ts}")),
+            Some(Since::Instant(ms)) => {
+                query.push_str(&format!("&_since={}", crate::instant::format(ms)))
+            }
+            None => {}
+        }
+        if at > 0 {
+            query.push_str(&format!("&_offset={at}"));
+        }
+        query
+    };
+    let mut links = vec![json!({"relation": "self", "url": url(offset)})];
+    if more {
+        links.push(json!({"relation": "next", "url": url(offset + count)}));
+    }
+    let mut bundle = json!({
         "resourceType": "Bundle",
         "type": "history",
-        "total": total,
-        "entry": page
-    }))
-}
-
-/// When a version of the log was written, if it says: the `meta.lastUpdated` it carries. A
-/// deletion carries nothing, and a version from before the server kept times has none.
-fn written_at(row: &DocumentLogEntry) -> Option<i64> {
-    let json: Value = serde_json::from_str(row.value.as_deref()?).ok()?;
-    crate::instant::parse(json.pointer("/meta/lastUpdated")?.as_str()?)
-}
-
-/// Where in the log to start to list what came after a moment. The log is in order of commit, and
-/// a deletion has no time of its own, so the start is just after the newest version that was
-/// written before the moment: a deletion that came after that version is listed, whether it came
-/// before the moment or after. Listing a deletion early is a harm no one is done by, where leaving
-/// one out would leave a client holding a resource that has gone. With no version before the
-/// moment, it is the start of the log.
-///
-/// The log is read from the end in windows that grow by four times, so asking about a recent
-/// moment reads a recent stretch and not the whole of it.
-fn starting_point(tx: &Transaction, moment: i64) -> Result<Timestamp, FhirError> {
-    let end = tx.begin_timestamp().as_u64();
-    let mut span: u64 = 256;
-    loop {
-        let start = Timestamp::from_u64(end.saturating_sub(span)).unwrap_or(Timestamp::ZERO);
-        // Newest first, so the first version before the moment is the newest one.
-        let rows = tx.log_since(start)?;
-        if let Some(row) = rows
-            .iter()
-            .find(|row| written_at(row).is_some_and(|at| at < moment))
-        {
-            return Ok(row.ts.succ().unwrap_or(row.ts));
-        }
-        if start == Timestamp::ZERO {
-            return Ok(Timestamp::ZERO);
-        }
-        span = span.saturating_mul(4);
+        "link": links,
+    });
+    if !more && (offset == 0 || !entries.is_empty()) {
+        bundle["total"] = json!(offset + entries.len());
     }
+    bundle["entry"] = json!(entries);
+    bundle
+}
+
+/// The JSON of a version of the log. A deletion has none.
+fn parsed(row: &DocumentLogEntry) -> Option<Value> {
+    row.value
+        .as_deref()
+        .and_then(|text| serde_json::from_str(text).ok())
+}
+
+/// When a version of the log was written, if it says: the `meta.lastUpdated` it carries. A version
+/// from before the server kept times has none.
+fn written_at(json: &Value) -> Option<i64> {
+    crate::instant::parse(json.pointer("/meta/lastUpdated")?.as_str()?)
 }
 
 fn history_entry(model: &ResourceModel, id: &str, rev: Revision) -> Value {

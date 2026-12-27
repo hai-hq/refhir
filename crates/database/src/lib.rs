@@ -87,6 +87,19 @@ impl CommitError {
     pub fn is_occ(&self) -> bool {
         matches!(self, CommitError::Occ(_))
     }
+
+    /// What a client may be told. `Display` is for the log: a failed persist carries the
+    /// database's own message.
+    pub fn client_message(&self) -> String {
+        match self {
+            CommitError::Persist(_) => "The database failed to store the change.".into(),
+            CommitError::Unavailable(_) => {
+                "A service the server needs is busy. Retry the request.".into()
+            }
+            CommitError::Occ(_) => "Other writes changed what this request read. Retry it.".into(),
+            other => other.to_string(),
+        }
+    }
 }
 
 impl std::fmt::Display for CommitError {
@@ -361,6 +374,9 @@ pub struct Database {
     persistence: Arc<dyn Persistence>,
     reader: Arc<dyn PersistenceReader>,
     state: Mutex<Committer>,
+    /// The snapshot's latest timestamp, stored under `state` each time it moves, so `begin` and
+    /// `latest_ts` take no lock.
+    latest: AtomicU64,
     cv: Condvar,
     commit_listeners: Mutex<Vec<UnboundedSender<Timestamp>>>,
     mode: Mode,
@@ -436,6 +452,7 @@ impl Database {
             persistence,
             reader,
             state: Mutex::new(Committer::new(latest)),
+            latest: AtomicU64::new(latest.as_u64()),
             cv: Condvar::new(),
             commit_listeners: Mutex::new(Vec::new()),
             mode,
@@ -531,7 +548,7 @@ impl Database {
     }
 
     pub fn latest_ts(&self) -> Timestamp {
-        self.state.lock().expect("committer").snapshot.latest_ts()
+        Timestamp::from_u64(self.latest.load(Ordering::Acquire)).expect("a stored timestamp")
     }
 
     /// The ids of `tablet` whose documents the commits in `(from, to]` created, updated, or
@@ -592,8 +609,7 @@ impl Database {
     }
 
     pub fn begin(&self) -> Transaction {
-        let state = self.state.lock().expect("committer");
-        let snapshot_ts = state.snapshot.latest_ts();
+        let snapshot_ts = self.latest_ts();
         tracing::trace!(
             target: ENGINE,
             snapshot_ts = snapshot_ts.as_u64(),
@@ -647,7 +663,11 @@ impl Database {
             Some(hook) => Some(hook.before_commit(&mut tx)?),
             None => None,
         };
-        let keys = tx.occ_keys();
+        let drafts = tx.index_drafts();
+        let keys: Vec<(IndexId, Vec<u8>)> = drafts
+            .iter()
+            .map(|draft| (draft.index_id.clone(), draft.key.clone()))
+            .collect();
         let begin_ts = tx.begin_timestamp();
         let read_intervals = tx.read_set().interval_count() as u64;
         work::add(|work| work.read_intervals += read_intervals);
@@ -681,7 +701,7 @@ impl Database {
         );
         tx.stamp_new_json(commit_ts, &mut stamp);
         let written = tx.written_documents();
-        let (documents, indexes) = tx.log_entries(commit_ts);
+        let (documents, indexes) = tx.log_entries(commit_ts, drafts);
         let persisting = Instant::now();
         work::add(|work| {
             work.calls += 1;
@@ -696,6 +716,9 @@ impl Database {
             Ok(()) => {}
             // The guard removes the pending entry and wakes the publishers.
             Err(PersistError::Definite(message)) => return Err(CommitError::Persist(message)),
+            Err(err @ PersistError::Unavailable(_)) => {
+                return Err(CommitError::Unavailable(err.to_string()))
+            }
             Err(PersistError::Uncertain(message)) => uncertain_persist(message),
             Err(PersistError::Fenced(message)) => fenced_persist(message),
         }
@@ -732,6 +755,7 @@ impl Database {
         state.log.append(ts, &keys);
         state.changes.known(ts, written);
         state.snapshot.push(ts);
+        self.latest.store(ts.as_u64(), Ordering::Release);
         state.subscriptions.invalidate(&keys, ts);
         tracing::debug!(
             target: ENGINE,
@@ -896,6 +920,7 @@ impl Database {
             state.log.append(ts, keys);
             state.changes.unknown(ts);
             state.snapshot.push(ts);
+            self.latest.store(ts.as_u64(), Ordering::Release);
             state.subscriptions.invalidate(keys, ts);
         }
         self.notify_advanced();
@@ -1202,6 +1227,110 @@ mod tests {
         .unwrap();
     }
 
+    /// `begin` while commits run: `cargo test -p refhir-database --release -- --ignored
+    /// --nocapture begin_cost`.
+    #[test]
+    #[ignore]
+    fn begin_cost() {
+        let db = Arc::new(memory_db());
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writer = {
+            let (db, stop) = (db.clone(), stop.clone());
+            std::thread::spawn(move || {
+                let mut n = 0u64;
+                while !stop.load(Ordering::Relaxed) {
+                    let mut tx = db.begin();
+                    put_doc(&mut tx, &format!("w{n}"), "x", None);
+                    db.commit(tx).unwrap();
+                    n += 1;
+                }
+                n
+            })
+        };
+        let (threads, each) = (8, 500_000u32);
+        let started = std::time::Instant::now();
+        let readers: Vec<_> = (0..threads)
+            .map(|_| {
+                let db = db.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..each {
+                        std::hint::black_box(db.begin());
+                    }
+                })
+            })
+            .collect();
+        for reader in readers {
+            reader.join().unwrap();
+        }
+        let elapsed = started.elapsed();
+        stop.store(true, Ordering::Relaxed);
+        let commits = writer.join().unwrap();
+        eprintln!(
+            "begin: {:?} each across {threads} threads, {commits} commits meanwhile",
+            elapsed / each
+        );
+    }
+
+    /// Updates that move 20 index keys each, in memory: `cargo test -p refhir-database --release
+    /// -- --ignored --nocapture commit_cost_in_memory`.
+    #[test]
+    #[ignore]
+    fn commit_cost_in_memory() {
+        let db = memory_db();
+        let keys = |round: u32| -> Vec<(IndexId, Vec<u8>)> {
+            (0..20)
+                .map(|i| {
+                    (
+                        IndexId::new(format!("t/i{i}")),
+                        format!("{round}-{i}").into_bytes(),
+                    )
+                })
+                .collect()
+        };
+        let mut prev: Option<Timestamp> = None;
+        let rounds = 5_000u32;
+        let started = std::time::Instant::now();
+        for round in 0..rounds {
+            let mut tx = db.begin();
+            tx.stage_put(Put {
+                tablet: tablet(),
+                id: "one".into(),
+                json: json!({"id": "one", "round": round}),
+                new_keys: keys(round),
+                old_keys: if round == 0 {
+                    Vec::new()
+                } else {
+                    keys(round - 1)
+                },
+                prev_ts: prev,
+            })
+            .unwrap();
+            prev = Some(db.commit(tx).unwrap());
+        }
+        eprintln!("commit in memory: {:?} each", started.elapsed() / rounds);
+    }
+
+    /// One commit after another on a file: `cargo test -p refhir-database --release -- --ignored
+    /// --nocapture commit_cost_on_a_file`.
+    #[test]
+    #[ignore]
+    fn commit_cost_on_a_file() {
+        let path = temp_path("commit-cost");
+        let db = Database::open(Arc::new(SqlitePersistence::open(&path).unwrap())).unwrap();
+        let commits = 2_000u32;
+        let started = std::time::Instant::now();
+        for n in 0..commits {
+            let mut tx = db.begin();
+            put_doc(&mut tx, &format!("c{n}"), "x", None);
+            db.commit(tx).unwrap();
+        }
+        eprintln!("commit on a file: {:?} each", started.elapsed() / commits);
+        drop(db);
+        for suffix in ["", "-wal", "-shm", ".lock"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    }
+
     #[test]
     fn a_commit_writes_its_index_rows_in_key_order() {
         let db = memory_db();
@@ -1222,7 +1351,8 @@ mod tests {
             .unwrap();
         }
         let ts = Timestamp::from_u64(7).unwrap();
-        let (documents, indexes) = tx.log_entries(ts);
+        let drafts = tx.index_drafts();
+        let (documents, indexes) = tx.log_entries(ts, drafts);
         let keys: Vec<_> = indexes
             .iter()
             .map(|row| (row.index_id.clone(), row.key.clone()))

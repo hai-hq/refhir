@@ -435,7 +435,7 @@ fn a_storage_error_does_not_reach_the_client() {
     ));
     let text = outcome.to_string();
     assert!(!text.contains("/var/lib/secret"), "{text}");
-    assert!(text.contains("internal server error"), "{text}");
+    assert!(text.contains(crate::http::STORAGE_FAILED), "{text}");
 }
 
 #[test]

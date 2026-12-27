@@ -11,8 +11,8 @@ use postgres::types::ToSql;
 use postgres::{Client, NoTls, Row, Transaction};
 use refhir_persistence::{
     document_from_parts, index_target, spread_rows, ConflictStrategy, DocumentLogEntry,
-    IndexScanEntry, IndexScanRow, LatestDocument, Lease, LiveEntries, PersistError, Persistence,
-    PersistenceGlobalKey, PersistenceIndexEntry, PersistenceReader, Pool, PoolStats,
+    IndexScanEntry, IndexScanRow, LatestDocument, Lease, LiveEntries, LogFilter, PersistError,
+    Persistence, PersistenceGlobalKey, PersistenceIndexEntry, PersistenceReader, Pool, PoolStats,
     TimestampRange,
 };
 use refhir_types::{DocumentId, IndexId, Interval, Order, TabletId, Timestamp};
@@ -174,12 +174,16 @@ impl Default for ConnectOptions {
 ///
 /// That client drives its own tokio runtime and blocks on it for every call, which tokio refuses
 /// from a thread that is already inside a runtime ("Cannot start a runtime from within a
-/// runtime"). The server is async, and its handlers reach these tables directly, so on such a
-/// thread the call is made on a short-lived thread of its own and the caller waits for it, as it
-/// would wait for the database anyway. Anywhere else it is called in place.
+/// runtime"). The server is async, and its handlers reach these tables directly. On a
+/// multi-thread runtime `block_in_place` leaves the runtime for the call, with no new thread. On
+/// a current-thread runtime the call is made on a short-lived thread of its own and the caller
+/// waits for it, as it would wait for the database anyway. Anywhere else it is called in place.
 pub(crate) fn off_runtime<T: Send>(f: impl FnOnce() -> T + Send) -> T {
-    if tokio::runtime::Handle::try_current().is_err() {
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
         return f();
+    };
+    if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
+        return tokio::task::block_in_place(f);
     }
     std::thread::scope(|scope| match scope.spawn(f).join() {
         Ok(value) => value,
@@ -222,7 +226,7 @@ impl PostgresPersistence {
         off_runtime(|| {
             let mut client = Conn::new(connect_client(url)?);
             let scope = open_layout(&mut client, options)?;
-            set_tenant(&mut client, scope)?;
+            prepare_pooled(&mut client, scope)?;
             let row_security = check_row_security(&mut client, scope);
             let owned: Arc<str> = Arc::from(url);
             let factory_url = owned.clone();
@@ -235,11 +239,12 @@ impl PostgresPersistence {
                 options.pool_size,
                 vec![Inner::serving(client, scope)],
                 move || {
-                    connect_client_for(&factory_url, scope)
+                    connect_pooled(&factory_url, scope)
                         .map(|client| Inner::serving(Conn::new(client), scope))
                 },
                 |inner: &Inner| !inner.client.is_closed(),
             );
+            pool.set_timeout(refhir_persistence::checkout_timeout());
             Ok(Self {
                 inner: Arc::new(Connections::own(pool, scope)),
                 listener: Arc::new(Listener::Own(Box::new(std::sync::Mutex::new(None)))),
@@ -659,6 +664,63 @@ impl PersistenceReader for PostgresPersistence {
                     &[&id.tablet.as_bytes(), &id.id, &i64_ts(snapshot)?],
                 )
                 .map_err(definite)?;
+            rows.iter().map(entry_from_row).collect()
+        })
+    }
+
+    fn document_history_page(
+        &self,
+        id: &DocumentId,
+        snapshot: Timestamp,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Vec<DocumentLogEntry>, PersistError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        crate::off_runtime(|| {
+            let mut guard = self.inner.lock()?;
+            let statement = guard.prepared(&sql_document_history_page(self.scope))?;
+            let rows = guard
+                .client
+                .query(
+                    &statement,
+                    &[
+                        &id.tablet.as_bytes(),
+                        &id.id,
+                        &i64_ts(snapshot)?,
+                        &clamp_i64(limit),
+                        &clamp_i64(offset),
+                    ],
+                )
+                .map_err(definite)?;
+            rows.iter().map(entry_from_row).collect()
+        })
+    }
+
+    fn load_documents_page(
+        &self,
+        range: TimestampRange,
+        filter: LogFilter<'_>,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Vec<DocumentLogEntry>, PersistError> {
+        if limit == 0 || filter.only.is_some_and(|only| !filter.keeps(only)) {
+            return Ok(Vec::new());
+        }
+        crate::off_runtime(|| {
+            let table = filter.only.or(filter.except).map(|table| table.as_bytes());
+            let sql = sql_load_documents_page(self.scope, filter);
+            let mut guard = self.inner.lock()?;
+            let statement = guard.prepared(&sql)?;
+            let start = i64_ts(range.start_inclusive)?;
+            let end = i64_ts(range.end_exclusive)?;
+            let (limit, offset) = (clamp_i64(limit), clamp_i64(offset));
+            let mut params: Vec<&(dyn ToSql + Sync)> = vec![&start, &end, &limit, &offset];
+            if let Some(table) = &table {
+                params.push(table);
+            }
+            let rows = guard.client.query(&statement, &params).map_err(definite)?;
             rows.iter().map(entry_from_row).collect()
         })
     }
@@ -1098,7 +1160,7 @@ impl Persistence for PostgresPersistence {
         conflict_strategy: ConflictStrategy,
     ) -> Result<(), PersistError> {
         crate::off_runtime(|| {
-            let mut guard = self.inner.lock()?;
+            let mut guard = self.inner.lock_for_commit()?;
             let inner: &mut Inner = &mut guard;
             let statements = WriteStatements::prepare(inner, self.scope, conflict_strategy)?;
             let mut tx = inner.client.transaction().map_err(definite)?;
@@ -1853,6 +1915,36 @@ fn sql_load_documents(scope: Scope, order: Order) -> String {
     )
 }
 
+/// The revisions of document `$2` of table `$1` at or before `$3`, newest first: `$4` of them
+/// after the first `$5`.
+fn sql_document_history_page(scope: Scope) -> String {
+    format!(
+        "SELECT id, ts, table_id, json_value, deleted, prev_ts FROM documents \
+         WHERE {}table_id = $1 AND id = $2 AND ts <= $3 ORDER BY ts DESC LIMIT $4 OFFSET $5",
+        scope.and()
+    )
+}
+
+/// A page of the documents written from `$1` up to but not including `$2`, newest first: `$3` of
+/// them after the first `$4`. `$5` is the one table the page holds, or the one it leaves out.
+/// One table is read along `documents_by_table_and_ts`.
+fn sql_load_documents_page(scope: Scope, filter: LogFilter<'_>) -> String {
+    let scoped = scope.and();
+    let (table, order) = match (filter.only, filter.except) {
+        (Some(_), _) => ("table_id = $5 AND ", "ts DESC, id DESC"),
+        (None, Some(_)) => ("table_id <> $5 AND ", "ts DESC, table_id DESC, id DESC"),
+        (None, None) => ("", "ts DESC, table_id DESC, id DESC"),
+    };
+    format!(
+        "SELECT id, ts, table_id, json_value, deleted, prev_ts FROM documents \
+         WHERE {scoped}{table}ts >= $1 AND ts < $2 ORDER BY {order} LIMIT $3 OFFSET $4"
+    )
+}
+
+fn clamp_i64(value: usize) -> i64 {
+    i64::try_from(value).unwrap_or(i64::MAX)
+}
+
 /// The newest revision of document `$2` of table `$1` at or before `$3`.
 fn sql_latest_document(scope: Scope) -> String {
     format!(
@@ -2070,9 +2162,20 @@ pub(crate) fn connect_client_tuned(
     url: &str,
     tune: impl FnOnce(&mut postgres::Config),
 ) -> Result<Client, PersistError> {
-    let (rest, settings) = tls::split(url).map_err(definite)?;
+    let (rest, settings, mode_given) = tls::split_noting_mode(url).map_err(definite)?;
     let mut config: postgres::Config = rest.parse().map_err(definite)?;
     tune(&mut config);
+    if tls::plaintext_over_network(&config, mode_given) {
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| {
+            tracing::warn!(
+                target: "refhir",
+                "the Postgres connection string names a host that is not on this machine and \
+                 has no sslmode, so passwords and data cross the network unencrypted. Set \
+                 sslmode=verify-full (or sslmode=disable to keep plain text and stop this warning)"
+            );
+        });
+    }
     // Like libpq, never use TLS over a Unix socket: it is a local, access-controlled channel.
     let local = tls::all_unix_sockets(&config);
     config.ssl_mode(if local {
@@ -2109,6 +2212,31 @@ pub(crate) fn set_tenant(client: &mut Client, scope: Scope) -> Result<(), Persis
             .map_err(definite)?;
     }
     Ok(())
+}
+
+/// A connection for a pool: it serves `scope`, and no statement on it runs longer than
+/// `refhir_persistence::statement_timeout`.
+pub(crate) fn connect_pooled(url: &str, scope: Scope) -> Result<Client, PersistError> {
+    let mut client = connect_client(url)?;
+    prepare_pooled(&mut client, scope)?;
+    Ok(client)
+}
+
+/// Makes `client`, already connected, one that [`connect_pooled`] would have made. One round trip.
+pub(crate) fn prepare_pooled(client: &mut Client, scope: Scope) -> Result<(), PersistError> {
+    let mut sql = match refhir_persistence::statement_timeout() {
+        Some(limit) => format!("SET statement_timeout = {}; ", limit.as_millis()),
+        None => String::new(),
+    };
+    if let Scope::Tenant(id) = scope {
+        sql.push_str(&format!(
+            "SELECT set_config('refhir.tenant', '{id}', false)"
+        ));
+    }
+    if sql.is_empty() {
+        return Ok(());
+    }
+    client.batch_execute(&sql).map_err(definite)
 }
 
 /// [`connect_client`], for a connection that reads or writes the rows of `scope`.
@@ -2278,6 +2406,93 @@ mod tests {
         conformance::exercise_index_scan_ranges(&persistence);
         conformance::exercise_older_snapshots(&persistence);
         conformance::exercise_index_scan_ids_counted(&persistence);
+        conformance::exercise_log_pages(&persistence);
+    }
+
+    /// A point read from async code and from a blocking task: `cargo test -p refhir-postgres
+    /// --release -- --ignored --nocapture point_read_from_a_runtime`.
+    #[test]
+    #[ignore]
+    fn point_read_from_a_runtime() {
+        let Some(url) = test_url("postgres point read cost") else {
+            return;
+        };
+        let persistence = Arc::new(PostgresPersistence::connect(&url).expect("connect"));
+        let id = DocumentId::new(TabletId::new("bench"), b"one");
+        let ts = persistence
+            .max_ts()
+            .unwrap()
+            .map_or(1, |ts| ts.as_u64() + 1);
+        let ts = Timestamp::from_u64(ts).unwrap();
+        persistence
+            .write(
+                &[DocumentLogEntry {
+                    ts,
+                    id: id.clone(),
+                    value: Some("{}".into()),
+                    prev_ts: None,
+                }],
+                &[],
+                ConflictStrategy::Error,
+            )
+            .unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let reads = 5_000u32;
+        let (p, i) = (persistence.clone(), id.clone());
+        let blocking = runtime.block_on(async move {
+            tokio::task::spawn_blocking(move || {
+                let started = std::time::Instant::now();
+                for _ in 0..reads {
+                    p.latest_document(&i, ts).unwrap();
+                }
+                started.elapsed() / reads
+            })
+            .await
+            .unwrap()
+        });
+        let (p, i) = (persistence.clone(), id.clone());
+        let in_task = runtime.block_on(async move {
+            tokio::spawn(async move {
+                let started = std::time::Instant::now();
+                for _ in 0..reads {
+                    p.latest_document(&i, ts).unwrap();
+                }
+                started.elapsed() / reads
+            })
+            .await
+            .unwrap()
+        });
+        let started = std::time::Instant::now();
+        for _ in 0..reads {
+            persistence.latest_document(&id, ts).unwrap();
+        }
+        let plain = started.elapsed() / reads;
+        eprintln!("latest_document: {blocking:?} in a blocking task, {in_task:?} in a task, {plain:?} off any runtime");
+    }
+
+    /// A pool connection stops a statement that runs too long; a package install does not.
+    #[test]
+    fn pool_connections_limit_how_long_a_statement_runs_when_configured() {
+        let Some(url) = test_url("postgres statement timeout") else {
+            return;
+        };
+        let persistence = PostgresPersistence::connect(&url).expect("connect");
+        let mut guard = persistence.inner.lock().expect("postgres");
+        let limit: String = guard
+            .client
+            .query_one("SHOW statement_timeout", &[])
+            .unwrap()
+            .get(0);
+        assert_eq!(limit, "5min");
+        let mut tx = guard.client.transaction().unwrap();
+        crate::conformance_store::unlimited_for_test(&mut tx);
+        let inside: String = tx.query_one("SHOW statement_timeout", &[]).unwrap().get(0);
+        assert_eq!(inside, "0");
+        tx.rollback().unwrap();
     }
 
     #[test]

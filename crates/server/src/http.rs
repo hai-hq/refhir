@@ -3838,9 +3838,11 @@ pub(crate) fn error_response(err: RunError) -> Response {
             return crate::cluster::read_only_response(crate::cluster::READ_ONLY_MESSAGE)
         }
         RunError::Fhir(FhirError::Storage(detail)) => {
-            return internal_error(detail);
+            return internal_error(detail, STORAGE_FAILED);
         }
-        RunError::Commit(other) => return internal_error(&other.to_string()),
+        RunError::Commit(other) => {
+            return internal_error(&other.to_string(), &other.client_message())
+        }
         RunError::Fhir(fhir) => (fhir_status(fhir), outcome_code(fhir), fhir.to_string()),
     };
     tracing::warn!(
@@ -3853,19 +3855,12 @@ pub(crate) fn error_response(err: RunError) -> Response {
 }
 
 /// A 500 that names the request and not the storage error, which is logged.
-fn internal_error(detail: &str) -> Response {
+fn internal_error(detail: &str, shown: &str) -> Response {
     outcome(
         StatusCode::INTERNAL_SERVER_ERROR,
         "exception",
-        &hidden_detail(detail),
+        &hidden_detail(detail, shown),
     )
-}
-
-fn internal_error_text(request: Option<&str>) -> String {
-    match request {
-        Some(id) => format!("internal server error (request {id})"),
-        None => "internal server error".to_string(),
-    }
 }
 
 /// The HTTP status `error_response` answers with.
@@ -3878,6 +3873,10 @@ pub(crate) fn run_error_status(err: &RunError) -> StatusCode {
         RunError::Commit(_) => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }
+
+/// Diagnostics for a storage failure. The database's own message, which can name its tables and
+/// hold row values, goes to the log only.
+pub(crate) const STORAGE_FAILED: &str = "The database failed. The server log has the details.";
 
 /// Diagnostics for a write that lost every OCC retry to other writes.
 pub(crate) const OCC_EXHAUSTED: &str =
@@ -3905,21 +3904,29 @@ pub(crate) fn outcome_value(err: &RunError) -> Value {
         return value.clone();
     }
     let (code, diagnostics) = match err {
-        RunError::Fhir(FhirError::Storage(detail)) => ("exception", hidden_detail(detail)),
+        RunError::Fhir(FhirError::Storage(detail)) => {
+            ("exception", hidden_detail(detail, STORAGE_FAILED))
+        }
         RunError::Fhir(fhir) => (outcome_code(fhir), fhir.to_string()),
         RunError::Commit(CommitError::Occ(_)) => ("transient", OCC_EXHAUSTED.into()),
         RunError::Commit(CommitError::ReadOnly) => ("transient", other_read_only()),
         RunError::Commit(CommitError::Unavailable(message)) => ("transient", message.clone()),
-        RunError::Commit(other) => ("exception", hidden_detail(&other.to_string())),
+        RunError::Commit(other) => (
+            "exception",
+            hidden_detail(&other.to_string(), &other.client_message()),
+        ),
     };
     outcome_json(code, &diagnostics)
 }
 
 /// Log a storage error and give back what a client is told in its place.
-fn hidden_detail(detail: &str) -> String {
+fn hidden_detail(detail: &str, shown: &str) -> String {
     let request = crate::governance::current().map(|scope| scope.request_id.clone());
     tracing::error!(request_id = request.as_deref(), diagnostics = %detail, "fhir operation failed");
-    internal_error_text(request.as_deref())
+    match request {
+        Some(id) => format!("{shown} (request {id})"),
+        None => shown.to_string(),
+    }
 }
 
 /// An `OperationOutcome` of one error: what every refusal the server writes itself looks like.

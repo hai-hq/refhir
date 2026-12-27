@@ -48,6 +48,8 @@ refhir --postgres 'postgresql://refhir:...@db.example.com:5432/refhir?sslmode=ve
 
 - **Use `verify-full` in production.** `prefer` and `require` without `sslrootcert` stop someone
   listening on the network, not someone answering in the server's place.
+- If the URL names a host that is not on this machine and has no `sslmode`, the server logs a
+  warning once. To keep plain text and stop the warning, set `sslmode=disable`.
 - `sslrootcert=<file>`: PEM file with the CA certificate(s) that signed the server's certificate
   (required by `verify-ca` and `verify-full`). There is no system trust store fallback.
 - `sslcert=<file>` and `sslkey=<file>`: PEM client certificate and private key, for servers

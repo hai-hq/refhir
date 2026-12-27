@@ -22,6 +22,45 @@ use refhir_persistence::{Lease, PersistError, PersistenceGlobalKey};
 use crate::scope::Scope;
 use crate::{definite, Conn, ErrorText};
 
+/// Keepalive settings for a lease session. It idles between keepalive statements, so a link that
+/// a NAT, a load balancer, or a failover dropped without a reset must be noticed in about a minute,
+/// and not after the kernel's retransmission timeout of about fifteen minutes. The server sends its
+/// own probes, so it ends the session, and frees the lock, on the same schedule.
+pub(crate) const KEEPALIVE_IDLE: Duration = Duration::from_secs(30);
+pub(crate) const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
+pub(crate) const KEEPALIVE_COUNT: u32 = 3;
+pub(crate) const USER_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// A connection to hold a writer lease on, with keepalives on both ends of the link.
+fn connect_session(url: &str) -> Result<Client, PersistError> {
+    let mut client = crate::connect_client_tuned(url, |config| {
+        config
+            .keepalives(true)
+            .keepalives_idle(KEEPALIVE_IDLE)
+            .keepalives_interval(KEEPALIVE_INTERVAL)
+            .keepalives_retries(KEEPALIVE_COUNT)
+            .tcp_user_timeout(USER_TIMEOUT);
+    })?;
+    client
+        .batch_execute(&session_settings())
+        .map_err(definite)?;
+    Ok(client)
+}
+
+/// The server's side: its keepalives and its user timeout, and a statement limit so a keepalive
+/// that hangs fails instead of blocking.
+fn session_settings() -> String {
+    format!(
+        "SET statement_timeout = '5s'; \
+         SET tcp_keepalives_idle = {}; SET tcp_keepalives_interval = {}; \
+         SET tcp_keepalives_count = {}; SET tcp_user_timeout = {}",
+        KEEPALIVE_IDLE.as_secs(),
+        KEEPALIVE_INTERVAL.as_secs(),
+        KEEPALIVE_COUNT,
+        USER_TIMEOUT.as_millis()
+    )
+}
+
 /// `pg_try_advisory_lock` key for the writer lease of a database in the classic layout.
 const LEASE_KEY: i64 = 0x7265_6668_6972_0001;
 
@@ -129,7 +168,8 @@ impl LeaseState {
         // A `Conn`, so that giving it up (when another process holds the lease) closes it on a
         // thread of its own: dropping a bare `Client` blocks on a runtime, which a thread that
         // belongs to another runtime may not do.
-        let mut client = Conn::new(crate::connect_client_for(url, self.scope)?);
+        let mut client = Conn::new(connect_session(url)?);
+        crate::set_tenant(&mut client, self.scope)?;
         let got: bool = match self.scope {
             Scope::Classic => client.query_one("SELECT pg_try_advisory_lock($1)", &[&LEASE_KEY]),
             Scope::Tenant(id) => client.query_one(
@@ -142,10 +182,6 @@ impl LeaseState {
         if !got {
             return Ok(Lease::Busy);
         }
-        // A keepalive that hangs on a dead network must fail instead of blocking forever.
-        client
-            .batch_execute("SET statement_timeout = '5s'")
-            .map_err(definite)?;
         let scope = self.scope;
         let epoch = bump_epoch(&mut *client, scope)?;
         self.release.store(false, Ordering::SeqCst);
@@ -250,11 +286,7 @@ impl LeaseHub {
             self.reopen(&mut session, "the lease session closed");
         }
         if session.is_none() {
-            let mut client = Conn::new(crate::connect_client(&self.url)?);
-            client
-                .batch_execute("SET statement_timeout = '5s'")
-                .map_err(definite)?;
-            *session = Some(client);
+            *session = Some(Conn::new(connect_session(&self.url)?));
         }
         let client = session.as_mut().expect("connected above");
         let scope = Scope::Tenant(id);
@@ -411,10 +443,7 @@ impl LeaseHub {
     /// this process's, and the tenants that are not, with why. Any failure drops the session, and
     /// with it the locks this try took, so the next try starts clean.
     fn take_back(&self, held: &[(i32, u64)]) -> Result<(Conn, Vec<(i32, String)>), PersistError> {
-        let mut client = Conn::new(crate::connect_client(&self.url)?);
-        client
-            .batch_execute("SET statement_timeout = '5s'")
-            .map_err(definite)?;
+        let mut client = Conn::new(connect_session(&self.url)?);
         let key = PersistenceGlobalKey::WriterEpoch.as_str();
         let mut lost = Vec::new();
         for &(id, epoch) in held {
@@ -667,4 +696,34 @@ pub(crate) fn is_held(client: &mut impl GenericClient, id: i32) -> Result<bool, 
         .map_err(definite)?
         .get(0);
     Ok(held)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Both ends of a lease session probe an idle link, so a dead one ends the session (and frees
+    /// the lock) in about a minute.
+    #[test]
+    fn a_lease_session_keeps_its_link_alive_on_both_ends() {
+        let Some(url) = crate::tests::test_url("lease keepalives") else {
+            return;
+        };
+        let mut client = connect_session(&url).expect("connect");
+        let show = |client: &mut Client, name: &str| -> String {
+            client
+                .query_one(&format!("SHOW {name}"), &[])
+                .unwrap()
+                .get(0)
+        };
+        assert_eq!(show(&mut client, "statement_timeout"), "5s");
+        // A Unix socket has no TCP settings: the server reports 0 for each.
+        let tcp = show(&mut client, "tcp_keepalives_idle") != "0";
+        if tcp {
+            assert_eq!(show(&mut client, "tcp_keepalives_idle"), "30");
+            assert_eq!(show(&mut client, "tcp_keepalives_interval"), "10");
+            assert_eq!(show(&mut client, "tcp_keepalives_count"), "3");
+            assert_eq!(show(&mut client, "tcp_user_timeout"), "30000");
+        }
+    }
 }
