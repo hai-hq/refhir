@@ -1874,6 +1874,9 @@ impl Sockets {
     }
 }
 
+#[cfg(test)]
+mod sockets_tests;
+
 pub(crate) fn jobs_query(query: &str) -> BTreeMap<String, String> {
     let mut params = BTreeMap::new();
     for pair in query.split('&') {
