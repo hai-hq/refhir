@@ -986,16 +986,14 @@ async fn origin_registered(app: &AppState, origin: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Refuse a request that a page on another site sent through the browser: its `Host` must name
-/// this server, and its `Origin`, when it has one, must be this server or a registered client.
+/// Refuse a request that a page on another site sent through the browser. A request with an
+/// `Origin` must come from this server or a registered client. A page with the same origin as
+/// `Host` is this server's only when `Host` names it, which stops DNS rebinding.
 pub(crate) async fn foreign_browser(app: &AppState, headers: &HeaderMap) -> Option<Response> {
     let host = headers
         .get(header::HOST)
         .and_then(|value| value.to_str().ok());
     let refused = || Some(forbidden_response("this request's origin is not allowed"));
-    if host.is_some_and(|host| !crate::auth::host_is_ours(app, host)) {
-        return refused();
-    }
     let origin = headers.get(header::ORIGIN)?;
     let Ok(origin) = origin.to_str() else {
         return refused();

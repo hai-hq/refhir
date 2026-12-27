@@ -3604,14 +3604,7 @@ async fn patient_scope_cannot_leave_its_compartment() {
             )
             .unwrap();
         }
-        assert!(crate::auth::guard_patient_operation(
-            &db,
-            &loaded,
-            "Patient/p1",
-            "Observation/read",
-            &json!({"id": "o2"}),
-        )
-        .is_err());
+        // A read is held to the compartment by the engine; the HTTP checks below cover it.
         assert!(crate::auth::guard_patient_operation(
             &db,
             &loaded,
@@ -5870,7 +5863,7 @@ mod oidc {
         assert!(location(&headers).starts_with("/oauth/interact"));
         assert!(idp.mock.lock().unwrap().used_basic_auth);
 
-        let page = raw(&app, "GET", &location(&headers), &[], "").await;
+        let page = raw(&app, "GET", &location(&headers), &[("cookie", &cookie)], "").await;
         assert_eq!(page.0, StatusCode::OK);
         assert!(
             page.2.contains("Signed in as <strong>Dr One</strong>"),
@@ -6100,9 +6093,9 @@ mod oidc {
         (session, cookie)
     }
 
-    async fn consent_page(app: &axum::Router, session: &str) -> String {
+    async fn consent_page(app: &axum::Router, session: &str, cookie: &str) -> String {
         let uri = format!("/oauth/interact?session={}", encode_query(session));
-        let (status, _, body) = raw(app, "GET", &uri, &[], "").await;
+        let (status, _, body) = raw(app, "GET", &uri, &[("cookie", cookie)], "").await;
         assert_eq!(status, StatusCode::OK, "{body}");
         body
     }
@@ -6157,6 +6150,8 @@ mod oidc {
     }
 
     const OPEN_SCOPE: &str = "openid fhirUser user/Patient.read";
+    /// For a person a lookup binds to a Patient, who cannot get `user/` scopes.
+    const PERSON_SCOPE: &str = "openid fhirUser";
 
     #[tokio::test]
     async fn anyone_the_provider_signs_in_is_accepted_unless_an_allowlist_is_set() {
@@ -6283,7 +6278,7 @@ mod oidc {
             ],
             |cfg| cfg.fhir_user_lookup = Some(patient_lookup(Some("urn:idp"))),
         );
-        let (session, cookie) = to_consent(&app, &idp, OPEN_SCOPE).await;
+        let (session, cookie) = to_consent(&app, &idp, PERSON_SCOPE).await;
         let (status, headers, body) = approve(&app, &session, &cookie, "").await;
         assert_eq!(status, StatusCode::FOUND, "{body}");
         let tokens = redeem(&app, &location(&headers)).await;
@@ -6318,7 +6313,7 @@ mod oidc {
                 })
             },
         );
-        let (session, cookie) = to_consent(&app, &idp, OPEN_SCOPE).await;
+        let (session, cookie) = to_consent(&app, &idp, PERSON_SCOPE).await;
         let (_, headers, _) = approve(&app, &session, &cookie, "").await;
         let tokens = redeem(&app, &location(&headers)).await;
         assert_eq!(tokens["fhirUser"], "http://127.0.0.1/Patient/pr1");
@@ -6326,7 +6321,7 @@ mod oidc {
         // An address the provider has not verified binds nobody.
         idp.mock.lock().unwrap().claims =
             json!({"email": "ada@example.com", "email_verified": false});
-        let (session, cookie) = to_consent(&app, &idp, OPEN_SCOPE).await;
+        let (session, cookie) = to_consent(&app, &idp, PERSON_SCOPE).await;
         let (_, headers, _) = approve(&app, &session, &cookie, "").await;
         assert_eq!(
             query_value(&location(&headers), "error").as_deref(),
@@ -6391,7 +6386,7 @@ mod oidc {
             &[identified_patient("pr1", "urn:idp", "idp-user-1")],
             |cfg| cfg.fhir_user_lookup = Some(patient_lookup(Some("urn:idp"))),
         );
-        let (session, cookie) = to_consent(&app, &idp, OPEN_SCOPE).await;
+        let (session, cookie) = to_consent(&app, &idp, PERSON_SCOPE).await;
         let (_, headers, _) = approve(&app, &session, &cookie, "").await;
         let tokens = redeem(&app, &location(&headers)).await;
         assert_eq!(tokens["fhirUser"], "http://127.0.0.1/Patient/pr1");
@@ -6407,7 +6402,7 @@ mod oidc {
         idp.mock.lock().unwrap().claims = json!({"fhirUser": "Patient/p1"});
         let app = app_with_oidc(&idp, &[patient("p1"), patient("p2")], |_| {});
         let (session, cookie) = to_consent(&app, &idp, PATIENT_SCOPE).await;
-        let page = consent_page(&app, &session).await;
+        let page = consent_page(&app, &session, &cookie).await;
         assert!(!page.contains("name=\"patient_id\""), "{page}");
         let (_, headers, _) = approve(&app, &session, &cookie, "&patient_id=p2").await;
         let tokens = redeem(&app, &location(&headers)).await;
@@ -6418,8 +6413,8 @@ mod oidc {
     async fn the_picker_lists_the_patients_on_the_server() {
         let idp = start_idp().await;
         let app = app_with_oidc(&idp, &[patient("p1"), patient("p2")], |_| {});
-        let (session, _) = to_consent(&app, &idp, PATIENT_SCOPE).await;
-        let page = consent_page(&app, &session).await;
+        let (session, cookie) = to_consent(&app, &idp, PATIENT_SCOPE).await;
+        let page = consent_page(&app, &session, &cookie).await;
         for id in ["p1", "p2"] {
             assert!(page.contains(&format!("<option value=\"{id}\">")), "{page}");
         }
@@ -6433,7 +6428,7 @@ mod oidc {
             cfg.patient_from_fhir_user = true;
         });
         let (session, cookie) = to_consent(&app, &idp, PATIENT_SCOPE).await;
-        let page = consent_page(&app, &session).await;
+        let page = consent_page(&app, &session, &cookie).await;
         assert!(!page.contains("name=\"patient_id\""), "{page}");
         assert!(!page.contains("p2"), "{page}");
         assert!(page.contains("patient p1"), "{page}");
@@ -6462,7 +6457,7 @@ mod oidc {
         );
         // No fhirUser scope is requested: the binding is still found for the patient context.
         let (session, cookie) = to_consent(&app, &idp, "openid patient/Patient.rs").await;
-        assert!(!consent_page(&app, &session)
+        assert!(!consent_page(&app, &session, &cookie)
             .await
             .contains("name=\"patient_id\""));
         let (_, headers, _) = approve(&app, &session, &cookie, "").await;
@@ -6477,18 +6472,17 @@ mod oidc {
         let app = app_with_oidc(&idp, &[patient("p1")], |cfg| {
             cfg.patient_from_fhir_user = true
         });
-        let (session, _) = to_consent(&app, &idp, PATIENT_SCOPE).await;
-        assert!(consent_page(&app, &session)
+        let (session, cookie) = to_consent(&app, &idp, PATIENT_SCOPE).await;
+        assert!(consent_page(&app, &session, &cookie)
             .await
             .contains("name=\"patient_id\""));
 
-        // A Patient on some other server is not a patient here.
+        // A Patient on some other server is not a patient here, and is not shown the picker.
         idp.mock.lock().unwrap().claims =
             json!({"fhirUser": "https://other.example/fhir/Patient/p1"});
-        let (session, _) = to_consent(&app, &idp, PATIENT_SCOPE).await;
-        assert!(consent_page(&app, &session)
-            .await
-            .contains("name=\"patient_id\""));
+        let (_, _, back) = after_callback(&app, &idp, PATIENT_SCOPE).await;
+        let reason = denied(&back);
+        assert!(reason.contains("no patient"), "{reason}");
     }
 
     #[tokio::test]

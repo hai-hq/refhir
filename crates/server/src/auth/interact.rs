@@ -346,7 +346,7 @@ fn bind_identity(
     let is_patient = identity.fhir_user.as_deref().is_some_and(names_patient);
     // Where people are looked up to find their patient, one who is found to be nobody is not
     // taken for staff either.
-    let unbound = cfg.patient_from_fhir_user && identity.fhir_user.is_none();
+    let unbound = wants_patient && identity.fhir_user.is_none() && session.fhir_user.is_none();
     if is_patient || unbound {
         if session
             .scopes

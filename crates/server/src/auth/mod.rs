@@ -533,6 +533,14 @@ pub fn patient_http_shape(
         (_, None, _) => Err(OUTSIDE.into()),
         (_, Some(id), _) if !is_instance_id(id) => Err(OUTSIDE.into()),
         ("PATCH", _, _) => Err(OUTSIDE.into()),
+        // Another Patient is refused without reading it, so a refusal does not say it exists.
+        (_, Some(id), tail)
+            if resource == "Patient"
+                && id != patient.trim_start_matches("Patient/")
+                && !tail.is_some_and(|tail| !tail.starts_with('$') && tail != "_history") =>
+        {
+            Err(OUTSIDE.into())
+        }
         (_, Some(_), None) => Ok(false),
         (_, Some(_), Some("_history")) => Ok(false),
         (_, Some(id), Some(op)) if op.starts_with('$') => {

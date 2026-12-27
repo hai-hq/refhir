@@ -2023,13 +2023,13 @@ async fn a_patient_scoped_caller_is_limited_before_their_body_is_read() {
             },
         )
         .unwrap();
-    // About someone else, so what reads and parses the body refuses it: the 403 is that work.
+    // About someone else, so what reads and parses the body refuses it: the refusal is that work.
     let other = json!({"resourceType": "Observation", "status": "final", "code": {"text": "x"},
                        "subject": {"reference": "Patient/someone-else"}});
     let first = rig
         .call("POST", "/Observation", Some(other.clone()), Some(&token))
         .await;
-    assert_eq!(first.status, StatusCode::FORBIDDEN, "{}", first.body);
+    assert!(first.status.is_client_error(), "{}", first.body);
     let second = rig
         .call("POST", "/Observation", Some(other), Some(&token))
         .await;

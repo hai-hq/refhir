@@ -183,7 +183,7 @@ async fn what_a_patient_writes_is_tagged_and_the_tag_stays() {
     let removed = call(
         &app,
         "POST",
-        &format!("/Observation/{id}/$meta"),
+        &format!("/Observation/{id}/$meta?_delete=true"),
         "p1-writer",
         Some(&delete),
         &[],
@@ -222,8 +222,21 @@ async fn an_mcp_request_from_another_site_is_refused() {
         "{}",
         foreign_origin.1
     );
-    let foreign_host = post(("host", "evil.example")).await;
-    assert_eq!(foreign_host.0, StatusCode::FORBIDDEN, "{}", foreign_host.1);
+    let rebound = send_text(
+        &app,
+        "POST",
+        "/mcp",
+        &message,
+        &[
+            ("authorization", "Bearer staff"),
+            ("content-type", "application/json"),
+            ("accept", "application/json, text/event-stream"),
+            ("host", "evil.example:8080"),
+            ("origin", "http://evil.example:8080"),
+        ],
+    )
+    .await;
+    assert_eq!(rebound.0, StatusCode::FORBIDDEN, "{}", rebound.1);
     let own = post(("origin", "http://127.0.0.1:3000")).await;
     assert_ne!(own.0, StatusCode::FORBIDDEN, "{}", own.1);
 }
