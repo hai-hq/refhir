@@ -196,9 +196,12 @@ impl PackageFetcher for NpmRegistry {
                 download_tarball(&object.url, &|| s3.headers(&object, unix_now()))?
             }
             None => {
-                let url = format!("{}/{name}/{version}", self.base_url.trim_end_matches('/'));
+                let base = self.base_url.trim_end_matches('/');
+                let url = format!("{base}/{name}/{version}");
                 tracing::info!(target: ENGINE, name, version, url = url.as_str(), "downloading FHIR package");
-                download_tarball(&url, &Vec::new)?
+                let bytes = download_tarball(&url, &Vec::new)?;
+                check_published_digest(&format!("{base}/{name}"), version, &bytes)?;
+                bytes
             }
         };
         extract_tarball(&bytes, dest)?;
@@ -1142,6 +1145,44 @@ fn download_tarball(
     Err(last)
 }
 
+/// Checks `bytes` against the digest the registry publishes for `version` at `metadata_url`. A
+/// registry that publishes none, such as a static mirror, is not checked.
+fn check_published_digest(
+    metadata_url: &str,
+    version: &str,
+    bytes: &[u8],
+) -> Result<(), FhirError> {
+    use base64::Engine as _;
+    use sha2::Digest as _;
+    let Some(metadata) = download_once(metadata_url, &[])
+        .ok()
+        .and_then(|body| serde_json::from_slice::<Value>(&body).ok())
+    else {
+        return Ok(());
+    };
+    let dist = &metadata["versions"][version]["dist"];
+    let matches = if let Some(sha512) = dist["integrity"]
+        .as_str()
+        .and_then(|integrity| integrity.strip_prefix("sha512-"))
+    {
+        base64::engine::general_purpose::STANDARD
+            .decode(sha512)
+            .is_ok_and(|expected| expected == sha2::Sha512::digest(bytes).as_slice())
+    } else if let Some(sha1) = dist["shasum"].as_str() {
+        sha1.eq_ignore_ascii_case(&hex(&sha1::Sha1::digest(bytes)))
+    } else {
+        return Ok(());
+    };
+    if matches {
+        Ok(())
+    } else {
+        Err(FhirError::Invalid(format!(
+            "the package downloaded for version {version} does not match the digest {metadata_url} \
+             publishes"
+        )))
+    }
+}
+
 fn retries_download(err: &FhirError) -> bool {
     matches!(err, FhirError::Storage(_))
 }
@@ -1587,6 +1628,47 @@ mod tests {
                 .append_data(&mut header, "package/package.json", data.as_slice())
                 .unwrap();
         })
+    }
+
+    /// Serve one request for each of `answers`, in turn.
+    fn serve_each(answers: Vec<Vec<u8>>) -> String {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for body in answers {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = Vec::new();
+                let mut chunk = [0u8; 1024];
+                while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    let read = io::Read::read(&mut stream, &mut chunk).unwrap();
+                    request.extend_from_slice(&chunk[..read]);
+                }
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                stream.write_all(head.as_bytes()).unwrap();
+                stream.write_all(&body).unwrap();
+            }
+        });
+        base
+    }
+
+    #[test]
+    fn a_package_must_match_the_digest_the_registry_publishes() {
+        use sha2::Digest as _;
+        let tarball = package_tarball();
+        let shasum = hex(&sha1::Sha1::digest(&tarball));
+        for (published, accepted) in [(shasum.as_str(), true), ("00", false)] {
+            let metadata = json!({"versions": {"1.0.0": {"dist": {"shasum": published}}}});
+            let base = serve_each(vec![tarball.clone(), metadata.to_string().into_bytes()]);
+            let dest = std::env::temp_dir().join(format!("refhir-digest-{}", uuid::Uuid::new_v4()));
+            let registry = NpmRegistry::new(&base, dest.clone()).unwrap();
+            let fetched = registry.fetch("example.pkg", "1.0.0", &dest);
+            assert_eq!(fetched.is_ok(), accepted, "{published}: {fetched:?}");
+            let _ = fs::remove_dir_all(&dest);
+        }
     }
 
     #[test]
