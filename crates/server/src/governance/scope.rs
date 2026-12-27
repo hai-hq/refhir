@@ -69,6 +69,19 @@ struct State {
     decision: Option<Decision>,
 }
 
+/// A request's scope as it was answered.
+pub(super) struct Settled {
+    pub principal: Arc<str>,
+    pub identified: bool,
+    pub throttled: bool,
+    pub forwarded: bool,
+    pub audited: u32,
+    /// The class it is counted as, and as how many requests.
+    pub class: Class,
+    pub units: u64,
+    pub reserved: Totals,
+}
+
 /// One request, or one message on a long-lived connection.
 pub struct RequestScope {
     pub request_id: String,
@@ -112,11 +125,6 @@ impl RequestScope {
 
     pub fn identity(&self) -> Option<Identity> {
         self.state.lock().expect("scope").identity.clone()
-    }
-
-    /// Whether a token was presented and accepted.
-    pub fn identified(&self) -> bool {
-        self.state.lock().expect("scope").identity.is_some()
     }
 
     /// `work` with the caller's identity, without copying it.
@@ -169,6 +177,21 @@ impl RequestScope {
         )
     }
 
+    /// What [`Governance::finish`] reads, under one lock.
+    pub(super) fn settled(&self, class: Class) -> Settled {
+        let state = self.state.lock().expect("scope");
+        Settled {
+            principal: state.principal.clone().unwrap_or_else(anonymous),
+            identified: state.identity.is_some(),
+            throttled: state.throttled,
+            forwarded: state.forwarded,
+            audited: state.audited,
+            class: state.counted_as.unwrap_or(class),
+            units: state.units.max(1),
+            reserved: state.reserved,
+        }
+    }
+
     /// Count one more write the engine ran, and say how many there are now.
     pub(super) fn next_write(&self) -> u64 {
         let mut state = self.state.lock().expect("scope");
@@ -184,10 +207,6 @@ impl RequestScope {
     pub fn note_audited(&self, rows: u32) {
         let mut state = self.state.lock().expect("scope");
         state.audited = state.audited.saturating_add(rows);
-    }
-
-    pub fn audited(&self) -> u32 {
-        self.state.lock().expect("scope").audited
     }
 
     pub fn mark_throttled(&self) {

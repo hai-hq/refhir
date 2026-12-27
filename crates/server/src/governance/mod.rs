@@ -160,6 +160,8 @@ pub struct Governance {
     audit_gap: Mutex<Option<Gap>>,
     /// Whether a flush wrote anything since the last maintenance.
     busy_since_maintenance: std::sync::atomic::AtomicBool,
+    /// Whether this server has left the count of servers sharing its database.
+    left: std::sync::atomic::AtomicBool,
 }
 
 /// Audit rows that were dropped: how many, and the time they cover.
@@ -213,6 +215,7 @@ impl Governance {
             suppressed_throttle_logs: AtomicU64::new(0),
             audit_gap: Mutex::new(None),
             busy_since_maintenance: std::sync::atomic::AtomicBool::new(true),
+            left: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -276,13 +279,21 @@ impl Governance {
         let ip = if hops == 0 {
             peer.map(scope::unmapped)
         } else {
-            let forwarded: Vec<&str> = request
-                .headers()
-                .get_all("x-forwarded-for")
-                .iter()
-                .filter_map(|value| value.to_str().ok())
-                .collect();
-            forwarded_ip(peer, &forwarded.join(","), hops).map(scope::unmapped)
+            let mut values = request.headers().get_all("x-forwarded-for").iter();
+            let ip = match (values.next(), values.next()) {
+                (None, _) => forwarded_ip(peer, "", hops),
+                (Some(only), None) => forwarded_ip(peer, only.to_str().unwrap_or(""), hops),
+                (Some(_), Some(_)) => {
+                    let joined: Vec<&str> = request
+                        .headers()
+                        .get_all("x-forwarded-for")
+                        .iter()
+                        .filter_map(|value| value.to_str().ok())
+                        .collect();
+                    forwarded_ip(peer, &joined.join(","), hops)
+                }
+            };
+            ip.map(scope::unmapped)
         };
         if ip.is_none() {
             static WARNED: std::sync::Once = std::sync::Once::new();
@@ -499,19 +510,17 @@ impl Governance {
     /// did not write one.
     pub(crate) fn finish(&self, scope: &RequestScope, done: &Finished<'_>) {
         let now = now_ms();
-        let principal = scope.principal();
-        let throttled = scope.throttled();
-        let forwarded = scope.forwarded();
-        if (self.config.metering || self.config.quota.enabled) && !forwarded {
-            let (class, units, reserved) = scope.counted(done.class);
+        let settled = scope.settled(done.class);
+        let principal = &settled.principal;
+        if (self.config.metering || self.config.quota.enabled) && !settled.forwarded {
             self.meter.record(
                 &Observation {
-                    principal: &principal,
-                    class,
-                    units,
-                    reserved,
+                    principal,
+                    class: settled.class,
+                    units: settled.units,
+                    reserved: settled.reserved,
                     status: done.status,
-                    throttled,
+                    throttled: settled.throttled,
                     bytes_in: done.bytes_in,
                     bytes_out: done.bytes_out,
                     elapsed: done.elapsed,
@@ -520,21 +529,21 @@ impl Governance {
             );
         }
         if self.config.request_log.enabled {
-            self.log_request(scope, &principal, done, throttled, now);
+            self.log_request(scope, principal, done, settled.throttled, now);
         }
         if self.config.audit.enabled
             && scope.source == scope::Source::Http
             && done.class != Class::Discovery
-            && scope.audited() == 0
-            && !throttled
-            && !forwarded
+            && settled.audited == 0
+            && !settled.throttled
+            && !settled.forwarded
         {
-            if let Some(row) = self.refusal_row(scope, done, now) {
+            if let Some(row) = self.refusal_row(scope, principal, done, now) {
                 // A refusal with no caller known costs the server nothing to cause, so there is
                 // no limit to how many an outsider can ask for; each keeps its detail only up
                 // to a budget. What an identified caller does is never sampled.
                 if row.outcome != 0
-                    && !scope.identified()
+                    && !settled.identified
                     && !self.within_budget("audit", self.config.audit.unattributed_per_second)
                 {
                     self.sampled_audit.fetch_add(1, Ordering::Relaxed);
@@ -569,7 +578,13 @@ impl Governance {
     /// The audit row for a request that never reached the engine: a refusal at the door, or an
     /// interaction that is not with a resource (the OAuth endpoints, `$export`, `/sync`, the
     /// admin endpoints).
-    fn refusal_row(&self, scope: &RequestScope, done: &Finished<'_>, now: u64) -> Option<AuditRow> {
+    fn refusal_row(
+        &self,
+        scope: &RequestScope,
+        principal: &str,
+        done: &Finished<'_>,
+        now: u64,
+    ) -> Option<AuditRow> {
         let outcome = audit::outcome_of(done.status);
         let quiet = !self.config.audit.reads
             && outcome == 0
@@ -616,7 +631,7 @@ impl Governance {
             subtype,
             outcome,
             status: done.status,
-            principal: scope.principal().to_string(),
+            principal: principal.to_string(),
             client_id: identity.as_ref().map(|identity| identity.client_id.clone()),
             user: identity.as_ref().and_then(|identity| identity.user.clone()),
             fhir_user: identity.and_then(|identity| identity.fhir_user),
@@ -1053,20 +1068,33 @@ impl Governance {
         (!self.verifying.swap(true, Ordering::AcqRel)).then_some(VerifyGuard(&self.verifying))
     }
 
-    /// Say that this server is alive, and learn how many are. Called every ten seconds from the
-    /// background task and not at all from a request. A database that cannot be reached leaves
-    /// the last count in force: a server does not take the whole of a limit because it cannot
-    /// see its neighbours.
+    /// Whether this server is counted among those sharing its database.
+    fn counts_members(&self) -> bool {
+        self.config.rate_limit.enabled && self.config.rate_limit.servers.is_none()
+    }
+
+    /// Say that this server is alive, and learn how many are. Called when the server starts and
+    /// then by the process's heartbeat, never from a request.
     pub(crate) async fn refresh_members(&self) {
-        if !self.config.rate_limit.enabled || self.config.rate_limit.servers.is_some() {
+        if !self.counts_members() {
             return;
         }
         let store = self.store.clone();
         let owner = self.owner.clone();
-        let ttl = u64::try_from(MEMBERS_TTL.as_millis()).unwrap_or(u64::MAX);
         let now = now_ms();
-        match tokio::task::spawn_blocking(move || store.members_touch(&owner, now, ttl)).await {
-            Ok(Ok(count)) => {
+        match tokio::task::spawn_blocking(move || store.members_touch(&owner, now, members_ttl()))
+            .await
+        {
+            Ok(counted) => self.note_members(counted),
+            Err(_) => tracing::warn!("the task counting the servers sharing this database stopped"),
+        }
+    }
+
+    /// Takes the count of servers alive. A database that cannot be reached leaves the last count
+    /// in force: a server does not take the whole of a limit because it cannot see its neighbours.
+    fn note_members(&self, counted: Result<u32, refhir_persistence::PersistError>) {
+        match counted {
+            Ok(count) => {
                 let count = count.max(1);
                 if self.servers.swap(count, Ordering::Relaxed) != count {
                     tracing::info!(
@@ -1076,19 +1104,19 @@ impl Governance {
                     );
                 }
             }
-            Ok(Err(err)) => {
+            Err(err) => {
                 tracing::warn!(error = %err, "could not count the servers sharing this database; keeping the last count")
             }
-            Err(_) => tracing::warn!("the task counting the servers sharing this database stopped"),
         }
     }
 
     /// Leave the count, as a server does that is stopping, so that the others take its part at
     /// once.
     pub async fn leave(&self) {
-        if !self.config.rate_limit.enabled || self.config.rate_limit.servers.is_some() {
+        if !self.counts_members() {
             return;
         }
+        self.left.store(true, Ordering::Relaxed);
         let store = self.store.clone();
         let owner = self.owner.clone();
         let _ = tokio::task::spawn_blocking(move || store.members_leave(&owner)).await;
@@ -1156,7 +1184,6 @@ impl Governance {
             if let Some(governance) = this.upgrade() {
                 governance.refresh_members().await;
             }
-            let mut last_heartbeat = Instant::now();
             loop {
                 tokio::select! {
                     _ = tick.tick() => {}
@@ -1166,10 +1193,6 @@ impl Governance {
                     break;
                 };
                 governance.flush().await;
-                if last_heartbeat.elapsed() >= MEMBERS_EVERY {
-                    last_heartbeat = Instant::now();
-                    governance.refresh_members().await;
-                }
                 // A tenant that records nothing has nothing new to prune each minute.
                 let since = last_maintenance.elapsed();
                 if since >= IDLE_MAINTENANCE_EVERY
@@ -1183,6 +1206,9 @@ impl Governance {
                 }
             }
         });
+        if self.counts_members() {
+            heartbeat::join(self, &runtime);
+        }
         if self.config.audit.enabled {
             let this = Arc::downgrade(self);
             runtime.spawn(async move {
@@ -1233,6 +1259,89 @@ impl Governance {
             }
             Ok(Err(err)) => tracing::warn!(error = %err, "could not check the audit trail"),
             Err(_) => tracing::warn!("the task checking the audit trail stopped"),
+        }
+    }
+}
+
+fn members_ttl() -> u64 {
+    u64::try_from(MEMBERS_TTL.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// One heartbeat for every server of the process (every tenant of one that serves many), so that
+/// the process has one timer and one blocking task for it, not one per server.
+mod heartbeat {
+    use std::sync::{Arc, Mutex, Weak};
+
+    use super::{members_ttl, now_ms, Governance, Ordering, MEMBERS_EVERY};
+
+    struct Beat {
+        members: Vec<Weak<Governance>>,
+        task: Option<tokio::task::JoinHandle<()>>,
+    }
+
+    static BEAT: Mutex<Beat> = Mutex::new(Beat {
+        members: Vec::new(),
+        task: None,
+    });
+
+    /// Counts `governance` among the process's servers at every beat from now on.
+    pub(super) fn join(governance: &Arc<Governance>, runtime: &tokio::runtime::Handle) {
+        let mut beat = BEAT.lock().expect("heartbeat");
+        beat.members.retain(|member| member.strong_count() > 0);
+        beat.members.push(Arc::downgrade(governance));
+        if beat
+            .task
+            .as_ref()
+            .is_none_or(tokio::task::JoinHandle::is_finished)
+        {
+            beat.task = Some(runtime.spawn(run()));
+        }
+    }
+
+    async fn run() {
+        let start = tokio::time::Instant::now() + MEMBERS_EVERY;
+        let mut tick = tokio::time::interval_at(start, MEMBERS_EVERY);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            beat_once().await;
+        }
+    }
+
+    /// Says for each server of the process that it is alive, in one blocking task.
+    pub(super) async fn beat_once() {
+        let members: Vec<Arc<Governance>> = {
+            let mut beat = BEAT.lock().expect("heartbeat");
+            beat.members.retain(|member| member.strong_count() > 0);
+            beat.members
+                .iter()
+                .filter_map(Weak::upgrade)
+                .filter(|member| !member.left.load(Ordering::Relaxed))
+                .collect()
+        };
+        if members.is_empty() {
+            return;
+        }
+        let now = now_ms();
+        let counted = tokio::task::spawn_blocking(move || {
+            members
+                .into_iter()
+                .map(|member| {
+                    let counted = member
+                        .store
+                        .members_touch(&member.owner, now, members_ttl());
+                    (member, counted)
+                })
+                .collect::<Vec<_>>()
+        })
+        .await;
+        match counted {
+            Ok(counted) => {
+                for (member, counted) in counted {
+                    member.note_members(counted);
+                }
+            }
+            Err(_) => tracing::warn!("the task counting the servers sharing each database stopped"),
         }
     }
 }
@@ -2204,6 +2313,21 @@ mod tests {
         two.leave().await;
         one.refresh_members().await;
         assert_eq!(one.share(), 1);
+    }
+
+    #[tokio::test]
+    async fn one_heartbeat_counts_every_server_of_the_process_and_not_one_that_left() {
+        let rows: Arc<dyn GovernanceStore> = Arc::new(MemoryGovernanceStore::default());
+        let one = Governance::new(limited(1.0, 10), false, Some(rows.clone()));
+        let two = Governance::new(limited(1.0, 10), false, Some(rows.clone()));
+        one.start_background();
+        two.start_background();
+        heartbeat::beat_once().await;
+        heartbeat::beat_once().await;
+        assert_eq!((one.share(), two.share()), (2, 2));
+        two.leave().await;
+        heartbeat::beat_once().await;
+        assert_eq!(one.share(), 1, "a server that left is not counted again");
     }
 
     #[tokio::test]
