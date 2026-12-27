@@ -31,9 +31,17 @@ pub fn evaluate(
         statements,
         data,
         locals: BTreeMap::new(),
+        depth: 0,
+        running: Vec::new(),
     };
     env.eval(&expression)
 }
+
+/// How deeply ELM expressions may nest, statement references included.
+const MAX_DEPTH: usize = 128;
+
+/// Most rows a query may build from the product of its sources.
+const MAX_ROWS: usize = 100_000;
 
 struct Env<'a> {
     context: &'a Json,
@@ -41,10 +49,23 @@ struct Env<'a> {
     statements: Vec<Json>,
     data: &'a mut dyn DataSource,
     locals: BTreeMap<String, Vec<Json>>,
+    depth: usize,
+    /// The statements being evaluated, outermost first.
+    running: Vec<String>,
 }
 
 impl Env<'_> {
     fn eval(&mut self, expr: &Json) -> Result<Vec<Json>, String> {
+        if self.depth >= MAX_DEPTH {
+            return Err(format!("ELM nests deeper than {MAX_DEPTH} levels"));
+        }
+        self.depth += 1;
+        let result = self.eval_node(expr);
+        self.depth -= 1;
+        result
+    }
+
+    fn eval_node(&mut self, expr: &Json) -> Result<Vec<Json>, String> {
         let kind = expr
             .get("type")
             .and_then(|value| value.as_str())
@@ -131,7 +152,13 @@ impl Env<'_> {
             .and_then(|item| item.get("expression"))
             .cloned()
             .ok_or_else(|| format!("unknown CQL expression {name}"))?;
-        self.eval(&expression)
+        if self.running.iter().any(|running| running == name) {
+            return Err(format!("CQL expression {name} refers to itself"));
+        }
+        self.running.push(name.to_string());
+        let result = self.eval(&expression);
+        self.running.pop();
+        result
     }
 
     fn property(&mut self, expr: &Json) -> Result<Vec<Json>, String> {
@@ -184,6 +211,9 @@ impl Env<'_> {
                 .unwrap_or("row");
             let expression = source.get("expression").cloned().unwrap_or(json!({}));
             let values = self.eval(&expression)?;
+            if rows.len().saturating_mul(values.len()) > MAX_ROWS {
+                return Err(format!("a CQL query builds more than {MAX_ROWS} rows"));
+            }
             let mut next = Vec::new();
             for row in &rows {
                 for value in &values {

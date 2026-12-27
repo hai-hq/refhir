@@ -290,6 +290,9 @@ pub fn require_references(
     Ok(())
 }
 
+/// Most resources one resource may contain.
+const MAX_CONTAINED: usize = 1000;
+
 /// The resources in `resource`'s `contained`, by id. Each names its type, and no two have the
 /// same id, so a `#id` names one of them and only one.
 fn contained_items<'a>(
@@ -297,7 +300,14 @@ fn contained_items<'a>(
     resource: &'a Value,
 ) -> Result<Vec<(&'a str, &'a Value)>, FhirError> {
     let mut items = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     let list = resource.get("contained").and_then(Value::as_array);
+    if list.is_some_and(|list| list.len() > MAX_CONTAINED) {
+        return Err(FhirError::Invalid(format!(
+            "{}.contained holds more than {MAX_CONTAINED} resources",
+            model.name
+        )));
+    }
     for (index, item) in list.into_iter().flatten().enumerate() {
         let id = item.get("id").and_then(Value::as_str);
         let named = id.map_or_else(|| format!("[{index}]"), |id| format!(" #{id}"));
@@ -316,7 +326,7 @@ fn contained_items<'a>(
         let Some(id) = id else {
             continue;
         };
-        if items.iter().any(|(seen, _)| *seen == id) {
+        if !seen.insert(id) {
             return Err(FhirError::Invalid(format!(
                 "{}.contained has more than one resource with the id {id}",
                 model.name

@@ -11,8 +11,10 @@
 //! `meta.security` (`REDACTED`, `PSEUDED`) and `meta.tag` (`SUBSETTED`), the codes HL7 defines
 //! for it.
 //!
-//! Resource ids and references are kept: they are assigned by the server, not taken from the
-//! person, and an agent needs them to follow one resource to another.
+//! Resource ids and references are kept: an agent needs them to follow one resource to another.
+//! An element's own id is masked, `meta.source` is removed, and a modifier extension the policy
+//! does not keep keeps its url with the rest judged as any element. Dates other than the ones the
+//! policy names are kept: a clinical record is read by when things happened.
 //!
 //! The engine applies it where a request asks for it (`_deidentify`) or the caller's token is
 //! limited to it (the `deidentified` scope), to everything an operation returns: a read, a
@@ -392,39 +394,111 @@ impl<'a> Deidentifier<'a> {
     /// Bundle within one), or `Parameters` that carry them.
     pub(crate) fn apply(&self, value: &mut Value) {
         match value.get("resourceType").and_then(Value::as_str) {
-            Some("Bundle") => {
-                for entry in value
-                    .get_mut("entry")
-                    .and_then(Value::as_array_mut)
-                    .into_iter()
-                    .flatten()
-                {
-                    if let Some(resource) = entry.get_mut("resource") {
-                        self.apply(resource);
-                    }
-                }
-            }
+            Some("Bundle") => self.bundle(value),
             Some("Parameters") => self.parameters(value),
             Some(_) => self.resource(value),
             None => {}
         }
     }
 
+    /// A Bundle's own identifier and signature, each entry's resource and outcome, and the search
+    /// a request entry carries in its url or `ifNoneExist`.
+    fn bundle(&self, value: &mut Value) {
+        let Some(object) = value.as_object_mut() else {
+            return;
+        };
+        let mut changes = Changes::default();
+        let walk = Walk {
+            type_name: "Bundle",
+            model_path: "Bundle".into(),
+            rule_path: String::new(),
+        };
+        self.object(
+            object,
+            &walk,
+            &mut changes,
+            &[
+                "resourceType",
+                "id",
+                "meta",
+                "type",
+                "timestamp",
+                "total",
+                "link",
+                "entry",
+            ],
+        );
+        for entry in object
+            .get_mut("entry")
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
+            if let Some(resource) = entry.get_mut("resource") {
+                self.apply(resource);
+            }
+            if let Some(outcome) = entry.pointer_mut("/response/outcome") {
+                self.apply(outcome);
+            }
+            if let Some(request) = entry.get_mut("request").and_then(Value::as_object_mut) {
+                if request.remove("ifNoneExist").is_some() {
+                    changes.removed = true;
+                }
+                if let Some(Value::String(url)) = request.get_mut("url") {
+                    if let Some(at) = url.find('?') {
+                        url.truncate(at);
+                        changes.removed = true;
+                    }
+                }
+            }
+        }
+        if changes.removed || changes.masked {
+            label(object, &changes);
+        }
+    }
+
+    /// Each parameter's resource and parts, and a `value[x]` of a complex type, judged by its
+    /// type. A primitive value is an operation's own answer (a display, a message), and is kept.
     fn parameters(&self, value: &mut Value) {
+        let walk = Walk {
+            type_name: "Parameters",
+            model_path: "Parameters.parameter".into(),
+            rule_path: String::new(),
+        };
+        let mut changes = Changes::default();
         for parameter in value
             .get_mut("parameter")
             .and_then(Value::as_array_mut)
             .into_iter()
             .flatten()
         {
-            if let Some(resource) = parameter.get_mut("resource") {
+            let Some(object) = parameter.as_object_mut() else {
+                continue;
+            };
+            if let Some(resource) = object.get_mut("resource") {
                 self.apply(resource);
             }
-            if parameter.get("part").is_some() {
-                let mut part = json!({"parameter": parameter["part"].take()});
+            if object.get("part").is_some() {
+                let mut part = json!({"parameter": object["part"].take()});
                 self.parameters(&mut part);
-                parameter["part"] = part["parameter"].take();
+                object.insert("part".into(), part["parameter"].take());
             }
+            let complex: Vec<String> = object
+                .iter()
+                .filter(|(name, value)| {
+                    name.starts_with("value") && (value.is_object() || value.is_array())
+                })
+                .map(|(name, _)| name.clone())
+                .collect();
+            if complex.is_empty() {
+                continue;
+            }
+            let mut values: Map<String, Value> = complex
+                .iter()
+                .filter_map(|name| Some((name.clone(), object.remove(name)?)))
+                .collect();
+            self.object(&mut values, &walk, &mut changes, &[]);
+            object.extend(values);
         }
     }
 
@@ -457,7 +531,7 @@ impl<'a> Deidentifier<'a> {
             object,
             &walk,
             &mut changes,
-            &["resourceType", "id", "meta", "contained"],
+            &["resourceType", "id", "contained"],
         );
         if changes.removed || changes.masked {
             label(object, &changes);
@@ -478,14 +552,19 @@ impl<'a> Deidentifier<'a> {
                 continue;
             }
             match name.as_str() {
-                // An element's own id is a label inside the resource, not about anyone.
-                "id" => continue,
+                // An element's own id is a label the writer chose: it may say anything.
+                "id" => {
+                    self.mask_id(object, changes);
+                    continue;
+                }
                 "extension" => {
                     self.extensions(object, walk.type_name, changes);
                     continue;
                 }
-                // Removing a modifier extension would change what the resource means.
-                "modifierExtension" => continue,
+                "modifierExtension" => {
+                    self.modifier_extensions(object, walk.type_name, changes);
+                    continue;
+                }
                 _ => {}
             }
             let element = walk.element(self.model, &name);
@@ -511,10 +590,14 @@ impl<'a> Deidentifier<'a> {
                 object.remove(&primitive_twin);
             }
         }
-        // A primitive with no value carries only its `_name`: its extensions are judged as any.
+        // A primitive with no value carries only its `_name`, and a skipped one (`id`) is left
+        // alone: their extensions are judged as any.
         let twins: Vec<String> = object
             .keys()
-            .filter(|name| name.starts_with('_') && !object.contains_key(&name[1..]))
+            .filter(|name| {
+                name.starts_with('_')
+                    && (!object.contains_key(&name[1..]) || skip.contains(&&name[1..]))
+            })
             .cloned()
             .collect();
         for name in twins {
@@ -534,7 +617,13 @@ impl<'a> Deidentifier<'a> {
                 if object.contains_key("extension") {
                     self.extensions(object, type_name, changes);
                 }
-                object.keys().any(|name| name != "id")
+                let kept = object.keys().any(|name| name != "id");
+                if kept {
+                    self.mask_id(object, changes);
+                } else if object.contains_key("id") {
+                    changes.removed = true;
+                }
+                kept
             }
             Value::Array(items) => {
                 for item in items.iter_mut() {
@@ -546,6 +635,69 @@ impl<'a> Deidentifier<'a> {
             }
             _ => false,
         }
+    }
+
+    fn mask_id(&self, object: &mut Map<String, Value>, changes: &mut Changes) {
+        match object.get_mut("id") {
+            Some(Value::String(text)) => {
+                *text = self.pseudonym(text);
+                changes.masked = true;
+            }
+            Some(_) => {
+                object.remove("id");
+                changes.removed = true;
+            }
+            None => {}
+        }
+    }
+
+    /// A modifier extension the policy does not keep by url keeps its url, so a reader still sees
+    /// that something changes the meaning. Its value and nested extensions are judged as any.
+    fn modifier_extensions(
+        &self,
+        object: &mut Map<String, Value>,
+        type_name: &str,
+        changes: &mut Changes,
+    ) {
+        let walk = Walk {
+            type_name,
+            model_path: "Extension".into(),
+            rule_path: String::new(),
+        };
+        let Some(Value::Array(items)) = object.get_mut("modifierExtension") else {
+            object.remove("modifierExtension");
+            changes.removed = true;
+            return;
+        };
+        for item in items.iter_mut() {
+            let url = item.get("url").and_then(Value::as_str);
+            if self.policy.keeps_extension(type_name, url) {
+                continue;
+            }
+            match item.as_object_mut() {
+                Some(extension) => self.object(extension, &walk, changes, &["url"]),
+                None => {
+                    *item = Value::Null;
+                    changes.removed = true;
+                }
+            }
+        }
+        items.retain(|item| !item.is_null());
+    }
+
+    /// `meta.source` names the system or person a resource came from. The rest is the server's
+    /// record of the resource and codes.
+    fn meta(&self, meta: &mut Map<String, Value>, walk: &Walk<'_>, changes: &mut Changes) {
+        if meta.remove("source").is_some() {
+            changes.removed = true;
+        }
+        meta.remove("_source");
+        self.object(
+            meta,
+            walk,
+            changes,
+            &["versionId", "lastUpdated", "profile"],
+        );
     }
 
     fn extensions(&self, object: &mut Map<String, Value>, type_name: &str, changes: &mut Changes) {
@@ -600,6 +752,15 @@ impl<'a> Deidentifier<'a> {
             .and_then(|fhir_type| self.policy.data_types.get(fhir_type))
         {
             return self.act(*action, value, element, changes);
+        }
+        if element.fhir_type.as_deref() == Some("Meta") {
+            let walk = element.walk();
+            each_item(value, |item| {
+                if let Value::Object(meta) = item {
+                    self.meta(meta, &walk, changes);
+                }
+            });
+            return !is_empty(value);
         }
         let free_text = match element.fhir_type.as_deref() {
             Some(fhir_type) => is_free_text(fhir_type),
@@ -749,10 +910,14 @@ impl<'a> Deidentifier<'a> {
         };
         let segments: Vec<&str> = path.split('.').collect();
         for (position, segment) in segments.iter().enumerate() {
+            if *segment == "source" && position > 0 && segments[position - 1] == "meta" {
+                return true;
+            }
             match *segment {
-                "id" => return false,
+                "id" if position == 0 => return false,
+                "id" => return true,
                 "extension" => return !self.policy.keeps_extension(type_name, None),
-                "modifierExtension" => return false,
+                "modifierExtension" => return !self.policy.keeps_extension(type_name, None),
                 _ => {}
             }
             let mut element = walk.element(self.model, segment);
@@ -926,10 +1091,11 @@ fn choice_of(model: &Model, parent: &str, name: &str) -> Option<(String, String)
     None
 }
 
+/// Text, and bytes, which can hold anything.
 fn is_free_text(fhir_type: &str) -> bool {
     matches!(
         fhir_type,
-        "string" | "markdown" | "xhtml" | "http://hl7.org/fhirpath/System.String"
+        "string" | "markdown" | "xhtml" | "base64Binary" | "http://hl7.org/fhirpath/System.String"
     )
 }
 
@@ -1079,7 +1245,6 @@ const OPEN_PARAMS: &[&str] = &[
     "_tag",
     "_profile",
     "_security",
-    "_source",
     "_count",
     "_offset",
     "_summary",
@@ -1106,6 +1271,13 @@ fn check_search_param(
 ) -> Result<(), FhirError> {
     if OPEN_PARAMS.contains(&name) {
         return Ok(());
+    }
+    let links = name.matches('.').count() + name.matches("_has:").count();
+    if links > crate::search::MAX_CHAIN_LINKS {
+        return Err(FhirError::Invalid(format!(
+            "search parameter {name} has more than {} chain or _has links",
+            crate::search::MAX_CHAIN_LINKS
+        )));
     }
     if name == "_sort" {
         for key in value.split(',') {
