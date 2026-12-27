@@ -1281,7 +1281,7 @@ mod tests {
             (0..20)
                 .map(|i| {
                     (
-                        IndexId::new(&format!("t/i{i}")),
+                        IndexId::new(format!("t/i{i}")),
                         format!("{round}-{i}").into_bytes(),
                     )
                 })

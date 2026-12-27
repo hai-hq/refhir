@@ -1445,11 +1445,11 @@ mod tests {
             let started = std::time::Instant::now();
             for n in 1..=commits {
                 let ts = Timestamp::from_u64(n).unwrap();
-                let id = DocumentId::new(TabletId::new("bench"), &n.to_be_bytes());
+                let id = DocumentId::new(TabletId::new("bench"), n.to_be_bytes());
                 let indexes: Vec<_> = (0..5u8)
                     .map(|i| PersistenceIndexEntry {
                         ts,
-                        index_id: IndexId::new(&format!("bench/{i}")),
+                        index_id: IndexId::new(format!("bench/{i}")),
                         key: [&[i][..], &n.to_be_bytes()].concat(),
                         value: Some(id.clone()),
                     })
@@ -1483,7 +1483,7 @@ mod tests {
         let path = temp_db("reads");
         let p = SqlitePersistence::open(&path).unwrap();
         let docs = 10_000u64;
-        let id = |n: u64| DocumentId::new(TabletId::new("bench"), &n.to_be_bytes());
+        let id = |n: u64| DocumentId::new(TabletId::new("bench"), n.to_be_bytes());
         let entries: Vec<_> = (1..=docs)
             .map(|n| DocumentLogEntry {
                 ts: Timestamp::from_u64(n).unwrap(),
