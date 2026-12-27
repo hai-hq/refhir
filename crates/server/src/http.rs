@@ -1456,6 +1456,7 @@ async fn sync_ws(
             .map(|base| sync::Upstream {
                 url: crate::cluster::sync_url(base),
                 bearer: crate::auth::resolve_token(&headers, query.as_deref()),
+                access: headers.get(crate::auth::ACCESS_HEADER).cloned(),
                 tenant: app.config.tenant.clone(),
                 max_message: app.config.max_request_bytes,
             })

@@ -12,6 +12,18 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
 
 ### Added
 
+- **A gateway can say what a connection or a request may do.** `X-Refhir-Access` on the `/sync`
+  upgrade names the SMART scopes the connection is held to for as long as it is open:
+  `system/*.rs` lets it read and refuses every write, entries of `Bundle/batch` and
+  `Bundle/transaction` included, with `forbidden`. It is for a server that runs without SMART behind
+  a gateway that knows its callers. Before, such a server let every connection do everything, and
+  the gateway had to read each message exactly as ReFHIR does to keep a caller from writing. The
+  header can limit types too (`system/Patient.rs`). It holds in the same way for REST, GraphQL, MCP
+  and `$websocket`, and a replica passes it on to the primary. With SMART on it takes away from what
+  the token allows and never adds to it. A value that is not understood, or a header sent twice, is
+  refused with `400`. Without the header nothing changes. Only a gateway that nothing else can go
+  around may be trusted to send it
+  ([Held to what a gateway says](docs/sync-protocol.md#held-to-what-a-gateway-says)).
 - **`/healthz?verbose=1` shows the state of the search index.** With `backend = "tantivy"`, the
   `search` part says whether the index is ready, its lag, the plain searches that the index and
   the database answered, and how long the first build took
@@ -158,6 +170,12 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
 
 ### Fixed
 
+- **A token's limits hold over `/sync` whatever the arguments are.** A message whose `args` were not
+  an object, such as `[]` or `null`, ran without the token's scopes. `{Type}/history` then answered
+  with every resource of the type to a token that may read only some of them, by a scope with a
+  query (`user/Observation.rs?category=vital-signs`) or by a Binary's `securityContext`. Now such a
+  message is refused with `forbidden`. A type that the token's scopes do not name was refused before
+  too, and so was a history for a token bound to one patient.
 - **A full tenant refuses writes over `/sync` too.** A tenant over its `storage_bytes` limit refused
   REST writes with `507`, but took every write a `/sync` socket sent. Now such a mutation fails with
   a `too-costly` outcome, also on a socket that was open before. Reads and deletes go on. See

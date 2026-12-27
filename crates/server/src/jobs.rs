@@ -620,9 +620,9 @@ impl DeliveryProbe {
 
 /// Who asks for an export (see `http::export_caller`).
 pub struct ExportCaller {
-    /// The client and user of the token, as text; `None` where authorization is off.
+    /// The client and user of the token, as text; `None` where there is no token.
     pub owner: Option<String>,
-    /// The token's scopes; `None` where authorization is off.
+    /// The scopes the caller is held to, by a token or `X-Refhir-Access`; `None` where neither is.
     pub scopes: Option<Vec<String>>,
 }
 
@@ -911,8 +911,17 @@ async fn export_job(
             .and_then(Value::as_str)
             .map(str::to_string)
     };
+    // Without a token there is no owner to compare. A caller that a gateway holds to some scopes
+    // then gets only an export held to the same scopes, so it has nothing they may not read.
+    let within = |job: &StoredJob| {
+        caller.owner.is_some()
+            || caller.scopes.is_none()
+            || job.request.get("scopes") == Some(&json!(caller.scopes))
+    };
     match found {
-        Ok(Some(job)) if job.kind == EXPORT_KIND && owner(&job) == caller.owner => Ok(job),
+        Ok(Some(job)) if job.kind == EXPORT_KIND && owner(&job) == caller.owner && within(&job) => {
+            Ok(job)
+        }
         Ok(_) => Err(fhir_json_public(
             StatusCode::NOT_FOUND,
             json!({"resourceType": "OperationOutcome", "issue": [{"severity": "error", "code": "not-found", "diagnostics": "export job was not found"}]}),

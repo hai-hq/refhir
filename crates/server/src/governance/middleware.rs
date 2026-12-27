@@ -153,7 +153,7 @@ fn credential_endpoint(path: &str) -> bool {
 /// that and a key derivation. A request that presents none, or one the server already knows,
 /// is not a guess.
 fn tries_credential(app: &AppState, headers: &HeaderMap, path: &str, query: Option<&str>) -> bool {
-    if !crate::auth::enforced(app, headers, query) {
+    if !crate::auth::checks_token(app, headers, query) {
         return false;
     }
     credential_endpoint(path)

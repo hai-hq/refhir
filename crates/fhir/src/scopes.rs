@@ -137,50 +137,108 @@ pub(crate) fn entry_interactions(
     needs
 }
 
-pub fn scope_allows(scope: &str, resource_type: &str, interaction: &str) -> bool {
-    if interaction == "install" {
-        return install_scope_allows(scope, resource_type);
-    }
-    let scope = scope.split_once('?').map(|(head, _)| head).unwrap_or(scope);
-    let mut parts = scope.split('/');
-    let context = parts.next().unwrap_or("");
-    if !matches!(context, "patient" | "user" | "system") {
-        return false;
-    }
-    let Some(rest) = parts.next() else {
-        return false;
-    };
-    if parts.next().is_some() {
-        return false;
-    }
-    let (type_name, permission) = rest.split_once('.').unwrap_or((rest, "*"));
-    if type_name != "*" && type_name != resource_type {
-        return false;
-    }
-    letters_allow(&v2_letters(permission), interaction)
+/// A SMART resource scope (`user/Patient.rs`, v1's `user/Patient.read`), taken apart.
+///
+/// [`scope_allows`] and [`narrow_scopes`] both read a scope through here, so they cannot differ on
+/// what one says: a scope this does not read allows nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResourceScope<'a> {
+    /// `patient`, `user` or `system`.
+    pub context: &'a str,
+    /// A resource type, or `*` for them all.
+    pub resource_type: &'a str,
+    /// What it allows: some of `cruds`, in that order. Empty when it names no permission there is.
+    pub letters: String,
+    /// The search that limits it (`category=vital-signs`), without its `?`.
+    pub query: Option<&'a str>,
 }
 
-fn install_scope_allows(scope: &str, resource_type: &str) -> bool {
-    if resource_type != "ImplementationGuide" {
-        return false;
+impl<'a> ResourceScope<'a> {
+    /// `None` for what is not a resource scope, such as `openid`, `launch/patient` or
+    /// `deidentified`.
+    pub fn parse(scope: &'a str) -> Option<Self> {
+        let (head, query) = match scope.split_once('?') {
+            Some((head, query)) => (head, Some(query)),
+            None => (scope, None),
+        };
+        let (context, rest) = head.split_once('/')?;
+        if !matches!(context, "patient" | "user" | "system") || rest.contains('/') {
+            return None;
+        }
+        let (resource_type, permission) = rest.split_once('.').unwrap_or((rest, "*"));
+        Some(Self {
+            context,
+            resource_type,
+            letters: v2_letters(permission),
+            query,
+        })
     }
-    let scope = scope.split_once('?').map(|(head, _)| head).unwrap_or(scope);
-    let mut parts = scope.split('/');
-    let context = parts.next().unwrap_or("");
-    if context != "system" {
-        return false;
+
+    /// The part of this scope that `limit` allows too, or `None` when they share nothing. It keeps
+    /// this scope's query and its patient, so it never reaches further than this scope does.
+    fn within(&self, limit: &ResourceScope<'_>) -> Option<String> {
+        // A limit is not known to hold where its query is not looked at, so one with a query
+        // allows nothing here.
+        if limit.query.is_some() {
+            return None;
+        }
+        let resource_type = match (self.resource_type, limit.resource_type) {
+            (held, "*") => held,
+            ("*", limit) => limit,
+            (held, limit) if held == limit => held,
+            _ => return None,
+        };
+        let letters: String = self
+            .letters
+            .chars()
+            .filter(|letter| limit.letters.contains(*letter))
+            .collect();
+        if letters.is_empty() {
+            return None;
+        }
+        // `system/` reaches what `user/` does not: the audit trail, the change feed, `$install`.
+        let context = match self.context {
+            "system" => limit.context,
+            context => context,
+        };
+        let query = self
+            .query
+            .map(|query| format!("?{query}"))
+            .unwrap_or_default();
+        Some(format!("{context}/{resource_type}.{letters}{query}"))
     }
-    let Some(rest) = parts.next() else {
+}
+
+/// `scopes` cut down to what `limits` allow as well. What is not a resource scope is kept: it
+/// allows nothing, and `deidentified` holds its token to a view.
+pub fn narrow_scopes(scopes: &[String], limits: &[String]) -> Vec<String> {
+    let limits: Vec<ResourceScope<'_>> = limits
+        .iter()
+        .filter_map(|limit| ResourceScope::parse(limit))
+        .collect();
+    let mut narrowed = Vec::new();
+    for scope in scopes {
+        match ResourceScope::parse(scope) {
+            None => narrowed.push(scope.clone()),
+            Some(held) => narrowed.extend(limits.iter().filter_map(|limit| held.within(limit))),
+        }
+    }
+    narrowed
+}
+
+pub fn scope_allows(scope: &str, resource_type: &str, interaction: &str) -> bool {
+    let Some(scope) = ResourceScope::parse(scope) else {
         return false;
     };
-    if parts.next().is_some() {
+    if scope.resource_type != "*" && scope.resource_type != resource_type {
         return false;
     }
-    let (type_name, permission) = rest.split_once('.').unwrap_or((rest, "*"));
-    if type_name != "*" && type_name != "ImplementationGuide" {
-        return false;
+    if interaction == "install" {
+        return resource_type == "ImplementationGuide"
+            && scope.context == "system"
+            && letters_allow(&scope.letters, "create");
     }
-    letters_allow(&v2_letters(permission), "create")
+    letters_allow(&scope.letters, interaction)
 }
 
 fn v2_letters(permission: &str) -> String {
@@ -247,6 +305,56 @@ mod tests {
             "patient/Observation.rs",
         ]);
         assert_eq!(reach(&both, "Observation", "read").unwrap(), Reach::All);
+    }
+
+    #[test]
+    fn narrowed_scopes_allow_only_what_both_allow() {
+        let narrow = |held: &[&str], limits: &[&str]| narrow_scopes(&scopes(held), &scopes(limits));
+        for (held, limits, left) in [
+            // Reading is what is left of a scope that also writes, in v1's words or v2's.
+            (
+                &["user/*.cruds"][..],
+                &["system/*.rs"][..],
+                &["user/*.rs"][..],
+            ),
+            (
+                &["user/Patient.*"],
+                &["system/*.read"],
+                &["user/Patient.rs"],
+            ),
+            (&["user/Patient.write"], &["system/*.rs"], &[]),
+            // The narrower type wins, whichever side names it.
+            (
+                &["user/*.rs"],
+                &["system/Patient.cruds"],
+                &["user/Patient.rs"],
+            ),
+            (&["user/Patient.rs"], &["system/Observation.rs"], &[]),
+            (
+                &["user/*.cruds"],
+                &["system/Patient.rs", "system/Observation.c"],
+                &["user/Patient.rs", "user/Observation.c"],
+            ),
+            // A patient's scope stays that patient's, and a query stays on the scope it limits.
+            (
+                &["patient/Observation.cruds?category=vital-signs"],
+                &["system/*.rs"],
+                &["patient/Observation.rs?category=vital-signs"],
+            ),
+            // `system/` is given up to a `user/` limit, and never gained from a `system/` one.
+            (&["system/*.rs"], &["user/*.rs"], &["user/*.rs"]),
+            // What grants nothing is kept: `deidentified` holds the token to a view.
+            (
+                &["deidentified", "openid", "user/*.cruds"],
+                &["system/*.r"],
+                &["deidentified", "openid", "user/*.r"],
+            ),
+            // A limit that is not understood allows nothing.
+            (&["user/*.cruds"], &["everything"], &[]),
+            (&["user/*.cruds"], &["system/*.rs?_id=p1"], &[]),
+        ] {
+            assert_eq!(narrow(held, limits), scopes(left), "{held:?} to {limits:?}");
+        }
     }
 
     #[test]

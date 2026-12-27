@@ -84,7 +84,7 @@ pub use run::{
     binary_readable, dispatch, import_resource, run, stage_import, stage_transaction,
     stamp_stored_json, RunError, RunResult, CONTROL_ARGS, MAX_OCC_FAILURES, PROVENANCE,
 };
-pub use scopes::scope_allows;
+pub use scopes::{narrow_scopes, scope_allows, ResourceScope};
 pub use search::{
     add_param, definitions_stamp, join_repeated, resource_in_compartment, take_search_work,
     Criteria, SortOrder, Work as SearchWork, AND, DEFAULT_COUNT, HANDLING, PATIENT_COMPARTMENT,
