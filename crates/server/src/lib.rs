@@ -177,6 +177,8 @@ pub async fn shutdown_signal() {
 #[cfg(test)]
 mod assume_tests;
 #[cfg(test)]
+mod audit_d_tests;
+#[cfg(test)]
 mod billing_tests;
 #[cfg(test)]
 mod binary_tests;

@@ -44,26 +44,28 @@ use axum::body::Body;
 use axum::extract::ConnectInfo;
 use axum::http::{header, HeaderMap, HeaderValue, Request, StatusCode};
 use axum::response::Response;
+use refhir_fhir::{RunError, RunResult};
 use refhir_persistence::{AuditRow, GovernanceStore, MemoryGovernanceStore, RequestLogRow};
 use serde_json::json;
 use tokio::sync::Notify;
 
 use limiter::{Decision, Limiter};
-use meter::{Breach, Meter, Observation};
+use meter::{Breach, Meter, Observation, Totals};
 
 pub use config::{
     AuditConfig, Cidr, ClientRate, Costs, GovernanceConfig, ProxyConfig, QuotaConfig, QuotaLimits,
-    RateLimitConfig, RequestLogConfig,
+    RateLimitConfig, RequestLogConfig, DEFAULT_LIVE_QUERIES, DEFAULT_MAX_BUNDLE_ENTRIES,
 };
 
 pub(crate) use admin::{audit_events, audit_verify, requests, usage};
 pub(crate) use audit::begin as begin_audit;
 pub(crate) use audit::denied as audit_denied;
 pub(crate) use audit::feed_read as audit_feed_read;
+pub(crate) use audit::read_by_joiner as audit_joined_read;
 pub(crate) use classify::{classify, classify_operation, Class};
 pub(crate) use message::{json_len, SyncMessage};
-pub(crate) use middleware::{gate, govern};
-pub(crate) use scope::{current, in_blocking, Identity, RequestScope};
+pub(crate) use middleware::{carries_credentials, gate, govern};
+pub(crate) use scope::{current, in_blocking, ip_key, unmapped, Identity, RequestScope};
 
 /// Most audit rows held while the database cannot take them. Past this the newest are dropped
 /// and counted, because a server that stops answering to keep a log is a worse failure than a
@@ -77,6 +79,9 @@ const FLUSH_AT: usize = 500;
 /// gets its turn.
 const FLUSH_CHUNK: usize = 1_000;
 const MAINTENANCE_EVERY: Duration = Duration::from_secs(60);
+
+/// How long maintenance waits for a server that records nothing.
+const IDLE_MAINTENANCE_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 /// How often a server says it is alive, and for how long that counts. Three beats and a half,
 /// so that one missed beat does not move anyone's share.
 const MEMBERS_EVERY: Duration = Duration::from_secs(10);
@@ -128,7 +133,7 @@ pub struct Governance {
     wake: Arc<Notify>,
     flushing: tokio::sync::Mutex<()>,
     epoch: Instant,
-    sync_connections: Mutex<HashMap<String, u32>>,
+    sync_connections: Mutex<HashMap<Arc<str>, u32>>,
     dropped_requests: AtomicU64,
     dropped_audit: AtomicU64,
     /// Per-second budgets for rows about refused traffic, by kind.
@@ -151,6 +156,18 @@ pub struct Governance {
     last_loss_log: AtomicU64,
     last_throttle_log: AtomicU64,
     suppressed_throttle_logs: AtomicU64,
+    /// Audit rows dropped since the last row that records the gap.
+    audit_gap: Mutex<Option<Gap>>,
+    /// Whether a flush wrote anything since the last maintenance.
+    busy_since_maintenance: std::sync::atomic::AtomicBool,
+}
+
+/// Audit rows that were dropped: how many, and the time they cover.
+#[derive(Clone, Copy, Debug)]
+struct Gap {
+    rows: u64,
+    first_ms: u64,
+    last_ms: u64,
 }
 
 impl Governance {
@@ -194,11 +211,18 @@ impl Governance {
             last_loss_log: AtomicU64::new(0),
             last_throttle_log: AtomicU64::new(0),
             suppressed_throttle_logs: AtomicU64::new(0),
+            audit_gap: Mutex::new(None),
+            busy_since_maintenance: std::sync::atomic::AtomicBool::new(true),
         })
     }
 
     pub fn active(&self) -> bool {
         self.config.active()
+    }
+
+    /// Whether requests are authenticated (SMART is on).
+    pub(crate) fn checks_credentials(&self) -> bool {
+        self.auth
     }
 
     pub(crate) fn store(&self) -> &Arc<dyn GovernanceStore> {
@@ -237,21 +261,29 @@ impl Governance {
             .extensions()
             .get::<ConnectInfo<SocketAddr>>()
             .map(|info| info.0.ip());
-        let forwarded: Vec<&str> = request
-            .headers()
-            .get_all("x-forwarded-for")
-            .iter()
-            .filter_map(|value| value.to_str().ok())
-            .collect();
         // The header is the proxies' word only on a connection from one of them.
         let proxy = &self.config.proxy;
-        let from_a_proxy = proxy.trusted_peers.is_empty()
-            || peer.is_some_and(|peer| {
-                let peer = scope::unmapped(peer);
-                proxy.trusted_peers.iter().any(|net| net.contains(peer))
-            });
-        let hops = if from_a_proxy { proxy.trusted_hops } else { 0 };
-        let ip = forwarded_ip(peer, &forwarded.join(","), hops).map(scope::unmapped);
+        let hops = if proxy.trusted_hops > 0
+            && (proxy.trusted_peers.is_empty()
+                || peer.is_some_and(|peer| {
+                    let peer = scope::unmapped(peer);
+                    proxy.trusted_peers.iter().any(|net| net.contains(peer))
+                })) {
+            proxy.trusted_hops
+        } else {
+            0
+        };
+        let ip = if hops == 0 {
+            peer.map(scope::unmapped)
+        } else {
+            let forwarded: Vec<&str> = request
+                .headers()
+                .get_all("x-forwarded-for")
+                .iter()
+                .filter_map(|value| value.to_str().ok())
+                .collect();
+            forwarded_ip(peer, &forwarded.join(","), hops).map(scope::unmapped)
+        };
         if ip.is_none() {
             static WARNED: std::sync::Once = std::sync::Once::new();
             WARNED.call_once(|| {
@@ -278,7 +310,7 @@ impl Governance {
 
     /// This server's part of a caller's limit: the configured rate and bucket, divided among the
     /// servers that share it.
-    fn limits_for(&self, identity: &Option<Identity>) -> (f64, u32) {
+    fn limits_for(&self, identity: Option<&Identity>) -> (f64, u32) {
         let rate = &self.config.rate_limit;
         let ((per_second, burst), dearest) = match identity {
             Some(identity) => (rate.for_client(&identity.client_id), self.dearest),
@@ -291,25 +323,27 @@ impl Governance {
     /// is marked on the scope so that it is counted as throttled and not as served.
     pub(crate) async fn admit(&self, scope: &RequestScope, class: Class) -> Result<(), Rejection> {
         let config = &self.config;
-        let identity = scope.identity();
+        scope.set_class(class);
+        let mut quota = None;
         if config.quota.enabled && class.counts_toward_quota() {
-            if let Some(identity) = &identity {
-                let limits = config.quota.for_client(&identity.client_id);
-                if limits.any() {
-                    let principal = scope.principal();
-                    let now = now_ms();
-                    self.meter
-                        .ensure_loaded(&self.store, &principal, now, config.quota.refresh)
-                        .await;
-                    if let Some(breach) = self.meter.check(&principal, &limits, class, now) {
-                        scope.mark_throttled();
-                        return Err(Rejection::quota(&breach, now));
-                    }
+            let limits = scope.with_identity(|identity| {
+                identity.map(|identity| config.quota.for_client(&identity.client_id))
+            });
+            if let Some(limits) = limits.filter(QuotaLimits::any) {
+                let principal = scope.principal();
+                let now = now_ms();
+                self.meter
+                    .ensure_loaded(&self.store, &principal, now, config.quota.refresh)
+                    .await;
+                if let Some(breach) = self.meter.check(&principal, &limits, class, now) {
+                    scope.mark_throttled();
+                    return Err(Rejection::quota(&breach, now));
                 }
+                quota = Some((principal, now));
             }
         }
         if config.rate_limit.enabled {
-            let (rate, burst) = self.limits_for(&identity);
+            let (rate, burst) = scope.with_identity(|identity| self.limits_for(identity));
             let cost = config.rate_limit.costs.of(class);
             // A rate of zero exempts the caller, and a cost of zero the request.
             if rate > 0.0 && cost > 0 {
@@ -322,6 +356,13 @@ impl Governance {
                     return Err(Rejection::rate(decision));
                 }
             }
+        }
+        // Counted now, before it is served, so that requests that arrive together cannot all
+        // pass the same check.
+        if let Some((principal, now)) = quota {
+            let reserved = Totals::requests_of(class, 1);
+            self.meter.reserve(&principal, reserved, now);
+            scope.add_reserved(reserved);
         }
         Ok(())
     }
@@ -350,30 +391,30 @@ impl Governance {
             .divided(f64::from(per_minute) / 60.0, per_minute, self.share(), 1)
     }
 
-    /// Whether this address has failed to authenticate so often lately that a request carrying
-    /// a credential should be turned away before the credential is looked up.
-    pub(crate) fn failures_exhausted(&self, ip: Option<IpAddr>) -> Option<Rejection> {
-        if !self.config.rate_limit.enabled || self.config.rate_limit.auth_failures_per_minute == 0 {
-            return None;
-        }
+    /// Whether failed authentications are counted.
+    pub(crate) fn counts_failures(&self) -> bool {
+        self.config.rate_limit.enabled && self.config.rate_limit.auth_failures_per_minute > 0
+    }
+
+    /// Spend one of the failures `key` may have before its attempt is made, or say it has none
+    /// left and its credential is not to be looked up. [`end_attempt`](Self::end_attempt) gives it
+    /// back when the attempt did not fail.
+    pub(crate) fn begin_attempt(&self, key: &str) -> Result<(), Rejection> {
         let (rate, burst) = self.failure_rate();
         if self
             .failures
-            .has_token(&scope::ip_key(ip), rate, burst, self.now_nanos())
+            .take(key, rate, burst, 1, self.now_nanos())
+            .allowed
         {
-            return None;
+            return Ok(());
         }
         // A token comes back every 1 / rate seconds.
-        Some(Rejection::failures((1.0 / rate).ceil() as u64))
+        Err(Rejection::failures((1.0 / rate).ceil() as u64))
     }
 
-    pub(crate) fn note_auth_failure(&self, ip: Option<IpAddr>) {
-        if !self.config.rate_limit.enabled || self.config.rate_limit.auth_failures_per_minute == 0 {
-            return;
-        }
-        let (rate, burst) = self.failure_rate();
-        self.failures
-            .take(&scope::ip_key(ip), rate, burst, 1, self.now_nanos());
+    /// The attempt `key` began did not fail.
+    pub(crate) fn end_attempt(&self, key: &str) {
+        self.failures.refund(key, 1, self.now_nanos());
     }
 
     /// Hold a slot for a `/sync` connection, or say there are too many. The slot is given back
@@ -383,7 +424,7 @@ impl Governance {
         scope: &RequestScope,
     ) -> Result<SyncPermit, Rejection> {
         let limit = self.config.rate_limit.max_sync_connections;
-        if !self.config.rate_limit.enabled || limit == 0 {
+        if limit == 0 {
             return Ok(SyncPermit { held: None });
         }
         // This server's part of it, rounded up so that no server is left with none.
@@ -409,6 +450,8 @@ impl Governance {
                 &Observation {
                     principal: &scope.principal(),
                     class: Class::Push,
+                    units: 1,
+                    reserved: Totals::default(),
                     status: 200,
                     throttled: false,
                     bytes_in: 0,
@@ -427,28 +470,29 @@ impl Governance {
         if !(self.config.metering || self.config.quota.enabled) || scope.forwarded() {
             return;
         }
-        let principal = scope.principal();
-        let now = now_ms();
-        for _ in 0..count {
-            self.meter.record(
-                &Observation {
-                    principal: &principal,
-                    class: Class::Search,
-                    status: 200,
-                    throttled: false,
-                    bytes_in: 0,
-                    bytes_out: 0,
-                    elapsed: Duration::ZERO,
-                },
-                now,
-            );
+        if count == 0 {
+            return;
         }
+        self.meter.record(
+            &Observation {
+                principal: &scope.principal(),
+                class: Class::Search,
+                units: count as u64,
+                reserved: Totals::default(),
+                status: 200,
+                throttled: false,
+                bytes_in: 0,
+                bytes_out: 0,
+                elapsed: Duration::ZERO,
+            },
+            now_ms(),
+        );
     }
 
     /// The most live queries one `/sync` connection may hold, or `None` for no limit.
     pub(crate) fn live_query_cap(&self) -> Option<usize> {
-        let rate = &self.config.rate_limit;
-        (rate.enabled && rate.max_live_queries > 0).then_some(rate.max_live_queries as usize)
+        let most = self.config.rate_limit.max_live_queries;
+        (most > 0).then_some(most as usize)
     }
 
     /// Count one answered request: usage, the request log, and an audit row where the engine
@@ -459,10 +503,13 @@ impl Governance {
         let throttled = scope.throttled();
         let forwarded = scope.forwarded();
         if (self.config.metering || self.config.quota.enabled) && !forwarded {
+            let (class, units, reserved) = scope.counted(done.class);
             self.meter.record(
                 &Observation {
                     principal: &principal,
-                    class: done.class,
+                    class,
+                    units,
+                    reserved,
                     status: done.status,
                     throttled,
                     bytes_in: done.bytes_in,
@@ -487,7 +534,7 @@ impl Governance {
                 // no limit to how many an outsider can ask for; each keeps its detail only up
                 // to a budget. What an identified caller does is never sampled.
                 if row.outcome != 0
-                    && scope.identity().is_none()
+                    && !scope.identified()
                     && !self.within_budget("audit", self.config.audit.unattributed_per_second)
                 {
                     self.sampled_audit.fetch_add(1, Ordering::Relaxed);
@@ -569,7 +616,7 @@ impl Governance {
             subtype,
             outcome,
             status: done.status,
-            principal: scope.principal(),
+            principal: scope.principal().to_string(),
             client_id: identity.as_ref().map(|identity| identity.client_id.clone()),
             user: identity.as_ref().and_then(|identity| identity.user.clone()),
             fhir_user: identity.and_then(|identity| identity.fhir_user),
@@ -601,7 +648,8 @@ impl Governance {
             (true, 0)
         };
         if logged {
-            let query = crate::http::redact_query(done.query);
+            // The names only: values can name a patient, and some are credentials.
+            let query = done.query.map(parameter_names);
             let elapsed_ms = done.elapsed.as_secs_f64() * 1000.0;
             let remote = scope.remote_ip.map(|ip| ip.to_string());
             macro_rules! line {
@@ -644,15 +692,7 @@ impl Governance {
         {
             let params = done
                 .query
-                .map(|query| {
-                    let names = query
-                        .split('&')
-                        .filter_map(|pair| pair.split('=').next())
-                        .filter(|name| !name.is_empty() && *name != "access_token")
-                        .collect::<Vec<_>>()
-                        .join(",");
-                    audit::truncate(&names, MAX_PARAMS_STORED)
-                })
+                .map(|query| audit::truncate(&parameter_names(query), MAX_PARAMS_STORED))
                 .unwrap_or_default();
             self.push_request(RequestLogRow {
                 id: 0,
@@ -726,6 +766,7 @@ impl Governance {
             status: 200,
             principal: "client:admin-api".into(),
             client_id: Some("admin-api".into()),
+            remote_ip: crate::tenancy::admin_peer().map(|ip| ip.to_string()),
             detail: Some(detail.to_string()),
             ..AuditRow::default()
         }]);
@@ -738,19 +779,77 @@ impl Governance {
         let mut buffers = self.buffers.lock().expect("governance");
         let room = AUDIT_BUFFER_MAX.saturating_sub(buffers.audit.len());
         let lost = rows.len().saturating_sub(room);
-        if lost > 0 {
-            rows.truncate(room);
-        }
+        let dropped = if lost > 0 {
+            rows.split_off(room)
+        } else {
+            Vec::new()
+        };
         buffers.audit.extend(rows);
         let full = buffers.audit.len() >= FLUSH_AT;
         drop(buffers);
         if lost > 0 {
             self.dropped_audit.fetch_add(lost as u64, Ordering::Relaxed);
+            self.note_gap(&dropped);
             self.report_loss("audit trail");
         }
         if full {
             self.wake.notify_one();
         }
+    }
+
+    /// Whether the audit buffer is full, so that what is done now cannot be recorded.
+    pub(crate) fn audit_full(&self) -> bool {
+        self.config.audit.enabled
+            && self.buffers.lock().expect("governance").audit.len() >= AUDIT_BUFFER_MAX
+    }
+
+    /// Remember that `rows` were dropped, for the row that records the gap.
+    fn note_gap(&self, rows: &[AuditRow]) {
+        let (Some(first), Some(last)) = (
+            rows.iter().map(|row| row.ts_ms).min(),
+            rows.iter().map(|row| row.ts_ms).max(),
+        ) else {
+            return;
+        };
+        self.note_gap_span(rows.len() as u64, first, last);
+    }
+
+    fn note_gap_span(&self, count: u64, first: u64, last: u64) {
+        let mut gap = self.audit_gap.lock().expect("governance");
+        let gap = gap.get_or_insert(Gap {
+            rows: 0,
+            first_ms: first,
+            last_ms: last,
+        });
+        gap.rows += count;
+        gap.first_ms = gap.first_ms.min(first);
+        gap.last_ms = gap.last_ms.max(last);
+    }
+
+    /// One audit row for the rows that were dropped since the last one, so that the trail itself
+    /// shows the gap. It goes at the front of the buffer, which has room again.
+    fn record_gap(&self) -> Option<Gap> {
+        let gap = self.audit_gap.lock().expect("governance").take()?;
+        let row = AuditRow {
+            ts_ms: now_ms(),
+            request_id: self.new_request_id(),
+            source: "server".into(),
+            action: "E".into(),
+            subtype: "audit-gap".into(),
+            outcome: 8,
+            status: 500,
+            principal: "server".into(),
+            detail: Some(format!(
+                "{} audit rows were not recorded between {} and {}: the buffer was full",
+                gap.rows,
+                civil::instant_string(gap.first_ms),
+                civil::instant_string(gap.last_ms)
+            )),
+            ..AuditRow::default()
+        };
+        let mut buffers = self.buffers.lock().expect("governance");
+        buffers.audit.insert(0, row);
+        Some(gap)
     }
 
     /// Say that rows are being dropped, at most once a minute.
@@ -785,6 +884,7 @@ impl Governance {
     pub async fn flush(&self) {
         let _one_at_a_time = self.flushing.lock().await;
         self.summarise_sampled();
+        let gap = self.record_gap();
         let usage = self.meter.take_pending();
         let (requests, audit) = {
             let mut buffers = self.buffers.lock().expect("governance");
@@ -796,10 +896,17 @@ impl Governance {
         if usage.is_empty() && requests.is_empty() && audit.is_empty() {
             return;
         }
+        self.busy_since_maintenance
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         let store = self.store.clone();
         let chain_key = self.config.audit.chain_key.clone();
         // What the write task holds is gone if it stops, so how much there was is kept here.
         let (usage_held, requests_held, audit_held) = (usage.len(), requests.len(), audit.len());
+        let audit_span = audit
+            .iter()
+            .map(|row| row.ts_ms)
+            .min()
+            .zip(audit.iter().map(|row| row.ts_ms).max());
         let written = tokio::task::spawn_blocking(move || {
             let (usage_error, usage) = write_in_chunks(usage, |rows| store.usage_add(rows));
             let (request_error, requests) =
@@ -822,8 +929,16 @@ impl Governance {
             // `/_usage` and the log say so.
             self.dropped_requests
                 .fetch_add(requests_held as u64, Ordering::Relaxed);
-            self.dropped_audit
-                .fetch_add(audit_held as u64, Ordering::Relaxed);
+            // The row that recorded an earlier gap is not one of the caller's: the gap it
+            // recorded is kept for the next.
+            let lost = audit_held - usize::from(gap.is_some());
+            self.dropped_audit.fetch_add(lost as u64, Ordering::Relaxed);
+            if let Some(gap) = gap {
+                self.note_gap_span(gap.rows, gap.first_ms, gap.last_ms);
+            }
+            if let Some((first, last)) = audit_span.filter(|_| lost > 0) {
+                self.note_gap_span(lost as u64, first, last);
+            }
             tracing::error!(
                 usage_rows = usage_held,
                 request_log_rows = requests_held,
@@ -849,12 +964,13 @@ impl Governance {
         }
         if let Some(err) = audit_error {
             tracing::error!(error = %err, rows = audit.len(), "could not write the audit trail; will retry");
-            self.requeue(
+            let dropped = self.requeue(
                 audit,
                 |buffers| &mut buffers.audit,
                 AUDIT_BUFFER_MAX,
                 &self.dropped_audit,
             );
+            self.note_gap(&dropped);
         }
     }
 
@@ -888,15 +1004,18 @@ impl Governance {
         pick: impl FnOnce(&mut Buffers) -> &mut Vec<T>,
         max: usize,
         dropped: &AtomicU64,
-    ) {
+    ) -> Vec<T> {
         let mut buffers = self.buffers.lock().expect("governance");
         let queue = pick(&mut buffers);
         rows.append(queue);
-        if rows.len() > max {
+        let lost = if rows.len() > max {
             dropped.fetch_add((rows.len() - max) as u64, Ordering::Relaxed);
-            rows.truncate(max);
-        }
+            rows.split_off(max)
+        } else {
+            Vec::new()
+        };
         *queue = rows;
+        lost
     }
 
     /// Log the newest audit row's id and hash when it has changed. The log is a place the
@@ -1051,7 +1170,14 @@ impl Governance {
                     last_heartbeat = Instant::now();
                     governance.refresh_members().await;
                 }
-                if last_maintenance.elapsed() >= MAINTENANCE_EVERY {
+                // A tenant that records nothing has nothing new to prune each minute.
+                let since = last_maintenance.elapsed();
+                if since >= IDLE_MAINTENANCE_EVERY
+                    || (since >= MAINTENANCE_EVERY
+                        && governance
+                            .busy_since_maintenance
+                            .swap(false, std::sync::atomic::Ordering::Relaxed))
+                {
                     last_maintenance = Instant::now();
                     governance.maintain().await;
                 }
@@ -1143,7 +1269,7 @@ impl Drop for VerifyGuard<'_> {
 
 /// A `/sync` connection's place among the caller's allowed few.
 pub struct SyncPermit {
-    held: Option<(Arc<Governance>, String)>,
+    held: Option<(Arc<Governance>, Arc<str>)>,
 }
 
 impl Drop for SyncPermit {
@@ -1157,6 +1283,215 @@ impl Drop for SyncPermit {
                 }
             }
         }
+    }
+}
+
+/// What an operation the engine is about to run costs beyond the request that carries it, and
+/// whether it may run: a Bundle is charged for each entry, and a write counts as a write
+/// whatever request it came in. Called for every operation, so it does nothing for one that is
+/// neither.
+pub(crate) fn admit_operation(path: &str, args: &serde_json::Value) -> Result<Charge, RunError> {
+    let scope = current();
+    let op = path.split_once('/').map_or(path, |(_, op)| op);
+    if matches!(op, "transaction" | "batch") {
+        let bundle = match args.get("resource") {
+            Some(resource) if resource.get("entry").is_some() => resource,
+            _ => args,
+        };
+        let entries = bundle
+            .get("entry")
+            .and_then(serde_json::Value::as_array)
+            .map_or(&[][..], Vec::as_slice);
+        let most = scope.as_ref().map_or(DEFAULT_MAX_BUNDLE_ENTRIES, |scope| {
+            scope.governance().config.max_bundle_entries
+        });
+        if most > 0 && entries.len() > most {
+            return Err(RunError::Fhir(refhir_fhir::FhirError::Outcome(json!({
+                "resourceType": "OperationOutcome",
+                "issue": [{
+                    "severity": "error",
+                    "code": "too-costly",
+                    "diagnostics": format!(
+                        "a Bundle may hold at most {most} entries, and this one holds {}",
+                        entries.len()
+                    )
+                }]
+            }))));
+        }
+        if let Some(scope) = &scope {
+            scope.governance().charge_entries(scope, entries)?;
+        }
+        return Ok(Charge { scope: None });
+    }
+    let Some(scope) = scope else {
+        return Ok(Charge { scope: None });
+    };
+    let governance = scope.governance();
+    let writes = classify_operation(path).is_write();
+    if writes && governance.audit_full() {
+        return Err(audit_backlog());
+    }
+    let counted = scope.class().is_some_and(Class::is_write);
+    if counted || !(governance.config.metering || governance.config.quota.enabled) {
+        return Ok(Charge { scope: None });
+    }
+    if writes {
+        governance.charge_write(&scope, true)?;
+        return Ok(Charge { scope: None });
+    }
+    Ok(Charge { scope: Some(scope) })
+}
+
+/// A write refused because its audit rows could not be kept.
+fn audit_backlog() -> RunError {
+    RunError::Commit(refhir_database::CommitError::Unavailable(
+        "the audit trail is not keeping up: try again shortly".into(),
+    ))
+}
+
+/// An operation let through by [`admit_operation`], to be settled with what it did.
+pub(crate) struct Charge {
+    scope: Option<Arc<RequestScope>>,
+}
+
+impl Charge {
+    /// An operation that wrote, in a request that was not counted as a write, counts as one.
+    pub(crate) fn settle(self, outcome: &Result<RunResult, RunError>) {
+        let Some(scope) = self.scope else {
+            return;
+        };
+        if let Ok(result) = outcome {
+            if result.wrote {
+                let _ = scope.governance().charge_write(&scope, false);
+            }
+        }
+    }
+}
+
+impl Governance {
+    /// Charge a Bundle's entries: each one to the rate limit at the cost of the request it
+    /// stands for, and each one to the quotas as a request.
+    fn charge_entries(
+        &self,
+        scope: &RequestScope,
+        entries: &[serde_json::Value],
+    ) -> Result<(), RunError> {
+        let mut cost: u64 = 0;
+        let mut writes = false;
+        for entry in entries {
+            let method = entry
+                .pointer("/request/method")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let url = entry
+                .pointer("/request/url")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let class = entry_class(method, url);
+            writes |= class.is_write();
+            cost += u64::from(self.config.rate_limit.costs.of(class));
+        }
+        if writes && self.audit_full() {
+            return Err(audit_backlog());
+        }
+        let units = entries.len().max(1) as u64;
+        let class = if writes { Class::Bundle } else { Class::Search };
+        if self.config.rate_limit.enabled {
+            let (rate, burst) = scope.with_identity(|identity| self.limits_for(identity));
+            let paid = u64::from(self.config.rate_limit.costs.of(Class::Bundle));
+            let owed = u32::try_from(cost.saturating_sub(paid)).unwrap_or(u32::MAX);
+            if rate > 0.0 && owed > 0 {
+                self.limiter
+                    .charge(&scope.limiter_key(), rate, burst, owed, self.now_nanos());
+            }
+        }
+        if self.config.metering || self.config.quota.enabled {
+            scope.count_as(class, units);
+        }
+        self.reserve_more(scope, class, units, true)
+    }
+
+    /// Count a write in a request that was not counted as one; `check` it against the write
+    /// quota first, for a write that has not run yet.
+    fn charge_write(&self, scope: &RequestScope, check: bool) -> Result<(), RunError> {
+        let writes = scope.next_write();
+        let held = self.reserve_more(scope, Class::Write, writes, check);
+        if held.is_ok() {
+            scope.count_as(Class::Write, writes);
+        }
+        held
+    }
+
+    /// Hold `units` requests of `class` against the caller's quota, beyond what the request was
+    /// admitted with, or with `check` refuse them where that would run past a quota.
+    fn reserve_more(
+        &self,
+        scope: &RequestScope,
+        class: Class,
+        units: u64,
+        check: bool,
+    ) -> Result<(), RunError> {
+        let config = &self.config.quota;
+        if !config.enabled || !class.counts_toward_quota() {
+            return Ok(());
+        }
+        let Some(limits) = scope
+            .with_identity(|identity| {
+                identity.map(|identity| config.for_client(&identity.client_id))
+            })
+            .filter(QuotaLimits::any)
+        else {
+            return Ok(());
+        };
+        let principal = scope.principal();
+        let now = now_ms();
+        let (_, _, reserved) = scope.counted(class);
+        let more = Totals::requests_of(class, units).less(reserved);
+        let added = more.requests.max(more.writes);
+        if added == 0 {
+            return Ok(());
+        }
+        if let Some(breach) = check
+            .then(|| self.meter.check_more(&principal, &limits, class, more, now))
+            .flatten()
+        {
+            return Err(RunError::Fhir(refhir_fhir::FhirError::Outcome(json!({
+                "resourceType": "OperationOutcome",
+                "issue": [{
+                    "severity": "error",
+                    "code": "throttled",
+                    "diagnostics": Rejection::quota(&breach, now).message
+                }]
+            }))));
+        }
+        self.meter.reserve(&principal, more, now);
+        scope.add_reserved(more);
+        Ok(())
+    }
+}
+
+/// The class of the request a Bundle entry stands for.
+fn entry_class(method: &str, url: &str) -> Class {
+    match method {
+        "GET" | "HEAD" => {
+            let path = url.split('?').next().unwrap_or(url);
+            if path.trim_matches('/').contains('/') {
+                Class::Read
+            } else {
+                Class::Search
+            }
+        }
+        _ => Class::Write,
+    }
+}
+
+/// The key failed authentications are counted under: the address, and at the token endpoint the
+/// client too.
+pub(crate) fn failure_key(ip: Option<IpAddr>, client: Option<&str>) -> String {
+    let address = scope::ip_key(ip);
+    match client {
+        Some(client) => format!("{address}|client:{}", audit::truncate(client, 128)),
+        None => address,
     }
 }
 
@@ -1266,6 +1601,22 @@ impl Rejection {
         }
         response
     }
+}
+
+/// The parameter names of a query string, without their values.
+fn parameter_names(query: &str) -> String {
+    let mut names = String::with_capacity(query.len().min(MAX_PARAMS_STORED));
+    for name in query
+        .split('&')
+        .filter_map(|pair| pair.split('=').next())
+        .filter(|name| !name.is_empty() && *name != "access_token")
+    {
+        if !names.is_empty() {
+            names.push(',');
+        }
+        names.push_str(name);
+    }
+    names
 }
 
 fn seconds(count: u64) -> String {
@@ -1572,6 +1923,26 @@ mod tests {
         assert_eq!(rows[0].counters.bytes_out, 20);
     }
 
+    #[test]
+    fn attempts_in_flight_take_their_place_before_they_are_checked() {
+        let mut config = GovernanceConfig::observing();
+        config.rate_limit.enabled = true;
+        config.rate_limit.auth_failures_per_minute = 3;
+        let governance = Governance::new(config, true, None);
+        let key = failure_key(Some("10.0.0.1".parse().unwrap()), Some("acme"));
+        // Three attempts at once, none of them answered yet: a fourth waits.
+        for _ in 0..3 {
+            assert!(governance.begin_attempt(&key).is_ok());
+        }
+        assert!(governance.begin_attempt(&key).is_err());
+        // One that succeeded gives its place back.
+        governance.end_attempt(&key);
+        assert!(governance.begin_attempt(&key).is_ok());
+        // Another client from the same address has its own count.
+        let other = failure_key(Some("10.0.0.1".parse().unwrap()), Some("other"));
+        assert!(governance.begin_attempt(&other).is_ok());
+    }
+
     #[tokio::test]
     async fn the_buffer_is_bounded_and_says_what_it_dropped() {
         let governance = Governance::new(GovernanceConfig::observing(), false, None);
@@ -1590,7 +1961,29 @@ mod tests {
                 ..Default::default()
             })
             .unwrap();
-        assert_eq!(newest[0].id, AUDIT_BUFFER_MAX as u64);
+        assert_eq!(
+            newest[0].id,
+            AUDIT_BUFFER_MAX as u64 + 1,
+            "the buffer's worth, and a row that records the gap"
+        );
+        let gap = governance
+            .store()
+            .audit_query(&refhir_persistence::AuditFilter {
+                principal: Some("server".into()),
+                limit: 10,
+                ..Default::default()
+            })
+            .unwrap()
+            .into_iter()
+            .find(|row| row.subtype == "audit-gap")
+            .expect("the gap is in the trail");
+        assert!(
+            gap.detail
+                .as_deref()
+                .is_some_and(|detail| detail.starts_with("25 audit rows were not recorded")),
+            "{:?}",
+            gap.detail
+        );
     }
 
     #[tokio::test]

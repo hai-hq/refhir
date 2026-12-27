@@ -37,10 +37,10 @@ pub(crate) async fn govern(
         return next.run(request).await;
     }
     let started = Instant::now();
-    let method = request.method().as_str().to_string();
-    let path = request.uri().path().to_string();
-    let query = request.uri().query().map(str::to_string);
-    let class = classify(&method, &path);
+    let method = request.method().clone();
+    let uri = request.uri().clone();
+    let (path, query) = (uri.path(), uri.query());
+    let class = classify(method.as_str(), path);
     let remote_ip = governance.client_ip(&request);
     let scope = RequestScope::new(
         governance.clone(),
@@ -52,17 +52,29 @@ pub(crate) async fn govern(
     // A chunked upload declares no length, so what the handler reads is counted as it is read.
     let read = Arc::new(AtomicU64::new(0));
     let request = count_body(request, read.clone());
-    let attempts = tries_credential(&app, request.headers(), &path, query.as_deref());
+    let attempts = tries_credential(&app, request.headers(), path, query);
 
     // An address that has failed to authenticate too often is not allowed to try another
     // credential until its failures have aged out, and the credential is not looked up
     // meanwhile: a guessed token costs a database read. A token the server already knows is
     // let through, so that one address misbehaving does not lock out the rest of a network.
-    let refused = if attempts {
-        governance.failures_exhausted(remote_ip)
+    // The failure is spent before the attempt and given back when it succeeds, so attempts made
+    // at once cannot all pass. At the token endpoint the client is part of the key, so that one
+    // client behind a shared address does not stop the others from refreshing their tokens.
+    let (request, attempt) = if attempts && governance.counts_failures() {
+        let (request, client) = if path == "/oauth/token" {
+            token_client(request).await
+        } else {
+            (request, None)
+        };
+        let key = super::failure_key(remote_ip, client.as_deref());
+        (request, Some(key))
     } else {
-        None
+        (request, None)
     };
+    let refused = attempt
+        .as_deref()
+        .and_then(|key| governance.begin_attempt(key).err());
     let mut response = match refused {
         Some(rejection) => {
             scope.mark_throttled();
@@ -70,8 +82,10 @@ pub(crate) async fn govern(
         }
         None => within(scope.clone(), next.run(request)).await,
     };
-    if attempts && failed_attempt(&path, response.status()) && !scope.throttled() {
-        governance.note_auth_failure(remote_ip);
+    if let Some(key) = &attempt {
+        if !scope.throttled() && !failed_attempt(path, response.status()) {
+            governance.end_attempt(key);
+        }
     }
 
     let headers = response.headers_mut();
@@ -82,9 +96,9 @@ pub(crate) async fn govern(
     governance.finish(
         &scope,
         &Finished {
-            method: &method,
-            path: &path,
-            query: query.as_deref(),
+            method: method.as_str(),
+            path,
+            query,
             class,
             status: response.status().as_u16(),
             bytes_in: declared.max(read.load(Ordering::Relaxed)),
@@ -131,7 +145,7 @@ fn is_open_probe(path: &str, query: Option<&str>) -> bool {
 }
 
 /// Whether the request presents a credential at all.
-fn carries_credentials(headers: &HeaderMap, query: Option<&str>) -> bool {
+pub(crate) fn carries_credentials(headers: &HeaderMap, query: Option<&str>) -> bool {
     headers.contains_key(header::AUTHORIZATION)
         || query.is_some_and(|query| {
             query
@@ -167,6 +181,40 @@ fn failed_attempt(path: &str, status: StatusCode) -> bool {
     status == StatusCode::UNAUTHORIZED
         || (credential_endpoint(path)
             && matches!(status, StatusCode::BAD_REQUEST | StatusCode::FORBIDDEN))
+}
+
+/// The largest token request read to find its client.
+const TOKEN_BODY_MAX: usize = 64 * 1024;
+
+/// The client a token request names: in HTTP Basic credentials, or in the form's `client_id`.
+async fn token_client(request: Request<Body>) -> (Request<Body>, Option<String>) {
+    use base64::Engine as _;
+    let basic = request
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Basic "))
+        .and_then(|encoded| {
+            base64::engine::general_purpose::STANDARD
+                .decode(encoded.trim())
+                .ok()
+        })
+        .and_then(|decoded| String::from_utf8(decoded).ok())
+        .and_then(|text| text.split_once(':').map(|(client, _)| client.to_string()));
+    if basic.is_some() {
+        return (request, basic);
+    }
+    let (parts, body) = request.into_parts();
+    let bytes = match axum::body::to_bytes(body, TOKEN_BODY_MAX).await {
+        Ok(bytes) => bytes,
+        Err(_) => return (Request::from_parts(parts, Body::empty()), None),
+    };
+    let client = std::str::from_utf8(&bytes).ok().and_then(|form| {
+        form.split('&')
+            .find_map(|pair| pair.strip_prefix("client_id="))
+            .map(crate::auth::percent_decode)
+    });
+    (Request::from_parts(parts, Body::from(bytes)), client)
 }
 
 /// Count the bytes read from the request body into `counted`.

@@ -839,6 +839,7 @@ async fn run_engine(
     }
     // The pseudonym key is the server's; see `crate::view`.
     crate::view::stamp(&mut args);
+    let charge = crate::governance::admit_operation(path, &args)?;
     // Whoever is running this is attributed in the audit trail by what the engine reports it
     // did, not by what the request said it would.
     let mut audit = crate::governance::begin_audit(path, &args);
@@ -891,6 +892,7 @@ async fn run_engine(
     if let Some(audit) = audit {
         audit.finish(&outcome);
     }
+    charge.settle(&outcome);
     outcome
 }
 
