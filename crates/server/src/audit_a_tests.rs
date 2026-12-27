@@ -456,3 +456,74 @@ fn a_live_bundle_is_checked_entry_by_entry() {
     assert!(crate::auth::delivered_in_patient(&db, &loaded, "Patient/p1", &bundle("p1")).unwrap());
     assert!(!crate::auth::delivered_in_patient(&db, &loaded, "Patient/p1", &bundle("p2")).unwrap());
 }
+
+#[tokio::test]
+async fn a_patient_token_reads_no_other_patient_through_a_form() {
+    let (db, catalog, store) = memory();
+    refhir_fhir::install_package_dir(store.as_ref(), &db, &catalog, refhir_fhir::sdc_dir())
+        .unwrap();
+    {
+        let loaded = catalog.read().expect("catalog");
+        for subject in ["p1", "p2"] {
+            refhir_fhir::import_resource(&db, &loaded, &patient(subject)).unwrap();
+        }
+        let weight = json!({
+            "resourceType": "Observation", "id": "w2", "status": "final",
+            "code": {"coding": [{"system": "http://loinc.org", "code": "29463-7"}]},
+            "subject": {"reference": "Patient/p2"},
+            "effectiveDateTime": "2099-01-01T00:00:00Z",
+            "valueString": "secret-weight"
+        });
+        refhir_fhir::import_resource(&db, &loaded, &weight).unwrap();
+    }
+    let smart = Arc::new(SmartStore::with_defaults());
+    smart.install_token("p1-reader", &["patient/*.read"], Some("p1"));
+    let app = crate::app_with(
+        db,
+        catalog,
+        store,
+        crate::ServerConfig {
+            auth: true,
+            smart: Some(smart),
+            ..Default::default()
+        },
+    );
+    let linked = json!({
+        "resourceType": "Questionnaire", "status": "active",
+        "item": [{
+            "linkId": "weight", "type": "string",
+            "code": [{"system": "http://loinc.org", "code": "29463-7"}],
+            "extension": [{
+                "url": "http://hl7.org/fhir/uv/sdc/StructureDefinition/sdc-questionnaire-observationLinkPeriod",
+                "valueDuration": {"value": 1, "code": "a"}
+            }]
+        }]
+    });
+    let queried = json!({
+        "resourceType": "Questionnaire", "status": "active",
+        "item": [{
+            "linkId": "found", "type": "string",
+            "extension": [{
+                "url": "http://hl7.org/fhir/uv/sdc/StructureDefinition/sdc-questionnaire-initialExpression",
+                "valueExpression": {
+                    "language": "application/x-fhir-query",
+                    "expression": "Observation?subject=Patient/p2"
+                }
+            }]
+        }]
+    });
+    for (form, subject) in [(&linked, "Patient/p2"), (&queried, "Patient/p1")] {
+        let body = json!({"resourceType": "Parameters", "parameter": [
+            {"name": "questionnaire", "resource": form},
+            {"name": "subject", "valueString": subject}
+        ]});
+        for uri in ["/Questionnaire/$populate", "/Questionnaire/nope/$populate"] {
+            let (status, text) =
+                call(&app, "POST", uri, "p1-reader", Some(&body), &[]).await;
+            assert!(
+                !text.contains("secret-weight") && !text.contains("Observation/w2"),
+                "{uri} {subject}: {status} {text}"
+            );
+        }
+    }
+}
