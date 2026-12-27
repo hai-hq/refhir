@@ -125,3 +125,6 @@ own until its backfill is done.
 Its version 12 is `feed_checkpoints`, which adds the table with `instance_id` and row-level security.
 Its version 13 is `binary_objects`, which adds that table in the same way.
 Its version 14 is `history_by_table`, which adds the same index with `instance_id` first.
+Its version 15 is `audit_id_keys`, which gives each tenant a random key. The server shows a tenant
+the ids of its audit and request log rows under that key, so the ids do not show how many rows
+other tenants wrote. Ids that a tenant got before the upgrade no longer work as `before` cursors.

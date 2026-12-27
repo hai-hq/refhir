@@ -137,6 +137,11 @@ pub(crate) static SHARED_MIGRATIONS: &[Migration] = &[
         name: "history_by_table",
         sql: include_str!("../migrations-shared/0014_history_by_table.sql"),
     },
+    Migration {
+        version: 15,
+        name: "audit_id_keys",
+        sql: include_str!("../migrations-shared/0015_audit_id_keys.sql"),
+    },
 ];
 
 const CREATE_TABLE: &str = "CREATE TABLE IF NOT EXISTS schema_migrations (

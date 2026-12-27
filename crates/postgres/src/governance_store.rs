@@ -325,6 +325,22 @@ impl GovernanceStore for PostgresPersistence {
         })
     }
 
+    fn id_key(&self) -> Result<Option<[u8; 32]>, PersistError> {
+        let Scope::Tenant(id) = self.scope else {
+            return Ok(None);
+        };
+        crate::off_runtime(|| {
+            let mut guard = self.inner.lock()?;
+            let row = guard
+                .client
+                .query_opt("SELECT id_key FROM refhir_tenants WHERE id = $1", &[&id])
+                .map_err(definite)?;
+            Ok(row
+                .and_then(|row| row.get::<_, Option<Vec<u8>>>(0))
+                .and_then(|key| <[u8; 32]>::try_from(key.as_slice()).ok()))
+        })
+    }
+
     fn audit_scan(&self, after_id: u64, limit: u32) -> Result<Vec<ChainedRow>, PersistError> {
         crate::off_runtime(|| {
             let mut guard = self.inner.lock()?;
