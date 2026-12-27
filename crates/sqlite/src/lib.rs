@@ -291,6 +291,34 @@ impl PersistenceReader for SqlitePersistence {
         )
     }
 
+    /// One connection and one statement for all of `ids`.
+    fn latest_documents(
+        &self,
+        ids: &[DocumentId],
+        snapshot: Timestamp,
+    ) -> Result<Vec<Option<DocumentLogEntry>>, PersistError> {
+        let snapshot = i64_ts(snapshot)?;
+        let guard = self.read()?;
+        let mut stmt = guard
+            .connection
+            .prepare_cached(
+                "SELECT id, ts, table_id, json_value, deleted, prev_ts FROM documents \
+                 WHERE table_id = ?1 AND id = ?2 AND ts <= ?3 ORDER BY ts DESC LIMIT 1",
+            )
+            .map_err(definite)?;
+        ids.iter()
+            .map(|id| {
+                stmt.query_row(
+                    params![id.tablet.as_bytes(), id.id, snapshot],
+                    read_document_row,
+                )
+                .optional()
+                .map_err(definite)?
+                .transpose()
+            })
+            .collect()
+    }
+
     fn previous_revision(
         &self,
         id: &DocumentId,
@@ -794,7 +822,7 @@ impl SqlitePersistence {
         ts: Timestamp,
     ) -> Result<Option<DocumentLogEntry>, PersistError> {
         let guard = self.read()?;
-        let mut stmt = guard.connection.prepare(sql).map_err(definite)?;
+        let mut stmt = guard.connection.prepare_cached(sql).map_err(definite)?;
         let row = stmt
             .query_row(
                 params![id.tablet.as_bytes(), id.id, i64_ts(ts)?],
@@ -924,18 +952,36 @@ impl Persistence for SqlitePersistence {
 
     fn advance_published_ts(&self, ts: Timestamp) -> Result<(), PersistError> {
         let guard = self.inner.lock()?;
-        guard
-            .connection
-            .execute(
+        let connection = &guard.connection;
+        // Not synced, as on Postgres: the next commit's sync covers it in the WAL, and a crash
+        // that loses it loses nothing, since opening the database publishes `max_ts` again.
+        let synchronous: i64 = connection
+            .query_row("PRAGMA synchronous", [], |row| row.get(0))
+            .map_err(definite)?;
+        let relaxed = synchronous > 1;
+        if relaxed {
+            connection
+                .execute_batch("PRAGMA synchronous = NORMAL")
+                .map_err(definite)?;
+        }
+        let written = connection
+            .prepare_cached(
                 "INSERT INTO persistence_globals (key, json_value) VALUES (?1, ?2)
                  ON CONFLICT (key) DO UPDATE SET json_value = MAX(
                      CAST(json_value AS INTEGER), CAST(excluded.json_value AS INTEGER))",
-                params![
+            )
+            .and_then(|mut stmt| {
+                stmt.execute(params![
                     PersistenceGlobalKey::PublishedTimestamp.as_str(),
                     ts.as_u64().to_string()
-                ],
-            )
-            .map_err(definite)?;
+                ])
+            });
+        if relaxed {
+            connection
+                .execute_batch(&format!("PRAGMA synchronous = {synchronous}"))
+                .map_err(definite)?;
+        }
+        written.map_err(definite)?;
         Ok(())
     }
 
@@ -1206,7 +1252,7 @@ fn write_in_tx(
         ConflictStrategy::Overwrite => INSERT_OVERWRITE_INDEX,
     };
     {
-        let mut stmt = tx.prepare(document_sql).map_err(definite)?;
+        let mut stmt = tx.prepare_cached(document_sql).map_err(definite)?;
         for document in documents {
             let deleted: i64 = if document.value.is_none() { 1 } else { 0 };
             stmt.execute(params![
@@ -1221,7 +1267,7 @@ fn write_in_tx(
         }
     }
     {
-        let mut stmt = tx.prepare(index_sql).map_err(definite)?;
+        let mut stmt = tx.prepare_cached(index_sql).map_err(definite)?;
         for index in indexes {
             let (deleted, table_id, document_id): (i64, Option<&[u8]>, Option<&[u8]>) =
                 match &index.value {
@@ -1239,23 +1285,25 @@ fn write_in_tx(
             .map_err(definite)?;
         }
     }
-    if let Some(ts) = commit_timestamp(documents, indexes) {
-        let current = read_global(tx, PersistenceGlobalKey::MaxRepeatableTimestamp)?;
-        let current_ts = current
-            .and_then(|value| value.as_u64())
-            .and_then(|value| Timestamp::from_u64(value).ok());
-        let stored = match current_ts {
-            Some(existing) if existing > ts => existing,
-            _ => ts,
-        };
-        tx.execute(
-            "INSERT OR REPLACE INTO persistence_globals (key, json_value) VALUES (?1, ?2)",
-            params![
-                PersistenceGlobalKey::MaxRepeatableTimestamp.as_str(),
-                serde_json::json!(stored.as_u64()).to_string()
-            ],
-        )
-        .map_err(definite)?;
+    // As on Postgres: `max_ts` finds a commit with documents by `MAX(documents.ts)`, so only an
+    // index-only commit needs the global, and one statement keeps the larger value.
+    if documents.is_empty() {
+        if let Some(ts) = commit_timestamp(documents, indexes) {
+            tx.prepare_cached(
+                "INSERT INTO persistence_globals (key, json_value) VALUES (?1, ?2)
+                 ON CONFLICT (key) DO UPDATE SET json_value = CASE
+                     WHEN json_value GLOB '[0-9]*'
+                          AND CAST(json_value AS INTEGER) > CAST(excluded.json_value AS INTEGER)
+                     THEN json_value ELSE excluded.json_value END",
+            )
+            .and_then(|mut stmt| {
+                stmt.execute(params![
+                    PersistenceGlobalKey::MaxRepeatableTimestamp.as_str(),
+                    ts.as_u64().to_string()
+                ])
+            })
+            .map_err(definite)?;
+        }
     }
     Ok(())
 }
@@ -1386,6 +1434,87 @@ mod tests {
             }],
             ConflictStrategy::Error,
         )
+    }
+
+    /// Commit cost: `cargo test -p refhir-sqlite --release -- --ignored --nocapture commit_cost`.
+    #[test]
+    #[ignore]
+    fn commit_cost() {
+        let commits = 20_000u64;
+        let run = |p: &SqlitePersistence, label: &str| {
+            let started = std::time::Instant::now();
+            for n in 1..=commits {
+                let ts = Timestamp::from_u64(n).unwrap();
+                let id = DocumentId::new(TabletId::new("bench"), &n.to_be_bytes());
+                let indexes: Vec<_> = (0..5u8)
+                    .map(|i| PersistenceIndexEntry {
+                        ts,
+                        index_id: IndexId::new(&format!("bench/{i}")),
+                        key: [&[i][..], &n.to_be_bytes()].concat(),
+                        value: Some(id.clone()),
+                    })
+                    .collect();
+                p.write(
+                    &[DocumentLogEntry {
+                        ts,
+                        id,
+                        value: Some(r#"{"resourceType":"Patient"}"#.into()),
+                        prev_ts: None,
+                    }],
+                    &indexes,
+                    ConflictStrategy::Error,
+                )
+                .unwrap();
+            }
+            let per = started.elapsed() / commits as u32;
+            eprintln!("{label}: {per:?} per commit of 1 document and 5 index entries");
+        };
+        run(&SqlitePersistence::open_in_memory().unwrap(), "memory");
+        let path = temp_db("bench");
+        run(&SqlitePersistence::open(&path).unwrap(), "file");
+        remove_db(&path);
+    }
+
+    /// Point reads: `cargo test -p refhir-sqlite --release -- --ignored --nocapture
+    /// point_read_cost`.
+    #[test]
+    #[ignore]
+    fn point_read_cost() {
+        let path = temp_db("reads");
+        let p = SqlitePersistence::open(&path).unwrap();
+        let docs = 10_000u64;
+        let id = |n: u64| DocumentId::new(TabletId::new("bench"), &n.to_be_bytes());
+        let entries: Vec<_> = (1..=docs)
+            .map(|n| DocumentLogEntry {
+                ts: Timestamp::from_u64(n).unwrap(),
+                id: id(n),
+                value: Some(r#"{"resourceType":"Patient"}"#.into()),
+                prev_ts: None,
+            })
+            .collect();
+        p.write(&entries, &[], ConflictStrategy::Error).unwrap();
+        let snapshot = Timestamp::from_u64(docs).unwrap();
+        let reads = 100_000u64;
+        let started = std::time::Instant::now();
+        for n in 0..reads {
+            std::hint::black_box(p.latest_document(&id(1 + n % docs), snapshot).unwrap());
+        }
+        eprintln!(
+            "latest_document: {:?} each",
+            started.elapsed() / reads as u32
+        );
+        let batches = 2_000u64;
+        let started = std::time::Instant::now();
+        for b in 0..batches {
+            let ids: Vec<_> = (0..50).map(|i| id(1 + (b * 50 + i) % docs)).collect();
+            std::hint::black_box(p.latest_documents(&ids, snapshot).unwrap());
+        }
+        eprintln!(
+            "latest_documents of 50: {:?} each",
+            started.elapsed() / batches as u32
+        );
+        drop(p);
+        remove_db(&path);
     }
 
     #[test]
@@ -1519,6 +1648,44 @@ mod tests {
         remove_db(&path);
     }
 
+    /// Reads of the catalog, jobs, and governance rows leave the writer free, so a package install
+    /// that holds it for minutes does not hold them up.
+    #[test]
+    fn catalog_job_and_governance_reads_leave_the_writer_alone() {
+        use refhir_persistence::{
+            AuditFilter, GovernanceStore as _, JobStore as _, RequestLogFilter, UsageFilter,
+        };
+        let path = temp_db("reads-off-writer");
+        let p = SqlitePersistence::open_with(
+            &path,
+            &SqliteOptions {
+                read_connections: 2,
+            },
+        )
+        .unwrap();
+        let before = p.inner.stats().acquires;
+        p.load_packages().unwrap();
+        p.load_structure_definitions().unwrap();
+        p.load_search_parameters().unwrap();
+        p.load_terminology().unwrap();
+        p.load_terminology_for(&["http://example.org".to_string()])
+            .unwrap();
+        p.load_terminology_of(1).unwrap();
+        p.load_search_parameters_of(1).unwrap();
+        p.load_expansions().unwrap();
+        p.retired_parameters().unwrap();
+        p.load_backfills().unwrap();
+        p.visit_terminology(&mut |_| Ok(())).unwrap();
+        p.job_get("none").unwrap();
+        p.usage_query(&UsageFilter::default()).unwrap();
+        p.request_log_query(&RequestLogFilter::default()).unwrap();
+        p.audit_query(&AuditFilter::default()).unwrap();
+        p.audit_scan(0, 10).unwrap();
+        p.audit_head().unwrap();
+        assert_eq!(p.inner.stats().acquires, before);
+        remove_db(&path);
+    }
+
     #[test]
     fn a_backfill_is_claimed_by_the_epoch_that_runs_it() {
         let path = temp_db("claims");
@@ -1616,44 +1783,6 @@ mod tests {
         assert_eq!(counters(), (1, 2, 0));
         assert_eq!(p.bump_terminology_version().unwrap(), 1);
         assert_eq!(counters(), (1, 2, 1));
-    }
-
-    /// Reads of the catalog, jobs, and governance rows leave the writer free, so a package install
-    /// that holds it for minutes does not hold them up.
-    #[test]
-    fn catalog_job_and_governance_reads_leave_the_writer_alone() {
-        use refhir_persistence::{
-            AuditFilter, GovernanceStore as _, JobStore as _, RequestLogFilter, UsageFilter,
-        };
-        let path = temp_db("reads-off-writer");
-        let p = SqlitePersistence::open_with(
-            &path,
-            &SqliteOptions {
-                read_connections: 2,
-            },
-        )
-        .unwrap();
-        let before = p.inner.stats().acquires;
-        p.load_packages().unwrap();
-        p.load_structure_definitions().unwrap();
-        p.load_search_parameters().unwrap();
-        p.load_terminology().unwrap();
-        p.load_terminology_for(&["http://example.org".to_string()])
-            .unwrap();
-        p.load_terminology_of(1).unwrap();
-        p.load_search_parameters_of(1).unwrap();
-        p.load_expansions().unwrap();
-        p.retired_parameters().unwrap();
-        p.load_backfills().unwrap();
-        p.visit_terminology(&mut |_| Ok(())).unwrap();
-        p.job_get("none").unwrap();
-        p.usage_query(&UsageFilter::default()).unwrap();
-        p.request_log_query(&RequestLogFilter::default()).unwrap();
-        p.audit_query(&AuditFilter::default()).unwrap();
-        p.audit_scan(0, 10).unwrap();
-        p.audit_head().unwrap();
-        assert_eq!(p.inner.stats().acquires, before);
-        remove_db(&path);
     }
 
     #[test]

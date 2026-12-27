@@ -374,6 +374,9 @@ pub struct Database {
     persistence: Arc<dyn Persistence>,
     reader: Arc<dyn PersistenceReader>,
     state: Mutex<Committer>,
+    /// The snapshot's latest timestamp, stored under `state` each time it moves, so `begin` and
+    /// `latest_ts` take no lock.
+    latest: AtomicU64,
     cv: Condvar,
     commit_listeners: Mutex<Vec<UnboundedSender<Timestamp>>>,
     mode: Mode,
@@ -449,6 +452,7 @@ impl Database {
             persistence,
             reader,
             state: Mutex::new(Committer::new(latest)),
+            latest: AtomicU64::new(latest.as_u64()),
             cv: Condvar::new(),
             commit_listeners: Mutex::new(Vec::new()),
             mode,
@@ -544,7 +548,7 @@ impl Database {
     }
 
     pub fn latest_ts(&self) -> Timestamp {
-        self.state.lock().expect("committer").snapshot.latest_ts()
+        Timestamp::from_u64(self.latest.load(Ordering::Acquire)).expect("a stored timestamp")
     }
 
     /// The ids of `tablet` whose documents the commits in `(from, to]` created, updated, or
@@ -605,8 +609,7 @@ impl Database {
     }
 
     pub fn begin(&self) -> Transaction {
-        let state = self.state.lock().expect("committer");
-        let snapshot_ts = state.snapshot.latest_ts();
+        let snapshot_ts = self.latest_ts();
         tracing::trace!(
             target: ENGINE,
             snapshot_ts = snapshot_ts.as_u64(),
@@ -748,6 +751,7 @@ impl Database {
         state.log.append(ts, &keys);
         state.changes.known(ts, written);
         state.snapshot.push(ts);
+        self.latest.store(ts.as_u64(), Ordering::Release);
         state.subscriptions.invalidate(&keys, ts);
         tracing::debug!(
             target: ENGINE,
@@ -912,6 +916,7 @@ impl Database {
             state.log.append(ts, keys);
             state.changes.unknown(ts);
             state.snapshot.push(ts);
+            self.latest.store(ts.as_u64(), Ordering::Release);
             state.subscriptions.invalidate(keys, ts);
         }
         self.notify_advanced();
@@ -1216,6 +1221,71 @@ mod tests {
             prev_ts: prev,
         })
         .unwrap();
+    }
+
+    /// `begin` while commits run: `cargo test -p refhir-database --release -- --ignored
+    /// --nocapture begin_cost`.
+    #[test]
+    #[ignore]
+    fn begin_cost() {
+        let db = Arc::new(memory_db());
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writer = {
+            let (db, stop) = (db.clone(), stop.clone());
+            std::thread::spawn(move || {
+                let mut n = 0u64;
+                while !stop.load(Ordering::Relaxed) {
+                    let mut tx = db.begin();
+                    put_doc(&mut tx, &format!("w{n}"), "x", None);
+                    db.commit(tx).unwrap();
+                    n += 1;
+                }
+                n
+            })
+        };
+        let (threads, each) = (8, 500_000u32);
+        let started = std::time::Instant::now();
+        let readers: Vec<_> = (0..threads)
+            .map(|_| {
+                let db = db.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..each {
+                        std::hint::black_box(db.begin());
+                    }
+                })
+            })
+            .collect();
+        for reader in readers {
+            reader.join().unwrap();
+        }
+        let elapsed = started.elapsed();
+        stop.store(true, Ordering::Relaxed);
+        let commits = writer.join().unwrap();
+        eprintln!(
+            "begin: {:?} each across {threads} threads, {commits} commits meanwhile",
+            elapsed / each
+        );
+    }
+
+    /// One commit after another on a file: `cargo test -p refhir-database --release -- --ignored
+    /// --nocapture commit_cost_on_a_file`.
+    #[test]
+    #[ignore]
+    fn commit_cost_on_a_file() {
+        let path = temp_path("commit-cost");
+        let db = Database::open(Arc::new(SqlitePersistence::open(&path).unwrap())).unwrap();
+        let commits = 2_000u32;
+        let started = std::time::Instant::now();
+        for n in 0..commits {
+            let mut tx = db.begin();
+            put_doc(&mut tx, &format!("c{n}"), "x", None);
+            db.commit(tx).unwrap();
+        }
+        eprintln!("commit on a file: {:?} each", started.elapsed() / commits);
+        drop(db);
+        for suffix in ["", "-wal", "-shm", ".lock"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
     }
 
     #[test]
