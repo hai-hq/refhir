@@ -199,6 +199,16 @@ resource gets its time the next time it is written.
 - Chaining (`Observation?subject:Patient.name=ann`), reverse chaining (`_has`), `_include` and
   `_revinclude`, and compartment search (`GET /Patient/123/Observation`) all work. Name the target
   type in a chain when a reference parameter can point at more than one type.
+- **One search has limits.** A search past a limit is a `400` that names the limit:
+  - A chain or `_has` has at most 4 links. `Observation?subject:Patient.organization.name=x` has
+    2.
+  - A chain or `_has` cannot end at a control such as `_count`, `_sort`, or `_include`.
+  - The search behind a chain or `_has` finds at most 10,000 resources. To stay below it, narrow
+    that search with another parameter.
+  - A `_filter` is at most 4,096 bytes, and it nests parentheses at most 32 deep.
+  - A page cannot start past match 100,000. This applies to `_offset` and to a `next` link. To
+    read further, narrow the search.
+  - `_include` and `_revinclude` add at most 5,000 resources to one page.
 - **`_has` is answered for the resources the rest of the search leaves**, not for the whole type.
   `Location?near=6.6|3.35|5|km&_has:OrganizationAffiliation:location:network=Organization/n1`
   looks up what refers to each place `near` finds, in the index of `OrganizationAffiliation.location`,
@@ -219,6 +229,9 @@ resource gets its time the next time it is written.
   patients that the chain finds. When another parameter of the search holds few rows, the search
   reads only the rows that are in both. A server that takes references as URLs
   (`--references fhir`) reads these searches as before, and the answer is the same either way.
+- **Only a relative reference puts a resource in a compartment.** `Patient/123` does.
+  `https://example.org/fhir/Patient/123` does not, even when the URL is this server's own. This
+  applies to a compartment search and to a token limited to one patient.
 - A reference parameter takes `Type/id` or just the id: `Observation?patient=Patient/123` and
   `Observation?patient=123` return the same resources. A bare id is looked up as a reference to
   each type the parameter can point at in that resource: the types its `SearchParameter` lists as
@@ -254,8 +267,8 @@ resource gets its time the next time it is written.
   change the page, or to `0` to leave a search that names no `_count` unpaged. The server's page
   also applies to a GraphQL list (ask for more with `_count` and `_offset`) and to `$everything`,
   which comes a page at a time, the patient first, with a `next` link. A conditional update or
-  delete, the searches behind a chain, `_has` or `_include`, a live query, `$export` and the
-  entries of a Bundle read every match. Without `_sort`, a page is in
+  delete, a live query, `$export` and the entries of a Bundle read every match. The searches
+  behind a chain, `_has`, or `_include` read every match up to their limits. Without `_sort`, a page is in
   index order, which is not an order a client can rely on: send `_sort` for a stable one.
 - **All the pages of a search read the same snapshot.** The `next` link holds the time of the
   first page. Each later page reads the resources as they were at that time. A write between two
@@ -301,6 +314,10 @@ resource gets its time the next time it is written.
 - Under a patient-scoped token, `_include` and `_revinclude` leave out the resources of other
   patients, as a search does. Resource types that are in no patient's compartment (a Practitioner,
   an Organization) are still included.
+- Under a patient-scoped token, the search behind a chain or `_has` finds only the resources in
+  that patient's compartment. Types that are in no patient's compartment are searched in full.
+- A chain or `_has` that reaches a type the token may read only through a search
+  (`patient/Patient.rs?active=true`) is a `403`. The search behind a chain cannot apply that scope.
 - `_revinclude=*` is a `400`: name the parameter that points at the match. The escapes `\$` and
   `\|` in a search value are not interpreted.
 - An unknown search parameter is a `400`, not silently ignored.
@@ -520,6 +537,26 @@ Index rows:
 | `$populate`, `$extract`, `$assemble`, `$next-question`, `$behavior` | `Questionnaire`, `QuestionnaireResponse` | Structured Data Capture 4.0.0 |
 | `$apply` | `ChargeItemDefinition/[id]` | Prices a ChargeItem under a definition. See [Pricing a charge item](#pricing-a-charge-item-chargeitemdefinitionapply) |
 | `$submit` | `Claim`, `CoverageEligibilityRequest` | Stores a claim, pre-authorisation or eligibility request and answers with a response that says it is queued. See [Submitting a claim](#submitting-a-claim-or-an-eligibility-request) |
+
+### Limits on expressions
+
+The server runs FHIRPath, CQL, and the FHIR mapping language from profiles, search parameters,
+Questionnaires, Libraries, and StructureMaps. Each has limits. An expression past a limit is an
+error, and the request that runs it fails:
+
+- An expression is at most 64 KB.
+- A FHIRPath expression chains at most 128 operators and steps, and nests at most 64 deep. A CQL
+  expression chains at most 256.
+- One FHIRPath evaluation does at most 5,000,000 units of work. Each step, each item it makes, and
+  each pair that a set operation such as `union` or `distinct` compares counts as work.
+- Arithmetic that does not fit in a decimal gives an empty result.
+- A UCUM unit with an exponent above 12 does not convert.
+- A CQL statement cannot refer to itself, directly or through other statements. A CQL query makes
+  at most 100,000 rows.
+- An inline CQL expression in a Questionnaire is CQL text. ELM comes only from a Library.
+- One StructureMap transform makes at most 100,000 rows.
+- `htmlChecks()` decodes character references and drops white space before it checks a link, so
+  `&#106;avascript:` is refused as `javascript:` is.
 
 ### Checking a completed QuestionnaireResponse
 
@@ -1257,11 +1294,21 @@ its data type, and otherwise kept. The built-in policy:
 | `Patient.birthDate`, `RelatedPerson.birthDate`, `Practitioner.birthDate`, `Patient.deceased[x]` | generalised to the year; a birth date more than 90 years ago is removed |
 | `Patient.photo`, `Patient.contact`, `RelatedPerson.photo`, `Practitioner.photo` | removed |
 | `Binary.data` | removed |
-| Free text (`string` and `markdown` elements the policy does not name) | removed, except `Coding.display`, `Quantity.unit`, `Reference.reference` and `linkId` |
+| Free text (`string` and `markdown` elements the policy does not name) and bytes (`base64Binary`) | removed, except `Coding.display`, `Quantity.unit`, `Reference.reference` and `linkId` |
 | `MedicationRequest.dosageInstruction.text`, `QuestionnaireResponse.item.text` | kept |
 | `QuestionnaireResponse.item.answer.value[x]` | dates to the year; free-text answers removed |
 | Extensions | removed, unless the configuration keeps them by url |
-| Element ids, `modifierExtension` | kept |
+| `modifierExtension` | the url is kept, unless the configuration keeps the whole extension by url. Its value and nested extensions are judged as any element |
+| Element ids | masked |
+| `meta.source` | removed |
+| A Bundle's `identifier` and `signature` | masked and removed, as for any `Identifier` and `Signature` |
+| A Bundle entry's `request.url` | the query after `?` is removed |
+| A Bundle entry's `request.ifNoneExist` | removed |
+| A `Parameters` value of a complex type (`valueIdentifier`, `valueHumanName`, `valueMeta`) | judged as any element of that type |
+| Other dates, times, codes, URIs, numbers, and flags | kept |
+
+A primitive value of `Parameters` (`valueString`, `valueBoolean`) is kept. It is an answer of the
+operation, such as the display of a code.
 
 Resource ids and references are kept, so a de-identified `Observation` still points at its
 `Patient/p1`, and the two can be read and searched together. Definitions that describe no one
@@ -1299,8 +1346,7 @@ and it is not de-identification under HIPAA's Safe Harbor method or an anonymisa
   records from request to request, whatever their pseudonyms. Where ids carry meaning (a medical
   record number used as a `Patient` id, or ids loaded from another system with update-as-create),
   they say who the patient is.
-- **`meta` is returned as stored**, apart from the labels the view adds: a `meta.source` or a tag
-  that names a person is not removed.
+- **Tags and security labels are kept.** A tag whose code names a person is not removed.
 
 Treat what the view returns as you would a limited data set: share it under an agreement that says
 what may be done with it, and with whom. Where the data has to be anonymous, export it and
@@ -1324,7 +1370,7 @@ Some requests would find or return what the view hides. They are refused with `4
 - **A search by a hidden element**: `Patient?name=`, `Patient?birthdate=`, `Patient?identifier=`,
   `Patient?address-postalcode=`, a chain through one (`Observation?subject.name=`,
   `Observation?subject:Patient.family=`), `_has` or `_filter` that reaches one, `_sort` on one,
-  `:text`, `_text`, `_content` and `_query`. A search by what the view keeps (`gender`, `code`,
+  `:text`, `_text`, `_content`, `_query`, and `_source`. A search by what the view keeps (`gender`, `code`,
   `date`, `value-quantity`, `subject=Patient/p1`, `_id`, `_lastUpdated`) is answered.
 - **Operations that would match or export people**: `Patient/$match`, `RelatedPerson/$match`,
   `$export` and any other operation not listed below.
