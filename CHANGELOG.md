@@ -483,6 +483,20 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   a `403` unless the token may search, without a query limit, the type of the criteria and the types
   behind each `_has` and chain, as for a token that writes the Subscription. See
   [Subscriptions](docs/fhir-api.md#subscriptions).
+- **An element with an extension and no value exists.** FHIR writes such an element only as its `_name`
+  member, for example a phone number whose `_system` holds a `data-absent-reason`. FHIRPath took it for
+  absent, so an invariant that asks for the element refused the resource: `cpt-2` for that phone
+  number, `ext-1` for an extension with only `_valueString`. Now `exists()`, `count()`, `children()`
+  and `descendants()` find it, `hasValue()` is false, and an operator that needs its value gets
+  nothing. This holds for choice elements (`_valueString`) and for `null` in an array too. The
+  extensions of any primitive are also read as a member (`birthDate.extension`), and `dom-3` accepts a
+  contained resource that only such an extension refers to. Two things follow:
+  - A rule that compares an element if it exists is not met by one with no value: `tim-4`, `tim-5` and
+    `ras-2` now refuse a duration, a period or a probability that has only an extension.
+  - A search treats the element as missing, as before. One parameter reads it differently: a Patient
+    whose `_deceasedBoolean` or `_deceasedDateTime` has no value was found by `deceased=false`, and now
+    by `deceased:missing=true`. A Patient stored before keeps its old index entry until it is written
+    again.
 
 ### Security
 

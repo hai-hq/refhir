@@ -203,6 +203,12 @@ impl Value<'_> {
         }
     }
 
+    /// An element that is there without a value: a primitive with only an id or extensions, such
+    /// as a date marked with `data-absent-reason`. It exists, and what needs its value has none.
+    pub fn lacks_value(&self) -> bool {
+        matches!(self, Self::Node { json, .. } if json.is_null())
+    }
+
     pub fn as_singleton_bool(&self) -> Option<bool> {
         match (self, self.node_json()) {
             (Self::Boolean { value, .. }, _) => Some(*value),
@@ -313,6 +319,8 @@ pub fn equal_pair(left: &Value, right: &Value) -> Option<bool> {
         (Value::String(a), _, Value::String(b), _) => Some(a == b),
         (Value::String(a), _, Value::Node { .. }, Some(Json::String(b)))
         | (Value::Node { .. }, Some(Json::String(a)), Value::String(b), _) => Some(a == b),
+        // Neither says its value, so nothing says they are the same.
+        (Value::Node { .. }, Some(Json::Null), Value::Node { .. }, Some(Json::Null)) => None,
         (Value::Node { .. }, Some(a), Value::Node { .. }, Some(b)) => Some(a == b),
         (Value::Date(a), _, Value::Date(b), _) => same_precision_date(a, b, TimeKind::Date),
         (Value::Date(a), _, Value::Node { .. }, Some(Json::String(text)))

@@ -350,6 +350,10 @@ A history of a resource, of a type, or of the server comes in pages, newest firs
   `owner:identifier=u1` finds it in any. A plain `code` element (`Patient.gender`) has the system of
   its value set, though the resource does not write it, so `gender=|female` finds nothing: write
   `gender=female`. The search reads the index rows of the code in any system and checks each resource.
+- An element that is there with an extension and no value, such as a `_birthDate` that holds only a
+  `data-absent-reason`, has no value to search. `birthdate:missing=true` finds it, as R4 says, and
+  no date does. In FHIRPath the element exists: `birthDate.exists()` is true, `birthDate.hasValue()`
+  is false, and a comparison with it is empty.
 - Giving a parameter twice is AND (`date=ge2026-01-01&date=lt2026-02-01`) in a query string, in the
   URL of a Bundle entry and in Subscription criteria. Each occurrence is judged against the
   resource on its own, so a resource that repeats an element can satisfy both with different

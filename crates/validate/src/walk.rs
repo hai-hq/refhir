@@ -1222,8 +1222,19 @@ fn native_holds(native: Native, focus: &Json, resource: &Json) -> Option<bool> {
     }
 }
 
+/// Whether a member holds an element by its value. `None` where it does not, and its `_` member
+/// may hold one with an extension and no value: a null, or an array of nulls.
+fn holds_value(value: &Json) -> Option<bool> {
+    match value {
+        Json::Null => None,
+        Json::Array(items) if items.is_empty() => Some(false),
+        Json::Array(items) if items.iter().all(Json::is_null) => None,
+        _ => Some(true),
+    }
+}
+
 /// `ele-1` as the evaluator reads it: a primitive has a value, and an object has a member other
-/// than `id`, `resourceType`, and the `_` members. Each array item counts, null or not.
+/// than `id` and `resourceType`. `None` where only a `_` member could be one.
 fn has_value_or_children(focus: &Json) -> Option<bool> {
     let object = match focus {
         Json::Null => return Some(false),
@@ -1234,26 +1245,52 @@ fn has_value_or_children(focus: &Json) -> Option<bool> {
     if object.get("id").is_some_and(|id| !id.is_string()) {
         return None;
     }
-    Some(object.iter().any(|(key, value)| {
-        !key.starts_with('_')
-            && key != "id"
-            && key != "resourceType"
-            && value.as_array().is_none_or(|items| !items.is_empty())
-    }))
+    let mut sure = true;
+    for (key, value) in object {
+        if key == "id" || key == "resourceType" {
+            continue;
+        }
+        if key.starts_with('_') {
+            sure = false;
+            continue;
+        }
+        match holds_value(value) {
+            Some(true) => return Some(true),
+            Some(false) => {}
+            None => sure = false,
+        }
+    }
+    sure.then_some(false)
 }
 
-/// `ext-1` on an Extension object: it has nested extensions or a `value[x]`, not both.
+/// `ext-1` on an Extension object: it has nested extensions or a `value[x]`, not both. `None`
+/// where only a `_value[x]` member could be the value.
 fn value_or_extensions(focus: &Json) -> Option<bool> {
     let object = focus.as_object()?;
-    let present = |value: &Json| value.as_array().is_none_or(|items| !items.is_empty());
-    let extensions = object.get("extension").is_some_and(present);
-    let value = object.iter().any(|(key, item)| {
-        key.strip_prefix("value")
+    let extensions = match object.get("extension") {
+        Some(value) => holds_value(value)?,
+        None => false,
+    };
+    let mut value = false;
+    let mut sure = true;
+    for (key, item) in object {
+        let (name, beside) = match key.strip_prefix('_') {
+            Some(name) => (name, true),
+            None => (key.as_str(), false),
+        };
+        let choice = name
+            .strip_prefix("value")
             .and_then(|suffix| suffix.chars().next())
-            .is_some_and(char::is_uppercase)
-            && present(item)
-    });
-    Some(extensions != value)
+            .is_some_and(char::is_uppercase);
+        if !choice {
+            continue;
+        }
+        match holds_value(item) {
+            Some(held) if !beside => value |= held,
+            _ => sure = false,
+        }
+    }
+    (value || sure).then_some(extensions != value)
 }
 
 /// Whether `dom-3` holds by the `reference` members alone: each contained resource with an id is
@@ -1299,7 +1336,7 @@ fn references_below<'a>(value: &'a Json, found: &mut HashSet<&'a str>) {
     }
 }
 
-/// The members `children()` reads: all but `resourceType` and the `_` members.
+/// The members `children()` reads, without the `_` ones: what only they hold, the evaluator finds.
 fn push_children<'a>(value: &'a Json, pending: &mut Vec<&'a Json>) {
     if let Json::Object(object) = value {
         pending.extend(
@@ -1430,12 +1467,15 @@ mod native_tests {
         );
         assert_eq!(has_value_or_children(&json!({"coding": []})), Some(false));
         assert_eq!(
-            has_value_or_children(&json!({"coding": [null]})),
+            has_value_or_children(&json!({"text": "t", "_text": {"id": "a"}})),
             Some(true)
         );
+        // What only a `_` member could hold is the evaluator's to tell.
+        assert_eq!(has_value_or_children(&json!({"coding": [null]})), None);
+        assert_eq!(has_value_or_children(&json!({"_text": {"id": "a"}})), None);
         assert_eq!(
-            has_value_or_children(&json!({"_text": {"id": "a"}})),
-            Some(false)
+            value_or_extensions(&json!({"url": "u", "_valueString": {"id": "a"}})),
+            None
         );
         assert_eq!(has_value_or_children(&json!({"id": 1})), None);
         assert_eq!(
@@ -1471,7 +1511,14 @@ mod native_tests {
             json!({"coding": [null]}),
             json!({"_text": {"id": "a"}}),
             json!({"resourceType": "Patient"}),
+            json!({"text": "t", "_text": {"id": "a"}}),
+            json!({"id": "a", "_id": {"id": "b"}}),
             json!({"url": "u", "valueString": "x"}),
+            json!({"url": "u", "valueString": "x", "_valueString": {"id": "a"}}),
+            json!({"url": "u", "_valueString": {"id": "a"}}),
+            json!({"url": "u", "_valueString": {"id": "a"}, "extension": [{"url": "v"}]}),
+            json!({"url": "u", "valueString": null}),
+            json!({"url": "u", "valueString": null, "_valueString": {"id": "a"}}),
             json!({"url": "u", "valueCoding": {"code": "c"}}),
             json!({"url": "u", "extension": [{"url": "v", "valueString": "y"}]}),
             json!({"url": "u", "valueString": "x", "extension": [{"url": "v"}]}),
