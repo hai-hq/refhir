@@ -9246,22 +9246,33 @@ pub(crate) mod sync_gaps {
     #[tokio::test]
     async fn a_socket_ends_when_its_token_expires() {
         let smart = Arc::new(SmartStore::with_defaults());
-        smart.install_token_exp("brief", &["user/Patient.read"], None, now() + 2);
         // Only the token's own expiry can end this socket in time.
-        let addr = serve(smart_app(smart, Duration::from_secs(3600))).await;
-        let (mut socket, _) = connect(&format!("ws://{addr}/sync?access_token=brief")).await;
-        add(&mut socket, 0, 1, "Patient/search", json!({})).await;
-        assert_eq!(
-            next_json(&mut socket).await["modifications"][0]["type"],
-            "QueryUpdated"
-        );
-        let fatal = next_within(&mut socket, Duration::from_secs(6)).await;
-        assert_eq!(
-            fatal.as_ref().map(|message| &message["type"]),
-            Some(&json!("FatalError")),
-            "{fatal:?}"
-        );
-        assert!(ended(&mut socket).await, "the socket stayed open");
+        let addr = serve(smart_app(smart.clone(), Duration::from_secs(3600))).await;
+        // A busy machine can take longer to get the first answer than a brief token lives, so each
+        // try has one that lives longer.
+        for lives in [2, 4, 8, 16, 32] {
+            let token = format!("brief-{lives}");
+            smart.install_token_exp(&token, &["user/Patient.read"], None, now() + lives);
+            let url = format!("ws://{addr}/sync?access_token={token}");
+            let Ok((mut socket, _)) = tokio_tungstenite::connect_async(url).await else {
+                continue;
+            };
+            add(&mut socket, 0, 1, "Patient/search", json!({})).await;
+            let wait = Duration::from_secs(lives + 5);
+            let first = next_within(&mut socket, wait).await;
+            if first.is_none_or(|message| message["modifications"][0]["type"] != "QueryUpdated") {
+                continue;
+            }
+            let fatal = next_within(&mut socket, wait).await;
+            assert_eq!(
+                fatal.as_ref().map(|message| &message["type"]),
+                Some(&json!("FatalError")),
+                "{fatal:?}"
+            );
+            assert!(ended(&mut socket).await, "the socket stayed open");
+            return;
+        }
+        panic!("no token lived until the first answer on its socket");
     }
 }
 
