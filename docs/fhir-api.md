@@ -23,9 +23,10 @@ Every resource type gets the same set:
 Every resource is versioned, and the server sets `meta.versionId` to the commit timestamp of the
 write, and `meta.lastUpdated` to the time it received it (see [When a resource was
 written](#when-a-resource-was-written)). An `If-Match` that no longer matches, on a `PUT`, `PATCH`
-or `DELETE` or as a Bundle entry's `request.ifMatch`, is a `412`. A stale `meta.versionId` in the
-body is a `409`. A `transaction` Bundle is one atomic commit, which is what lets
-[live queries](sync-protocol.md) move from one consistent snapshot to the next.
+or `DELETE` or as a Bundle entry's `request.ifMatch`, is a `412`. One that cannot be read (not
+ASCII, not the ETag of a version, or not a string in a Bundle) is a `400`, and nothing is written. A
+stale `meta.versionId` in the body is a `409`. A `transaction` Bundle is one atomic commit, which is
+what lets [live queries](sync-protocol.md) move from one consistent snapshot to the next.
 
 A write that conflicts with writes from other clients runs again, up to 4 times. When it loses
 each time, the server sheds it with `503 Service Unavailable`, `Retry-After: 1`, and an
@@ -122,7 +123,7 @@ The header works on a create (with or without `If-None-Exist`), an update, a con
 `POST` (`$meta-add` and `$meta-delete`). Any other request that carries it is refused with `400`,
 a `batch` Bundle included (each of its entries commits on its own), rather than run unchecked.
 Send the header once, in ASCII: write other characters as JSON escapes (`\u00e9`). A header that
-is not ASCII is refused with `400`.
+is not ASCII is refused with `400`, by a replica too.
 
 When the write commits:
 

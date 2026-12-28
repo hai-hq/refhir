@@ -42,10 +42,18 @@ enum NoneMatch {
 
 impl Preconditions {
     /// The `ifMatch` and `ifNoneMatch` of an operation's arguments, or of a Bundle entry's
-    /// `request`, which names them the same. An `ifNoneMatch` that cannot be read is refused: a
-    /// client that sends one relies on it to keep what is there from being written over.
+    /// `request`, which names them the same. One that cannot be read is refused: a client that sends
+    /// one relies on it to keep what is there from being written over.
     pub(crate) fn of(given: &Value) -> Result<Self, FhirError> {
-        let if_match = given.get("ifMatch").and_then(Value::as_str);
+        let if_match = match given.get("ifMatch") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(tag)) => Some(tag.clone()),
+            Some(other) => {
+                return Err(FhirError::Invalid(format!(
+                    "invalid If-Match {other}: it is the ETag of a version, such as W/\"3\""
+                )))
+            }
+        };
         let if_none_match = match given.get("ifNoneMatch") {
             None | Some(Value::Null) => None,
             Some(value) => Some(NoneMatch::parse(value)?),
@@ -58,7 +66,7 @@ impl Preconditions {
             ));
         }
         Ok(Self {
-            if_match: if_match.map(str::to_string),
+            if_match,
             if_none_match,
         })
     }

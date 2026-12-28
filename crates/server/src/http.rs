@@ -790,15 +790,7 @@ async fn execute_write(
             "X-Refhir-Assumptions is sent once, with every assumption in its array".into(),
         )));
     }
-    // A replica hands a write it cannot commit to the primary with its headers, and a header that
-    // is not ASCII cannot be sent on. Taken here, it would reach the primary without its
-    // assumptions and commit unchecked; refused here, it is refused wherever it lands.
-    if value.to_str().is_err() {
-        return Err(RunError::Fhir(FhirError::Invalid(
-            "X-Refhir-Assumptions must be ASCII: write other characters as JSON escapes, such as \\u00e9"
-                .into(),
-        )));
-    }
+    assumptions_are_ascii(headers)?;
     let assumptions: Value = serde_json::from_slice(value.as_bytes()).map_err(|err| {
         RunError::Fhir(FhirError::Invalid(format!(
             "X-Refhir-Assumptions must be a JSON array: {err}"
@@ -817,6 +809,20 @@ async fn execute_write(
         app.config.max_assumptions,
     )
     .await
+}
+
+/// Refuses an [`ASSUMPTIONS_HEADER`] that is not ASCII. A replica hands a write to the primary with
+/// its headers, and such a header cannot be sent on: the write would reach the primary without its
+/// assumptions and commit unchecked. Refused by every process, it is refused wherever it lands.
+pub(crate) fn assumptions_are_ascii(headers: &HeaderMap) -> Result<(), RunError> {
+    let mut values = headers.get_all(ASSUMPTIONS_HEADER).iter();
+    if values.all(|value| value.to_str().is_ok()) {
+        return Ok(());
+    }
+    Err(RunError::Fhir(FhirError::Invalid(
+        "X-Refhir-Assumptions must be ASCII: write other characters as JSON escapes, such as \\u00e9"
+            .into(),
+    )))
 }
 
 /// The operation at `path`, as the engine answers it.
@@ -2083,13 +2089,24 @@ fn version_etag(resource: &Value) -> Option<header::HeaderValue> {
 /// Puts the `If-Match` and `If-None-Match` of a request that writes on its arguments, where the
 /// engine checks them in the write's own transaction.
 fn stamp_preconditions(headers: &HeaderMap, args: &mut Value) -> Result<(), RunError> {
-    if let Some(tag) = headers
-        .get(header::IF_MATCH)
-        .and_then(|value| value.to_str().ok())
-    {
+    if let Some(tag) = if_match(headers)? {
         args["ifMatch"] = json!(tag);
     }
     stamp_none_match(headers, args)
+}
+
+/// The `If-Match` of a request that writes. One that cannot be read is refused, not left out:
+/// without it, the write would go over a version the client has not seen.
+pub(crate) fn if_match(headers: &HeaderMap) -> Result<Option<&str>, RunError> {
+    headers
+        .get(header::IF_MATCH)
+        .map(|value| value.to_str())
+        .transpose()
+        .map_err(|_| {
+            RunError::Fhir(FhirError::Invalid(
+                "invalid If-Match: it is the ETag of a version, such as W/\"3\"".into(),
+            ))
+        })
 }
 
 fn stamp_none_match(headers: &HeaderMap, args: &mut Value) -> Result<(), RunError> {

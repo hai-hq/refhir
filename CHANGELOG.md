@@ -175,6 +175,12 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   that writes failed with `500` inside a `200`. `/sync` already sent it on. A replica also leaves an
   `If-Match` in a Bundle or over `/sync` to the primary, and does not judge it on a snapshot that
   can be behind.
+- **An `If-Match` that cannot be read refuses the write.** One that is not ASCII, and an `ifMatch`
+  that is not a string in a Bundle or over `/sync`, were ignored, so the write went ahead at any
+  version. Now it is a `400`, and nothing is written.
+- **A replica refuses an `X-Refhir-Assumptions` header that is not ASCII.** It sent the write to the
+  primary without the header, and the primary wrote it with nothing checked. Now the replica answers
+  `400`, as the primary does.
 - **A full tenant refuses writes over `/sync` too.** A tenant over its `storage_bytes` limit refused
   REST writes with `507`, but took every write a `/sync` socket sent. Now such a mutation fails with
   a `too-costly` outcome, also on a socket that was open before. Reads and deletes go on. See

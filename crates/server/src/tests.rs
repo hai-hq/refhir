@@ -1011,6 +1011,30 @@ async fn if_none_match_keeps_a_write_from_what_is_there() {
             400,
         ),
         (
+            "PUT, an If-Match that is not ASCII",
+            "PUT",
+            "/Patient/x",
+            &changed,
+            &[("if-match", b"W/\"1\xff\"")],
+            400,
+        ),
+        (
+            "PATCH, an If-Match that is not ASCII",
+            "PATCH",
+            "/Patient/x",
+            &patch,
+            &[("if-match", b"W/\"1\xff\"")],
+            400,
+        ),
+        (
+            "DELETE, an If-Match that is not ASCII",
+            "DELETE",
+            "/Patient/x",
+            &Value::Null,
+            &[("if-match", b"W/\"1\xff\"")],
+            400,
+        ),
+        (
             "a conditional update",
             "PUT",
             "/Patient?name=Ann",
@@ -1061,15 +1085,22 @@ async fn if_none_match_keeps_a_write_from_what_is_there() {
     assert_eq!(refused["outcome"]["issue"][0]["code"], "conflict");
     assert!(stored(&app, "y").await.ends_with("Other"));
     assert_eq!(stored(&app, "x").await, first);
+    let both = json!({"ifMatch": current, "ifNoneMatch": "*"});
+    let not_a_string = json!({"ifMatch": 3});
     for kind in ["transaction", "batch"] {
-        let mut both = bundle(kind);
-        both["entry"][1]["request"]["ifMatch"] = json!(current);
-        both["entry"].as_array_mut().unwrap().remove(0);
-        let (status, answer) = write("POST", "/", both, &[]).await;
-        let status = answer["entry"][0]["response"]["status"]
-            .as_str()
-            .map_or(status.to_string(), str::to_string);
-        assert!(status.starts_with("400"), "{kind}: {answer}");
+        for given in [&both, &not_a_string] {
+            let mut request = json!({"method": "PUT", "url": "Patient/x"});
+            let given = given.as_object().unwrap().clone();
+            request.as_object_mut().unwrap().extend(given);
+            let entry = json!({"request": request, "resource": named("x", "Changed")});
+            let one = json!({"resourceType": "Bundle", "type": kind, "entry": [entry]});
+            let (status, answer) = write("POST", "/", one, &[]).await;
+            let status = answer["entry"][0]["response"]["status"]
+                .as_str()
+                .map_or(status.to_string(), str::to_string);
+            assert!(status.starts_with("400"), "{kind}: {answer}");
+            assert_eq!(stored(&app, "x").await, first, "{kind}");
+        }
     }
 
     // A version it is not at does not stop the write, and neither does one that was deleted.
@@ -8052,16 +8083,24 @@ mod cluster {
         ];
         let refused = call(replica, "PUT", "/Patient/p1", body, &twice).await;
         assert_eq!(refused.status, StatusCode::PRECONDITION_FAILED);
-        // One that cannot be sent on is refused, not left out.
-        let request = Request::builder()
-            .method("PUT")
-            .uri("/Patient/p1")
-            .header("content-type", "application/fhir+json")
-            .header("if-none-match", b"\xff".as_slice())
-            .body(Body::from(named("p1", "Changed").to_string()))
-            .unwrap();
-        let refused = replica.clone().oneshot(request).await.unwrap();
-        assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+        // A condition that cannot be sent on is refused, not left out.
+        let nobody = r#"[{"udfPath": "Patient/search", "args": {"name": "José"}}]"#;
+        for (name, value) in [
+            ("if-none-match", b"\xff".as_slice()),
+            ("if-match", b"W/\"1\xff\""),
+            (crate::ASSUMPTIONS_HEADER, nobody.as_bytes()),
+        ] {
+            let request = Request::builder()
+                .method("PUT")
+                .uri("/Patient/p1")
+                .header("content-type", "application/fhir+json")
+                .header(name, value)
+                .body(Body::from(named("p1", "Changed").to_string()))
+                .unwrap();
+            let refused = replica.clone().oneshot(request).await.unwrap();
+            assert_eq!(refused.status(), StatusCode::BAD_REQUEST, "{name}");
+            assert_eq!(on_primary("Patient/read", "p1").unwrap(), "Ann", "{name}");
+        }
 
         let transaction = bundle("transaction", &["p2", "p1"]);
         let refused = call(replica, "POST", "/", Some(transaction.clone()), &[]).await;

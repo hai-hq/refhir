@@ -459,6 +459,22 @@ fn forward_agent() -> &'static ureq::Agent {
     })
 }
 
+/// The `If-None-Match` to send to the primary, if every condition the request puts on its write can
+/// be sent there. [`forward`] leaves out a header that is not ASCII, and of one sent twice only the
+/// last goes on. A condition lost that way would let the primary make the write unchecked, so the
+/// request is refused here instead. A read has no write to protect, and goes on without its tags.
+fn conditions(
+    method: &Method,
+    headers: &HeaderMap,
+) -> Result<Option<String>, refhir_fhir::RunError> {
+    crate::http::assumptions_are_ascii(headers)?;
+    if matches!(*method, Method::GET | Method::HEAD) {
+        return Ok(crate::http::none_match(headers).unwrap_or(None));
+    }
+    crate::http::if_match(headers)?;
+    crate::http::none_match(headers)
+}
+
 /// Replays a request on the primary and returns what it says.
 pub(crate) async fn forward(
     app: &AppState,
@@ -470,12 +486,8 @@ pub(crate) async fn forward(
     let Some(base) = app.config.primary_url.clone() else {
         return read_only_response(READ_ONLY_MESSAGE);
     };
-    // Below, a header that is not ASCII is left out, and of one sent twice only the last goes on.
-    // An If-None-Match lost that way would let the primary write over what it protects, so it goes
-    // on whole, or the write is refused here.
-    let none_match = match crate::http::none_match(&headers) {
+    let none_match = match conditions(&method, &headers) {
         Ok(tags) => tags,
-        Err(_) if matches!(method, Method::GET | Method::HEAD) => None,
         Err(err) => return crate::http::error_response(err),
     };
     let target = format!(
