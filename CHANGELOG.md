@@ -211,6 +211,11 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   a search, a Subscription's criteria or a live query that was written the wrong way round to get the
   right answer must swap `true` and `false`. `pr TRUE` is read too, since R4 says that case does not
   matter in a filter's values. `:missing` was right and is as before.
+- **`near:missing` finds the places without a position.** `Location?near:missing=true` found every
+  Location, and `near:missing=false` found none. Now `true` finds those without a position and `false`
+  those with one. `near pr` in a `_filter`, which asks the opposite, had the same fault. A position
+  without both a latitude and a longitude counts as none, as no `near` search can find it. The same is
+  fixed for a composite parameter of your own whose first component is a number or a quantity.
 - **`component-value-quantity` finds a blood pressure.** On an `Observation` with two or more
   components, the search found nothing. The expression `Observation.component.value as Quantity`
   failed on more than one value. A search expression now applies `as` to each value. This also
