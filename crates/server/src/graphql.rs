@@ -33,15 +33,12 @@ fn from_run(err: RunError) -> GqlErr {
 }
 
 pub async fn handle(app: &AppState, headers: &HeaderMap, body: &[u8]) -> Response {
-    let document = match serde_json::from_slice::<Value>(body) {
-        Ok(value) => value
-            .get("query")
-            .and_then(|item| item.as_str())
-            .unwrap_or("")
-            .to_string(),
-        Err(_) => String::from_utf8_lossy(body).to_string(),
+    let request = match serde_json::from_slice::<Value>(body) {
+        Ok(request) => request,
+        // The document on its own.
+        Err(_) => json!({"query": String::from_utf8_lossy(body)}),
     };
-    match execute_document(app, headers, &document).await {
+    match execute_document(app, headers, &request).await {
         Ok(data) => fhir_json_public(StatusCode::OK, json!({"data": data})),
         Err(GqlErr::Forbidden(message)) => fhir_json_public(
             StatusCode::FORBIDDEN,
@@ -72,11 +69,12 @@ pub async fn handle(app: &AppState, headers: &HeaderMap, body: &[u8]) -> Respons
 async fn execute_document(
     app: &AppState,
     headers: &HeaderMap,
-    document: &str,
+    request: &Value,
 ) -> Result<Value, GqlErr> {
+    let document = request.get("query").and_then(Value::as_str).unwrap_or("");
     let document = document.trim();
     let mutation = document.starts_with("mutation");
-    let field = parse_field(document)?;
+    let field = parse_field(document, request.get("variables"))?;
     let (type_name, list, action) = split_field(&field.name);
     if mutation || action.is_some() {
         return mutate(app, headers, &type_name, action.unwrap_or("Create"), &field).await;
@@ -84,7 +82,7 @@ async fn execute_document(
     if list {
         let mut args = Map::new();
         for (key, value) in &field.args {
-            args.insert(key.clone(), Value::String(value.clone()));
+            args.insert(key.clone(), Value::String(one_value(key, value)?));
         }
         // How to treat an unreadable value is asked for with a `Prefer` header, which GraphQL does
         // not read, so a field argument of that name is not the server's word.
@@ -110,11 +108,7 @@ async fn execute_document(
         .map_err(from_run)?;
         Ok(json!({ field.name.clone(): project_list(&result.value, &field) }))
     } else {
-        let id = field
-            .args
-            .get("id")
-            .cloned()
-            .ok_or_else(|| "id is required".to_string())?;
+        let id = field.id()?;
         let result = execute(
             &app.db,
             &app.catalog,
@@ -136,27 +130,24 @@ async fn mutate(
     field: &Field,
 ) -> Result<Value, GqlErr> {
     let (path, mut args) = match action {
-        "Delete" => (
-            format!("{type_name}/delete"),
-            json!({"id": field.args.get("id").cloned().unwrap_or_default()}),
-        ),
+        "Delete" => (format!("{type_name}/delete"), json!({"id": field.id()?})),
         "Update" => (
             format!("{type_name}/update"),
             json!({
-                "id": field.args.get("id").cloned().unwrap_or_default(),
-                "resource": parse_resource(field.args.get("resource"))?
+                "id": field.id()?,
+                "resource": field.json("resource")?
             }),
         ),
         "Patch" => (
             format!("{type_name}/patch"),
             json!({
-                "id": field.args.get("id").cloned().unwrap_or_default(),
-                "patch": parse_resource(field.args.get("patch"))?
+                "id": field.id()?,
+                "patch": field.json("patch")?
             }),
         ),
         _ => (
             format!("{type_name}/create"),
-            json!({"resource": parse_resource(field.args.get("resource"))?}),
+            json!({"resource": field.json("resource")?}),
         ),
     };
     if let Some(why) = StorageLimit::current().and_then(|limit| limit.refuse(&path)) {
@@ -167,18 +158,20 @@ async fn mutate(
         .await
         .map_err(from_run)?;
     let value = if result.value.is_null() {
-        json!({"id": field.args.get("id").cloned().unwrap_or_default()})
+        json!({"id": field.args.get("id")})
     } else {
         project(&result.value, field)
     };
     Ok(json!({ field.name.clone(): value }))
 }
 
-fn parse_resource(text: Option<&String>) -> Result<Value, String> {
-    let Some(text) = text else {
-        return Err("resource is required".into());
-    };
-    serde_json::from_str(text).map_err(|err| err.to_string())
+/// The text of an argument that is one value.
+fn one_value(name: &str, value: &Value) -> Result<String, String> {
+    match value {
+        Value::String(text) => Ok(text.clone()),
+        Value::Number(_) | Value::Bool(_) => Ok(value.to_string()),
+        _ => Err(format!("{name} takes one value")),
+    }
 }
 
 fn split_field(name: &str) -> (String, bool, Option<&str>) {
@@ -195,20 +188,117 @@ fn split_field(name: &str) -> (String, bool, Option<&str>) {
 
 struct Field {
     name: String,
-    args: BTreeMap<String, String>,
+    args: BTreeMap<String, Value>,
     selection: Vec<String>,
 }
 
-/// Reads the first field of a document: `{ Name(key: value, …) { id active … } }`.
+impl Field {
+    fn id(&self) -> Result<String, String> {
+        let id = self.args.get("id").ok_or("id is required")?;
+        one_value("id", id)
+    }
+
+    /// An argument that is JSON: the text of it, or from a variable the JSON itself.
+    fn json(&self, name: &str) -> Result<Value, String> {
+        match self.args.get(name) {
+            Some(Value::String(text)) => serde_json::from_str(text).map_err(|err| err.to_string()),
+            Some(value) => Ok(value.clone()),
+            None => Err(format!("{name} is required")),
+        }
+    }
+}
+
+/// An argument as the document has it.
+enum Arg {
+    Text(String),
+    /// `$name`, its value to be found in the request.
+    Variable(String),
+}
+
+type Args = BTreeMap<String, Arg>;
+
+/// The values of the variables a query declares (`$name: Type = default`), given what the request
+/// sent. One with no value is `null`.
+fn read_variables(declared: Args, sent: Option<&Value>) -> Result<BTreeMap<String, Value>, String> {
+    let none = Map::new();
+    let sent = match sent {
+        None | Some(Value::Null) => &none,
+        Some(Value::Object(sent)) => sent,
+        Some(_) => return Err("variables must be an object".into()),
+    };
+    let mut values = BTreeMap::new();
+    for (name, declared) in declared {
+        let Arg::Text(declared) = declared else {
+            return Err(format!("{name} is declared with no type"));
+        };
+        let (kind, default) = declared.split_once('=').unwrap_or((&declared, "null"));
+        let value = match sent.get(name.trim_start_matches('$')) {
+            Some(value) => value.clone(),
+            None => default_value(&name, default.trim())?,
+        };
+        if value.is_null() && kind.trim_end().ends_with('!') {
+            return Err(format!("variable {name} is required"));
+        }
+        values.insert(name, value);
+    }
+    Ok(values)
+}
+
+fn default_value(name: &str, text: &str) -> Result<Value, String> {
+    if text == "null" {
+        return Ok(Value::Null);
+    }
+    if !text.starts_with('"') {
+        return Ok(Value::String(text.to_string()));
+    }
+    if string_len(text) != Ok(text.len()) {
+        return Err(format!("the default of {name} cannot be read"));
+    }
+    Ok(Value::String(unquote(text)))
+}
+
+/// Arguments with the values of their variables. One whose variable is `null` is left out, as
+/// GraphQL says.
+fn resolve(
+    args: Args,
+    variables: &BTreeMap<String, Value>,
+) -> Result<BTreeMap<String, Value>, String> {
+    let mut resolved = BTreeMap::new();
+    for (name, arg) in args {
+        let value = match arg {
+            Arg::Text(text) => Value::String(text),
+            Arg::Variable(variable) => variables
+                .get(&variable)
+                .cloned()
+                .ok_or_else(|| format!("the query does not declare {variable}"))?,
+        };
+        if !value.is_null() {
+            resolved.insert(name, value);
+        }
+    }
+    Ok(resolved)
+}
+
+/// Reads the first field of a document, `{ Name(key: value, …) { id active … } }`, with the values
+/// the request sent for its variables.
 ///
 /// Read here and not by a GraphQL parser, because this surface takes more than GraphQL does, and
 /// clients send it: a value in single quotes (`resource: '{"resourceType": …}'`), a value with no
 /// quotes (`date: 2024-01-01`) and a resource as bare JSON.
-fn parse_field(document: &str) -> Result<Field, String> {
+fn parse_field(document: &str, sent: Option<&Value>) -> Result<Field, String> {
     let mut words = words(document)?.into_iter().peekable();
-    if !words.any(|word| word.name == "{") {
-        return Err("query needs a selection".into());
+    let mut declared = Args::new();
+    loop {
+        let word = words.next().ok_or("query needs a selection")?;
+        if word.name == "{" {
+            break;
+        }
+        // `query Name($key: Type)`, and no directive.
+        if let (Some(args), false) = (word.args, word.name.starts_with('@')) {
+            declared = args;
+        }
     }
+    let variables = read_variables(declared, sent)?;
     let field = words
         .next()
         .filter(|word| !matches!(word.name, "" | "{" | "}"))
@@ -239,7 +329,7 @@ fn parse_field(document: &str) -> Result<Field, String> {
     }
     Ok(Field {
         name: field.name.to_string(),
-        args,
+        args: resolve(args, &variables)?,
         selection,
     })
 }
@@ -247,7 +337,7 @@ fn parse_field(document: &str) -> Result<Field, String> {
 /// A brace, or a name with the arguments written right after it.
 struct Word<'a> {
     name: &'a str,
-    args: Option<BTreeMap<String, String>>,
+    args: Option<Args>,
 }
 
 /// The words of a document. Nothing else splits one, so a brace, a parenthesis or a comma inside a
@@ -298,8 +388,8 @@ fn words(document: &str) -> Result<Vec<Word<'_>>, String> {
 const NOT_CLOSED: &str = "a quoted value or a parenthesis is not closed";
 
 /// Reads arguments from after their `(`: the values by name, and the text after their `)`.
-fn parse_args(text: &str) -> Result<(BTreeMap<String, String>, &str), String> {
-    let mut args = BTreeMap::new();
+fn parse_args(text: &str) -> Result<(Args, &str), String> {
+    let mut args = Args::new();
     let mut rest = text;
     loop {
         let at = find_outside(rest, |ch| matches!(ch, ':' | ',' | ')'))?;
@@ -307,20 +397,41 @@ fn parse_args(text: &str) -> Result<(BTreeMap<String, String>, &str), String> {
         rest = &rest[at..];
         if let Some(value) = rest.strip_prefix(':') {
             let value = value.trim_start();
-            let len = if value.starts_with(['"', '\'']) {
+            let quoted = value.starts_with(['"', '\'']);
+            let len = if quoted {
                 quoted_len(value)?
             } else {
-                find_outside(value, |ch| matches!(ch, ',' | ')'))?
+                bare_len(value)?
             };
-            args.insert(key.trim().to_string(), unquote(value[..len].trim_end()));
+            let text = value[..len].trim_end();
+            let arg = if quoted {
+                Arg::Text(unquote(text))
+            } else if text.starts_with('$') {
+                Arg::Variable(text.to_string())
+            } else {
+                Arg::Text(text.to_string())
+            };
+            args.insert(key.trim().to_string(), arg);
             rest = value[len..].trim_start();
         }
         if let Some(rest) = rest.strip_prefix(')') {
             return Ok((args, rest));
         }
-        // GraphQL needs no comma after a string.
+        // GraphQL needs no comma between arguments.
         rest = rest.strip_prefix(',').unwrap_or(rest);
     }
+}
+
+/// How long the value with no quotes at the start of `text` is. It ends at the comma or the
+/// parenthesis after it, or with no comma after its first word, when a new argument comes next. A
+/// value of several words (`name: Ann Bee`) is not GraphQL's, and only a comma ends it.
+fn bare_len(text: &str) -> Result<usize, String> {
+    let ends = |ch| matches!(ch, ',' | ')');
+    let word = find_outside(text, |ch| ends(ch) || ch.is_whitespace())?;
+    if starts_argument(&text[word..]) {
+        return Ok(word);
+    }
+    find_outside(text, ends)
 }
 
 /// Where `text` first has a character that `stop` names, outside double quotes and brackets.
@@ -413,16 +524,13 @@ fn starts_argument(text: &str) -> bool {
     key.len() < text.len() && after.len() < key.len() && after.trim_start().starts_with(':')
 }
 
-/// What an argument says: its text without the quotes around it, and with its escapes read.
+/// What a quoted value says: its text without the quotes around it, and with its escapes read.
 fn unquote(value: &str) -> String {
+    let text = &value[1..value.len() - 1];
     if value.starts_with('\'') {
         // Not GraphQL, and most often JSON, which has escapes of its own.
-        return value[1..value.len() - 1].replace("\\'", "'");
+        return text.replace("\\'", "'");
     }
-    if !value.starts_with('"') {
-        return value.to_string();
-    }
-    let text = &value[1..value.len() - 1];
     if string_len(value) != Ok(value.len()) {
         // JSON whose quotes are not escaped, so what it escapes is its own.
         return text.to_string();

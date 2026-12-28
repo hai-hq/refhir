@@ -926,7 +926,11 @@ may search Patients included. Send it over REST, where the scope above is what i
 
 Beyond REST:
 
-- **GraphQL** at `POST /graphql`. In a tenant over its
+- **GraphQL** at `POST /graphql`. `{ PatientList(name: "Ann") { id } }` searches,
+  `{ Patient(id: "a") { id } }` reads, and `mutation M($p: Patient!) { PatientCreate(resource: $p) { id } }`
+  writes, as `PatientUpdate`, `PatientPatch` and `PatientDelete` do. `variables` are read, with their
+  defaults. One that is `null` or left out leaves its argument out, so a search runs without it:
+  declare it `String!` where it must have a value. In a tenant over its
   [`storage_bytes` limit](clustering.md#connections-and-limits-per-tenant), a mutation other than a
   delete is a `507`.
 - **Subscriptions.** `Subscription` resources with a `rest-hook` or `websocket` channel are

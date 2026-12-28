@@ -921,6 +921,112 @@ async fn a_graphql_value_ends_only_at_its_closing_quote() {
     }
 }
 
+/// A variable is the value the request sent for it, or its default, and a request that leaves one
+/// out that the query needs is refused before anything is written.
+#[tokio::test]
+async fn a_graphql_query_reads_its_variables() {
+    let (db, catalog, store) = memory();
+    let app = app(db, catalog, store);
+    for (id, family, active) in [("ann", "Ann (Bee)", true), ("bee", "Bee", false)] {
+        let mut body = patient(id);
+        body["active"] = json!(active);
+        body["name"] = json!([{"family": family}]);
+        assert_eq!(put(&app, body).await.status, StatusCode::CREATED);
+    }
+    let ask = |query: &str, variables: Value| {
+        let app = app.clone();
+        let body = json!({"query": query, "variables": variables});
+        async move { send(&app, "POST", "/graphql", Some(body), None).await }
+    };
+
+    let ann = json!([{"id": "ann"}]);
+    let bee = json!([{"id": "bee"}]);
+    let both = json!([{"id": "ann"}, {"id": "bee"}]);
+    let by_name = "query Q($name: String) { PatientList(name: $name) { id } }";
+    // As a GraphQL client prints a long list of arguments, with no commas.
+    let long = "query Q($name: String!, $count: Int = 5, $active: Boolean) {
+        PatientList(
+            name: $name
+            _count: $count
+            active: $active
+        ) { id }
+    }";
+    let default =
+        r#"query Q($name: String = "Bee", $all: [ID!]) { PatientList(name: $name) { id } }"#;
+    for (query, variables, want) in [
+        (by_name, json!({"name": "Ann (Bee)", "other": 1}), &ann),
+        // No value and `null` leave the argument out, as GraphQL says.
+        (by_name, Value::Null, &both),
+        (by_name, json!({"name": null}), &both),
+        (long, json!({"name": "Ann", "active": true}), &ann),
+        (
+            long,
+            json!({"name": "Bee", "active": false, "count": 1}),
+            &bee,
+        ),
+        (default, json!({}), &bee),
+        (default, json!({"name": "Ann"}), &ann),
+        // In quotes it is text.
+        (
+            r#"{ PatientList(name: "$name") { id } }"#,
+            json!({"name": "Ann"}),
+            &json!([]),
+        ),
+    ] {
+        let found = ask(query, variables.clone()).await;
+        assert_eq!(found.status, StatusCode::OK, "{query}: {}", found.body);
+        let mut rows = found.body["data"]["PatientList"].clone();
+        rows.as_array_mut()
+            .unwrap()
+            .sort_by_key(|row| row["id"].to_string());
+        assert_eq!(&rows, want, "{query} {variables}");
+    }
+    let read = ask(
+        "query Q($id: ID!) { Patient(id: $id) { id } }",
+        json!({"id": "ann"}),
+    )
+    .await;
+    assert_eq!(read.body["data"]["Patient"], json!({"id": "ann"}));
+
+    // A resource is sent as the object it is, or as its text.
+    let create = "mutation M($p: Patient!) { PatientCreate(resource: $p) { name } }";
+    let resource = json!({"resourceType": "Patient", "name": [{"text": "$p (\"x\")"}]});
+    for sent in [resource.clone(), json!(resource.to_string())] {
+        let made = ask(create, json!({"p": sent})).await;
+        assert_eq!(made.status, StatusCode::OK, "{}", made.body);
+        assert_eq!(
+            made.body["data"]["PatientCreate"],
+            json!({"name": resource["name"]})
+        );
+    }
+
+    for (query, variables, why) in [
+        (create, Value::Null, "variable $p is required"),
+        (create, json!({"p": null}), "variable $p is required"),
+        (create, json!([resource]), "variables must be an object"),
+        (
+            "mutation { PatientCreate(resource: $p) { id } }",
+            json!({"p": resource}),
+            "the query does not declare $p",
+        ),
+        (
+            by_name,
+            json!({"name": ["Ann", "Bee"]}),
+            "name takes one value",
+        ),
+    ] {
+        let refused = ask(query, variables).await;
+        assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{}", refused.body);
+        assert_eq!(refused.body["errors"][0]["message"], why, "{query}");
+    }
+    let all = send(&app, "GET", "/Patient?_summary=count", None, None).await;
+    assert_eq!(
+        all.body["total"], 4,
+        "a refused mutation wrote: {}",
+        all.body
+    );
+}
+
 #[tokio::test]
 async fn the_server_assigns_ids_and_put_to_a_new_id_is_off_by_default() {
     let (db, catalog, store) = strict();

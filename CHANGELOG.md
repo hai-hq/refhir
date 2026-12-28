@@ -385,6 +385,12 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   one, and arguments need no comma between them. A query with a quoted value or a parenthesis that is
   not closed was answered as something else, and is now a `400`. Values in single quotes and values
   with no quotes are read as before.
+- **GraphQL queries read their `variables`.** They were ignored, so `PatientList(name: $name)`
+  searched for the text `$name` and found nothing. Now a variable is the value the request sends for
+  it, or its default. One that is `null` or left out leaves its argument out, as GraphQL says, so
+  declare it `String!` where the search must not run without it: a request without a value for such a
+  variable is a `400`, as is a variable the query does not declare. A resource can be sent as the JSON
+  object it is.
 
 ### Security
 
