@@ -1,9 +1,11 @@
 //! A token search that names a system and no code (`identifier=[system]|`) finds every element of
-//! that system, whatever its code, on SQLite and on Postgres.
+//! that system, whatever its code, and one that names a code and no system (`identifier=|[code]`)
+//! finds the elements with that code that have no system, on SQLite and on Postgres.
 //!
 //! FHIR R4, search, token: "`[parameter]=[system]|`: any element where the value of `[system]`
-//! matches the system property of the Identifier or Coding". Each expected answer is worked out by
-//! hand from the data below.
+//! matches the system property of the Identifier or Coding", and "`[parameter]=|[code]`: any element
+//! where the value of `[code]` matches a Coding.code or Identifier.value, and the Coding/Identifier
+//! has no system property". Each expected answer is worked out by hand from the data below.
 //!
 //! The Postgres test runs against the server named by `REFHIR_TEST_POSTGRES_URL`. It is skipped
 //! when that is not set, and fails when `REFHIR_REQUIRE_POSTGRES` is.
@@ -51,6 +53,17 @@ fn fixture() -> Vec<Value> {
         practitioner("plain", json!([{"value": "1"}])),
         practitioner("no-value", json!([{"system": "urn:a"}])),
         json!({"resourceType": "Practitioner", "id": "none"}),
+        // The value with no system in one identifier, and in a system in another.
+        practitioner(
+            "mixed",
+            json!([{"system": "urn:x", "value": "abc"}, {"value": "abc"}]),
+        ),
+        practitioner("in-system", json!([{"system": "urn:x", "value": "abc"}])),
+        // One identifier has no system, and the value is in the other.
+        practitioner(
+            "apart",
+            json!([{"system": "urn:x", "value": "abc"}, {"value": "xyz"}]),
+        ),
         // ContactPoint, CodeableConcept, and a chain and `_has` to the practitioners.
         json!({"resourceType": "Patient", "id": "p-phone",
             "telecom": [{"system": "phone", "value": "+2348000000000"}],
@@ -59,11 +72,16 @@ fn fixture() -> Vec<Value> {
         json!({"resourceType": "Patient", "id": "p-email",
             "telecom": [{"system": "email", "value": "a@example.org"}],
             "generalPractitioner": [{"reference": "Practitioner/ab"}]}),
+        json!({"resourceType": "Patient", "id": "p-plain", "gender": "female",
+            "identifier": [{"value": "P9"}],
+            "generalPractitioner": [{"reference": "Practitioner/plain"}]}),
         // Coding.
         json!({"resourceType": "Encounter", "id": "e-act", "status": "planned",
             "class": {"system": ACT, "code": "AMB"}}),
         json!({"resourceType": "Encounter", "id": "e-own", "status": "planned",
             "class": {"system": "urn:class", "code": "AMB"}}),
+        json!({"resourceType": "Encounter", "id": "e-plain", "status": "planned",
+            "class": {"code": "AMB"}}),
         // CodeableConcept: any coding counts, and one that has no code does too.
         observation(
             "o-two",
@@ -81,12 +99,21 @@ fn fixture() -> Vec<Value> {
             json!([{"system": "http://loinc.org", "display": "Heart rate"}]),
             4.0,
         ),
+        observation(
+            "o-plain",
+            json!([{"system": "http://loinc.org", "code": "8480-6"}, {"code": "HR"}]),
+            6.0,
+        ),
         // A choice element, which is read by evaluating its expression.
         json!({"resourceType": "Observation", "id": "o-value", "status": "final",
             "code": {"text": "x"},
             "valueCodeableConcept": {"coding": [{"system": "urn:answer", "code": "yes"}]},
             "subject": {"reference": "Patient/p-phone",
                 "identifier": {"system": "urn:mrn", "value": "77"}}}),
+        json!({"resourceType": "Observation", "id": "o-value-plain", "status": "final",
+            "code": {"text": "x"},
+            "valueCodeableConcept": {"coding": [{"code": "yes"}]},
+            "subject": {"reference": "Patient/p-email", "identifier": {"value": "77"}}}),
         // The identifier of a reference.
         task(
             "staff-1",
@@ -155,23 +182,93 @@ const CASES: &[Case] = &[
     (
         "Practitioner",
         &[("identifier:not", "urn:a|")],
-        &["ab", "none", "plain"],
+        &["ab", "apart", "in-system", "mixed", "none", "plain"],
     ),
     (
         "Practitioner",
         &[("identifier:not", "urn:a|,urn:a:b|1")],
-        &["none", "plain"],
+        &["apart", "in-system", "mixed", "none", "plain"],
     ),
     ("Practitioner", &[("identifier:missing", "true")], &["none"]),
     (
         "Practitioner",
         &[("identifier:missing", "false")],
-        &["a", "a-twice", "ab", "both", "no-value", "plain"],
+        &[
+            "a",
+            "a-twice",
+            "ab",
+            "apart",
+            "both",
+            "in-system",
+            "mixed",
+            "no-value",
+            "plain",
+        ],
     ),
     (
         "Practitioner",
         &[("_filter", "identifier eq urn:a:b|")],
         &["ab"],
+    ),
+    // A code with no system: not the same code in one, nor another code beside an element with none.
+    ("Practitioner", &[("identifier", "|abc")], &["mixed"]),
+    ("Practitioner", &[("identifier", "|1")], &["plain"]),
+    ("Practitioner", &[("identifier", "|ab")], &[]),
+    (
+        "Practitioner",
+        &[("identifier", "abc")],
+        &["apart", "in-system", "mixed"],
+    ),
+    (
+        "Practitioner",
+        &[("identifier", "urn:x|abc")],
+        &["apart", "in-system", "mixed"],
+    ),
+    (
+        "Practitioner",
+        &[("identifier", "|abc,urn:a|1,urn:c|")],
+        &["a", "both", "mixed"],
+    ),
+    // Both alternatives read the same rows.
+    (
+        "Practitioner",
+        &[("identifier", "|1,1")],
+        &["a", "ab", "both", "plain"],
+    ),
+    (
+        "Practitioner",
+        &[("identifier", "|abc\u{1f}urn:x|")],
+        &["mixed"],
+    ),
+    (
+        "Practitioner",
+        &[("identifier:not", "|abc")],
+        &[
+            "a",
+            "a-twice",
+            "ab",
+            "apart",
+            "both",
+            "in-system",
+            "no-value",
+            "none",
+            "plain",
+        ],
+    ),
+    (
+        "Practitioner",
+        &[("identifier:not", "|abc,|1,urn:a|")],
+        &["ab", "apart", "in-system", "none"],
+    ),
+    (
+        "Practitioner",
+        &[("_filter", "identifier eq |abc")],
+        &["mixed"],
+    ),
+    (
+        "Practitioner",
+        &[("_filter", "identifier ne |abc and identifier eq abc")],
+        &["apart", "in-system"],
     ),
     ("Patient", &[("telecom", "phone|")], &["p-phone"]),
     (
@@ -179,17 +276,29 @@ const CASES: &[Case] = &[
         &[("telecom", "phone|,email|a@example.org")],
         &["p-email", "p-phone"],
     ),
+    // R4 refuses a ContactPoint that has a value and no system (`cpt-2`): `extract.rs` tests one.
+    ("Patient", &[("telecom", "|a@example.org")], &[]),
+    // A `code` has the system of its value set, though the resource does not write it.
+    ("Patient", &[("gender", "|female")], &[]),
     (
         "Encounter",
         &[("class", "http://terminology.hl7.org/CodeSystem/v3-ActCode|")],
         &["e-act"],
     ),
-    ("Encounter", &[("class:not", "urn:class|")], &["e-act"]),
+    (
+        "Encounter",
+        &[("class:not", "urn:class|")],
+        &["e-act", "e-plain"],
+    ),
+    ("Encounter", &[("class", "|AMB")], &["e-plain"]),
+    ("Encounter", &[("class:not", "|AMB")], &["e-act", "e-own"]),
     (
         "Observation",
         &[("code", "http://loinc.org|")],
-        &["o-display", "o-two"],
+        &["o-display", "o-plain", "o-two"],
     ),
+    ("Observation", &[("code", "|HR")], &["o-plain"]),
+    ("Observation", &[("code", "|8480-6")], &[]),
     (
         "Observation",
         &[("code", "urn:local|")],
@@ -200,12 +309,23 @@ const CASES: &[Case] = &[
         &[("value-concept", "urn:answer|")],
         &["o-value"],
     ),
+    (
+        "Observation",
+        &[("value-concept", "|yes")],
+        &["o-value-plain"],
+    ),
     // Not indexed by the system alone, and still right.
     (
         "Observation",
         &[("code-value-quantity", "http://loinc.org|$gt5")],
-        &["o-two"],
+        &["o-plain", "o-two"],
     ),
+    (
+        "Observation",
+        &[("code-value-quantity", "|HR$gt5")],
+        &["o-plain"],
+    ),
+    ("Observation", &[("code-value-quantity", "|HR$gt7")], &[]),
     // Chained, and reversed.
     (
         "Patient",
@@ -222,6 +342,21 @@ const CASES: &[Case] = &[
         &[("_has:Observation:subject:value-concept", "urn:answer|")],
         &["p-phone"],
     ),
+    (
+        "Patient",
+        &[("general-practitioner:Practitioner.identifier", "|1")],
+        &["p-plain"],
+    ),
+    (
+        "Practitioner",
+        &[("_has:Patient:general-practitioner:identifier", "|P9")],
+        &["plain"],
+    ),
+    (
+        "Patient",
+        &[("_has:Observation:subject:value-concept", "|yes")],
+        &["p-email"],
+    ),
     // The identifier of a reference.
     (
         "Task",
@@ -237,6 +372,19 @@ const CASES: &[Case] = &[
         "Task",
         &[("owner:identifier", "u1")],
         &["agent", "staff-1", "value-only"],
+    ),
+    ("Task", &[("owner:identifier", "|u1")], &["value-only"]),
+    ("Task", &[("owner:identifier", "|u2")], &[]),
+    ("Task", &[("owner:identifier", "|")], &[]),
+    (
+        "Task",
+        &[("owner:identifier", "|u1,urn:staff|u2")],
+        &["staff-2", "value-only"],
+    ),
+    (
+        "Task",
+        &[("owner:identifier", "|Practitioner/a")],
+        &["trap"],
     ),
     (
         "Task",
@@ -260,6 +408,16 @@ const CASES: &[Case] = &[
         "Observation",
         &[("patient:identifier", "urn:mrn|")],
         &["o-value"],
+    ),
+    (
+        "Observation",
+        &[("patient:identifier", "|77")],
+        &["o-value-plain"],
+    ),
+    (
+        "Observation",
+        &[("subject:identifier", "77")],
+        &["o-value", "o-value-plain"],
     ),
 ];
 
@@ -308,12 +466,12 @@ where
 }
 
 #[test]
-fn a_system_alone_finds_every_element_of_it_on_sqlite() {
+fn a_system_alone_and_a_code_with_none_find_their_elements_on_sqlite() {
     check(SqlitePersistence::open_in_memory().unwrap());
 }
 
 #[test]
-fn a_system_alone_finds_every_element_of_it_on_postgres() {
+fn a_system_alone_and_a_code_with_none_find_their_elements_on_postgres() {
     let admin_url = match std::env::var("REFHIR_TEST_POSTGRES_URL") {
         Ok(url) => url,
         Err(_) if std::env::var("REFHIR_REQUIRE_POSTGRES").is_ok() => {

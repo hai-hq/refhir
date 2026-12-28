@@ -246,6 +246,16 @@ resource gets its time the next time it is written.
   the index rows of the system, not every resource of the type, and so does any `:identifier` search.
   Only the first part of a composite (`code-value-quantity=http://loinc.org|$gt5`) is checked against
   each resource that the other parameters leave.
+- **A token that names a code and no system finds the elements with that code that have no system.**
+  `Practitioner?identifier=|abc` finds a Practitioner whose identifier is `abc` with no `system`. It
+  does not find one whose only `abc` is in a system, and `identifier=abc` finds both. It works for the
+  same elements as `[system]|`, with `:not`, in a comma list, and in the first part of a composite.
+  R4 requires the system of a `ContactPoint` that has a value (`cpt-2`), so `telecom=|[value]` finds
+  nothing that the server validated.
+  `Task?owner:identifier=|u1` finds the Tasks whose owner has the identifier `u1` with no system, and
+  `owner:identifier=u1` finds it in any. A plain `code` element (`Patient.gender`) has the system of
+  its value set, though the resource does not write it, so `gender=|female` finds nothing: write
+  `gender=female`. The search reads the index rows of the code in any system and checks each resource.
 - Giving a parameter twice is AND (`date=ge2026-01-01&date=lt2026-02-01`) in a query string, in the
   URL of a Bundle entry and in Subscription criteria. Each occurrence is judged against the
   resource on its own, so a resource that repeats an element can satisfy both with different

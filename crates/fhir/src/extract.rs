@@ -395,9 +395,10 @@ impl Extractor {
     /// (A bare id for a reference parameter selects several token ranges, one for each type it can
     /// point at. That holds only because `matches_op` reads the id as the same set of `Type/id`
     /// references: the probe and the matcher must expand it alike.)
-    /// Two things break that and are refused. An expression that asks the world something when it
+    /// Three things break that and are refused. An expression that asks the world something when it
     /// is read (a referenced resource, the clock, a profile, a value set) can disagree with keys
-    /// saved earlier. And a NUL in a string query would match the NUL that ends every string key.
+    /// saved earlier. A NUL in a string query would match the NUL that ends every string key. And a
+    /// code with no system (`|[code]`) reads the keys of the code in any system.
     ///
     /// This trusts the keys: they are as the code that reads them would write them. After a release
     /// that changes how a value is turned into keys, rows saved by the old release keep their old
@@ -411,7 +412,8 @@ impl Extractor {
             return false;
         }
         match self.kind {
-            SearchKind::Token | SearchKind::Reference | SearchKind::Uri => true,
+            SearchKind::Token | SearchKind::Reference => code_with_no_system(query).is_none(),
+            SearchKind::Uri => true,
             SearchKind::String => !query.contains('\0'),
             _ => false,
         }
@@ -569,7 +571,8 @@ impl Extractor {
         if let (Source::Path(expr), SearchKind::Token | SearchKind::Reference) =
             (&self.source, self.kind)
         {
-            let (values, others) = path_tokens(self.kind, expr, resource, path_model, host);
+            let PathTokens { values, others, .. } =
+                path_tokens(self.kind, expr, resource, path_model, host);
             let mut rows = token_rows(index, id, &values);
             if self.keys_identifiers() {
                 rows.extend(
@@ -898,14 +901,18 @@ impl Extractor {
         let (Source::Path(expr), SearchKind::Reference) = (&self.source, self.kind) else {
             return false;
         };
+        let read = path_tokens(self.kind, expr, resource, path_model, host);
+        if let Some(value) = code_with_no_system(expected) {
+            return read.no_system.iter().any(|text| text == value);
+        }
         let expected = identifier_query(expected);
-        let (_, identifiers) = path_tokens(self.kind, expr, resource, path_model, host);
-        identifiers.iter().any(|token| *token == expected)
+        read.others.iter().any(|token| *token == expected)
     }
 
     /// The range of this parameter's index that holds the resources whose reference has the
-    /// identifier `query` asks for (`owner:identifier=system|value`). `None` for a parameter that
-    /// is not a reference.
+    /// identifier `query` asks for (`owner:identifier=system|value`). For a value with no system
+    /// (`|value`) it is the range of the value in any, and `index_proves` is false. `None` for a
+    /// parameter that is not a reference.
     pub fn identifier_range(&self, query: &str) -> Option<Interval> {
         self.keys_identifiers()
             .then(|| identifier_interval(&identifier_query(query)))
@@ -1194,12 +1201,12 @@ fn pair_parts(parts: &[Part]) -> Option<(&Part, &Part)> {
 fn pair_probe(parts: &[Part], query: &str) -> Option<Vec<Interval>> {
     let (first, second) = pair_parts(parts)?;
     let (token, value) = query.split_once('$')?;
-    if value.contains('$')
-        || names_a_system(token)
-        || probe_kind(Some(first.kind), token) != Probe::Token(token)
-    {
+    if value.contains('$') || names_a_system(token) {
         return None;
     }
+    let Probe::Token(token) = probe_kind(Some(first.kind), token) else {
+        return None;
+    };
     let values = match second.kind {
         SearchKind::Number => match number_probe(value) {
             Probe::Range(interval) => vec![interval],
@@ -1232,7 +1239,9 @@ fn pair_probe(parts: &[Part], query: &str) -> Option<Vec<Interval>> {
 
 fn probe_kind(kind: Option<SearchKind>, query: &str) -> Probe<'_> {
     match kind {
-        Some(SearchKind::Token | SearchKind::Reference | SearchKind::Uri) => Probe::Token(query),
+        // The keys of a code say nothing of a missing system, so they are read for the code in any.
+        Some(SearchKind::Token) => Probe::Token(code_with_no_system(query).unwrap_or(query)),
+        Some(SearchKind::Reference | SearchKind::Uri) => Probe::Token(query),
         Some(SearchKind::String) => Probe::Prefix(query),
         Some(SearchKind::Date) => date_probe(query),
         Some(SearchKind::Number) => number_probe(query),
@@ -1611,38 +1620,59 @@ pub(crate) fn names_a_system(query: &str) -> bool {
     query.len() > 1 && query.ends_with('|')
 }
 
-/// Adds the `system_token` of each element that `json` holds: each coding of a `CodeableConcept`,
-/// or the `Identifier`, `Coding` or `ContactPoint` itself. An element needs no code for it, and a
-/// system is added once however many elements have it.
-fn push_systems(systems: &mut Vec<String>, json: &Value) {
-    let nodes = match json.get("coding").and_then(|item| item.as_array()) {
-        Some(codings) => codings.as_slice(),
+/// The code that `query` asks for on an element that has no system (`|[code]`). A code with nothing
+/// before it (`[code]`) is for that code in any system, or in none.
+fn code_with_no_system(query: &str) -> Option<&str> {
+    query.strip_prefix('|').filter(|code| !code.is_empty())
+}
+
+/// The elements that `json` holds: each coding of a `CodeableConcept`, or the `Identifier`, `Coding`
+/// or `ContactPoint` itself.
+fn token_elements(json: &Value) -> &[Value] {
+    match json.get("coding").and_then(|item| item.as_array()) {
+        Some(codings) => codings,
         None => std::slice::from_ref(json),
-    };
-    for node in nodes {
-        let Some(system) = node.get("system").and_then(|item| item.as_str()) else {
-            continue;
-        };
+    }
+}
+
+/// The text of an element's `name`, when it has one.
+fn text_of<'a>(node: &'a Value, name: &str) -> Option<&'a str> {
+    node.get(name)
+        .and_then(|item| item.as_str())
+        .filter(|text| !text.is_empty())
+}
+
+/// Adds the `system_token` of each element that `json` holds. An element needs no code for it, and
+/// a system is added once however many elements have it.
+fn push_systems(systems: &mut Vec<String>, json: &Value) {
+    for system in token_elements(json)
+        .iter()
+        .filter_map(|node| text_of(node, "system"))
+    {
         let token = system_token(system);
-        if !system.is_empty() && !systems.contains(&token) {
+        if !systems.contains(&token) {
             systems.push(token);
         }
     }
 }
 
+/// Adds the value of an `Identifier` or a `ContactPoint`, or the code of a `Coding`, of each element
+/// that `json` holds and that has no system. A plain `code` (`Patient.gender`) is not such an
+/// element: its value set gives it a system, which the resource does not write.
+fn push_no_system(codes: &mut Vec<String>, json: &Value) {
+    codes.extend(
+        token_elements(json)
+            .iter()
+            .filter(|node| text_of(node, "system").is_none())
+            .filter_map(|node| text_of(node, "value").or_else(|| text_of(node, "code")))
+            .map(str::to_string),
+    );
+}
+
 /// Adds what a search with `:identifier` can ask of a reference: the value of its identifier in any
 /// system (`|value`), the value in its own (`system|value`), and the system alone (`system|`).
-fn push_identifier(tokens: &mut Vec<String>, node: &Value) {
-    let Some(identifier) = node.get("identifier") else {
-        return;
-    };
-    let text = |name: &str| {
-        identifier
-            .get(name)
-            .and_then(|item| item.as_str())
-            .filter(|text| !text.is_empty())
-    };
-    let (system, value) = (text("system"), text("value"));
+fn push_identifier(tokens: &mut Vec<String>, identifier: &Value) {
+    let (system, value) = (text_of(identifier, "system"), text_of(identifier, "value"));
     if let Some(value) = value {
         tokens.push(format!("|{value}"));
     }
@@ -1654,8 +1684,9 @@ fn push_identifier(tokens: &mut Vec<String>, node: &Value) {
     }
 }
 
-/// The value of an `:identifier` search as `push_identifier` writes it. One that names no system is
-/// for the value in any.
+/// The value of an `:identifier` search as `push_identifier` writes it. `value` is for the value in
+/// any system, whose key is `|value`. A search for `|value`, the value with no system, reads that
+/// key too, and then asks each reference whether its identifier has a system.
 fn identifier_query(query: &str) -> Cow<'_, str> {
     if query.contains('|') {
         Cow::Borrowed(query)
@@ -1664,38 +1695,56 @@ fn identifier_query(query: &str) -> Cow<'_, str> {
     }
 }
 
-/// What a token or a reference parameter reads, from one read of the resource: its values, as
-/// `path_strings` gives them, and what else a search can ask of the same elements. That is the
-/// system alone for a token (`push_systems`), and the identifier for a reference
-/// (`push_identifier`).
+/// What a token or a reference parameter reads from a resource (`path_tokens`).
+#[derive(Default)]
+struct PathTokens {
+    /// Its values, as `path_strings` gives them.
+    values: Vec<String>,
+    /// What else has a key: the system alone for a token (`push_systems`), and the identifier for a
+    /// reference (`push_identifier`).
+    others: Vec<String>,
+    /// The codes with no system (`push_no_system`), of the identifiers for a reference. They have no
+    /// key of their own: the keys of the code in any system hold them, and a search checks each row.
+    no_system: Vec<String>,
+}
+
+/// What a search can ask of the elements of a token or a reference parameter, from one read of the
+/// resource.
 fn path_tokens(
     kind: SearchKind,
     expr: &Expr,
     resource: &Value,
     path_model: &Model,
     host: &dyn Host,
-) -> (Vec<String>, Vec<String>) {
-    let mut values = Vec::new();
-    let mut others = Vec::new();
-    let mut read = |json: &Value| match kind {
-        SearchKind::Token => push_systems(&mut others, json),
-        SearchKind::Reference => push_identifier(&mut others, json),
+) -> PathTokens {
+    let mut tokens = PathTokens::default();
+    let read = |tokens: &mut PathTokens, json: &Value| match kind {
+        SearchKind::Token => {
+            push_systems(&mut tokens.others, json);
+            push_no_system(&mut tokens.no_system, json);
+        }
+        SearchKind::Reference => {
+            if let Some(identifier) = json.get("identifier") {
+                push_identifier(&mut tokens.others, identifier);
+                push_no_system(&mut tokens.no_system, identifier);
+            }
+        }
         _ => {}
     };
     if let Some(found) = refhir_fhirpath::member_values(expr, resource, path_model) {
         for json in found {
-            values.extend(encode_json(kind, json));
-            read(json);
+            tokens.values.extend(encode_json(kind, json));
+            read(&mut tokens, json);
         }
-        return (values, others);
+        return tokens;
     }
     for item in &eval_items(expr, resource, path_model, host) {
-        values.extend(encode_value(kind, item));
+        tokens.values.extend(encode_value(kind, item));
         if let refhir_fhirpath::Value::Node { json, .. } = item {
-            read(json);
+            read(&mut tokens, json);
         }
     }
-    (values, others)
+    tokens
 }
 
 fn path_strings(
@@ -1754,20 +1803,30 @@ fn path_match<S: AsRef<str>>(
 ) -> bool {
     match kind {
         SearchKind::Token | SearchKind::Reference => {
-            let systems = kind == SearchKind::Token
+            let token = kind == SearchKind::Token;
+            let no_system = |wanted| code_with_no_system(wanted).filter(|_| token);
+            // The value asks for more of an element than its own text.
+            let others = token
                 && expected
                     .iter()
-                    .any(|wanted| names_a_system(wanted.as_ref()));
-            let values = if systems {
-                let (mut values, systems) = path_tokens(kind, expr, resource, path_model, host);
-                values.extend(systems);
-                values
+                    .map(AsRef::as_ref)
+                    .any(|wanted| names_a_system(wanted) || no_system(wanted).is_some());
+            let mut read = if others {
+                path_tokens(kind, expr, resource, path_model, host)
             } else {
-                path_strings(kind, expr, resource, path_model, host)
+                PathTokens {
+                    values: path_strings(kind, expr, resource, path_model, host),
+                    ..PathTokens::default()
+                }
             };
+            read.values.append(&mut read.others);
             expected
                 .iter()
-                .any(|wanted| token_match(op, &values, wanted.as_ref()))
+                .map(AsRef::as_ref)
+                .any(|wanted| match no_system(wanted) {
+                    Some(code) => token_match(op, &read.no_system, code),
+                    None => token_match(op, &read.values, wanted),
+                })
         }
         SearchKind::Uri => {
             let values = path_strings(kind, expr, resource, path_model, host);
@@ -3465,6 +3524,44 @@ mod tests {
             .unwrap()
         };
         assert_eq!(concept.probe("a$b"), Probe::Token("a"));
+    }
+
+    /// R4 refuses a `ContactPoint` that has a value and no system (`cpt-2`), so a search of what is
+    /// stored (`tests/token_systems.rs`) cannot show that one is found.
+    #[test]
+    fn a_contact_point_with_no_system_is_found_by_its_value_and_not_one_that_has_one() {
+        let host = EmptyHost;
+        let model = Model::new();
+        let index = IndexId::new("Patient/telecom");
+        let telecom = parameter("telecom", "token", "Patient.telecom");
+        for (points, no_system) in [
+            (json!([{"value": "1"}]), true),
+            (
+                json!([{"system": "sms", "value": "1"}, {"value": "1"}]),
+                true,
+            ),
+            (json!([{"system": "sms", "value": "1"}]), false),
+            (
+                json!([{"system": "sms", "value": "1"}, {"value": "2"}]),
+                false,
+            ),
+        ] {
+            let patient = json!({"resourceType": "Patient", "telecom": points});
+            for (query, expected) in [("|1", no_system), ("1", true)] {
+                assert_eq!(
+                    telecom.matches(&patient, query, &model, &host),
+                    expected,
+                    "{query} {points}"
+                );
+            }
+            // The range that `|1` reads holds them all, so a match is one that is checked.
+            assert_eq!(telecom.probe("|1"), Probe::Token("1"));
+            assert!(telecom
+                .keys(&patient, "p1", &index, &model, &host)
+                .iter()
+                .any(|(_, key)| token_interval("1").contains(key)));
+        }
+        assert!(telecom.index_proves("1") && !telecom.index_proves("|1"));
     }
 
     #[test]

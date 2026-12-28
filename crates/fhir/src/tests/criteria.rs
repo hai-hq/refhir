@@ -35,6 +35,9 @@ const PATIENTS: &[&str] = &[
     "name=Nobody",
     "identifier=http://example.org/mrn|1",
     "identifier=http://example.org/mrn|&active=true",
+    "identifier=|2",
+    "identifier=|2,http://example.org/mrn|1",
+    "identifier:not=|2",
     "_id=p1",
     "_id=p1,p3&active=true",
     "_filter=name eq Ann or active eq false",
@@ -45,6 +48,7 @@ const PATIENTS: &[&str] = &[
     "_has:Observation:subject:code:not=8480-6",
     "_has:Observation:subject:code=8480-6&_has:Observation:subject:code=other",
     "_has:Observation:subject:code=http://loinc.org|",
+    "_has:Observation:subject:code=|8480-6",
     "_has:Observation:subject:code=nothing",
 ];
 
@@ -54,12 +58,15 @@ const OBSERVATIONS: &[&str] = &[
     "code=http://loinc.org|8480-6",
     "code=http://loinc.org|",
     "code:not=urn:local|",
+    "code=|8480-6",
+    "code:not=|8480-6",
     "code:not=8480-6",
     "date=ge2026-01-02",
     "date=ge2026-01-01&date=lt2026-01-03",
     "subject=Patient/p1",
     "subject:Patient.name=Ann",
     "subject:Patient.active=true",
+    "subject:Patient.identifier=|2",
     "subject:Patient.active=true&code=8480-6",
     "subject:Patient.active=true&subject:Patient.name=Ann",
     "subject:Patient._has:Observation:subject:code=other",
@@ -123,6 +130,19 @@ fn history(harness: &Harness, urls: bool) -> Vec<Timestamp> {
         patient("p2", Some(true), &["Bee", "Ann"]),
         observation("o4", "Patient/p1", "other", 4),
     ];
+    // The same value and the same code, with no system any more.
+    let mut plain = [
+        patient("p2", Some(true), &["Bee"]),
+        observation("o3", "Patient/p2", "8480-6", 3),
+    ];
+    for (path, (_, args)) in ["/resource/identifier/0", "/resource/code/coding/0"]
+        .iter()
+        .zip(&mut plain)
+    {
+        let element = args.pointer_mut(path).and_then(Value::as_object_mut);
+        element.unwrap().remove("system").unwrap();
+    }
+    steps.extend(plain);
     if urls {
         // Only this policy takes a reference written as a URL, or to what is not there.
         steps.push(observation(

@@ -172,6 +172,14 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   forward-only. Back up the database first
   ([Schema migrations](docs/migrations.md)). A Tantivy search index is built again
   ([Search](docs/fhir-api.md#search)).
+- **A token search that names a code and no system (`|[code]`) finds the elements that have no
+  system.** `Practitioner?identifier=|abc` found nothing. Now it finds each Practitioner with an
+  identifier `abc` that has no `system`, as R4 says, and not one whose `abc` is in a system.
+  `Task?owner:identifier=|u1` did the opposite: it found `u1` in any system. Now it finds only an
+  identifier with no system. **A client that wrote `owner:identifier=|u1` to find the value in any
+  system must write `owner:identifier=u1`.** It works wherever `[system]|` does. A conditional create
+  or update with `identifier=|abc` now finds the resource that is there. The index rows do not change.
+  See [Search](docs/fhir-api.md#search).
 - **A full tenant refuses writes over `/sync` too.** A tenant over its `storage_bytes` limit refused
   REST writes with `507`, but took every write a `/sync` socket sent. Now such a mutation fails with
   a `too-costly` outcome, also on a socket that was open before. Reads and deletes go on. See
