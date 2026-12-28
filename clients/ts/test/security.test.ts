@@ -68,7 +68,7 @@ describe("SDC responseEndpoint", () => {
     } finally {
       restore();
     }
-    const posts = seen.filter((call) => call.url.startsWith("https://receiver.example"));
+    const posts = seen.filter((call) => new URL(call.url).origin === "https://receiver.example");
     expect(posts).toEqual([
       { method: "POST", url: "https://receiver.example/QuestionnaireResponse", authorization: null },
       { method: "POST", url: "https://receiver.example/QuestionnaireResponse", authorization: "Bearer T" },
