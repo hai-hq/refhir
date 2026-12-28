@@ -11,6 +11,7 @@ use serde_json::{json, Value};
 use refhir_sdc::Chart;
 use refhir_validate::{TermAnswer, Terminology};
 
+use crate::backfill::run_backfills;
 use crate::catalog::{Catalog, ReferencePolicy};
 use crate::conform::{commit_operation, repair_conformance};
 use crate::error::FhirError;
@@ -19,8 +20,8 @@ use crate::npm::{install_package, install_with, PackageFetcher};
 use crate::package::{
     cards_dir, collect_superseded, cross_version_dir, expression_clash_dir, extension_copies_dir,
     extra_dir, finish_install, install_package_dir, ips_package, minir4_dir, newer_terminology_dir,
-    publish, r4_dir, r4_examples_dir, run_backfills, sdc_dir, stage_package_deferred,
-    stage_package_dir, version_clash_dir,
+    publish, r4_dir, r4_examples_dir, sdc_dir, stage_package_deferred, stage_package_dir,
+    version_clash_dir,
 };
 use crate::run::{run, RunError};
 
@@ -74,6 +75,7 @@ fn unprocessable<T: std::fmt::Debug>(result: Result<T, RunError>) -> Value {
 }
 
 mod assumptions;
+mod backfills;
 mod basis;
 mod bundle_if_match;
 mod bundle_reads;
@@ -5461,11 +5463,13 @@ mod takeover {
     use refhir_persistence::Persistence as _;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    /// A store that behaves like the real one until it has been asked to move a backfill's
-    /// cursor `updates` times, then fails every later update: the process died there.
-    struct DiesAfter {
-        inner: SqlitePersistence,
-        updates_left: AtomicUsize,
+    /// A store that behaves like the real one until it has moved a backfill's cursor
+    /// `updates_left` times, or finished `completions_left` of them, then fails every later one:
+    /// the process died there.
+    pub(super) struct DiesAfter {
+        pub(super) inner: Arc<dyn rp::ConformanceStore>,
+        pub(super) updates_left: AtomicUsize,
+        pub(super) completions_left: AtomicUsize,
     }
 
     impl rp::ConformanceStore for DiesAfter {
@@ -5570,6 +5574,10 @@ mod takeover {
             package_id: i64,
             base: &str,
         ) -> Result<(), rp::PersistError> {
+            if self.completions_left.load(Ordering::SeqCst) == 0 {
+                return Err(rp::PersistError::Definite("the process died".into()));
+            }
+            self.completions_left.fetch_sub(1, Ordering::SeqCst);
             self.inner.complete_backfill(backfill_id, package_id, base)
         }
         fn set_search_parameter_status(
@@ -5665,8 +5673,9 @@ mod takeover {
             publish(&store, &catalog).unwrap();
             pending.create(&store, &db).unwrap();
             let crashing = DiesAfter {
-                inner: store.clone(),
+                inner: Arc::new(store.clone()),
                 updates_left: AtomicUsize::new(2),
+                completions_left: AtomicUsize::new(usize::MAX),
             };
             let died = run_backfills(&crashing, &db, &catalog);
             assert!(died.is_err(), "the backfill was meant to be interrupted");

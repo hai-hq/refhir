@@ -1660,9 +1660,9 @@ mod tests {
         use refhir_database::Database;
         use refhir_sqlite::SqlitePersistence;
 
+        use crate::backfill::run_backfills;
         use crate::package::{
-            extra_dir, install_package_dir, minir4_dir, publish, run_backfills,
-            stage_package_deferred,
+            extra_dir, install_package_dir, minir4_dir, publish, stage_package_deferred,
         };
 
         let store = SqlitePersistence::open_in_memory().unwrap();

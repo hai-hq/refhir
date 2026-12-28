@@ -1,30 +1,27 @@
 //! Load a FHIR package directory into the conformance tables, then backfill
-//! search indexes for parameters that were not indexed yet.
+//! search indexes for parameters that were not indexed yet (see `backfill.rs`).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 
-use refhir_database::{CommitError, Database, IndexPut};
+use refhir_database::Database;
 use refhir_persistence::{
     compare_versions, same_expression, ConformanceStore, ExpansionChange, InstallError,
     InstallOutcome, NewExpansion, NewPackage, NewSearchParameter, NewStructureDefinition,
-    NewTerminology, PackageRows, ParamStatus, RetiredParam, StoredBackfill, StoredPackage,
+    NewTerminology, PackageRows, ParamStatus, RetiredParam, StoredPackage,
 };
-use refhir_types::{IndexId, Interval, Order, Timestamp};
+use refhir_types::{IndexId, Interval, Order};
 use refhir_validate::TerminologyBuilder;
 use serde_json::Value;
 
-use crate::catalog::{pending_index_keys, Catalog};
-use crate::catalog::{CatalogClock, CatalogStamp};
+use crate::backfill::run_backfills;
+use crate::catalog::{Catalog, CatalogClock, CatalogStamp};
 use crate::conform::tombstone_index;
 use crate::error::FhirError;
 use crate::extract;
 use crate::prepared::feed_package;
-use crate::run::MAX_OCC_FAILURES;
-
-const BATCH: usize = 16;
 
 // The `*_dir` fixtures below are for the test suites only. The server binary carries no packages:
 // it installs the release defaults from a prepared file (see `prepared.rs`) or, without one,
@@ -591,135 +588,10 @@ fn finish_staging(
     Ok(Some(pending))
 }
 
-pub fn run_backfills(
-    store: &dyn ConformanceStore,
-    db: &Database,
-    catalog: &RwLock<Catalog>,
-) -> Result<(), FhirError> {
-    let mut jobs = store.load_backfills().map_err(FhirError::from)?;
-    if requeue_stranded_backfills(store, db, &jobs)? {
-        jobs = store.load_backfills().map_err(FhirError::from)?;
-    }
-    let mut refreshed = false;
-    // A resource type with no document has nothing to index, and installing a package into a
-    // database that holds no resources yet leaves a job for every type it adds parameters to.
-    // Those are finished together. The documents that exist now are all the ones the backfill
-    // is for: one written after the job was queued is indexed by the writer, which already
-    // knows the parameter. A job that has begun is not looked at this way: its cursor says where
-    // it stands.
-    let mut empty = Vec::new();
-    let mut busy = Vec::new();
-    for job in jobs.into_iter().filter(|job| !job.done) {
-        if job.cursor_id.is_none() && !holds_documents(db, &job.tablet)? {
-            empty.push(job);
-        } else {
-            busy.push(job);
-        }
-    }
-    if !empty.is_empty() {
-        store
-            .complete_empty_backfills(&empty)
-            .map_err(FhirError::from)?;
-        refreshed = true;
-    }
-    for job in busy {
-        // This writer owns the job from here. If an earlier writer died with it half done, the
-        // claim moves to this one and the cursor tells where to resume; if a newer writer has
-        // already claimed it, this process is the stale one and is refused.
-        if !store.claim_backfill(job.id).map_err(FhirError::from)? {
-            continue;
-        }
-        let watermark = Timestamp::from_i64(job.watermark_ts)
-            .map_err(|_| FhirError::Storage("bad backfill watermark".into()))?;
-        let old_keys = index_keys_for_pending(db, catalog, &job.tablet)?;
-        let mut ids = live_ids(db, &job.tablet)?;
-        if let Some(cursor) = &job.cursor_id {
-            ids.retain(|id| id.as_str() > cursor.as_str());
-        }
-        let mut start = 0;
-        while start < ids.len() {
-            let end = (start + BATCH).min(ids.len());
-            let batch = &ids[start..end];
-            match backfill_batch(db, catalog, &job.tablet, batch, watermark, &old_keys) {
-                Ok(()) => {}
-                Err(CommitError::Occ(_)) => {
-                    for id in batch {
-                        backfill_id(db, catalog, &job.tablet, id, watermark, &old_keys)?;
-                    }
-                }
-                Err(err) => return Err(FhirError::Storage(err.to_string())),
-            }
-            store
-                .update_backfill(job.id, Some(batch[batch.len() - 1].as_str()), false)
-                .map_err(FhirError::from)?;
-            start = end;
-        }
-        store
-            .complete_backfill(job.id, job.package_id, &job.tablet)
-            .map_err(FhirError::from)?;
-        let cursor = ids.last().map(String::as_str).or(job.cursor_id.as_deref());
-        store
-            .update_backfill(job.id, cursor, true)
-            .map_err(FhirError::from)?;
-        refreshed = true;
-    }
-    if refreshed {
-        publish_parameters(store, catalog)?;
-    }
-    Ok(())
-}
-
-/// Queue a backfill for each search parameter that is pending and has no unfinished job, and say
-/// whether any was queued. An install stores a package before it queues the jobs (they follow the
-/// publish), so one that stopped in between, killed while the catalog was rebuilt, leaves its
-/// parameters pending for good: the package is there, so installing it again does nothing. Where
-/// the old parameter was replaced by a new one, as when an expression changed, the parameter would
-/// not be searchable at all.
-fn requeue_stranded_backfills(
-    store: &dyn ConformanceStore,
-    db: &Database,
-    jobs: &[StoredBackfill],
-) -> Result<bool, FhirError> {
-    let mut stranded: BTreeMap<i64, BTreeSet<String>> = BTreeMap::new();
-    for parameter in store.load_search_parameters().map_err(FhirError::from)? {
-        if parameter.status != ParamStatus::Pending {
-            continue;
-        }
-        let covered = jobs.iter().any(|job| {
-            !job.done && job.package_id == parameter.package_id && job.tablet == parameter.base
-        });
-        if !covered {
-            stranded
-                .entry(parameter.package_id)
-                .or_default()
-                .insert(parameter.base);
-        }
-    }
-    if stranded.is_empty() {
-        return Ok(false);
-    }
-    let watermark = db
-        .latest_ts()
-        .to_i64()
-        .map_err(|_| FhirError::Storage("watermark timestamp does not fit".into()))?;
-    for (package_id, bases) in stranded {
-        let bases: Vec<String> = bases.into_iter().collect();
-        tracing::warn!(
-            target: "refhir_engine",
-            "search parameters of package {package_id} on {} were waiting for an index with no job to build it; queueing one",
-            bases.join(", ")
-        );
-        store
-            .insert_backfills(package_id, watermark, &bases)
-            .map_err(FhirError::from)?;
-    }
-    Ok(true)
-}
-
 /// [`publish`] for a change that only moved search parameters from pending to ready, which is all
 /// a backfill changes: the parameters are read and compiled again, and the rest of the catalog,
 /// which is what takes the time to build, is kept.
-fn publish_parameters(
+pub(crate) fn publish_parameters(
     store: &dyn ConformanceStore,
     catalog: &RwLock<Catalog>,
 ) -> Result<(), FhirError> {
@@ -1118,178 +990,18 @@ pub fn watch_catalog(
     }
 }
 
-/// Whether any document of `type_name` is live: the first row of its id index, read without the
-/// documents.
-fn holds_documents(db: &Database, type_name: &str) -> Result<bool, FhirError> {
-    let index = IndexId::new(format!("{type_name}/by_id"));
-    let first = db.reader().index_scan_ids(
-        &index,
-        db.latest_ts(),
-        &Interval::all(),
-        Order::Asc,
-        Some(1),
-    )?;
-    Ok(!first.is_empty())
-}
-
+/// The ids of the live documents of `type_name`, sorted, read without the documents.
 pub(crate) fn live_ids(db: &Database, type_name: &str) -> Result<Vec<String>, FhirError> {
     let index = IndexId::new(format!("{type_name}/by_id"));
-    let rows = db
-        .reader()
-        .index_scan(&index, db.latest_ts(), &Interval::all(), Order::Asc)?;
-    let mut ids = Vec::new();
-    for row in rows {
-        if let Some(id) = row.document.id.id_str() {
-            ids.push(id.to_string());
-        }
-    }
+    let rows =
+        db.reader()
+            .index_scan_ids(&index, db.latest_ts(), &Interval::all(), Order::Asc, None)?;
+    let mut ids: Vec<String> = rows
+        .iter()
+        .filter_map(|row| row.id.id_str().map(str::to_string))
+        .collect();
     ids.sort();
-    ids.dedup();
     Ok(ids)
-}
-
-/// The keys in `new` and not in `old`, and the keys in `old` and not in `new`.
-fn changed_keys(new: &[(IndexId, Vec<u8>)], old: &[(IndexId, Vec<u8>)]) -> IndexKeyChanges {
-    let new: BTreeSet<_> = new.iter().cloned().collect();
-    let old: BTreeSet<_> = old.iter().cloned().collect();
-    (
-        new.difference(&old).cloned().collect(),
-        old.difference(&new).cloned().collect(),
-    )
-}
-
-type IndexKeyChanges = (Vec<(IndexId, Vec<u8>)>, Vec<(IndexId, Vec<u8>)>);
-
-/// The index keys of each document of one type, by document id.
-type KeysByDocument = HashMap<String, Vec<(IndexId, Vec<u8>)>>;
-
-/// The stored keys of the pending parameters of `type_name`, read without the documents: a type
-/// of hundreds of thousands of resources has millions of rows here.
-fn index_keys_for_pending(
-    db: &Database,
-    catalog: &RwLock<Catalog>,
-    type_name: &str,
-) -> Result<KeysByDocument, FhirError> {
-    let guard = catalog.read().expect("catalog");
-    let Ok(model) = guard.get(type_name) else {
-        return Ok(HashMap::new());
-    };
-    let mut map: HashMap<String, Vec<(IndexId, Vec<u8>)>> = HashMap::new();
-    for param in model.pending_params() {
-        let mut indexes = vec![model.search_index(&param.name)];
-        if guard.text_rows().on {
-            indexes.extend(crate::text::text_index(model, param));
-        }
-        for index in indexes {
-            let rows = db.reader().index_scan_ids(
-                &index,
-                db.latest_ts(),
-                &Interval::all(),
-                Order::Asc,
-                None,
-            )?;
-            for row in rows {
-                let Some(id) = row.id.id_str() else {
-                    continue;
-                };
-                map.entry(id.to_string())
-                    .or_default()
-                    .push((index.clone(), row.key));
-            }
-        }
-    }
-    Ok(map)
-}
-
-fn backfill_batch(
-    db: &Database,
-    catalog: &RwLock<Catalog>,
-    type_name: &str,
-    ids: &[String],
-    watermark: Timestamp,
-    old_by_id: &HashMap<String, Vec<(IndexId, Vec<u8>)>>,
-) -> Result<(), CommitError> {
-    let mut tx = db.begin();
-    let guard = catalog.read().expect("catalog");
-    let model = guard
-        .get(type_name)
-        .map_err(|err| CommitError::Invalid(err.to_string()))?;
-    let mut staged = false;
-    for id in ids {
-        let Some(stored) = tx
-            .get(&model.tablet(), id, &model.by_id())
-            .map_err(|err| CommitError::Invalid(err.to_string()))?
-        else {
-            continue;
-        };
-        let Some(ts) = stored.ts else {
-            continue;
-        };
-        let keys = {
-            let host = crate::resolve::TxHost::new(&mut tx, &guard);
-            let mut keys = pending_index_keys(guard.path_model(), model, &stored.json, &host)
-                .unwrap_or_default();
-            if guard.text_rows().on {
-                keys.extend(crate::text::text_keys(
-                    model,
-                    model.pending_params(),
-                    &stored.json,
-                    id,
-                    guard.path_model(),
-                    &host,
-                ));
-            }
-            keys
-        };
-        let old_keys = old_by_id.get(id).cloned().unwrap_or_default();
-        if ts > watermark && old_keys.is_empty() {
-            continue;
-        }
-        let (added, removed) = changed_keys(&keys, &old_keys);
-        if added.is_empty() && removed.is_empty() {
-            continue;
-        }
-        // A key the resource keeps keeps its row. Written again, it would be a second row.
-        tx.stage_index(IndexPut {
-            tablet: model.tablet(),
-            id: id.clone(),
-            keys: added,
-            old_keys: removed,
-        })
-        .map_err(|err| CommitError::Invalid(err.to_string()))?;
-        staged = true;
-    }
-    drop(guard);
-    if staged {
-        db.commit(tx)?;
-    }
-    Ok(())
-}
-
-fn backfill_id(
-    db: &Database,
-    catalog: &RwLock<Catalog>,
-    type_name: &str,
-    id: &str,
-    watermark: Timestamp,
-    old_by_id: &HashMap<String, Vec<(IndexId, Vec<u8>)>>,
-) -> Result<(), FhirError> {
-    for attempt in 0..=MAX_OCC_FAILURES {
-        match backfill_batch(
-            db,
-            catalog,
-            type_name,
-            &[id.to_string()],
-            watermark,
-            old_by_id,
-        ) {
-            Ok(()) => return Ok(()),
-            Err(CommitError::Occ(_)) if attempt < MAX_OCC_FAILURES => continue,
-            Err(CommitError::Occ(err)) => return Err(FhirError::Conflict(format!("{err:?}"))),
-            Err(err) => return Err(FhirError::Storage(err.to_string())),
-        }
-    }
-    Err(FhirError::Conflict("backfill OCC retries exhausted".into()))
 }
 
 pub(crate) fn read_manifest(root: &Path) -> Result<Value, FhirError> {

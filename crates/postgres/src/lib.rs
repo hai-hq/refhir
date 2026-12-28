@@ -927,7 +927,8 @@ impl PostgresPersistence {
             // With a limit on an ascending scan the rows are read in chunks of a few more than the
             // limit, so a search for a page of matches does not read the whole range. A chunk can end
             // in the middle of a key's versions, so the next one starts again from that key, and
-            // grows if one key alone fills a chunk.
+            // grows if one key alone fills a chunk. A large limit is a page of a long read
+            // (`backfill.rs`), where twice the limit would read every row two times.
             let ts = i64_ts(read_timestamp)?;
             let ord = order_sql(order);
             let upper = if interval.end.is_some() {
@@ -937,7 +938,7 @@ impl PostgresPersistence {
             };
             let mut chunk = limit
                 .filter(|_| order == Order::Asc)
-                .map(|limit| limit.saturating_mul(2).saturating_add(16));
+                .map(|limit| limit.saturating_add(limit.min(1000)).saturating_add(16));
             let mut start = interval.start.clone();
             let mut live = LiveEntries::new(order, limit);
             // The count rides on the first chunk as a subquery Postgres runs once, so it costs no

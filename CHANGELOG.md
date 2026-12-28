@@ -117,6 +117,12 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   server runs these backfills as it starts, before it answers requests. The migration is
   forward-only. Back up the database first, as for any migration
   ([Schema migrations](docs/migrations.md)).
+- **The indexing that follows an upgrade reads each resource type once, in a bounded amount of
+  memory.** Before, the server read every resource of a type again for each job that waited for it,
+  and held all the index keys of the type in memory. Now one pass does the work of all the jobs, and
+  the memory does not grow with the number of resources. A database with many resources of one type
+  is ready sooner after an upgrade. If the server stops half way, the next start continues from there,
+  as before ([The indexing after an upgrade](docs/migrations.md#the-indexing-after-an-upgrade)).
 - **A live sorted search changes only the entries that a commit wrote.** Before, each write that
   touched a live query ran the whole search again. Now the server keeps the last result of a plain
   sorted search whose page holds every match. It searches only the resources that the commits

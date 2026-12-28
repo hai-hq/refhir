@@ -427,7 +427,7 @@ fn finish_parameters(
         let urls: Vec<String> = urls.iter().cloned().collect();
         store.insert_backfill(local_id, watermark, base, &urls)?;
     }
-    package::run_backfills(store, db, catalog)
+    crate::backfill::run_backfills(store, db, catalog)
 }
 
 fn project_terminology(
