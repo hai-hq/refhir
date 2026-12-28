@@ -7449,6 +7449,71 @@ mod cluster {
         );
     }
 
+    #[tokio::test]
+    async fn a_replica_and_its_primary_hold_a_connection_to_the_same_access() {
+        let cluster = pair(|_| {}).await;
+        // On the primary alone an update may create, which needs the scope to create. So the
+        // replica passes on an update that only the primary refuses, and only if it is told of
+        // the access.
+        cluster
+            .primary_catalog
+            .write()
+            .unwrap()
+            .set_update_create(true);
+        // The replica tries a mutation itself first, so it has to know the Patient.
+        create_on_primary(&cluster, "a1");
+        let db = cluster.replica_db.clone();
+        tokio::task::spawn_blocking(move || db.refresh().unwrap())
+            .await
+            .unwrap();
+        let addr = sync_gaps::serve(cluster.replica_app.clone()).await;
+        let mut changed = patient("a1");
+        changed["active"] = json!(false);
+        for (access, answer) in [
+            ("system/*.rs", "forbidden"),
+            ("system/*.ru", "forbidden"),
+            ("system/*.cru", "committed"),
+        ] {
+            let mut request =
+                tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(
+                    format!("ws://{addr}/sync"),
+                )
+                .unwrap();
+            request
+                .headers_mut()
+                .insert(crate::auth::ACCESS_HEADER, access.parse().unwrap());
+            let (mut socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+            let mutation = json!({"type": "Mutation", "requestId": 1, "udfPath": "Patient/update",
+                                  "args": {"id": "a1", "resource": changed}});
+            let before = cluster.primary_db.latest_ts();
+            socket
+                .send(Message::Text(mutation.to_string().into()))
+                .await
+                .unwrap();
+            let reply = next_json(&mut socket).await;
+            let said = reply["result"]["issue"][0]["code"]
+                .as_str()
+                .unwrap_or("committed");
+            assert_eq!(said, answer, "{access}: {reply}");
+            let wrote = cluster.primary_db.latest_ts() > before;
+            assert_eq!(wrote, answer == "committed", "{access}: {reply}");
+        }
+
+        // A request that is sent on takes the header with it, as it does the rest.
+        for (access, status) in [
+            ("system/*.ru", StatusCode::FORBIDDEN),
+            ("system/*.cru", StatusCode::OK),
+        ] {
+            let headers = [(crate::auth::ACCESS_HEADER, access)];
+            let before = cluster.primary_db.latest_ts();
+            let body = Some(patient("a1"));
+            let reply = call(&cluster.replica_app, "PUT", "/Patient/a1", body, &headers).await;
+            assert_eq!(reply.status, status, "{access}: {}", reply.body);
+            let wrote = cluster.primary_db.latest_ts() > before;
+            assert_eq!(wrote, status == StatusCode::OK, "{access}");
+        }
+    }
+
     /// What a replica recorded about itself, read back through it.
     async fn recorded_by(cluster: &Pair) -> (Vec<String>, Vec<Value>) {
         let usage = call(&cluster.replica_app, "GET", "/_usage", None, &[]).await;

@@ -1271,27 +1271,24 @@ async fn smart_guard(
             Err(response) => return response,
         }
     };
-    let record = match &resolved {
-        crate::auth::Caller::Known { record, .. } => record.clone(),
-        crate::auth::Caller::Refused(why) if path == "/mcp" => {
-            return crate::mcp::unauthorized(
-                &app,
-                request.headers(),
-                crate::auth::unauthorized(why),
-            );
+    let scopes = match resolved.scopes() {
+        Ok(Some(scopes)) => Arc::new(scopes.to_vec()),
+        Ok(None) => return crate::auth::unauthorized("a bearer token is required"),
+        Err(refusal) if path == "/mcp" => {
+            return crate::mcp::unauthorized(&app, request.headers(), refusal);
         }
-        crate::auth::Caller::Refused(why) => return crate::auth::unauthorized(why),
-        crate::auth::Caller::Open => {
-            return crate::auth::unauthorized("a bearer token is required")
-        }
+        Err(refusal) => return refusal,
     };
     // A caller refused for want of scope is still known, and the refusal is attributed to them.
-    if let Some(scope) = crate::governance::current() {
-        scope.set_identity(crate::auth::identity_of(&record));
+    // One that only a gateway vouches for has no identity.
+    if let (Some(scope), crate::auth::Caller::Known { record, .. }) =
+        (crate::governance::current(), &resolved)
+    {
+        scope.set_identity(crate::auth::identity_of(record));
     }
     let caller = Arc::new(crate::auth::RequestCaller::new(resolved));
     if path == "/sync" || path == "/mcp" {
-        match crate::auth::open_sync_session_for(&app, caller.caller.clone()) {
+        match crate::auth::open_sync_session_for(&app, request.headers(), caller.caller.clone()) {
             Ok(session) => {
                 request.extensions_mut().insert(session);
             }
@@ -1312,7 +1309,7 @@ async fn smart_guard(
     }
     // What is not answered by the engine is not de-identified, so a token held to that view may
     // not ask for it.
-    if crate::view::is_deidentified(&record.scopes) {
+    if crate::view::is_deidentified(&scopes) {
         if let Some(why) = crate::view::refused_path(&path) {
             return forbidden_response(&format!(
                 "this token is limited to the de-identified view, and {why}"
@@ -1326,7 +1323,6 @@ async fn smart_guard(
             return response;
         }
     }
-    let scopes = Arc::new(record.scopes.clone());
     crate::auth::REQUEST_CALLER
         .scope(
             caller,
@@ -1592,6 +1588,7 @@ async fn sync_ws(
             .map(|base| sync::Upstream {
                 url: crate::cluster::sync_url(base),
                 bearer: crate::auth::resolve_token(&headers, query.as_deref()),
+                access: headers.get(crate::auth::ACCESS_HEADER).cloned(),
                 tenant: app.config.tenant.clone(),
                 gateway_tokens: app.config.gateway_tokens.clone(),
                 max_message: app.config.max_request_bytes,

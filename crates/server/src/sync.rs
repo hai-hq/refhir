@@ -37,6 +37,9 @@ pub struct Upstream {
     pub url: String,
     /// The caller's bearer token, so the primary applies the same scopes.
     pub bearer: Option<String>,
+    /// What a gateway holds the caller to ([`crate::auth::ACCESS_HEADER`]), so the primary holds
+    /// them to it too.
+    pub access: Option<axum::http::HeaderValue>,
     /// The tenant this replica serves, which the primary checks against its own.
     pub tenant: Option<String>,
     /// The tokens this replica holds, the first of which the primary asks for too.
@@ -102,6 +105,11 @@ impl UpstreamLink {
                 .parse()
                 .map_err(|_| "the bearer token is not a valid header value".to_string())?;
             request.headers_mut().insert("Authorization", value);
+        }
+        if let Some(access) = &upstream.access {
+            request
+                .headers_mut()
+                .insert(crate::auth::ACCESS_HEADER, access.clone());
         }
         // Says that a replica is asking and which tenant it serves, as a forwarded request does.
         request.headers_mut().insert(
@@ -1068,7 +1076,9 @@ fn authorize(
     args: &Value,
     subscribe: bool,
 ) -> Result<Value, String> {
-    if path == "ImplementationGuide/$install" && session.is_none() {
+    if path == "ImplementationGuide/$install"
+        && !session.is_some_and(crate::auth::SyncSession::authenticated)
+    {
         return Err("ImplementationGuide/$install requires authentication".into());
     }
     let Some(session) = session else {

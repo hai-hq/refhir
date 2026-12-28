@@ -51,7 +51,8 @@ bind = "0.0.0.0:8080"
 # X-Refhir-Gateway-Token header, or it is refused with 401, whatever tenant it names and SMART or
 # not. Only /livez, /readyz and /healthz need none. Each has 16 characters or more
 # (`openssl rand -hex 32`). List two while you replace one. A replica sends the first to its primary,
-# so give every process the same ones. Prefer REFHIR_GATEWAY_TOKENS (comma-separated).
+# so give every process the same ones. Prefer REFHIR_GATEWAY_TOKENS (comma-separated). The gateway
+# can hold a caller to less than everything with the X-Refhir-Access header (docs/sync-protocol.md).
 # gateway_tokens = ["..."]
 # The most threads that run database and engine work at once, and how long an idle one waits for
 # work before it stops. Run a load test before you lower the cap. REFHIR_MAX_BLOCKING_THREADS,

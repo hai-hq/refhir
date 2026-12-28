@@ -641,9 +641,9 @@ impl DeliveryProbe {
 
 /// Who asks for an export (see `http::export_caller`).
 pub struct ExportCaller {
-    /// The client and user of the token, as text; `None` where authorization is off.
+    /// The client and user of the token, as text; `None` where there is no token.
     pub owner: Option<String>,
-    /// The token's scopes; `None` where authorization is off.
+    /// The scopes the caller is held to, by a token or `X-Refhir-Access`; `None` where neither is.
     pub scopes: Option<Vec<String>>,
 }
 
@@ -920,15 +920,18 @@ async fn export_job(
             .and_then(Value::as_str)
             .map(str::to_string)
     };
-    // A token with fewer scopes than the one that asked does not get what that one could read.
-    let covered = |job: &StoredJob| match job.request.get("scopes").and_then(Value::as_array) {
-        None => true,
-        Some(asked) => caller.scopes.as_ref().is_some_and(|scopes| {
-            asked
-                .iter()
-                .filter_map(Value::as_str)
-                .all(|scope| scopes.iter().any(|held| held == scope))
-        }),
+    // An export holds what the caller who asked could read. One held to fewer scopes, by a token or
+    // by `X-Refhir-Access`, does not get it, and one that records no scopes holds everything.
+    let covered = |job: &StoredJob| {
+        let asked = job.request.get("scopes").and_then(Value::as_array);
+        match (&caller.scopes, asked) {
+            (None, _) => true,
+            (Some(_), None) => false,
+            (Some(held), Some(asked)) => asked.iter().all(|scope| {
+                held.iter()
+                    .any(|held| scope.as_str() == Some(held.as_str()))
+            }),
+        }
     };
     match found {
         Ok(Some(job))
