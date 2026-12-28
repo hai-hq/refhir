@@ -115,8 +115,12 @@ socket is connected is not kept.
   notification for each later version that matches. Read the resource for its current state.
 - **`status` shows whether a rest-hook works.** When a notification fails for good, the server sets
   `status` to `error` and says why in `error`. It keeps sending new ones, and the next that gets
-  through sets `status` back to `active`. The server does not move `requested` to `active`, and it
-  never changes the `status` of a websocket Subscription.
+  through sets `status` back to `active`. The server does not move `requested` to `active`.
+- **`criteria` are read as a `GET` of the same URL.** Write a `+` in a value as `%2B`. If the server
+  cannot search by them (an unknown parameter, a date it cannot read), the write is refused with
+  `400`. When an upgrade or a package makes it unable to, `status` becomes `error` and `error` says
+  why, for a websocket Subscription too. See
+  [Subscriptions](/docs/guides/fhir-api/#subscriptions).
 - **`off` stops delivery.** Set `status` to `off` to pause a Subscription. What was waiting to be
   sent is dropped, and the server never changes a Subscription that is `off`.
 - **`channel.header` is sent with each rest-hook notification.** Each entry is `Name: value`, for

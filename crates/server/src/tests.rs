@@ -4842,7 +4842,13 @@ pub(crate) fn subscription_app() -> axum::Router {
 /// [`subscription_app`], and what holds its delivery back or says when it is done. Waiting for that
 /// is how a test shows that something did *not* happen, with no fixed sleep.
 pub(crate) fn probed_subscription_app() -> (axum::Router, crate::jobs::DeliveryProbe) {
-    let (db, catalog, store) = subscription_parts();
+    probed_app(subscription_parts())
+}
+
+/// [`probed_subscription_app`] over parts that a test has put something in, or keeps.
+pub(crate) fn probed_app(
+    (db, catalog, store): SubscriptionParts,
+) -> (axum::Router, crate::jobs::DeliveryProbe) {
     let delivery = crate::jobs::DeliveryProbe::default();
     let app = crate::app_with(
         db,
@@ -4864,12 +4870,14 @@ pub(crate) fn probed_subscription_app() -> (axum::Router, crate::jobs::DeliveryP
     (app, delivery)
 }
 
-/// What [`subscription_app`] serves.
-pub(crate) fn subscription_parts() -> (
+type SubscriptionParts = (
     Arc<Database>,
     Arc<RwLock<Catalog>>,
     Arc<dyn ConformanceStore>,
-) {
+);
+
+/// What [`subscription_app`] serves.
+pub(crate) fn subscription_parts() -> SubscriptionParts {
     // Tests run side by side, and a clock is too coarse to tell them apart.
     static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let package = std::env::temp_dir().join(format!(
@@ -4924,7 +4932,7 @@ pub(crate) fn hook_receiver(status: &'static str) -> (u16, std::sync::mpsc::Rece
 }
 
 /// Read the Subscription until `ready` is true of it, for as long as `seconds`.
-async fn subscription_where(
+pub(crate) async fn subscription_where(
     app: &axum::Router,
     id: &str,
     seconds: u64,

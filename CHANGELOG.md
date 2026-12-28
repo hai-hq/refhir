@@ -179,6 +179,17 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   gateway. With SMART off, such a host does not start without one of them.
 - **MCP without a token checks `Host`.** A request whose `Host` is not the server's own is refused
   with `403`. To serve `/mcp` without SMART on a domain name, set `public_url`.
+- **A Subscription whose criteria the server cannot search by is refused.** Such a write was accepted
+  with `201`, and the Subscription was never told of anything. Now it is a `400` with the reason the
+  same `GET` is refused with, such as an unknown parameter or a `_filter` over its limits, and
+  nothing is written. A Subscription with the `status` `off` is not checked until it is turned on
+  ([Subscriptions](docs/fhir-api.md#subscriptions)).
+- **Subscription criteria are read as a URL.** A `+` in them is now a space, and `%` with two
+  hexadecimal digits is the character it encodes, as in the same `GET`. Before, both were matched as
+  they were written. **If a Subscription you have stored has a plus or an escape in its criteria,
+  check it**: write a plus as `%2B`, and a percent sign as `%25`. A date with a time zone such as
+  `+01:00` is refused, and one that is stored goes to `error`. In a text or a code there is no error:
+  `Patient?phone=+15550100` now looks for a value that starts with a space, as the `GET` does.
 - **Searches have limits.** A `_filter` is at most 4096 bytes and 32 levels deep. A chain or `_has`
   has at most 4 links. `_offset` is at most 100000. A page includes at most 5000 resources. A
   FHIRPath expression is at most 64 KB and has a work budget. See
@@ -280,6 +291,16 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
 
 ### Fixed
 
+- **A stored Subscription that the server cannot match says so.** When a new release or a package made
+  the server refuse the criteria of a Subscription, it stayed `active` and was told of nothing. Now
+  its `status` becomes `error`, and `error` has the reason. The server looks for these when it
+  starts, and when a resource is written that such a Subscription could not be told of. So a
+  Subscription with a `_filter` over the new limits goes to `error` at the upgrade
+  ([Subscriptions](docs/fhir-api.md#subscriptions)).
+- **Encoded Subscription criteria match.** `Patient?_filter=active%20eq%20true` was accepted and never
+  matched, although the same `GET` found the Patients. The same was true of `/Patient?active=true`.
+  The scopes of the token that writes a Subscription were checked for the decoded criteria, and are
+  now checked for exactly what is matched.
 - **A write with `If-None-Match: *` does not replace a resource that is there.** The header, and a
   Bundle entry's `request.ifNoneMatch`, were ignored, so a client that asked to create a resource
   only if nothing had its id wrote over the one that did. Now such a `PUT` answers `412` and writes

@@ -217,19 +217,28 @@ pub fn operation(
     result.map_err(FhirError::Invalid)
 }
 
-fn subscribed_type(subscription: &Value) -> &str {
-    let criteria = subscription
-        .get("criteria")
-        .and_then(|value| value.as_str())
-        .unwrap_or("");
-    criteria
-        .split_once('?')
-        .map_or(criteria, |(type_name, _)| type_name)
-        .trim_start_matches('/')
+/// Refuses a Subscription whose criteria this server cannot search by. R4: a server that receives a
+/// Subscription SHOULD check that it is prepared to process it, and return an error if it is not.
+/// Accepted, it would be told of nothing, and never say so.
+///
+/// One that is `off` is not processed, so it is taken as it is and checked when it is turned on:
+/// criteria that worked before an upgrade can then still be turned off. Criteria that are missing
+/// or are not text are the validator's to refuse.
+fn subscription_supported(
+    catalog: &Catalog,
+    args: &Value,
+    subscription: &Value,
+) -> Result<(), FhirError> {
+    let text = |name: &str| subscription.get(name).and_then(Value::as_str);
+    if args.get(crate::run::DELIVERY_STATUS).is_some() || text("status") == Some("off") {
+        return Ok(());
+    }
+    match text("criteria") {
+        Some(criteria) => crate::search::Criteria::of_subscription(catalog, criteria).map(|_| ()),
+        None => Ok(()),
+    }
 }
 
-/// Validate a completed QuestionnaireResponse before it is stored.
-/// An archiver stores the body unchanged.
 /// A Subscription sends whatever matches its criteria to its endpoint, so the token that writes
 /// one must be allowed to search all of what it matches: the type, and the types its criteria
 /// reach through `_has` and chains. A token limited to one patient, or to part of a type, may
@@ -251,18 +260,13 @@ fn subscription_within_scopes(
         .get("criteria")
         .and_then(|value| value.as_str())
         .unwrap_or("");
-    let (type_name, query) = criteria.split_once('?').unwrap_or((criteria, ""));
-    let type_name = type_name.trim_start_matches('/');
+    let (type_name, params) = crate::search::read_criteria(criteria);
     if type_name.is_empty() {
         return Ok(());
     }
     let mut types = std::collections::BTreeSet::from([type_name.to_string()]);
     if let Ok(model) = catalog.get(type_name) {
-        types.extend(crate::search::reached_types(
-            catalog,
-            model,
-            &crate::patch::parse_query(query),
-        ));
+        types.extend(crate::search::reached_types(catalog, model, &params));
     }
     for type_name in types {
         if crate::scopes::reach(&scopes, &type_name, "search")? != crate::scopes::Reach::All {
@@ -275,6 +279,8 @@ fn subscription_within_scopes(
     Ok(())
 }
 
+/// Validate a completed QuestionnaireResponse before it is stored; an archiver stores the body
+/// unchanged. Refuse a Subscription that the caller may not write, or that the server cannot match.
 pub fn prepare_store(
     tx: &mut Transaction,
     catalog: &Catalog,
@@ -286,14 +292,8 @@ pub fn prepare_store(
         .and_then(|value| value.as_str())
         == Some("Subscription")
     {
-        if catalog.sdc_archiver() && subscribed_type(&resource) == "QuestionnaireResponse" {
-            return Err(FhirError::Invalid(
-                "this server archives QuestionnaireResponse and never returns one, so a \
-                 Subscription to them is never sent anything"
-                    .into(),
-            ));
-        }
         subscription_within_scopes(catalog, args, &resource)?;
+        subscription_supported(catalog, args, &resource)?;
         return Ok(resource);
     }
     if resource

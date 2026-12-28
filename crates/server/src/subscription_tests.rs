@@ -9,7 +9,10 @@ use futures_util::StreamExt;
 use serde_json::{json, Value};
 use tokio_tungstenite::tungstenite::Message;
 
-use crate::tests::{hook_receiver, probed_subscription_app, send, subscription_app};
+use crate::tests::{
+    hook_receiver, probed_app, probed_subscription_app, send, subscription_app, subscription_parts,
+    subscription_where,
+};
 
 async fn put(app: &axum::Router, resource: Value) {
     let uri = format!(
@@ -455,7 +458,7 @@ async fn a_subscription_that_is_turned_off_is_not_sent_what_waited_for_it() {
 
 #[tokio::test]
 async fn an_archiving_server_refuses_a_subscription_to_questionnaire_responses() {
-    let (db, catalog, store) = crate::tests::subscription_parts();
+    let (db, catalog, store) = subscription_parts();
     let app = crate::app_with(
         db,
         catalog,
@@ -503,4 +506,176 @@ async fn with_no_subscription_delivery_reads_no_commit_until_one_is_written() {
     put(&app, person("after", true, "Last")).await;
     let seen = up_to(requests, "after").await;
     assert_eq!(ids(&seen), ["after"]);
+}
+
+fn reason(outcome: &Value) -> &str {
+    outcome["issue"][0]["diagnostics"].as_str().unwrap()
+}
+
+#[tokio::test]
+async fn criteria_a_search_refuses_are_refused_with_its_reason_and_nothing_is_written() {
+    let app = subscription_app();
+    let working = subscription("working", "Patient?active=true", 1);
+    put(&app, working.clone()).await;
+    let nested = format!(
+        "Patient?_filter={}active%20eq%20true{}",
+        "(".repeat(33),
+        ")".repeat(33)
+    );
+    for criteria in [
+        "Patient?nope=1",
+        &nested,
+        "Patients?active=true",
+        // A `+` is a space in a URL, so this is no date. The search says to write `%2B`.
+        "Observation?date=ge2026-01-01T00:00:00+01:00",
+    ] {
+        let search = send(&app, "GET", &format!("/{criteria}"), None, None).await;
+        assert!(search.status.is_client_error(), "{criteria}");
+        for id in ["new", "working"] {
+            let refused = subscription(id, criteria, 1);
+            let uri = format!("/Subscription/{id}");
+            let reply = send(&app, "PUT", &uri, Some(refused), None).await;
+            assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{criteria}");
+            assert!(
+                reason(&reply.body).contains(reason(&search.body)),
+                "{criteria}: {}",
+                reply.body
+            );
+        }
+        let new = send(&app, "GET", "/Subscription/new", None, None).await;
+        assert_eq!(new.status, StatusCode::NOT_FOUND, "{criteria}");
+        let kept = send(&app, "GET", "/Subscription/working", None, None).await;
+        assert_eq!(kept.body["criteria"], working["criteria"], "{criteria}");
+    }
+    // One that is off is told of nothing anyway. It cannot be turned on.
+    let mut off = subscription("working", "Patient?nope=1", 1);
+    off["status"] = json!("off");
+    put(&app, off.clone()).await;
+    off["status"] = json!("active");
+    let on = send(&app, "PUT", "/Subscription/working", Some(off), None).await;
+    assert_eq!(on.status, StatusCode::BAD_REQUEST, "{}", on.body);
+}
+
+#[tokio::test]
+async fn criteria_match_what_a_get_of_the_same_url_finds() {
+    let (app, delivery) = probed_subscription_app();
+    let mut asked = Vec::new();
+    for (index, (criteria, expected)) in [
+        ("Patient?_filter=active%20eq%20true", ["yes"].as_slice()),
+        ("/Patient?active=true", &["yes"]),
+        ("Patient?name=van%20Dyk", &["van"]),
+        ("Patient?name=van+Dyk", &["van"]),
+        ("Patient?name=Zo%C3%AB", &["zoe"]),
+        // Not a URL as it is, and read as the text it is.
+        ("Patient?name=Zo\u{eb}", &["zoe"]),
+        ("Patient?identifier=a%26b", &["and"]),
+        ("Patient?identifier=a%2Bb", &["plus"]),
+        ("Patient?identifier=a+b", &["space"]),
+        // As a phone number starts: a space here, which no value starts with.
+        ("Patient?identifier=%2B1", &["dial"]),
+        ("Patient?identifier=+1", &[]),
+        ("Patient?identifier=5%25", &["percent"]),
+        ("Patient?identifier=5%", &["percent"]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (port, told) = hook_receiver("204 No Content");
+        put(&app, subscription(&format!("sub{index}"), criteria, port)).await;
+        asked.push((criteria, expected, told));
+    }
+    put(&app, person("yes", true, "Ann")).await;
+    put(&app, person("van", false, "van Dyk")).await;
+    put(&app, person("zoe", false, "Zo\u{eb}")).await;
+    for (id, value) in [
+        ("and", "a&b"),
+        ("plus", "a+b"),
+        ("space", "a b"),
+        ("percent", "5%"),
+        ("dial", "+1"),
+    ] {
+        let mut patient = person(id, false, "Ann");
+        patient["identifier"] = json!([{"system": "http://example.org/mrn", "value": value}]);
+        put(&app, patient).await;
+    }
+    delivery.caught_up().await;
+    for (criteria, expected, told) in asked {
+        let url = criteria.trim_start_matches('/').replace('\u{eb}', "%C3%AB");
+        let found = send(&app, "GET", &format!("/{url}"), None, None).await;
+        let found: Vec<Value> = found.body["entry"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|entry| entry["resource"].clone())
+            .collect();
+        assert_eq!(ids(&found), expected, "GET {criteria}");
+        let mut sent = Vec::new();
+        while sent.len() < expected.len() {
+            match told.recv_timeout(Duration::from_secs(8)) {
+                Ok(request) => sent.push(body(&request)),
+                Err(_) => break,
+            }
+        }
+        sent.extend(told.try_iter().map(|request| body(&request)));
+        assert_eq!(ids(&sent), expected, "{criteria}");
+    }
+}
+
+#[tokio::test]
+async fn a_stored_subscription_says_that_the_server_can_no_longer_search_by_its_criteria() {
+    let parts = subscription_parts();
+    let catalog = parts.1.clone();
+    // Stored by a release that took any criteria. Nothing is ever written of such a type.
+    let (port, never) = hook_receiver("204 No Content");
+    let old = subscription("old", "Patients?active=true", port);
+    refhir_fhir::import_resource(&parts.0, &catalog.read().unwrap(), &old).unwrap();
+    let (app, delivery) = probed_app(parts);
+    let in_error = |stored: &Value| stored["status"] == "error";
+    let marked = subscription_where(&app, "old", 20, in_error).await;
+    let error = marked["error"].as_str().unwrap();
+    assert!(error.contains("unknown resource type Patients"), "{error}");
+
+    let (port, hook) = hook_receiver("204 No Content");
+    put(&app, subscription("hook", "Patient?active=true", port)).await;
+    let (port, all) = hook_receiver("204 No Content");
+    put(&app, subscription("all", "Patient", port)).await;
+    let mut listener = subscription("socket", "Patient?active=true", 1);
+    listener["channel"] = json!({"type": "websocket"});
+    put(&app, listener).await;
+    let mut socket = socket(&app, "socket").await;
+    delivery.hold_sending(true);
+    put(&app, person("p1", true, "Ann")).await;
+    delivery.matched().await;
+
+    // A package takes the parameter away.
+    let before = catalog.read().unwrap().clone();
+    let without = before.compiled_parameters(&[]);
+    catalog.write().unwrap().set_parameters(without);
+    put(&app, person("p2", true, "Ben")).await;
+    let marked = subscription_where(&app, "hook", 20, in_error).await;
+    let error = marked["error"].as_str().unwrap();
+    assert!(
+        error.contains("unsupported search parameter active on Patient"),
+        "{error}"
+    );
+    subscription_where(&app, "socket", 20, in_error).await;
+    // What was matched before goes out, and does not say that all is well. Nor is it said twice.
+    delivery.hold_sending(false);
+    put(&app, person("p3", true, "Cat")).await;
+    delivery.caught_up().await;
+    let still = send(&app, "GET", "/Subscription/hook", None, None).await;
+    assert_eq!(still.body, marked);
+
+    // It is back, and so are they.
+    *catalog.write().unwrap() = before;
+    put(&app, person("p4", true, "Dan")).await;
+    for id in ["hook", "socket"] {
+        let well = subscription_where(&app, id, 20, |stored| stored["status"] == "active").await;
+        assert!(well.get("error").is_none(), "{well}");
+    }
+    assert_eq!(ids(&up_to(hook, "p4").await), ["p1", "p4"]);
+    assert_eq!(ids(&up_to(all, "p4").await), ["p1", "p2", "p3", "p4"]);
+    assert_eq!(frame(&mut socket).await["id"], "p1");
+    assert_eq!(frame(&mut socket).await["id"], "p4");
+    assert!(never.try_recv().is_err());
 }

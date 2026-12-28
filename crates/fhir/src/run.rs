@@ -32,7 +32,10 @@ use crate::search;
 /// write made for an AI client records (`_provenance`) are the server's too: a client that set the
 /// key could work pseudonyms back to names, and one that set the Provenance could name someone
 /// else as the writer.
-pub const CONTROL_ARGS: [&str; 8] = [
+///
+/// `_deliveryStatus` marks the server's own write of how a Subscription's delivery is going (see
+/// [`DELIVERY_STATUS`]).
+pub const CONTROL_ARGS: [&str; 9] = [
     "_readScopes",
     "_sdcArchiver",
     search::PATIENT_COMPARTMENT,
@@ -41,7 +44,13 @@ pub const CONTROL_ARGS: [&str; 8] = [
     crate::assume::ASSUMPTIONS,
     crate::deidentify::PSEUDONYM_KEY,
     PROVENANCE,
+    DELIVERY_STATUS,
 ];
+
+/// The argument the server puts on its own write of a Subscription's `status` and `error`. That
+/// write is made whatever the criteria are: it may be the one that says the server cannot search
+/// by them, which any other write of them is refused for.
+pub const DELIVERY_STATUS: &str = "_deliveryStatus";
 
 /// The argument the server puts on a write to have the engine record a Provenance for it in the
 /// same transaction: a Provenance with its `agent` (and anything else the server knows) filled

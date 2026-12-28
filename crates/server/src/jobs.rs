@@ -27,13 +27,13 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use refhir_database::feed::{self, Change, ReadLimits};
 use refhir_database::sink::Stored;
-use refhir_database::Database;
+use refhir_database::{Database, Transaction};
 use refhir_fhir::{Catalog, ConformanceStore, Criteria, FhirError, RunError};
 use refhir_persistence::{
     DocumentLogEntry, JobLease, JobStatus, JobStore, MemoryJobStore, PersistError, StoredJob,
     TimestampRange,
 };
-use refhir_types::{rfc3339, Interval, Order, Timestamp};
+use refhir_types::{rfc3339, IndexId, Interval, Order, Timestamp};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
@@ -1394,9 +1394,9 @@ type Watches = BTreeMap<String, Watch>;
 
 /// What a Subscription asks for.
 struct Watch {
-    /// The type and the query of its `criteria`.
+    /// The type its `criteria` name.
     type_name: String,
-    query: String,
+    criteria: String,
     /// What is stored, for its channel.
     subscription: Value,
     /// [`channel_of`] the Subscription.
@@ -1449,6 +1449,10 @@ type Notifications = BTreeMap<String, Vec<Note>>;
 /// A Subscription as it is now, and what it is sent.
 type Sending = (Value, Vec<Note>);
 
+/// The Subscriptions whose criteria the server cannot search by, by id: each as it was when that
+/// was found, and why.
+type Refused = BTreeMap<String, (Value, String)>;
+
 /// Whether the resource of a Subscription says it is not to be delivered.
 fn is_off(subscription: &Value) -> bool {
     subscription.get("status").and_then(Value::as_str) == Some("off")
@@ -1457,6 +1461,17 @@ fn is_off(subscription: &Value) -> bool {
 /// Whether its last notification failed for good.
 fn is_in_error(subscription: &Value) -> bool {
     subscription.get("status").and_then(Value::as_str) == Some("error")
+}
+
+/// Whether its `error` already gives `reason`, after the time [`failure`] puts before it. It may
+/// have been cut short.
+fn says(subscription: &Value, reason: &str) -> bool {
+    is_in_error(subscription)
+        && subscription
+            .get("error")
+            .and_then(Value::as_str)
+            .and_then(|error| error.split_once(": "))
+            .is_some_and(|(_, said)| !said.is_empty() && reason.starts_with(said))
 }
 
 fn channel_type(subscription: &Value) -> Option<&str> {
@@ -1479,10 +1494,9 @@ fn watch(watches: &mut Watches, id: &str, subscription: Option<Value>) {
         .get("criteria")
         .and_then(Value::as_str)
         .unwrap_or("");
-    let (type_name, query) = criteria.split_once('?').unwrap_or((criteria, ""));
     let watch = Watch {
-        type_name: type_name.to_string(),
-        query: query.to_string(),
+        type_name: refhir_fhir::read_criteria(criteria).0.to_string(),
+        criteria: criteria.to_string(),
         channel: channel_of(&subscription),
         subscription,
     };
@@ -1565,6 +1579,10 @@ fn resume(relay: &Relay) -> bool {
             return false;
         }
     };
+    if let Err(error) = refuse_stored(relay) {
+        tracing::warn!(%error, "could not read the Subscriptions; trying again");
+        return false;
+    }
     let mut progress = relay.progress.lock().expect("progress");
     if let Some(checkpoint) = stored.checkpoint {
         if checkpoint < progress.done {
@@ -1584,6 +1602,38 @@ fn resume(relay: &Relay) -> bool {
     drop(progress);
     relay.saved.lock().expect("saved").stored = stored;
     true
+}
+
+/// Says so in each stored Subscription whose criteria the server cannot search by. Run once, when
+/// delivery starts: the release before this one may have taken criteria that this one refuses. A
+/// package that changes what a parameter means is noticed when something of the type is written
+/// (see [`notify_commit`]).
+fn refuse_stored(relay: &Relay) -> Result<(), FhirError> {
+    let refused = {
+        let catalog = relay.catalog.read().expect("catalog");
+        let Ok(model) = catalog.get("Subscription") else {
+            return Ok(());
+        };
+        watches_at(relay.db.begin(), &model.by_id())?
+            .into_iter()
+            .filter_map(|(id, watch)| {
+                let error = Criteria::of_subscription(&catalog, &watch.criteria).err()?;
+                Some((id, (watch.subscription, error.to_string())))
+            })
+            .collect()
+    };
+    relay.refuse(refused);
+    Ok(())
+}
+
+/// The Subscriptions that are to be told of something, as `tx` sees them. `by_id` is the index of
+/// their ids.
+fn watches_at(mut tx: Transaction, by_id: &IndexId) -> Result<Watches, FhirError> {
+    let mut watches = Watches::new();
+    for row in tx.index_range(by_id, Interval::all())? {
+        watch(&mut watches, row.id.id_str().unwrap_or(""), Some(row.json));
+    }
+    Ok(watches)
 }
 
 /// Stores where delivery has got to: the commit it has matched, and for each Subscription with
@@ -1690,7 +1740,10 @@ fn notifications(
     changes: &[Change],
     watches: Option<Watches>,
 ) -> Result<(Option<Watches>, Vec<Sending>), FhirError> {
-    let Some((watches, due)) = matched(relay, from, changes, watches, None)? else {
+    let mut refused = Refused::new();
+    let found = matched(relay, from, changes, watches, None, &mut refused)?;
+    relay.refuse(refused);
+    let Some((watches, due)) = found else {
         return Ok((None, Vec::new()));
     };
     if due.is_empty() {
@@ -1751,7 +1804,9 @@ fn notifications_of(
     to: Timestamp,
 ) -> Result<(Vec<Note>, Timestamp), FhirError> {
     let (changes, through) = read_commits(&relay.db, from, to)?;
-    let found = matched(relay, from, &changes, None, Some(id))?;
+    let mut refused = Refused::new();
+    let found = matched(relay, from, &changes, None, Some(id), &mut refused)?;
+    relay.refuse(refused);
     let notes = found
         .and_then(|(_, mut due)| due.remove(id))
         .unwrap_or_default();
@@ -1760,13 +1815,15 @@ fn notifications_of(
 
 /// The notifications `changes` make, which are the commits after `from`, and the Subscriptions at
 /// the last of them. `watches` are the Subscriptions at `from`, if they are known. With `only`,
-/// the others are left out of it all. `None` is a server without the type.
+/// the others are left out of it all. Those that would be told something and cannot be, for their
+/// criteria, go to `refused`. `None` is a server without the type.
 fn matched(
     relay: &Relay,
     from: Timestamp,
     changes: &[Change],
     watches: Option<Watches>,
     only: Option<&str>,
+    refused: &mut Refused,
 ) -> Result<Option<(Watches, Notifications)>, FhirError> {
     let db = &*relay.db;
     let catalog = relay.catalog.read().expect("catalog");
@@ -1782,16 +1839,7 @@ fn matched(
             watch(&mut watches, id, stored.map(|stored| stored.json));
             watches
         }
-        (None, None) => {
-            let mut watches = Watches::new();
-            for row in db
-                .begin_at(from)
-                .index_range(&model.by_id(), Interval::all())?
-            {
-                watch(&mut watches, row.id.id_str().unwrap_or(""), Some(row.json));
-            }
-            watches
-        }
+        (None, None) => watches_at(db.begin_at(from), &model.by_id())?,
     };
     let mut due = Notifications::new();
     let mut parsed = ParsedCriteria::new();
@@ -1810,17 +1858,26 @@ fn matched(
                 watch(&mut watches, id, subscription);
             }
         }
-        notify_commit(db, &catalog, &watches, commit, &mut parsed, &mut due)?;
+        notify_commit(
+            db,
+            &catalog,
+            &watches,
+            commit,
+            &mut parsed,
+            &mut due,
+            refused,
+        )?;
     }
     Ok(Some((watches, due)))
 }
 
-/// The criteria of the Subscriptions of a step, by type and query, read against the catalog once.
-/// `None` is one the server cannot search with, which matches nothing.
-type ParsedCriteria = BTreeMap<(String, String), Option<Criteria>>;
+/// The criteria of the Subscriptions of a step, read against the catalog once, or why the server
+/// cannot search by them.
+type ParsedCriteria = BTreeMap<String, Result<Criteria, String>>;
 
-/// Adds to `due` what one commit notifies. The Subscriptions with the same criteria share the
-/// answer, so a list that many clients watch is matched once.
+/// Adds to `due` what one commit notifies, and to `refused` the Subscriptions to a type it wrote
+/// whose criteria match nothing because the server cannot search by them. The Subscriptions with
+/// the same criteria share the answer, so a list that many clients watch is matched once.
 fn notify_commit(
     db: &Database,
     catalog: &Catalog,
@@ -1828,16 +1885,13 @@ fn notify_commit(
     commit: &[DocumentLogEntry],
     parsed: &mut ParsedCriteria,
     due: &mut Notifications,
+    refused: &mut Refused,
 ) -> Result<(), FhirError> {
     let mut written = BTreeMap::<&str, Vec<(Value, Note)>>::new();
-    let mut matched = BTreeMap::<(&str, &str), Vec<Note>>::new();
+    let mut matched = BTreeMap::<&str, Result<Vec<Note>, String>>::new();
     let mut tx = None;
     for (id, watch) in watches {
         let type_name = watch.type_name.as_str();
-        // An archiver keeps QuestionnaireResponse from every read, so no notification carries one.
-        if type_name == "QuestionnaireResponse" && catalog.sdc_archiver() {
-            continue;
-        }
         let written = match written.entry(type_name) {
             Entry::Occupied(known) => known.into_mut(),
             Entry::Vacant(unknown) => unknown.insert(written_of(commit, type_name)),
@@ -1845,29 +1899,43 @@ fn notify_commit(
         if written.is_empty() {
             continue;
         }
-        let bodies = match matched.entry((type_name, watch.query.as_str())) {
+        let bodies = match matched.entry(&watch.criteria) {
             Entry::Occupied(known) => known.into_mut(),
             Entry::Vacant(unknown) => {
-                let mut bodies = Vec::new();
-                if watch.query.is_empty() {
-                    bodies.extend(written.iter().map(|(_, body)| body.clone()));
-                } else if let Some(criteria) = parsed
-                    .entry((watch.type_name.clone(), watch.query.clone()))
-                    .or_insert_with(|| {
-                        Criteria::parse(catalog, type_name, &jobs_query(&watch.query)).ok()
-                    })
-                {
-                    // The database as the commit left it.
-                    let tx = tx.get_or_insert_with(|| db.begin_at(commit[0].ts));
-                    for (resource, body) in written.iter() {
-                        match criteria.matches(tx, catalog, type_name, resource) {
-                            Ok(true) => bodies.push(body.clone()),
-                            Err(error @ FhirError::Storage(_)) => return Err(error),
-                            Ok(false) | Err(_) => {}
-                        }
+                let criteria = parsed.entry(watch.criteria.clone()).or_insert_with(|| {
+                    Criteria::of_subscription(catalog, &watch.criteria)
+                        .map_err(|error| error.to_string())
+                });
+                let bodies = match criteria {
+                    Err(reason) => Err(reason.clone()),
+                    // Every resource of the type, which needs no look at any of them.
+                    Ok(_) if !watch.criteria.contains('?') => {
+                        Ok(written.iter().map(|(_, body)| body.clone()).collect())
                     }
-                }
+                    Ok(criteria) => {
+                        // The database as the commit left it.
+                        let tx = tx.get_or_insert_with(|| db.begin_at(commit[0].ts));
+                        let mut bodies = Vec::new();
+                        for (resource, body) in written.iter() {
+                            match criteria.matches(tx, catalog, type_name, resource) {
+                                Ok(true) => bodies.push(body.clone()),
+                                Err(error @ FhirError::Storage(_)) => return Err(error),
+                                Ok(false) | Err(_) => {}
+                            }
+                        }
+                        Ok(bodies)
+                    }
+                };
                 unknown.insert(bodies)
+            }
+        };
+        let bodies = match bodies {
+            Ok(bodies) => bodies,
+            Err(reason) => {
+                if !says(&watch.subscription, reason) {
+                    refused.insert(id.clone(), (watch.subscription.clone(), reason.clone()));
+                }
+                continue;
             }
         };
         if !bodies.is_empty() {
@@ -1925,7 +1993,12 @@ fn send_notifications(relay: &Relay, sends: Vec<Sending>, from: Timestamp, to: T
     for (subscription, notes) in sends {
         let id = subscription.get("id").and_then(Value::as_str).unwrap_or("");
         match channel_type(&subscription) {
-            Some("websocket") => relay.sockets.notify(id, &notes),
+            Some("websocket") => {
+                // Only criteria the server could not search by put this channel in error.
+                if relay.sockets.notify(id, &notes) && is_in_error(&subscription) {
+                    relay.record(&Target::of(&subscription), Outcome::Delivered);
+                }
+            }
             Some("rest-hook") => relay
                 .outbox
                 .add(id, is_in_error(&subscription), notes, from, to),
@@ -2006,17 +2079,20 @@ impl Sockets {
         SocketListener { rx, waiting }
     }
 
-    fn notify(&self, id: &str, notes: &[Note]) {
+    /// Whether anyone was listening.
+    fn notify(&self, id: &str, notes: &[Note]) -> bool {
         let mut sockets = self.0.lock().expect("sockets");
         let Some(listeners) = sockets.get_mut(id) else {
-            return;
+            return false;
         };
         // Closed, or too far behind: either way not listening, and what would wait for it must
         // not grow without end.
         listeners.retain(|sender| Self::deliver(sender, notes));
-        if listeners.is_empty() {
+        let heard = !listeners.is_empty();
+        if !heard {
             sockets.remove(id);
         }
+        heard
     }
 
     /// Queues `notes` for one listener without waiting. `false` when it is not listening.
@@ -2033,18 +2109,6 @@ impl Sockets {
 
 #[cfg(test)]
 mod sockets_tests;
-
-pub(crate) fn jobs_query(query: &str) -> BTreeMap<String, String> {
-    let mut params = BTreeMap::new();
-    for pair in query.split('&') {
-        if pair.is_empty() {
-            continue;
-        }
-        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
-        refhir_fhir::add_param(&mut params, key.to_string(), value.to_string());
-    }
-    params
-}
 
 /// The least time between two fetches of the terminology URLs.
 const TERMINOLOGY_EVERY: Duration = Duration::from_secs(60);
@@ -2216,11 +2280,17 @@ impl Target {
 enum Outcome {
     Delivered,
     Failed(String),
+    /// There was none: the server cannot search by the criteria, for this reason.
+    Refused(String),
 }
 
 /// A failure that is recorded as it is: stamped with the time.
 fn failure(message: &str) -> Outcome {
-    Outcome::Failed(format!("{}: {message}", rfc3339(now_ms())))
+    Outcome::Failed(stamped(message))
+}
+
+fn stamped(message: &str) -> String {
+    format!("{}: {message}", rfc3339(now_ms()))
 }
 
 /// R4 `channel.header`: each entry is `Name: value`, and a name appears once.
@@ -2290,9 +2360,24 @@ impl Relay {
         Ok(live.map(|subscription| Target::of(&subscription)))
     }
 
+    /// Writes into each Subscription that the server cannot search by its criteria, and why.
+    fn refuse(&self, refused: Refused) {
+        for (subscription, reason) in refused.into_values() {
+            self.record(&Target::of(&subscription), Outcome::Refused(reason));
+        }
+    }
+
+    /// Whether the server can search by the criteria of `subscription`.
+    fn can_match(&self, subscription: &Value) -> bool {
+        let criteria = subscription.get("criteria").and_then(Value::as_str);
+        let catalog = self.catalog.read().expect("catalog");
+        Criteria::of_subscription(&catalog, criteria.unwrap_or("")).is_ok()
+    }
+
     /// Write how deliveries are going into the Subscription, as R4 intends: `status` becomes
-    /// `error` and `error` says why when a notification fails for good, and `status` returns to
-    /// `active` when one gets through after that.
+    /// `error` and `error` says why when a notification fails for good, or when the server cannot
+    /// search by the criteria, and `status` returns to `active` when a notification gets through
+    /// after that. One that was matched while the server still could says nothing of the next.
     ///
     /// What is stored now decides, not what it was when the notification was made. `off` is the
     /// client's to set and is never changed, and neither is a Subscription whose endpoint has
@@ -2318,18 +2403,29 @@ impl Relay {
             return;
         }
         let in_error = status == Some("error");
+        let failed = |message: String| {
+            let message: String = message.chars().take(ERROR_CHARS).collect();
+            (
+                "error",
+                vec![
+                    json!({"op": "add", "path": "/status", "value": "error"}),
+                    json!({"op": "add", "path": "/error", "value": message}),
+                ],
+            )
+        };
+        let mut patch = Vec::new();
         let (new_status, change) = match outcome {
-            Outcome::Failed(message) if !in_error => {
-                let message: String = message.chars().take(ERROR_CHARS).collect();
-                (
-                    "error",
-                    vec![
-                        json!({"op": "add", "path": "/status", "value": "error"}),
-                        json!({"op": "add", "path": "/error", "value": message}),
-                    ],
-                )
+            Outcome::Failed(message) if !in_error => failed(message),
+            // An edit may have given it criteria that the server can search by.
+            Outcome::Refused(reason)
+                if channel_of(&subscription) == target.channel && !says(&subscription, &reason) =>
+            {
+                if let Some(criteria) = subscription.get("criteria") {
+                    patch.push(json!({"op": "test", "path": "/criteria", "value": criteria}));
+                }
+                failed(stamped(&reason))
             }
-            Outcome::Delivered if in_error => (
+            Outcome::Delivered if in_error && self.can_match(&subscription) => (
                 "active",
                 vec![
                     json!({"op": "add", "path": "/status", "value": "active"}),
@@ -2338,7 +2434,6 @@ impl Relay {
             ),
             _ => return,
         };
-        let mut patch = Vec::new();
         if let Some(status) = status {
             patch.push(json!({"op": "test", "path": "/status", "value": status}));
         }
@@ -2346,7 +2441,7 @@ impl Relay {
             patch.push(json!({"op": "test", "path": "/channel/endpoint", "value": endpoint}));
         }
         patch.extend(change);
-        let args = json!({"id": target.id, "patch": patch});
+        let args = json!({"id": target.id, "patch": patch, refhir_fhir::DELIVERY_STATUS: true});
         match refhir_fhir::commit_operation(
             self.store.as_ref(),
             &self.db,
