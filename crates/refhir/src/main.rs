@@ -675,6 +675,7 @@ fn serve(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
         gateway_tokens: cfg.gateway_tokens,
         max_assumptions: cfg.max_assumptions,
         subscription_private_endpoints: cfg.subscription_private_endpoints,
+        subscription_allowed_endpoints: cfg.subscription_allowed_endpoints,
         subscription_retry: cfg.subscription_retry,
         deidentify: cfg.deidentify,
         mcp: cfg.mcp,

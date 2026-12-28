@@ -42,7 +42,7 @@ pub use http::{
     TenantApp, ASSUMPTIONS_HEADER, DEFAULT_MAX_ASSUMPTIONS, DEFAULT_MAX_REQUEST_BYTES,
     DEFAULT_PAGE_SIZE,
 };
-pub use jobs::{export_everything, HookRetry, SharedJobStore, EVENT_HEADER};
+pub use jobs::{export_everything, HookOrigin, HookRetry, SharedJobStore, EVENT_HEADER};
 pub use mcp::McpConfig;
 pub use search::{tenant_dir as search_tenant_dir, SearchBackend, SearchConfig};
 

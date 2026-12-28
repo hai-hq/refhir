@@ -1049,6 +1049,59 @@ fn a_replica_of_a_host_with_gateway_tokens_still_reaches_its_primary() {
     }
 }
 
+/// Both receivers are on this machine, and the host's settings list only one.
+#[test]
+fn a_tenant_delivers_to_a_private_endpoint_the_host_lists_and_to_no_other() {
+    let Some(admin) = admin_url("tenants host: listed endpoint") else {
+        return;
+    };
+    let (_database, app) = database_of_an_ordinary_role(&admin, "hosthooks");
+    let allowed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let other = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let hook = |listener: &std::net::TcpListener| {
+        format!("http://{}/hook", listener.local_addr().unwrap())
+    };
+    let dir = common::Scratch::new("host-hooks");
+    common::subscription_types(&dir.join("types"));
+    let config = dir.join("refhir.toml");
+    let origin = hook(&allowed).replace("/hook", "");
+    std::fs::write(
+        &config,
+        format!("[features]\nsubscription_allowed_endpoints = [\"{origin}\"]\n"),
+    )
+    .unwrap();
+    let mut host = Host::start("hooks", &app, &["--config", config.to_str().unwrap()]);
+    host.wait_ready();
+    let mut acme = create_body("acme");
+    acme["packages"] = json!([dir.join("types").to_str().unwrap()]);
+    let (status, body) = host.admin("POST", "/admin/tenants", Some(acme));
+    assert_eq!(status, 201, "{body}\n{}", host.log());
+    host.wait_serving("acme");
+
+    let tenant = format!("{}/t/acme", host.base());
+    for (id, endpoint) in [("other", hook(&other)), ("listed", hook(&allowed))] {
+        let subscription = json!({
+            "resourceType": "Subscription", "id": id, "status": "active", "criteria": "Patient",
+            "channel": {"type": "rest-hook", "endpoint": endpoint}
+        });
+        let url = format!("{tenant}/Subscription/{id}");
+        let (status, body) = call("PUT", &url, &[], Some(&subscription));
+        assert_eq!(status, 201, "{body}");
+    }
+    assert_eq!(put_patient(&host, "acme", "p1", "Told"), 201);
+    allowed.set_nonblocking(true).unwrap();
+    wait_until("the listed receiver being called", &host, || {
+        allowed.accept().is_ok()
+    });
+    wait_until("the other endpoint being refused", &host, || {
+        let (_, refused) = call("GET", &format!("{tenant}/Subscription/other"), &[], None);
+        let error = refused["error"].as_str().unwrap_or("");
+        error.ends_with(": the endpoint is not a public address")
+    });
+    other.set_nonblocking(true).unwrap();
+    assert!(other.accept().is_err());
+}
+
 #[test]
 fn a_tenant_that_failed_to_open_is_tried_again_without_a_restart() {
     let Some(admin) = admin_url("tenants host: retry") else {

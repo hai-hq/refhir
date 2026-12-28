@@ -224,6 +224,11 @@ release and the same settings.
   it in `X-Refhir-Gateway-Token`. A request without it is a `401` that is the same for a tenant that
   exists and one that does not, so a mistake in the network's rules opens nothing. Keep the host on
   a private network all the same.
+- **Subscription endpoints.** `[features] subscription_allowed_endpoints` is the host's, so it holds
+  for every tenant: whoever may write a Subscription in one can have notifications sent to a listed
+  origin. List the few receivers that need it, not `subscription_private_endpoints`, which would let
+  each tenant reach the rest of the host's network, and have a receiver check a credential of the
+  Subscription's own ([Subscriptions](fhir-api.md#subscriptions)).
 - **Each tenant's address.** `[tenants] public_url` (or `--public-url`) is the address tenants are
   reached at from outside, with `{tenant}` where the name goes (`https://{tenant}.fhir.example.com`,
   `https://fhir.example.com/t/{tenant}`), or the base that the path prefix is added to

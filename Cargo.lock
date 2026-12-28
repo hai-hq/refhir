@@ -2261,6 +2261,7 @@ dependencies = [
  "tower",
  "tracing",
  "ureq",
+ "url",
  "uuid",
 ]
 

@@ -661,6 +661,8 @@ pub struct FeaturesSection {
     pub sdc_archiver: Option<bool>,
     /// `[features] subscription_private_endpoints` in `refhir.toml.example`.
     pub subscription_private_endpoints: Option<bool>,
+    /// `[features] subscription_allowed_endpoints` in `refhir.toml.example`.
+    pub subscription_allowed_endpoints: Option<Vec<String>>,
 }
 
 /// `[subscriptions]`: how a failed rest-hook notification is tried again.
@@ -822,6 +824,8 @@ pub struct ResolvedConfig {
     pub sdc_archiver: bool,
     /// Whether a Subscription's rest-hook may send to a loopback or private address.
     pub subscription_private_endpoints: bool,
+    /// The origins a rest-hook may send to though they are at such an address.
+    pub subscription_allowed_endpoints: Vec<refhir_server::HookOrigin>,
     /// How a failed rest-hook notification is tried again.
     pub subscription_retry: refhir_server::HookRetry,
     /// Matches on the page of a search that names no `_count`; 0 is every match.
@@ -887,6 +891,7 @@ impl ResolvedConfig {
             trace_engine: false,
             sdc_archiver: false,
             subscription_private_endpoints: false,
+            subscription_allowed_endpoints: Vec::new(),
             subscription_retry: refhir_server::HookRetry::default(),
             default_page_size: refhir_server::DEFAULT_PAGE_SIZE,
             max_request_bytes: refhir_server::DEFAULT_MAX_REQUEST_BYTES,
@@ -1124,6 +1129,20 @@ impl ResolvedConfig {
         }
         if let Some(v) = file.features.subscription_private_endpoints {
             self.subscription_private_endpoints = v;
+        }
+        if let Some(origins) = &file.features.subscription_allowed_endpoints {
+            self.subscription_allowed_endpoints = origins
+                .iter()
+                .enumerate()
+                .map(|(at, origin)| {
+                    refhir_server::HookOrigin::parse(origin).map_err(|err| {
+                        format!(
+                            "[features] subscription_allowed_endpoints: entry {} {err}",
+                            at + 1
+                        )
+                    })
+                })
+                .collect::<Result<_, _>>()?;
         }
         let retry = &file.subscriptions;
         if let Some(attempts) = retry.retry_attempts {
@@ -1953,6 +1972,24 @@ mod tests {
         apply_env(&mut cfg).unwrap();
         assert!(!cfg.allow_unauthenticated);
         std::env::remove_var("REFHIR_ALLOW_UNAUTHENTICATED");
+    }
+
+    #[test]
+    fn a_bad_entry_in_the_list_of_subscription_endpoints_is_refused() {
+        let apply = |text: &str| {
+            let file: FileConfig = toml::from_str(text).unwrap();
+            let mut cfg = ResolvedConfig::defaults();
+            cfg.apply_file(&file)
+                .map(|_| cfg.subscription_allowed_endpoints.len())
+        };
+        assert_eq!(apply(""), Ok(0));
+        let list = "[features]\nsubscription_allowed_endpoints = [\"http://ops.internal:3301\"";
+        assert_eq!(apply(&format!("{list}]\n")), Ok(1));
+        let err = apply(&format!("{list}, \"http://ops.internal:3301/hooks\"]\n")).unwrap_err();
+        assert!(
+            err.contains("[features] subscription_allowed_endpoints: entry 2"),
+            "{err}"
+        );
     }
 
     #[test]

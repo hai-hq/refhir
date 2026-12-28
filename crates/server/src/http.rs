@@ -104,6 +104,9 @@ pub struct ServerConfig {
     /// what only it can reach (a cloud metadata service, an admin port, the database). Turn it on
     /// only where every receiver is on your own network.
     pub subscription_private_endpoints: bool,
+    /// The origins a rest-hook may send to though they are at such an address. Every other
+    /// endpoint is judged as `subscription_private_endpoints` says.
+    pub subscription_allowed_endpoints: Vec<crate::HookOrigin>,
     /// How a failed rest-hook notification is tried again.
     pub subscription_retry: crate::jobs::HookRetry,
     /// The most assumptions one write may carry: queries the write rests on, each re-run in the
@@ -191,6 +194,7 @@ impl Default for ServerConfig {
             max_request_bytes: DEFAULT_MAX_REQUEST_BYTES,
             gateway_tokens: None,
             subscription_private_endpoints: false,
+            subscription_allowed_endpoints: Vec::new(),
             subscription_retry: crate::jobs::HookRetry::default(),
             max_assumptions: DEFAULT_MAX_ASSUMPTIONS,
             deidentify: None,

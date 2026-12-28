@@ -81,6 +81,16 @@ one and restart each process, change the gateway to send the new one, then take 
 primary, with the writes it forwards, `/sync` mutations, tenant changes and the commit stream. So when
 you take the old token out, restart the replicas before the primary.
 
+## Subscription endpoints (`[features]`)
+
+A Subscription's `rest-hook` sends only to public addresses. These settings, in the file only, say
+what else it may reach. See [Subscriptions](fhir-api.md#subscriptions).
+
+| Key | Default | Meaning |
+|---|---|---|
+| `subscription_allowed_endpoints` | `[]` | Origins (`"http://ops.internal:3301"`: scheme, host and port, compared exactly) that are sent to though they are at a private address. This is the one to use for receivers on your own network. An entry that is not an origin stops the start |
+| `subscription_private_endpoints` | `false` | Send to any address at all, so whoever may write a Subscription can have the server call whatever the server can reach |
+
 ## Subscription retries (`[subscriptions]`)
 
 These settings control how the server tries a failed `rest-hook` notification again. For the

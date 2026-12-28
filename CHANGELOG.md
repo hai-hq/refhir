@@ -22,6 +22,14 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   server with a token starts on any address without `allow_unauthenticated`. A replica sends the first
   of its tokens to its primary. A token under 16 characters stops the start. The default is none, and
   nothing changes. See [Gateway tokens](docs/configuration.md#gateway-tokens).
+- **A Subscription can send to the receivers you name on your own network, and to nothing else there.**
+  `[features] subscription_allowed_endpoints` is a list of origins, such as
+  `["http://ops.internal:3301"]`, that a `rest-hook` may send to although they are at a private
+  address. The scheme, the host and the port must all match, in the URL as it is dialled, and every
+  other endpoint must be public as before. Until now the only way to reach one such receiver was
+  `subscription_private_endpoints`, which lets whoever may write a Subscription reach every address
+  the server can. That setting works as it did; the list is the one to use. See
+  [Subscriptions](docs/fhir-api.md#subscriptions).
 - **`/healthz?verbose=1` shows the state of the search index.** With `backend = "tantivy"`, the
   `search` part says whether the index is ready, its lag, the plain searches that the index and
   the database answered, and how long the first build took

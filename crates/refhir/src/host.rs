@@ -1112,6 +1112,7 @@ impl Manager {
             gateway_tokens: self.cfg.gateway_tokens.clone(),
             max_assumptions: self.cfg.max_assumptions,
             subscription_private_endpoints: self.cfg.subscription_private_endpoints,
+            subscription_allowed_endpoints: self.cfg.subscription_allowed_endpoints.clone(),
             subscription_retry: self.cfg.subscription_retry,
             jobs: Some(refhir_server::SharedJobStore::new(Arc::new(
                 persistence.clone(),
