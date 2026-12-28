@@ -1547,7 +1547,7 @@ mod tests {
         assert_eq!(
             stored(
                 &mut operator,
-                "SELECT concat_ws(' ', instance_id, package_id, url, status) \
+                "SELECT concat_ws(' ', instance_id, package_id, url, status) COLLATE \"C\" \
                  FROM search_parameters ORDER BY 1"
             ),
             [
@@ -1561,6 +1561,7 @@ mod tests {
             stored(
                 &mut operator,
                 "SELECT concat_ws(' ', b.instance_id, b.package_id, b.tablet, b.done, l.url) \
+                     COLLATE \"C\" \
                  FROM index_backfills b JOIN backfill_parameter l \
                      ON l.instance_id = b.instance_id AND l.backfill_id = b.id ORDER BY 1"
             ),
