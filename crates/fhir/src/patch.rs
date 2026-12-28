@@ -353,7 +353,7 @@ fn decode(text: &str) -> String {
     while index < bytes.len() {
         if bytes[index] == b'%' && index + 2 < bytes.len() {
             if let Ok(byte) = u8::from_str_radix(
-                std::str::from_utf8(&bytes[index + 1..index + 3]).unwrap_or("00"),
+                std::str::from_utf8(&bytes[index + 1..index + 3]).unwrap_or(""),
                 16,
             ) {
                 out.push(byte);

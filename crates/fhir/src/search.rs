@@ -22,7 +22,7 @@ mod audit_tests;
 mod criteria;
 mod index;
 mod text_scan;
-pub use criteria::Criteria;
+pub use criteria::{read_criteria, Criteria};
 pub use index::{
     compartment_term, derived_terms, id_term_prefix, is_key_term, key_term, key_term_range,
     sort_term_prefix, with_route, AccessFilter, IdPage, KeyRanges, Route, RouteCounters, RouteKind,

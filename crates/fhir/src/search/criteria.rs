@@ -29,7 +29,37 @@ struct Chain {
     targets: Vec<(String, Query)>,
 }
 
+/// The type a Subscription's `criteria` name, and the parameters of its query. R4 gives criteria
+/// "the same interpretation as if they were appended to the base URL and submitted using the REST
+/// API", so they are read as that URL is: a `%` escape is decoded, and a `+` is a space.
+///
+/// The write of a Subscription and its delivery both read them here, so that what the scopes of a
+/// token are checked for is what is matched.
+pub fn read_criteria(criteria: &str) -> (&str, BTreeMap<String, String>) {
+    let (type_name, query) = criteria.split_once('?').unwrap_or((criteria, ""));
+    (
+        type_name.trim_start_matches('/'),
+        crate::patch::parse_query(query),
+    )
+}
+
 impl Criteria {
+    /// What a Subscription's `criteria` match on this server. The error is `Invalid`, and says why
+    /// it cannot search by them, in the words the search itself is refused with.
+    pub fn of_subscription(catalog: &Catalog, criteria: &str) -> Result<Self, FhirError> {
+        let (type_name, params) = read_criteria(criteria);
+        if catalog.deny_response_read(type_name).is_err() {
+            return Err(FhirError::Invalid(
+                "this server archives QuestionnaireResponse and never returns one, so a \
+                 Subscription to them is never sent anything"
+                    .into(),
+            ));
+        }
+        Self::parse(catalog, type_name, &params).map_err(|error| {
+            FhirError::Invalid(format!("the server cannot search by the criteria: {error}"))
+        })
+    }
+
     /// Reads `params` as the search of `type_name` they are. What that search refuses is refused
     /// here: an unknown parameter, or a value its parameter cannot read.
     pub fn parse(

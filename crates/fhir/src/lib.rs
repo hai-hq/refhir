@@ -84,13 +84,15 @@ pub use prepared::{install_prepared, write_prepared, PreparedBundle, BUNDLE_FILE
 pub use refhir_persistence::ConformanceStore;
 pub use run::{
     binary_readable, dispatch, import_resource, run, stage_import, stage_transaction,
-    stamp_stored_json, RunError, RunResult, CONTROL_ARGS, MAX_OCC_FAILURES, PROVENANCE,
+    stamp_stored_json, RunError, RunResult, CONTROL_ARGS, DELIVERY_STATUS, MAX_OCC_FAILURES,
+    PROVENANCE,
 };
 pub use scopes::{narrow_scopes, scope_allows, ResourceScope};
 pub use sdc::criteria_within_scopes;
 pub use search::{
-    add_param, definitions_stamp, join_repeated, resource_in_compartment, take_search_work,
-    Criteria, SortOrder, Work as SearchWork, AND, DEFAULT_COUNT, HANDLING, PATIENT_COMPARTMENT,
+    add_param, definitions_stamp, join_repeated, read_criteria, resource_in_compartment,
+    take_search_work, Criteria, SortOrder, Work as SearchWork, AND, DEFAULT_COUNT, HANDLING,
+    PATIENT_COMPARTMENT,
 };
 pub use submit::submission_writes;
 

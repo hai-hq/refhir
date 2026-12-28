@@ -5183,18 +5183,24 @@ pub(crate) fn subscription_app() -> axum::Router {
 /// [`subscription_app`], and what holds its delivery back or says when it is done. Waiting for that
 /// is how a test shows that something did *not* happen, with no fixed sleep.
 pub(crate) fn probed_subscription_app() -> (axum::Router, crate::jobs::DeliveryProbe) {
+    probed_app(subscription_parts())
+}
+
+/// [`probed_subscription_app`] over parts that a test has put something in, or keeps.
+pub(crate) fn probed_app(parts: SubscriptionParts) -> (axum::Router, crate::jobs::DeliveryProbe) {
     // Retries a moment apart, so a test that waits for a Subscription to fail is quick.
-    retrying_subscription_app(crate::jobs::HookRetry {
+    let retry = crate::jobs::HookRetry {
         attempts: 8,
         backoff: Duration::from_millis(100),
         max_backoff: Duration::from_millis(400),
-    })
+    };
+    retrying_app(parts, retry)
 }
 
-fn retrying_subscription_app(
+fn retrying_app(
+    (db, catalog, store): SubscriptionParts,
     subscription_retry: crate::jobs::HookRetry,
 ) -> (axum::Router, crate::jobs::DeliveryProbe) {
-    let (db, catalog, store) = subscription_parts();
     let delivery = crate::jobs::DeliveryProbe::default();
     let app = crate::app_with(
         db,
@@ -5211,12 +5217,14 @@ fn retrying_subscription_app(
     (app, delivery)
 }
 
-/// What [`subscription_app`] serves.
-pub(crate) fn subscription_parts() -> (
+type SubscriptionParts = (
     Arc<Database>,
     Arc<RwLock<Catalog>>,
     Arc<dyn ConformanceStore>,
-) {
+);
+
+/// What [`subscription_app`] serves.
+pub(crate) fn subscription_parts() -> SubscriptionParts {
     // Tests run side by side, and a clock is too coarse to tell them apart.
     static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let package = std::env::temp_dir().join(format!(
@@ -5271,7 +5279,7 @@ pub(crate) fn hook_receiver(status: &'static str) -> (u16, std::sync::mpsc::Rece
 }
 
 /// Read the Subscription until `ready` is true of it, for as long as `seconds`.
-async fn subscription_where(
+pub(crate) async fn subscription_where(
     app: &axum::Router,
     id: &str,
     seconds: u64,
@@ -5595,11 +5603,12 @@ async fn a_client_edit_wins_over_the_status_write_and_stops_the_retries() {
 async fn commits_do_not_use_up_the_retries() {
     let (port, requests) = hook_receiver("500 Internal Server Error");
     // None of the retries is due before the test is over, however slow the machine.
-    let (app, delivery) = retrying_subscription_app(crate::jobs::HookRetry {
+    let retry = crate::jobs::HookRetry {
         attempts: 8,
         backoff: Duration::from_secs(600),
         max_backoff: Duration::from_secs(600),
-    });
+    };
+    let (app, delivery) = retrying_app(subscription_parts(), retry);
     let created = put(
         &app,
         json!({

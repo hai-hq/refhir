@@ -1162,6 +1162,26 @@ it:
   does not go out after a change to `channel.type`, `channel.endpoint`, or `criteria`. A change to
   `channel.header` applies to it.
 
+**How criteria are read.** As the same `GET`: R4 gives criteria "the same interpretation as if they
+were appended to the base URL". A `%` escape is decoded, `&` ends a parameter unless it is written
+`%26`, and a `+` is a space. Write a plus as `%2B` (`Observation?date=ge2026-01-01T00:00:00%2B01:00`)
+and a percent sign as `%25`. A `/` before the type is allowed, and so is text outside ASCII that is
+not escaped.
+
+**Criteria the server cannot search by** match nothing, so it says so:
+
+- A write of a Subscription with such criteria is refused with `400`, and the message is the one the
+  `GET` is refused with: an unknown type or parameter, a value that its parameter cannot read, a
+  `_filter` over its [limits](#limits-on-expressions). Nothing is written. A Subscription whose
+  `status` is `off` is told of nothing, so it is taken as it is, and checked when it is turned on.
+- One that is stored already gets `status` `error`, with the reason in `error`. The server looks for
+  these when it starts, since a new release can refuse what the one before it took. It also does so
+  when a resource of the type is written that such a Subscription could not be told of, since a
+  package can change or remove a parameter.
+- To mend it, write criteria that the server can search by, and set `status` to `active`. If the
+  server can search by them again as they are, the next notification that gets through does that.
+  What was written in between is not notified: search for it with `_lastUpdated`.
+
 **Who may write one.** A Subscription is sent everything its criteria match. So with SMART, the
 token that writes one, or opens its `$websocket`, must be allowed to search all of that without a
 query limit. That is the criteria's type, the type of each `_has`, and every type that a chained
@@ -1333,7 +1353,8 @@ implemented). Frames from the client are ignored. The route is a `404` unless `{
 the criteria reach, as for a token that writes a Subscription. One Subscription can have several
 sockets. A notification made while no socket is connected is lost. When the server makes more
 notifications, it disconnects a client that is more than 1024 notifications behind. Delivery does not
-wait for a slow client. `status` never changes for this channel, since there is no delivery to fail.
+wait for a slow client. There is no delivery to fail, so `status` becomes `error` for this channel
+only when the server cannot search by the `criteria`.
 
 R5 topic-based Subscriptions (`SubscriptionTopic`) are not supported.
 

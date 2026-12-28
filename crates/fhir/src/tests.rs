@@ -11574,6 +11574,9 @@ mod or_and_iterate {
             crate::patch::parse_query("status=free,busy&status=free&_include=a&_include=b");
         assert_eq!(params["status"], "free,busy\u{1f}free");
         assert_eq!(params["_include"], "a,b");
+        // A `%` that begins no escape is itself, as it is in a `GET`.
+        let params = crate::patch::parse_query("code=5%25&name=5%a\u{eb}");
+        assert_eq!((&*params["code"], &*params["name"]), ("5%", "5%a\u{eb}"));
     }
 
     fn entries(harness: &Harness, type_name: &str, args: Value) -> Vec<(String, String)> {

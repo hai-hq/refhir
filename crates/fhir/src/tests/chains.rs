@@ -254,16 +254,29 @@ fn a_chain_with_no_type_follows_what_its_parameter_refers_to() {
 #[test]
 fn a_subscription_needs_the_scope_for_every_type_its_chain_can_refer_to() {
     let harness = r4();
-    let write_as = |scopes: &str| {
+    let write = |status: &str, criteria: &str, scopes: &str| {
         let scopes: Vec<&str> = scopes.split(' ').collect();
         let args = json!({"_readScopes": scopes, "resource": {
-            "resourceType": "Subscription", "status": "requested", "reason": "x",
-            "criteria": "Encounter?subject.name=Ann",
+            "resourceType": "Subscription", "status": status, "reason": "x",
+            "criteria": criteria,
             "channel": {"type": "websocket"}
         }});
         run_op(&harness, "Subscription/create", &args)
     };
+    let write_as = |scopes: &str| write("requested", "Encounter?subject.name=Ann", scopes);
     let error = write_as("user/Subscription.c user/Encounter.rs user/Patient.rs").unwrap_err();
     assert!(error.to_string().contains("search of Group"), "{error}");
     write_as("user/Subscription.c user/Encounter.rs user/Patient.rs user/Group.rs").unwrap();
+
+    // One whose chain is longer than this release takes can still be turned off, and not on.
+    let long = "Encounter?part-of.part-of.part-of.part-of.part-of.status=planned";
+    let error = write("active", long, "user/*.cruds").unwrap_err();
+    assert!(error.to_string().contains("chain or _has links"), "{error}");
+    write("off", long, "user/*.cruds").unwrap();
+    // What can be read is still held to the scopes.
+    let error = write("off", "Encounter?subject.name=Ann", "user/Subscription.c").unwrap_err();
+    assert!(
+        matches!(error, RunError::Fhir(FhirError::Forbidden(_))),
+        "{error}"
+    );
 }
