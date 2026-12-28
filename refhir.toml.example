@@ -43,9 +43,17 @@ bind = "0.0.0.0:8080"
 # max_bundle_entries = 10000
 # Without SMART, a bind other than loopback lets anyone who reaches the server read, change and
 # delete every resource, so the server refuses to start that way unless this says a gateway in
-# front decides who gets through. REFHIR_ALLOW_UNAUTHENTICATED. The gateway can hold a caller to
-# less than everything with the X-Refhir-Access header (docs/sync-protocol.md).
+# front decides who gets through. REFHIR_ALLOW_UNAUTHENTICATED. Prefer gateway_tokens, with which
+# the server starts without this. A server of every tenant ([tenants] serve_all) with SMART on starts
+# with neither, and then serves no tenant that has SMART off.
 # allow_unauthenticated = false
+# The secrets of the gateway in front: every request must carry one of them in the
+# X-Refhir-Gateway-Token header, or it is refused with 401, whatever tenant it names and SMART or
+# not. Only /livez, /readyz and /healthz need none. Each has 16 characters or more
+# (`openssl rand -hex 32`). List two while you replace one. A replica sends the first to its primary,
+# so give every process the same ones. Prefer REFHIR_GATEWAY_TOKENS (comma-separated). The gateway
+# can hold a caller to less than everything with the X-Refhir-Access header (docs/sync-protocol.md).
+# gateway_tokens = ["..."]
 # The most threads that run database and engine work at once, and how long an idle one waits for
 # work before it stops. Run a load test before you lower the cap. REFHIR_MAX_BLOCKING_THREADS,
 # REFHIR_BLOCKING_KEEP_ALIVE_SECONDS.
@@ -248,8 +256,11 @@ trace_engine = false
 sdc_archiver = false
 # A Subscription's rest-hook sends only to public addresses: a name that resolves to a loopback,
 # private, link-local or other internal address is refused as it is connected to, so whoever may
-# write a Subscription cannot make the server call what only it can reach. Set this to true only
-# where every receiver is on your own network.
+# write a Subscription cannot make the server call what only it can reach. Receivers on your own
+# network are named here, each as a scheme, a host and a port. Those are sent to whatever their
+# address is, and nothing else that is not public.
+# subscription_allowed_endpoints = ["http://ops.internal:3301"]
+# Every address, for everyone who may write a Subscription. Use the list above instead.
 subscription_private_endpoints = false
 
 [subscriptions]

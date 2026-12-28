@@ -42,6 +42,8 @@ pub struct Upstream {
     pub access: Option<axum::http::HeaderValue>,
     /// The tenant this replica serves, which the primary checks against its own.
     pub tenant: Option<String>,
+    /// The tokens this replica holds, the first of which the primary asks for too.
+    pub gateway_tokens: Option<crate::GatewayTokens>,
     /// The largest message this replica's own socket takes, and so the largest answer it reads
     /// from the primary's (see [`socket_cap`]).
     pub max_message: usize,
@@ -118,6 +120,11 @@ impl UpstreamLink {
             if let Ok(value) = tenant.parse() {
                 request.headers_mut().insert(crate::cluster::TENANT, value);
             }
+        }
+        if let Some(tokens) = &upstream.gateway_tokens {
+            request
+                .headers_mut()
+                .insert(crate::GATEWAY_HEADER, tokens.own().clone());
         }
         // The primary's answer echoes what was written, so it is as large as the request may be.
         let config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()

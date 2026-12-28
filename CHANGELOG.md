@@ -24,6 +24,24 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   refused with `400`. Without the header nothing changes. Only a gateway that nothing else can go
   around may be trusted to send it
   ([Held to what a gateway says](docs/sync-protocol.md#held-to-what-a-gateway-says)).
+- **A gateway in front can prove itself with a token.** With `[server] gateway_tokens` (or
+  `REFHIR_GATEWAY_TOKENS`) set, every request to the FHIR listener must carry one of them in the
+  `X-Refhir-Gateway-Token` header: REST, `/metadata`, GraphQL, MCP, `/sync`, Subscription WebSockets,
+  the commit stream, and the admin API on that listener. Any other request gets a `401` that says
+  nothing of the tenant it named. `/livez`, `/readyz` and `/healthz` stay open. Before, a server
+  without SMART knew its gateway only by where it was on the network, so one wrong firewall rule
+  opened every record. Several tokens are accepted at once, so one can be replaced with no stop. A
+  server with a token starts on any address without `allow_unauthenticated`. A replica sends the first
+  of its tokens to its primary. A token under 16 characters stops the start. The default is none, and
+  nothing changes. See [Gateway tokens](docs/configuration.md#gateway-tokens).
+- **A Subscription can send to the receivers you name on your own network, and to nothing else there.**
+  `[features] subscription_allowed_endpoints` is a list of origins, such as
+  `["http://ops.internal:3301"]`, that a `rest-hook` may send to although they are at a private
+  address. The scheme, the host and the port must all match, in the URL as it is dialled, and every
+  other endpoint must be public as before. Until now the only way to reach one such receiver was
+  `subscription_private_endpoints`, which lets whoever may write a Subscription reach every address
+  the server can. That setting works as it did; the list is the one to use. See
+  [Subscriptions](docs/fhir-api.md#subscriptions).
 - **`/healthz?verbose=1` shows the state of the search index.** With `backend = "tantivy"`, the
   `search` part says whether the index is ready, its lag, the plain searches that the index and
   the database answered, and how long the first build took
@@ -152,7 +170,9 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
 - **Proxy hops need trusted peers on a public bind.** `[server.proxy] trusted_hops` without
   `trusted_peers` stops a start on a bind other than loopback.
 - **A host on a public bind does not serve an existing tenant without SMART.** Such a tenant answers
-  `503` until you set `allow_unauthenticated`.
+  `503` until you set `allow_unauthenticated` or give the host a
+  [gateway token](docs/configuration.md#gateway-tokens), which is the better of the two behind a
+  gateway. With SMART off, such a host does not start without one of them.
 - **MCP without a token checks `Host`.** A request whose `Host` is not the server's own is refused
   with `403`. To serve `/mcp` without SMART on a domain name, set `public_url`.
 - **Searches have limits.** A `_filter` is at most 4096 bytes and 32 levels deep. A chain or `_has`

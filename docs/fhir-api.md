@@ -1063,10 +1063,28 @@ The endpoint must be a public address. The addresses its name resolves to are ch
 server connects, and a loopback, private, link-local or other internal one (a cloud metadata
 service, an admin port, the database) fails the delivery with `the endpoint is not a public
 address`, so whoever may write a Subscription cannot make the server call what only it can reach.
-This failure has no retry, and the Subscription goes to `error` at once.
-Set `[features] subscription_private_endpoints = true` where every receiver is on your own
-network. A failed delivery records only `the endpoint could not be reached`, that, or the HTTP
-status, never what the connection said.
+This failure has no retry, and the Subscription goes to `error` at once. A failed delivery records
+only `the endpoint could not be reached`, that, or the HTTP status, never what the connection said.
+
+**A receiver on your own network** is one to name:
+
+```toml
+[features]
+subscription_allowed_endpoints = ["http://ops.internal:3301"]
+```
+
+Each entry is an origin: a scheme, a host and a port. A notification goes to a listed origin whatever
+address its host has, and every other endpoint must still be public. All three parts must be the same
+as the entry's, after the endpoint is parsed as the server dials it: another port, `https` for
+`http`, another name for the same machine, or a dot after the name is another origin, and
+`http://ops.internal:3301@10.0.0.5/` is `10.0.0.5`. A port left out is the scheme's own (80 or 443).
+An entry with a path, a user name or a wildcard stops the start. The list says where, not who: on a
+server with many tenants it holds for each of them, so a receiver in it should check a credential
+that the Subscription sends in `channel.header`.
+
+`[features] subscription_private_endpoints = true` allows every address, for whoever may write a
+Subscription. Use the list instead; that setting is for a network where the server can reach nothing
+that such a person may not.
 
 Notifications for different Subscriptions go out side by side, so a receiver that is slow or does
 not answer holds up only its own. A tenant's server sends to at most 16 Subscriptions at once, and
@@ -1129,8 +1147,8 @@ Subscription goes to `error` as described below. Header values are stored in the
 like any other element, so anyone who can read the Subscription (or its history) can read them:
 use a credential that is good only for that receiver. Whoever may write a Subscription also
 chooses the URL the server posts to and the headers it sends. The endpoint can be any public
-address, and any address at all with `subscription_private_endpoints`, so grant that write as
-carefully as you would `$install`.
+address, any origin in `subscription_allowed_endpoints`, and any address at all with
+`subscription_private_endpoints`, so grant that write as carefully as you would `$install`.
 
 `end` is **ignored**: a Subscription does not expire.
 

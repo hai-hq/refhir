@@ -13,7 +13,8 @@ path of a file that holds the secret. The server reads the file and drops the li
 value. Set one of the two variables, not both. These variables have a `_FILE` form:
 `REFHIR_POSTGRES_URL_FILE`, `REFHIR_SMART_DCR_TOKEN_FILE`, `REFHIR_SMART_CONFIDENTIAL_SECRET_FILE`,
 `REFHIR_OIDC_CLIENT_SECRET_FILE`, `REFHIR_SIGNING_KEY_PASSPHRASE_FILE`, `REFHIR_ADMIN_TOKEN_FILE`,
-`REFHIR_AUDIT_KEY_FILE`, `REFHIR_CLUSTER_SECRET_FILE`, and `REFHIR_EVENTS_PSEUDONYM_KEY_FILE`.
+`REFHIR_AUDIT_KEY_FILE`, `REFHIR_CLUSTER_SECRET_FILE`, `REFHIR_GATEWAY_TOKENS_FILE`, and
+`REFHIR_EVENTS_PSEUDONYM_KEY_FILE`.
 
 ## Server and database
 
@@ -38,7 +39,8 @@ value. Set one of the two variables, not both. These variables have a `_FILE` fo
 | `REFHIR_DEFAULT_PAGE_SIZE` | How many matches a search `GET` returns on a page when it names no `_count`, with a `next` link for the rest. The default is 100, and `0` returns every match in one response. Overrides `[server].default_page_size`. There is no flag. |
 | `REFHIR_MAX_ASSUMPTIONS` | The most assumptions one write may carry: queries the server runs again when the write commits, refusing it if a result changed. The default is 16; a write with more is refused with `400`, and `0` refuses every write that carries one. Overrides `[server].max_assumptions`. There is no flag. |
 | `REFHIR_MAX_REQUEST_BYTES` | The largest request the server takes, in bytes: a REST request's body or one `/sync` message. The default is 33554432 (32 MiB), room for a 10 MB file as a `Binary` in JSON; a larger request is refused with `413` (`too-costly`). Overrides `[server].max_request_bytes`. There is no flag. |
-| `REFHIR_ALLOW_UNAUTHENTICATED` | `1` lets the server start without SMART on a bind other than loopback, where anyone who reaches it may read, change and delete every resource. Set it only when a gateway in front decides who gets through, or when the port is published on this machine only (`docker run -p 127.0.0.1:8080:8080`). Without it such a server refuses to start. The same as `[server].allow_unauthenticated`. There is no flag. |
+| `REFHIR_ALLOW_UNAUTHENTICATED` | `1` lets the server start without SMART on a bind other than loopback, where anyone who reaches it may read, change and delete every resource. Set it only when a gateway in front decides who gets through, or when the port is published on this machine only (`docker run -p 127.0.0.1:8080:8080`). Without it, or `REFHIR_GATEWAY_TOKENS`, such a server refuses to start, and a server of every tenant (`REFHIR_ALL_TENANTS`) that has SMART on does not serve a tenant that has it off. The same as `[server].allow_unauthenticated`. There is no flag. |
+| `REFHIR_GATEWAY_TOKENS` | The secrets of a gateway in front of the server, separated by commas: 16 characters or more each. Every request must then carry one in the `X-Refhir-Gateway-Token` header, except to `/livez`, `/readyz` and `/healthz`, and a server without SMART may listen beyond loopback without `REFHIR_ALLOW_UNAUTHENTICATED`. Give two while you replace one. Overrides `[server].gateway_tokens`. There is no flag. Treat them as database passwords. See [Gateway tokens](/docs/reference/configuration/#gateway-tokens). |
 | `REFHIR_MAX_BLOCKING_THREADS` | The most threads that run database and engine work at once. The default is 512. Overrides `[server].max_blocking_threads`. There is no flag. |
 | `REFHIR_BLOCKING_KEEP_ALIVE_SECONDS` | How long an idle thread of that pool waits for work before it stops. The default is 60. Overrides `[server].blocking_keep_alive_seconds`. There is no flag. |
 | `REFHIR_UPDATE_AS_CREATE` | Set to `true` to let `PUT [type]/[id]` create a resource under the id the client names. The same as `--update-as-create`. |

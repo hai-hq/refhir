@@ -7370,6 +7370,63 @@ mod cluster {
         }
     }
 
+    /// Both ask for a gateway token: what the replica sends on, over REST and `/sync`, carries one
+    /// of its own, whatever token its caller used.
+    #[tokio::test]
+    async fn a_replica_reaches_a_primary_that_asks_for_a_gateway_token() {
+        const OLD: &str = "gateway-token-that-is-old";
+        const NEW: &str = "gateway-token-that-is-new";
+        let tokens = |list: &[&str]| Some(crate::GatewayTokens::new(list).unwrap());
+        // A replica that was not given the primary's token is refused like anyone else.
+        for (held, accepted) in [(vec![OLD, NEW], true), (vec![NEW], false)] {
+            let cluster = pair_with(
+                |primary| primary.gateway_tokens = tokens(&[OLD]),
+                |replica| replica.gateway_tokens = tokens(&held),
+            )
+            .await;
+            let sent = [(crate::GATEWAY_HEADER, NEW)];
+            let made = call(
+                &cluster.replica_app,
+                "POST",
+                "/Patient",
+                Some(patient("over-rest")),
+                &sent,
+            )
+            .await;
+            let expected = if accepted {
+                StatusCode::CREATED
+            } else {
+                StatusCode::UNAUTHORIZED
+            };
+            assert_eq!(made.status, expected, "{}", made.body);
+
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let replica = cluster.replica_app.clone();
+            tokio::spawn(async move { axum::serve(listener, replica).await.unwrap() });
+            let mut request =
+                tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(
+                    format!("ws://{addr}/sync"),
+                )
+                .unwrap();
+            request
+                .headers_mut()
+                .insert(crate::GATEWAY_HEADER, NEW.parse().unwrap());
+            let (mut writer, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+            writer
+                .send(Message::Text(
+                    json!({"type": "Mutation", "requestId": 1, "udfPath": "Patient/create",
+                           "args": {"resource": {"resourceType": "Patient", "active": true}}})
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+            let reply = next_json(&mut writer).await;
+            assert_eq!(reply["success"], accepted, "{reply}");
+        }
+    }
+
     #[tokio::test]
     async fn healthz_names_the_tenant_a_process_serves() {
         let cluster = pair_with(

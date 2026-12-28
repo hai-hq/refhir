@@ -522,6 +522,16 @@ fn serve(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
              in front must decide who gets through"
         );
     }
+    if let Some(tokens) = &cfg.gateway_tokens {
+        tracing::info!(
+            "a request needs a gateway token ({}), of which {} accepted",
+            refhir_server::GATEWAY_HEADER,
+            match tokens.count() {
+                1 => "1 is".to_string(),
+                count => format!("{count} are"),
+            }
+        );
+    }
     if cfg.tenants.serve_all {
         return host::run(cfg, &runtime, listener, bootstrap);
     }
@@ -700,8 +710,10 @@ fn serve(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
         sync_token_recheck: Duration::from_secs(30),
         default_page_size: cfg.default_page_size,
         max_request_bytes: cfg.max_request_bytes,
+        gateway_tokens: cfg.gateway_tokens,
         max_assumptions: cfg.max_assumptions,
         subscription_private_endpoints: cfg.subscription_private_endpoints,
+        subscription_allowed_endpoints: cfg.subscription_allowed_endpoints,
         subscription_retry: cfg.subscription_retry,
         deidentify: cfg.deidentify,
         mcp: cfg.mcp,
@@ -1005,6 +1017,7 @@ fn start_replica(
         let follower = refhir_server::CommitFollower::new(
             cfg.primary_url.as_deref().unwrap_or_default(),
             cfg.cluster_secret.as_deref().unwrap_or_default(),
+            cfg.gateway_tokens.clone(),
             false,
         )?;
         let _enter = runtime.enter();
@@ -1040,16 +1053,17 @@ fn wait_for_signing_key(tables: &refhir_server::SmartStore) {
     }
 }
 
-/// Whether this process serves without SMART on an address other than loopback: every request
-/// may read and change everything. On a host of many tenants, SMART off is the default of a new
-/// tenant.
+/// Whether this process serves without SMART on an address other than loopback, to requests that
+/// need no gateway token either: every one may read and change everything. On a host of many
+/// tenants, SMART off is the default of a new tenant.
 fn open_to_anyone(cfg: &ResolvedConfig, addr: SocketAddr) -> bool {
-    !cfg.auth && !addr.ip().is_loopback()
+    !cfg.auth && cfg.gateway_tokens.is_none() && !addr.ip().is_loopback()
 }
 
 /// Without SMART, a server reachable from other machines lets anyone read, change and delete
-/// every resource. That is right only behind a gateway that decides who gets through, so it has
-/// to be said: `allow_unauthenticated`.
+/// every resource. That is right only behind a gateway that decides who gets through. The gateway
+/// proves itself with a token (`gateway_tokens`), or it has to be said that the network keeps
+/// everyone else away: `allow_unauthenticated`.
 fn check_open_access(cfg: &ResolvedConfig) -> Result<(), Box<dyn std::error::Error>> {
     let addr = cfg.bind.parse::<SocketAddr>()?;
     if open_to_anyone(cfg, addr) && !cfg.allow_unauthenticated {
@@ -1062,7 +1076,9 @@ fn check_open_access(cfg: &ResolvedConfig) -> Result<(), Box<dyn std::error::Err
         return Err(format!(
             "SMART authorization is off and --bind {addr} is reachable from other machines, so \
              {what}. Turn SMART on (--smart, or [smart] enabled = true), bind 127.0.0.1, or, if a \
-             gateway in front decides who gets through, set [server] allow_unauthenticated = true \
+             gateway in front decides who gets through, give the server a token that only the \
+             gateway sends ([server] gateway_tokens, REFHIR_GATEWAY_TOKENS). Where the network \
+             alone keeps everyone else away, set [server] allow_unauthenticated = true \
              (REFHIR_ALLOW_UNAUTHENTICATED=1)"
         )
         .into());
@@ -1073,12 +1089,14 @@ fn check_open_access(cfg: &ResolvedConfig) -> Result<(), Box<dyn std::error::Err
 /// Why a host of many tenants must not create a tenant with SMART `smart`, if it must not.
 pub(crate) fn open_tenant_refusal(cfg: &ResolvedConfig, smart: bool) -> Option<String> {
     let addr = cfg.bind.parse::<SocketAddr>().ok()?;
-    (!smart && !addr.ip().is_loopback() && !cfg.allow_unauthenticated).then(|| {
+    let guarded = cfg.gateway_tokens.is_some() || cfg.allow_unauthenticated;
+    (!smart && !addr.ip().is_loopback() && !guarded).then(|| {
         format!(
             "a tenant without SMART on {addr} lets anyone who reaches it read, change and delete \
-             its resources: create it with \"smart\": true, or start the host with [server] \
-             allow_unauthenticated = true (REFHIR_ALLOW_UNAUTHENTICATED=1) if a gateway in front \
-             decides who gets through"
+             its resources: create it with \"smart\": true, or, if a gateway in front decides who \
+             gets through, start the host with a token that only the gateway sends ([server] \
+             gateway_tokens, REFHIR_GATEWAY_TOKENS) or with [server] allow_unauthenticated = true \
+             (REFHIR_ALLOW_UNAUTHENTICATED=1)"
         )
     })
 }
@@ -1576,6 +1594,11 @@ mod tests {
         cfg.allow_unauthenticated = true;
         assert!(check_open_access(&cfg).is_ok());
         cfg.allow_unauthenticated = false;
+        // A gateway that proves itself is enough.
+        let token = refhir_server::GatewayTokens::new(&["a-token-of-the-gateway"]);
+        cfg.gateway_tokens = Some(token.unwrap());
+        assert!(check_open_access(&cfg).is_ok());
+        cfg.gateway_tokens = None;
         cfg.auth = true;
         assert!(check_open_access(&cfg).is_ok());
         cfg.auth = false;
@@ -1592,6 +1615,10 @@ mod tests {
         cfg.allow_unauthenticated = true;
         assert!(check_open_access(&cfg).is_ok());
         cfg.allow_unauthenticated = false;
+        let token = refhir_server::GatewayTokens::new(&["a-token-of-the-gateway"]).unwrap();
+        cfg.gateway_tokens = Some(token);
+        assert!(check_open_access(&cfg).is_ok());
+        cfg.gateway_tokens = None;
         cfg.auth = true;
         assert!(check_open_access(&cfg).is_ok());
         cfg.auth = false;
@@ -1611,6 +1638,10 @@ mod tests {
         cfg.allow_unauthenticated = true;
         assert_eq!(open_tenant_refusal(&cfg, false), None);
         cfg.allow_unauthenticated = false;
+        let token = refhir_server::GatewayTokens::new(&["a-token-of-the-gateway"]).unwrap();
+        cfg.gateway_tokens = Some(token);
+        assert_eq!(open_tenant_refusal(&cfg, false), None);
+        cfg.gateway_tokens = None;
         cfg.bind = "[::1]:8080".into();
         assert_eq!(open_tenant_refusal(&cfg, false), None);
     }
