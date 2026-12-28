@@ -930,7 +930,10 @@ Beyond REST:
   `{ Patient(id: "a") { id } }` reads, and `mutation M($p: Patient!) { PatientCreate(resource: $p) { id } }`
   writes, as `PatientUpdate`, `PatientPatch` and `PatientDelete` do. `variables` are read, with their
   defaults. One that is `null` or left out leaves its argument out, so a search runs without it:
-  declare it `String!` where it must have a value. In a tenant over its
+  declare it `String!` where it must have a value. A request may ask for several fields, each
+  answered under its name or alias. Mutations run in order, and one that fails undoes none of the
+  others: it is `null`, with an entry in `errors` whose `path` names it. `operationName` picks one of
+  several operations. In a tenant over its
   [`storage_bytes` limit](clustering.md#connections-and-limits-per-tenant), a mutation other than a
   delete is a `507`.
 - **Subscriptions.** `Subscription` resources with a `rest-hook` or `websocket` channel are

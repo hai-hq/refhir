@@ -48,7 +48,7 @@ pub use apply::apply_reads;
 pub use assume::{fingerprint, ASSUMPTIONS};
 pub use basis::{basis_arg, token as basis_token, tokens as basis_tokens, BASIS};
 pub use builtin::{install_builtin_terminology, BUILTIN_PACKAGE};
-pub use bundle::transaction;
+pub use bundle::{transaction, MAX_BATCH_RESPONSE};
 pub use catalog::{
     retain_shared_catalogs, shared_catalogs_compiled, Catalog, CatalogClock, CatalogStamp,
     ReferencePolicy,

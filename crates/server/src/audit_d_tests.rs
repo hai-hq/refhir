@@ -223,6 +223,12 @@ async fn a_bundle_over_the_entry_cap_is_refused() {
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert_eq!(body["issue"][0]["code"], "too-costly");
+    // The fields of a GraphQL request are held to the same cap.
+    let fields =
+        json!({"query": "{ a: PatientList { id } b: PatientList { id } c: PatientList { id } }"});
+    let (status, body) = rig.call("POST", "/graphql", Some(fields), &token).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.to_string().contains("at most 2 fields"), "{body}");
 }
 
 #[tokio::test]
@@ -243,6 +249,13 @@ async fn each_bundle_entry_counts_against_the_request_quota() {
     let (status, body) = rig.call("POST", "/", Some(batch(&entries)), &token).await;
     assert_ne!(status, StatusCode::OK, "{body}");
     assert_eq!(body["issue"][0]["code"], "throttled", "{body}");
+    // So does each field of a GraphQL request, and one that is over the quota runs none of them.
+    let fields = json!({"query": "{ a: PatientList { id } b: PatientList { id } c: PatientList { id }
+        d: PatientList { id } }"});
+    let (status, body) = rig.call("POST", "/graphql", Some(fields), &token).await;
+    assert_ne!(status, StatusCode::OK, "{body}");
+    assert!(body.get("data").is_none(), "{body}");
+    assert!(body.to_string().contains("quota"), "{body}");
 }
 
 #[tokio::test]

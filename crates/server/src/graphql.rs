@@ -2,9 +2,10 @@
 
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::iter::Peekable;
 
-use refhir_fhir::{FhirError, RunError};
+use refhir_fhir::{FhirError, RunError, MAX_BATCH_RESPONSE};
 use serde_json::{json, Map, Value};
 
 use crate::http::{execute, fhir_json_public, AppState};
@@ -18,9 +19,14 @@ enum GqlErr {
     Overloaded,
 }
 
-impl From<String> for GqlErr {
-    fn from(message: String) -> Self {
-        GqlErr::Bad(message)
+impl GqlErr {
+    fn message(&self) -> String {
+        match self {
+            GqlErr::Bad(message) | GqlErr::Forbidden(message) | GqlErr::Full(message) => {
+                message.clone()
+            }
+            GqlErr::Overloaded => crate::http::OCC_EXHAUSTED.to_string(),
+        }
     }
 }
 
@@ -38,131 +44,188 @@ pub async fn handle(app: &AppState, headers: &HeaderMap, body: &[u8]) -> Respons
         // The document on its own.
         Err(_) => json!({"query": String::from_utf8_lossy(body)}),
     };
-    match execute_document(app, headers, &request).await {
-        Ok(data) => fhir_json_public(StatusCode::OK, json!({"data": data})),
-        Err(GqlErr::Forbidden(message)) => fhir_json_public(
-            StatusCode::FORBIDDEN,
-            json!({"errors": [{"message": message}]}),
-        ),
-        Err(GqlErr::Full(message)) => fhir_json_public(
-            StatusCode::INSUFFICIENT_STORAGE,
-            json!({"errors": [{"message": message}]}),
-        ),
-        Err(GqlErr::Overloaded) => {
-            let mut response = fhir_json_public(
-                StatusCode::SERVICE_UNAVAILABLE,
-                json!({"errors": [{"message": crate::http::OCC_EXHAUSTED}]}),
-            );
-            response.headers_mut().insert(
-                axum::http::header::RETRY_AFTER,
-                axum::http::HeaderValue::from(crate::http::OCC_RETRY_AFTER_SECS),
-            );
-            response
+    // All of the request is read before any of it runs, so one that is refused writes nothing.
+    let steps = match plan(app, &request) {
+        Ok(steps) => steps,
+        Err(message) => return refuse(&GqlErr::Bad(message.clone()), message),
+    };
+    let paths: Vec<&str> = steps.iter().map(|step| step.path.as_str()).collect();
+    if let Err(err) = crate::governance::admit_fields(&paths) {
+        let err = from_run(err);
+        return refuse(&err, err.message());
+    }
+    let mut data = Map::new();
+    let mut errors = Vec::new();
+    let mut failed = None;
+    let several = steps.len() > 1;
+    let mut size = 0;
+    // In order, as GraphQL asks of a mutation.
+    for step in steps {
+        let key = step.key.clone();
+        // The answer is held in memory until the last field is done, as a batch's is.
+        let answer = if size > MAX_BATCH_RESPONSE {
+            Err(GqlErr::Bad(format!(
+                "not run: the response is past {MAX_BATCH_RESPONSE} bytes"
+            )))
+        } else {
+            run(app, headers, step).await
+        };
+        let answer = answer.unwrap_or_else(|err| {
+            errors.push(json!({"message": err.message(), "path": [key]}));
+            failed.get_or_insert(err);
+            Value::Null
+        });
+        if several {
+            size += crate::governance::json_len(&answer);
         }
-        Err(GqlErr::Bad(message)) => fhir_json_public(
-            StatusCode::BAD_REQUEST,
-            json!({"errors": [{"message": message}]}),
-        ),
+        data.insert(key, answer);
+    }
+    match failed {
+        None => fhir_json_public(StatusCode::OK, json!({"data": data})),
+        Some(err) if errors.len() == data.len() => refuse_with(&err, errors),
+        // What the other fields read or wrote is still their answer.
+        Some(_) => fhir_json_public(StatusCode::OK, json!({"data": data, "errors": errors})),
     }
 }
 
-async fn execute_document(
-    app: &AppState,
-    headers: &HeaderMap,
-    request: &Value,
-) -> Result<Value, GqlErr> {
-    let document = request.get("query").and_then(Value::as_str).unwrap_or("");
-    let document = document.trim();
-    let mutation = document.starts_with("mutation");
-    let field = parse_field(document, request.get("variables"))?;
-    let (type_name, list, action) = split_field(&field.name);
-    if mutation || action.is_some() {
-        return mutate(app, headers, &type_name, action.unwrap_or("Create"), &field).await;
-    }
-    if list {
-        let mut args = Map::new();
-        for (key, value) in &field.args {
-            args.insert(key.clone(), Value::String(one_value(key, value)?));
-        }
-        // How to treat an unreadable value is asked for with a `Prefer` header, which GraphQL does
-        // not read, so a field argument of that name is not the server's word.
-        args.remove(refhir_fhir::HANDLING);
-        args.remove(refhir_fhir::DEFAULT_COUNT);
-        // A list holds a page, as a search does: the server's page unless `_count` asks for
-        // another (and the engine holds that to its largest page). GraphQL has no next link, so
-        // more is asked for with `_count` and `_offset`.
-        if !args.contains_key("_count") && app.config.default_page_size > 0 {
-            args.insert(
-                "_count".into(),
-                Value::String(app.config.default_page_size.to_string()),
-            );
-        }
-        let result = execute(
-            &app.db,
-            &app.catalog,
-            &app.store,
-            &format!("{type_name}/search"),
-            Value::Object(args),
-        )
-        .await
-        .map_err(from_run)?;
-        Ok(json!({ field.name.clone(): project_list(&result.value, &field) }))
-    } else {
-        let id = field.id()?;
-        let result = execute(
-            &app.db,
-            &app.catalog,
-            &app.store,
-            &format!("{type_name}/read"),
-            json!({"id": id}),
-        )
-        .await
-        .map_err(from_run)?;
-        Ok(json!({ field.name.clone(): project(&result.value, &field) }))
-    }
+fn refuse(err: &GqlErr, message: String) -> Response {
+    refuse_with(err, vec![json!({"message": message})])
 }
 
-async fn mutate(
-    app: &AppState,
-    headers: &HeaderMap,
-    type_name: &str,
-    action: &str,
-    field: &Field,
-) -> Result<Value, GqlErr> {
-    let (path, mut args) = match action {
-        "Delete" => (format!("{type_name}/delete"), json!({"id": field.id()?})),
-        "Update" => (
-            format!("{type_name}/update"),
-            json!({
-                "id": field.id()?,
-                "resource": field.json("resource")?
-            }),
-        ),
-        "Patch" => (
-            format!("{type_name}/patch"),
-            json!({
-                "id": field.id()?,
-                "patch": field.json("patch")?
-            }),
-        ),
-        _ => (
-            format!("{type_name}/create"),
-            json!({"resource": field.json("resource")?}),
-        ),
+/// The response to a request that `err` left with no answer.
+fn refuse_with(err: &GqlErr, errors: Vec<Value>) -> Response {
+    let status = match err {
+        GqlErr::Bad(_) => StatusCode::BAD_REQUEST,
+        GqlErr::Forbidden(_) => StatusCode::FORBIDDEN,
+        GqlErr::Full(_) => StatusCode::INSUFFICIENT_STORAGE,
+        GqlErr::Overloaded => StatusCode::SERVICE_UNAVAILABLE,
     };
-    if let Some(why) = StorageLimit::current().and_then(|limit| limit.refuse(&path)) {
-        return Err(GqlErr::Full(why));
+    let mut response = fhir_json_public(status, json!({"errors": errors}));
+    if matches!(err, GqlErr::Overloaded) {
+        response.headers_mut().insert(
+            axum::http::header::RETRY_AFTER,
+            axum::http::HeaderValue::from(crate::http::OCC_RETRY_AFTER_SECS),
+        );
     }
-    crate::http::stamp_sdc(app, headers, &mut args);
-    let result = execute(&app.db, &app.catalog, &app.store, &path, args)
+    response
+}
+
+/// What one field of a request runs, and what of the result it answers with.
+struct Step {
+    /// The name of its answer.
+    key: String,
+    path: String,
+    args: Value,
+    writes: bool,
+    selection: Vec<String>,
+}
+
+/// The steps of the operation that a request asks for.
+fn plan(app: &AppState, request: &Value) -> Result<Vec<Step>, String> {
+    let text = |name: &str| request.get(name).and_then(Value::as_str).unwrap_or("");
+    let mut operations = operations(text("query"))?;
+    let operation = match text("operationName") {
+        "" if operations.len() > 1 => {
+            return Err("operationName must say which operation to run".into())
+        }
+        "" => operations.pop().ok_or("query needs a selection")?,
+        name => operations
+            .into_iter()
+            .find(|operation| operation.name == name)
+            .ok_or_else(|| format!("there is no operation {name}"))?,
+    };
+    let variables = read_variables(operation.declared, request.get("variables"))?;
+    let mut keys = BTreeSet::new();
+    let mut steps = Vec::new();
+    for field in operation.fields {
+        if !keys.insert(field.key) {
+            return Err(format!(
+                "two fields are answered as {}: give one another alias",
+                field.key
+            ));
+        }
+        steps.push(step(app, operation.mutation, field, &variables)?);
+    }
+    Ok(steps)
+}
+
+fn step(
+    app: &AppState,
+    mutation: bool,
+    field: Field,
+    variables: &BTreeMap<String, Value>,
+) -> Result<Step, String> {
+    let (type_name, list, action) = split_field(field.name);
+    let args = Values(resolve(field.args, variables)?);
+    let writes = mutation || action.is_some();
+    let (op, args) = if writes {
+        match action {
+            Some("Delete") => ("delete", json!({"id": args.id()?})),
+            Some("Update") => (
+                "update",
+                json!({"id": args.id()?, "resource": args.json("resource")?}),
+            ),
+            Some("Patch") => (
+                "patch",
+                json!({"id": args.id()?, "patch": args.json("patch")?}),
+            ),
+            _ => ("create", json!({"resource": args.json("resource")?})),
+        }
+    } else if list {
+        ("search", search_args(app, args)?)
+    } else {
+        ("read", json!({"id": args.id()?}))
+    };
+    Ok(Step {
+        key: field.key.to_string(),
+        path: format!("{type_name}/{op}"),
+        args,
+        writes,
+        selection: field.selection,
+    })
+}
+
+fn search_args(app: &AppState, values: Values) -> Result<Value, String> {
+    let mut args = Map::new();
+    for (key, value) in values.0 {
+        let value = one_value(&key, &value)?;
+        args.insert(key, Value::String(value));
+    }
+    // How to treat an unreadable value is asked for with a `Prefer` header, which GraphQL does
+    // not read, so a field argument of that name is not the server's word.
+    args.remove(refhir_fhir::HANDLING);
+    args.remove(refhir_fhir::DEFAULT_COUNT);
+    // A list holds a page, as a search does: the server's page unless `_count` asks for
+    // another (and the engine holds that to its largest page). GraphQL has no next link, so
+    // more is asked for with `_count` and `_offset`.
+    if !args.contains_key("_count") && app.config.default_page_size > 0 {
+        args.insert(
+            "_count".into(),
+            Value::String(app.config.default_page_size.to_string()),
+        );
+    }
+    Ok(Value::Object(args))
+}
+
+async fn run(app: &AppState, headers: &HeaderMap, step: Step) -> Result<Value, GqlErr> {
+    let mut args = step.args;
+    if step.writes {
+        if let Some(why) = StorageLimit::current().and_then(|limit| limit.refuse(&step.path)) {
+            return Err(GqlErr::Full(why));
+        }
+        crate::http::stamp_sdc(app, headers, &mut args);
+    }
+    let id = args.get("id").cloned();
+    let result = execute(&app.db, &app.catalog, &app.store, &step.path, args)
         .await
         .map_err(from_run)?;
-    let value = if result.value.is_null() {
-        json!({"id": field.args.get("id")})
+    Ok(if step.path.ends_with("/search") {
+        project_list(&result.value, &step.selection)
+    } else if result.value.is_null() {
+        json!({"id": id})
     } else {
-        project(&result.value, field)
-    };
-    Ok(json!({ field.name.clone(): value }))
+        project(&result.value, &step.selection)
+    })
 }
 
 /// The text of an argument that is one value.
@@ -186,21 +249,18 @@ fn split_field(name: &str) -> (String, bool, Option<&str>) {
     (name.to_string(), false, None)
 }
 
-struct Field {
-    name: String,
-    args: BTreeMap<String, Value>,
-    selection: Vec<String>,
-}
+/// The arguments of a field, with the values of its variables.
+struct Values(BTreeMap<String, Value>);
 
-impl Field {
+impl Values {
     fn id(&self) -> Result<String, String> {
-        let id = self.args.get("id").ok_or("id is required")?;
+        let id = self.0.get("id").ok_or("id is required")?;
         one_value("id", id)
     }
 
     /// An argument that is JSON: the text of it, or from a variable the JSON itself.
     fn json(&self, name: &str) -> Result<Value, String> {
-        match self.args.get(name) {
+        match self.0.get(name) {
             Some(Value::String(text)) => serde_json::from_str(text).map_err(|err| err.to_string()),
             Some(value) => Ok(value.clone()),
             None => Err(format!("{name} is required")),
@@ -279,62 +339,135 @@ fn resolve(
     Ok(resolved)
 }
 
-/// Reads the first field of a document, `{ Name(key: value, …) { id active … } }`, with the values
-/// the request sent for its variables.
+/// One operation of a document: `query Name($key: Type) { … }`, or only its braces.
+struct Operation<'a> {
+    name: &'a str,
+    mutation: bool,
+    declared: Args,
+    fields: Vec<Field<'a>>,
+}
+
+/// `alias: Name(key: value) { id active }`
+struct Field<'a> {
+    /// The alias, or the name when it has none.
+    key: &'a str,
+    name: &'a str,
+    args: Args,
+    selection: Vec<String>,
+}
+
+const OPEN_SELECTION: &str = "a selection is not closed";
+
+/// The operations of a document.
 ///
 /// Read here and not by a GraphQL parser, because this surface takes more than GraphQL does, and
 /// clients send it: a value in single quotes (`resource: '{"resourceType": …}'`), a value with no
 /// quotes (`date: 2024-01-01`) and a resource as bare JSON.
-fn parse_field(document: &str, sent: Option<&Value>) -> Result<Field, String> {
+fn operations(document: &str) -> Result<Vec<Operation<'_>>, String> {
     let mut words = words(document)?.into_iter().peekable();
-    let mut declared = Args::new();
-    loop {
-        let word = words.next().ok_or("query needs a selection")?;
-        if word.name == "{" {
-            break;
+    let mut operations = Vec::new();
+    while let Some(first) = words.peek() {
+        let kind = first.name;
+        let mut names = Vec::new();
+        let mut declared = Args::new();
+        loop {
+            let word = words.next().ok_or("query needs a selection")?;
+            match word.name {
+                "{" => break,
+                "}" => return Err("a brace closes nothing".into()),
+                // A directive
+                name if name.starts_with('@') => {}
+                name => {
+                    names.push(name);
+                    declared = word.args.unwrap_or(declared);
+                }
+            }
         }
-        // `query Name($key: Type)`, and no directive.
-        if let (Some(args), false) = (word.args, word.name.starts_with('@')) {
-            declared = args;
+        if kind == "fragment" {
+            selection(&mut words)?;
+            continue;
         }
+        operations.push(Operation {
+            name: names.get(1).copied().unwrap_or(""),
+            mutation: kind == "mutation",
+            declared,
+            fields: fields(&mut words)?,
+        });
     }
-    let variables = read_variables(declared, sent)?;
-    let field = words
-        .next()
-        .filter(|word| !matches!(word.name, "" | "{" | "}"))
-        .ok_or_else(|| "empty selection".to_string())?;
-    let args = match field.args {
-        Some(args) => args,
-        // `Name (key: value)`
-        None => words
-            .next_if(|word| word.name.is_empty())
-            .and_then(|word| word.args)
-            .unwrap_or_default(),
-    };
-    let mut selection = Vec::new();
-    if words.next_if(|word| word.name == "{").is_some() {
-        let rest: Vec<Word> = words.collect();
-        // The last brace is the document's. The one before it ends the selection.
-        let end = (0..rest.len())
-            .rev()
-            .filter(|index| rest[*index].name == "}")
-            .nth(1)
-            .ok_or_else(|| "a selection is not closed".to_string())?;
-        selection = rest[..end]
-            .iter()
-            // A field with arguments is left out, since nothing here applies them.
-            .filter(|word| word.args.is_none() && !matches!(word.name, "{" | "}"))
-            .map(|word| word.name.to_string())
-            .collect();
-    }
-    Ok(Field {
-        name: field.name.to_string(),
-        args: resolve(args, &variables)?,
-        selection,
-    })
+    Ok(operations)
 }
 
-/// A brace, or a name with the arguments written right after it.
+/// The fields of an operation, from after its `{` to after its `}`.
+fn fields<'a>(
+    words: &mut Peekable<impl Iterator<Item = Word<'a>>>,
+) -> Result<Vec<Field<'a>>, String> {
+    let mut fields = Vec::new();
+    loop {
+        let mut word = words.next().ok_or(OPEN_SELECTION)?;
+        if word.name == "}" {
+            break;
+        }
+        let key = word.name;
+        if word.args.is_none() && words.next_if(|word| word.name == ":").is_some() {
+            word = words.next().ok_or(OPEN_SELECTION)?;
+        }
+        if matches!(key, "" | "{" | ":") || matches!(word.name, "" | "{" | "}" | ":") {
+            return Err("a field has no name".into());
+        }
+        let args = match word.args {
+            Some(args) => args,
+            // `Name (key: value)`
+            None => words
+                .next_if(|word| word.name.is_empty())
+                .and_then(|word| word.args)
+                .unwrap_or_default(),
+        };
+        if words.peek().is_some_and(|word| word.name.starts_with('@')) {
+            return Err("a directive on a field is not supported".into());
+        }
+        let selection = match words.next_if(|word| word.name == "{") {
+            Some(_) => selection(words)?,
+            None => Vec::new(),
+        };
+        fields.push(Field {
+            key,
+            name: word.name,
+            args,
+            selection,
+        });
+    }
+    if fields.is_empty() {
+        return Err("empty selection".into());
+    }
+    Ok(fields)
+}
+
+/// The names in a selection, from after its `{` to after its `}`.
+fn selection<'a>(
+    words: &mut Peekable<impl Iterator<Item = Word<'a>>>,
+) -> Result<Vec<String>, String> {
+    let mut names = Vec::new();
+    let mut depth = 1;
+    while let Some(word) = words.next() {
+        match word.name {
+            "{" => depth += 1,
+            "}" if depth == 1 => return Ok(names),
+            "}" => depth -= 1,
+            ":" => {}
+            name => {
+                // A field with arguments is left out, since nothing here applies them, and an alias
+                // is not a field.
+                let alias = words.peek().is_some_and(|word| word.name == ":");
+                if word.args.is_none() && !alias {
+                    names.push(name.to_string());
+                }
+            }
+        }
+    }
+    Err(OPEN_SELECTION.into())
+}
+
+/// A brace, a colon, or a name with the arguments written right after it.
 struct Word<'a> {
     name: &'a str,
     args: Option<Args>,
@@ -358,11 +491,11 @@ fn words(document: &str) -> Result<Vec<Word<'_>>, String> {
                 start = at;
             }
             '"' => at += string_len(&document[at..])?,
-            _ if matches!(ch, '{' | '}' | ',' | '#') || ch.is_whitespace() => {
+            _ if matches!(ch, '{' | '}' | ':' | ',' | '#') || ch.is_whitespace() => {
                 if !name.is_empty() {
                     words.push(Word { name, args: None });
                 }
-                if matches!(ch, '{' | '}') {
+                if matches!(ch, '{' | '}' | ':') {
                     let name = &document[at..next];
                     words.push(Word { name, args: None });
                 }
@@ -563,15 +696,15 @@ fn unescape(text: &str) -> String {
     out
 }
 
-fn project(resource: &Value, field: &Field) -> Value {
-    if field.selection.is_empty() {
+fn project(resource: &Value, selection: &[String]) -> Value {
+    if selection.is_empty() {
         return resource.clone();
     }
     let Some(object) = resource.as_object() else {
         return resource.clone();
     };
     let mut copy = Map::new();
-    for name in &field.selection {
+    for name in selection {
         if let Some(value) = object.get(name) {
             copy.insert(name.clone(), value.clone());
         }
@@ -579,7 +712,7 @@ fn project(resource: &Value, field: &Field) -> Value {
     Value::Object(copy)
 }
 
-fn project_list(bundle: &Value, field: &Field) -> Value {
+fn project_list(bundle: &Value, selection: &[String]) -> Value {
     let entries = bundle
         .get("entry")
         .and_then(|value| value.as_array())
@@ -587,7 +720,7 @@ fn project_list(bundle: &Value, field: &Field) -> Value {
             items
                 .iter()
                 .filter_map(|entry| entry.get("resource"))
-                .map(|resource| project(resource, field))
+                .map(|resource| project(resource, selection))
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();

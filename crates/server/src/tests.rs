@@ -1027,6 +1027,118 @@ async fn a_graphql_query_reads_its_variables() {
     );
 }
 
+/// Every field of a query is answered, under its own name. One that fails says so beside the
+/// others, and a request that cannot be read as a whole runs none of them.
+#[tokio::test]
+async fn a_graphql_query_answers_every_field() {
+    let (db, catalog, store) = memory();
+    let app = app(db, catalog, store);
+    for (id, family) in [("ann", "Ann"), ("bee", "Bee")] {
+        let mut body = patient(id);
+        body["name"] = json!([{"family": family}]);
+        assert_eq!(put(&app, body).await.status, StatusCode::CREATED);
+    }
+    let ask = |body: Value| {
+        let app = app.clone();
+        async move { send(&app, "POST", "/graphql", Some(body), None).await }
+    };
+
+    // The selection of one field is not the next one's, and an alias names the answer.
+    let answered = ask(json!({
+        "query": "query Q($name: String!) {
+            a: PatientList(name: $name) { id }
+            PatientList(name: \"Bee\") { id active name { family } },
+            ObservationList { id }
+            one: Patient(id: \"ann\") { active }
+        }",
+        "variables": {"name": "Ann"}
+    }))
+    .await;
+    assert_eq!(answered.status, StatusCode::OK, "{}", answered.body);
+    assert_eq!(
+        answered.body,
+        json!({"data": {
+            "a": [{"id": "ann"}],
+            "PatientList": [{"id": "bee", "active": true, "name": [{"family": "Bee"}]}],
+            "ObservationList": [],
+            "one": {"active": true}
+        }})
+    );
+
+    // What was written stays written, so the answer holds it next to what was refused.
+    let mixed = ask(json!({"query": "mutation {
+        made: PatientCreate(resource: '{\"resourceType\":\"Patient\"}') { resourceType }
+        bad: PatientCreate(resource: '{\"resourceType\":\"Patient\",\"nope\":1}') { id }
+        gone: PatientDelete(id: \"bee\") { id }
+    }"}))
+    .await;
+    assert_eq!(mixed.status, StatusCode::OK, "{}", mixed.body);
+    assert_eq!(
+        mixed.body["data"],
+        json!({"made": {"resourceType": "Patient"}, "bad": null, "gone": {"id": "bee"}})
+    );
+    let errors = mixed.body["errors"].as_array().unwrap();
+    assert_eq!(errors.len(), 1, "{}", mixed.body);
+    assert_eq!(errors[0]["path"], json!(["bad"]));
+
+    // With no answer at all the status is the failure's own.
+    let failed =
+        ask(json!({"query": "{ a: Patient(id: \"x\") { id } b: Nope(id: \"y\") { id } }"})).await;
+    assert_eq!(failed.status, StatusCode::BAD_REQUEST, "{}", failed.body);
+    assert_eq!(failed.body["errors"].as_array().unwrap().len(), 2);
+
+    // Of several operations the request says which.
+    let two = "query A { PatientList { id } } mutation B { PatientDelete(id: \"ann\") { id } }";
+    let named = ask(json!({"query": two, "operationName": "A"})).await;
+    assert_eq!(
+        named.body["data"]["PatientList"].as_array().unwrap().len(),
+        2
+    );
+
+    let first = "a: PatientDelete(id: \"ann\") { id }";
+    for (body, why) in [
+        (
+            json!({"query": two}),
+            "operationName must say which operation to run",
+        ),
+        (
+            json!({"query": two, "operationName": "C"}),
+            "there is no operation C",
+        ),
+        (
+            json!({"query": format!("mutation {{ {first} b: PatientDelete {{ id }} }}")}),
+            "id is required",
+        ),
+        (
+            json!({"query": format!("mutation {{ {first} b: PatientCreate(resource: '{{') }}")}),
+            "EOF while parsing an object at line 1 column 1",
+        ),
+        (
+            json!({"query": format!("mutation {{ {first} a: PatientDelete(id: \"x\") {{ id }} }}")}),
+            "two fields are answered as a: give one another alias",
+        ),
+        (
+            json!({"query": format!("mutation {{ {first} b: PatientDelete(id: \"x\") @skip(if: true) }}")}),
+            "a directive on a field is not supported",
+        ),
+        (
+            json!({"query": format!("mutation {{ {first}")}),
+            "a selection is not closed",
+        ),
+    ] {
+        let refused = ask(body.clone()).await;
+        assert_eq!(
+            refused.status,
+            StatusCode::BAD_REQUEST,
+            "{body}: {}",
+            refused.body
+        );
+        assert_eq!(refused.body["errors"][0]["message"], why, "{body}");
+    }
+    let kept = send(&app, "GET", "/Patient/ann", None, None).await;
+    assert_eq!(kept.status, StatusCode::OK, "a refused request wrote");
+}
+
 #[tokio::test]
 async fn the_server_assigns_ids_and_put_to_a_new_id_is_off_by_default() {
     let (db, catalog, store) = strict();
