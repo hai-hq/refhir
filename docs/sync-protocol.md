@@ -190,7 +190,7 @@ Names you may send as a `Mutation`:
 | `{Type}/update` | `id`, `resource`, optional `ifMatch` or `ifNoneMatch` (`"*"` to [create only where nothing is](fhir-api.md#create-only-where-nothing-is-if-none-match)) |
 | `{Type}/delete` | `id`, optional `ifMatch` or `ifNoneMatch` |
 | `{Type}/patch` | `id`, `patch`, optional `ifMatch` or `ifNoneMatch` |
-| `{Type}/conditional-create`, `conditional-update`, `conditional-delete` | Respectively: `resource` with `ifNoneExist`; `resource` with `query`; `query` |
+| `{Type}/conditional-create`, `conditional-update`, `conditional-delete` | Respectively: `resource` with `ifNoneExist`; `resource` with `query`; `query`. The last two take an optional `ifMatch`, for the [one resource the search finds](fhir-api.md#interactions) |
 | `{Type}/$meta-add`, `$meta-delete` | `id`, `resource` |
 | `Bundle/transaction`, `Bundle/batch` | `resource` (the Bundle), or the Bundle itself as `args` |
 | `ImplementationGuide/$install` | Needs authentication, and runs on the primary. |

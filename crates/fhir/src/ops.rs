@@ -43,11 +43,15 @@ enum NoneMatch {
 impl Preconditions {
     /// The `ifMatch` and `ifNoneMatch` of an operation's arguments, or of a Bundle entry's
     /// `request`, which names them the same. One that cannot be read is refused: a client that sends
-    /// one relies on it to keep what is there from being written over.
+    /// one relies on it to keep what is there from being written over. That does not depend on what
+    /// is there, so it is read here, before anything is looked up.
     pub(crate) fn of(given: &Value) -> Result<Self, FhirError> {
         let if_match = match given.get("ifMatch") {
             None | Some(Value::Null) => None,
-            Some(Value::String(tag)) => Some(tag.clone()),
+            Some(Value::String(tag)) => {
+                parse_if_match(tag)?;
+                Some(tag.clone())
+            }
             Some(other) => {
                 return Err(FhirError::Invalid(format!(
                     "invalid If-Match {other}: it is the ETag of a version, such as W/\"3\""
@@ -71,17 +75,29 @@ impl Preconditions {
         })
     }
 
-    /// Refuses an `ifNoneMatch` on an update or a delete that finds its resource by a search. It is
-    /// about the resource a URL names, and here none is named.
-    pub(crate) fn none_by_search(given: &Value) -> Result<(), FhirError> {
+    /// The preconditions of an update or a delete that finds its resource by a search. An `ifMatch`
+    /// is about the one it finds. An `ifNoneMatch` is refused: it is about the resource a URL names,
+    /// and here none is named.
+    pub(crate) fn by_search(given: &Value) -> Result<Self, FhirError> {
         if given.get("ifNoneMatch").is_none_or(Value::is_null) {
-            return Ok(());
+            return Self::of(given);
         }
         Err(FhirError::Invalid(
             "If-None-Match goes with the id of a resource, not with a search: to create a resource \
              only when a search finds none, send a create with If-None-Exist"
                 .into(),
         ))
+    }
+
+    /// Refuses a write with an `If-Match` when there is no resource to be at its version. `missing`
+    /// says what is not there.
+    fn check_absent(&self, missing: &str) -> Result<(), FhirError> {
+        if self.if_match.is_none() {
+            return Ok(());
+        }
+        Err(FhirError::Precondition(format!(
+            "If-Match was given but {missing}"
+        )))
     }
 
     /// Whether the resource the write names may be there, as `current`: `None` for the version of
@@ -269,12 +285,7 @@ pub fn update_status(
     let current = match load(tx, model, id) {
         // Nothing is there, or what was there is deleted: an If-None-Match holds.
         Err(FhirError::NotFound(_)) if catalog.update_create() => {
-            if when.if_match.is_some() {
-                return Err(FhirError::Precondition(format!(
-                    "If-Match was given but {}/{id} does not exist",
-                    model.name
-                )));
-            }
+            when.check_absent(&format!("{}/{id} does not exist", model.name))?;
             let created = create_with(tx, catalog, model, resource, IdPolicy::Keep)?;
             return Ok((created, 201));
         }
@@ -782,13 +793,15 @@ fn conditional_create_in(
 
 /// With no match this creates the resource, as the create interaction does. A body that names an
 /// id is asking for update-as-create instead, which is not supported. `assigned` is the id a
-/// transaction already gave the entry, so that other entries can refer to it.
+/// transaction already gave the entry, so that other entries can refer to it. With an
+/// `If-Match` in `when`, no match is a failed precondition instead, and creates nothing.
 pub(crate) fn conditional_update_with(
     tx: &mut Transaction,
     catalog: &Catalog,
     model: &ResourceModel,
     resource: Value,
     query: &str,
+    when: &Preconditions,
     assigned: Option<&str>,
 ) -> Result<(Value, u16), FhirError> {
     conditional_update_in(
@@ -797,6 +810,7 @@ pub(crate) fn conditional_update_with(
         model,
         resource,
         query,
+        when,
         assigned,
         &Limits::default(),
     )
@@ -808,23 +822,30 @@ pub(crate) fn conditional_update_limited(
     model: &ResourceModel,
     resource: Value,
     query: &str,
+    when: &Preconditions,
     limits: &Limits,
 ) -> Result<(Value, u16), FhirError> {
-    conditional_update_in(tx, catalog, model, resource, query, None, limits)
+    conditional_update_in(tx, catalog, model, resource, query, when, None, limits)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn conditional_update_in(
     tx: &mut Transaction,
     catalog: &Catalog,
     model: &ResourceModel,
     mut resource: Value,
     query: &str,
+    when: &Preconditions,
     assigned: Option<&str>,
     limits: &Limits,
 ) -> Result<(Value, u16), FhirError> {
     let found = search_ids_limited(tx, catalog, model, query, limits)?;
     match found.len() {
         0 => {
+            when.check_absent(&format!(
+                "the {} conditional update matched nothing",
+                model.name
+            ))?;
             if let Some(id) = resource.get("id").and_then(|value| value.as_str()) {
                 if !catalog.update_create() {
                     return Err(update_as_create(model, id));
@@ -838,8 +859,7 @@ fn conditional_update_in(
                         model.name
                     )));
                 }
-                let when = Preconditions::default();
-                return update_status(tx, catalog, model, &id, resource, &when);
+                return update_status(tx, catalog, model, &id, resource, when);
             }
             match assigned {
                 Some(id) => {
@@ -852,10 +872,7 @@ fn conditional_update_in(
                 None => Ok((create(tx, catalog, model, resource)?, 201)),
             }
         }
-        1 => {
-            let when = Preconditions::default();
-            Ok((update(tx, catalog, model, &found[0], resource, &when)?, 200))
-        }
+        1 => Ok((update(tx, catalog, model, &found[0], resource, when)?, 200)),
         _ => Err(FhirError::Precondition(format!(
             "{} conditional update matched {} resources",
             model.name,
@@ -869,8 +886,9 @@ pub fn conditional_delete(
     catalog: &Catalog,
     model: &ResourceModel,
     query: &str,
+    when: &Preconditions,
 ) -> Result<Value, FhirError> {
-    conditional_delete_limited(tx, catalog, model, query, &Limits::default())
+    conditional_delete_limited(tx, catalog, model, query, when, &Limits::default())
 }
 
 pub(crate) fn conditional_delete_limited(
@@ -878,15 +896,17 @@ pub(crate) fn conditional_delete_limited(
     catalog: &Catalog,
     model: &ResourceModel,
     query: &str,
+    when: &Preconditions,
     limits: &Limits,
 ) -> Result<Value, FhirError> {
     let found = search_ids_limited(tx, catalog, model, query, limits)?;
     match found.len() {
-        0 => Err(FhirError::NotFound(format!(
-            "{} conditional delete matched nothing",
-            model.name
-        ))),
-        1 => delete(tx, catalog, model, &found[0], &Preconditions::default()),
+        0 => {
+            let missing = format!("{} conditional delete matched nothing", model.name);
+            when.check_absent(&format!("the {missing}"))?;
+            Err(FhirError::NotFound(missing))
+        }
+        1 => delete(tx, catalog, model, &found[0], when),
         _ => Err(FhirError::Precondition(format!(
             "{} conditional delete matched {} resources",
             model.name,

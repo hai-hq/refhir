@@ -28,6 +28,12 @@ ASCII, not the ETag of a version, or not a string in a Bundle) is a `400`, and n
 stale `meta.versionId` in the body is a `409`. A `transaction` Bundle is one atomic commit, which is
 what lets [live queries](sync-protocol.md) move from one consistent snapshot to the next.
 
+On a conditional update or delete (`PUT [type]?...`, `DELETE [type]?...`), `If-Match` is about the one
+resource the search finds, and is checked when the write commits: a `412` when that resource is at
+another version. When the search finds none, a write with `If-Match` is a `412` too, so an update
+creates nothing. Without the header, that update creates the resource and that delete is a `404`. A
+search that finds several is a `412` either way.
+
 A write that conflicts with writes from other clients runs again, up to 4 times. When it loses
 each time, the server sheds it with `503 Service Unavailable`, `Retry-After: 1`, and an
 `OperationOutcome` whose code is `transient`. The server wrote nothing, so you can send the same

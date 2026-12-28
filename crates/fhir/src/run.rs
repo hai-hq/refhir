@@ -650,7 +650,7 @@ fn dispatch_inner(
             Ok(value)
         }
         "conditional-update" => {
-            ops::Preconditions::none_by_search(args)?;
+            let when = ops::Preconditions::by_search(args)?;
             let resource = crate::sdc::prepare_store(tx, catalog, args, resource_arg(args)?)?;
             let limits = caller_limits(args, &reach);
             let (value, status) = ops::conditional_update_limited(
@@ -661,13 +661,14 @@ fn dispatch_inner(
                 args.get("query")
                     .and_then(|value| value.as_str())
                     .unwrap_or(""),
+                &when,
                 &limits,
             )?;
             set_status(status);
             Ok(value)
         }
         "conditional-delete" => {
-            ops::Preconditions::none_by_search(args)?;
+            let when = ops::Preconditions::by_search(args)?;
             ops::conditional_delete_limited(
                 tx,
                 catalog,
@@ -675,6 +676,7 @@ fn dispatch_inner(
                 args.get("query")
                     .and_then(|value| value.as_str())
                     .unwrap_or(""),
+                &when,
                 &caller_limits(args, &reach),
             )
         }

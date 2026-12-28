@@ -2210,7 +2210,10 @@ fn stamp_preconditions(headers: &HeaderMap, args: &mut Value) -> Result<(), RunE
     if let Some(tag) = if_match(headers)? {
         args["ifMatch"] = json!(tag);
     }
-    stamp_none_match(headers, args)
+    if let Some(tags) = none_match(headers)? {
+        args["ifNoneMatch"] = json!(tags);
+    }
+    Ok(())
 }
 
 /// The `If-Match` of a request that writes. One that cannot be read is refused, not left out:
@@ -2225,13 +2228,6 @@ pub(crate) fn if_match(headers: &HeaderMap) -> Result<Option<&str>, RunError> {
                 "invalid If-Match: it is the ETag of a version, such as W/\"3\"".into(),
             ))
         })
-}
-
-fn stamp_none_match(headers: &HeaderMap, args: &mut Value) -> Result<(), RunError> {
-    if let Some(tags) = none_match(headers)? {
-        args["ifNoneMatch"] = json!(tags);
-    }
-    Ok(())
 }
 
 /// The `If-None-Match` of a request that writes, sent once or more (a list, RFC 9110 section 5.3).
@@ -2540,7 +2536,7 @@ async fn conditional_update(
         .collect::<Vec<_>>()
         .join("&");
     let mut args = json!({"resource": resource, "query": query});
-    if let Err(err) = stamp_none_match(&headers, &mut args) {
+    if let Err(err) = stamp_preconditions(&headers, &mut args) {
         return error_response(err);
     }
     match execute_write(
@@ -2577,7 +2573,7 @@ async fn conditional_delete(
         .collect::<Vec<_>>()
         .join("&");
     let mut args = json!({"query": query});
-    if let Err(err) = stamp_none_match(&headers, &mut args) {
+    if let Err(err) = stamp_preconditions(&headers, &mut args) {
         return error_response(err);
     }
     match execute_write(
