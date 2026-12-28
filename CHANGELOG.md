@@ -495,8 +495,8 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
     `ras-2` now refuse a duration, a period or a probability that has only an extension.
   - A search treats the element as missing, as before. One parameter reads it differently: a Patient
     whose `_deceasedBoolean` or `_deceasedDateTime` has no value was found by `deceased=false`, and now
-    by `deceased:missing=true`. A Patient stored before keeps its old index entry until it is written
-    again.
+    by `deceased:missing=true`. The first start after an upgrade corrects the index entry of a Patient
+    stored before, as schema migration 11 indexes it again.
 
 ### Security
 

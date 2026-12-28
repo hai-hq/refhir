@@ -345,7 +345,7 @@ A history of a resource, of a type, or of the server comes in pages, newest firs
   does not find one whose only `abc` is in a system, and `identifier=abc` finds both. It works for the
   same elements as `[system]|`, with `:not`, in a comma list, and in the first part of a composite.
   R4 requires the system of a `ContactPoint` that has a value (`cpt-2`), so `telecom=|[value]` finds
-  nothing that the server validated.
+  only one whose `_system` holds an extension in place of the system, such as a `data-absent-reason`.
   `Task?owner:identifier=|u1` finds the Tasks whose owner has the identifier `u1` with no system, and
   `owner:identifier=u1` finds it in any. A plain `code` element (`Patient.gender`) has the system of
   its value set, though the resource does not write it, so `gender=|female` finds nothing: write

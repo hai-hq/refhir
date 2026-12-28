@@ -3,7 +3,8 @@
 -- index holds each resource by the identifier of its reference, which `owner:identifier=` reads. A
 -- resource stored before this release has neither key, so a search would miss it. Each `token` and
 -- `reference` parameter goes back to `pending` and a backfill is queued for the type that holds it,
--- as in version 6. The backfill adds the new keys and leaves the others as they are.
+-- as in version 6. The backfill adds the new keys, leaves the ones that are still right, and removes
+-- a key that this release no longer makes for the resource.
 --
 -- A type with no document has nothing to index, so its parameters stay ready. A backfill of such a
 -- parameter that an earlier release did not finish starts again from the first resource, since what
