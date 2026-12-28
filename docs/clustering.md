@@ -201,6 +201,7 @@ Subscriptions and export files, and its own writer, and nothing one tenant does 
 
 ```bash
 export REFHIR_ADMIN_TOKEN=$(openssl rand -hex 32)
+export REFHIR_GATEWAY_TOKENS=$(openssl rand -hex 32)   # what the gateway in front sends
 refhir --postgres $URL --all-tenants --public-url https://fhir.example.com              # primary
 refhir --postgres $URL --all-tenants --standby    --public-url https://fhir.example.com # takes over
 refhir --postgres $URL --all-tenants --role replica --primary-url http://primary:8080 \
@@ -223,7 +224,11 @@ release and the same settings.
   [gateway token](configuration.md#gateway-tokens) (`REFHIR_GATEWAY_TOKENS`) and have the gateway send
   it in `X-Refhir-Gateway-Token`. A request without it is a `401` that is the same for a tenant that
   exists and one that does not, so a mistake in the network's rules opens nothing. Keep the host on
-  a private network all the same.
+  a private network all the same. On a bind other than loopback the host does not start without a
+  token, since a tenant without SMART can be made at any time. Where clients reach it directly and
+  every tenant has SMART, say so with `[server] allow_unauthenticated = true`
+  (`REFHIR_ALLOW_UNAUTHENTICATED=1`). Leave that off when you have a token: with it, a token that was
+  forgotten is only a warning in the log.
 - **Subscription endpoints.** `[features] subscription_allowed_endpoints` is the host's, so it holds
   for every tenant: whoever may write a Subscription in one can have notifications sent to a listed
   origin. List the few receivers that need it, not `subscription_private_endpoints`, which would let

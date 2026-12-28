@@ -478,7 +478,13 @@ fn serve(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     let bootstrap = refhir_server::serve_bootstrap(probe, role.name(), detail)?;
     let listener = TcpListener::from_std(std_listener)?;
     tracing::info!("{} listening on http://{addr}, not ready yet", role.name());
-    if open_to_anyone(&cfg, addr) {
+    if open_to_anyone(&cfg, addr) && cfg.tenants.serve_all {
+        tracing::warn!(
+            "the server listens on {addr} and asks for no gateway token (allow_unauthenticated): \
+             anyone who can reach it can read, change and delete every resource of a tenant \
+             without SMART"
+        );
+    } else if open_to_anyone(&cfg, addr) {
         tracing::warn!(
             "SMART authorization is off and the server listens on {addr} (allow_unauthenticated): \
              anyone who can reach it can read, change and delete every resource, so a gateway in \
@@ -1009,31 +1015,44 @@ fn wait_for_signing_key(tables: &refhir_server::SmartStore) {
     }
 }
 
-/// Whether this process serves without SMART on an address other than loopback, to requests that
-/// need no gateway token either: every one may read and change everything. (A host of many tenants
-/// keeps SMART per tenant.)
+/// Whether this process may answer requests that prove nothing (no SMART token, no gateway token) on
+/// an address other than loopback: every one may read and change everything. A host of many tenants
+/// may, whatever its own SMART setting: that is only what a new tenant gets when it is not said, and
+/// a tenant without SMART can be made at any time.
 fn open_to_anyone(cfg: &ResolvedConfig, addr: SocketAddr) -> bool {
-    !cfg.auth && !cfg.tenants.serve_all && cfg.gateway_tokens.is_none() && !addr.ip().is_loopback()
+    let smart = cfg.auth && !cfg.tenants.serve_all;
+    !smart && cfg.gateway_tokens.is_none() && !addr.ip().is_loopback()
 }
 
 /// Without SMART, a server reachable from other machines lets anyone read, change and delete
 /// every resource. That is right only behind a gateway that decides who gets through. The gateway
 /// proves itself with a token (`gateway_tokens`), or it has to be said that the network keeps
-/// everyone else away: `allow_unauthenticated`.
+/// everyone else away (or, of a host, that every tenant has SMART): `allow_unauthenticated`.
 fn check_open_access(cfg: &ResolvedConfig) -> Result<(), Box<dyn std::error::Error>> {
     let addr = cfg.bind.parse::<SocketAddr>()?;
-    if open_to_anyone(cfg, addr) && !cfg.allow_unauthenticated {
+    if !open_to_anyone(cfg, addr) || cfg.allow_unauthenticated {
+        return Ok(());
+    }
+    if cfg.tenants.serve_all {
         return Err(format!(
-            "SMART authorization is off and --bind {addr} is reachable from other machines, so \
-             anyone could read, change and delete every resource. Turn SMART on (--smart, or \
-             [smart] enabled = true), bind 127.0.0.1, or, if a gateway in front decides who gets \
-             through, give the server a token that only the gateway sends ([server] gateway_tokens, \
-             REFHIR_GATEWAY_TOKENS). Where the network alone keeps everyone else away, set [server] \
-             allow_unauthenticated = true (REFHIR_ALLOW_UNAUTHENTICATED=1)"
+            "--bind {addr} is reachable from other machines, and with --all-tenants each tenant \
+             has SMART or not, so anyone could read, change and delete every resource of a tenant \
+             without it. If a gateway in front decides who gets through, give the server a token \
+             that only the gateway sends ([server] gateway_tokens, REFHIR_GATEWAY_TOKENS). Where \
+             every tenant has SMART, or the network alone keeps everyone else away, set [server] \
+             allow_unauthenticated = true (REFHIR_ALLOW_UNAUTHENTICATED=1). Or bind 127.0.0.1"
         )
         .into());
     }
-    Ok(())
+    Err(format!(
+        "SMART authorization is off and --bind {addr} is reachable from other machines, so \
+         anyone could read, change and delete every resource. Turn SMART on (--smart, or \
+         [smart] enabled = true), bind 127.0.0.1, or, if a gateway in front decides who gets \
+         through, give the server a token that only the gateway sends ([server] gateway_tokens, \
+         REFHIR_GATEWAY_TOKENS). Where the network alone keeps everyone else away, set [server] \
+         allow_unauthenticated = true (REFHIR_ALLOW_UNAUTHENTICATED=1)"
+    )
+    .into())
 }
 
 /// SMART needs a way to sign users in: an OpenID Connect provider, or explicit demo login.
@@ -1465,10 +1484,24 @@ mod tests {
         cfg.auth = false;
         cfg.bind = "[::1]:8080".into();
         assert!(check_open_access(&cfg).is_ok());
-        // A host of many tenants keeps SMART per tenant.
-        cfg.bind = "0.0.0.0:8080".into();
+        // A tenant without SMART can be made on any host, so the host's own setting is no answer.
         cfg.tenants.serve_all = true;
         assert!(check_open_access(&cfg).is_ok());
+        cfg.bind = "0.0.0.0:8080".into();
+        for smart in [false, true] {
+            cfg.auth = smart;
+            cfg.gateway_tokens = None;
+            cfg.allow_unauthenticated = false;
+            let refused = check_open_access(&cfg).unwrap_err().to_string();
+            assert!(refused.contains("REFHIR_GATEWAY_TOKENS"), "{refused}");
+            assert!(refused.contains("allow_unauthenticated"), "{refused}");
+            cfg.allow_unauthenticated = true;
+            assert!(check_open_access(&cfg).is_ok());
+            cfg.allow_unauthenticated = false;
+            let token = refhir_server::GatewayTokens::new(&["a-token-of-the-gateway"]);
+            cfg.gateway_tokens = Some(token.unwrap());
+            assert!(check_open_access(&cfg).is_ok());
+        }
     }
 
     #[test]

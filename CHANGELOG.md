@@ -122,6 +122,14 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
 
 ### Changed
 
+- **An all-tenants host does not start on an open address with nothing to say who gets through.** On a
+  bind other than loopback, `--all-tenants` now needs `[server] gateway_tokens`
+  (`REFHIR_GATEWAY_TOKENS`) or `[server] allow_unauthenticated = true`
+  (`REFHIR_ALLOW_UNAUTHENTICATED=1`), as a server without SMART has since 0.1.0. Before, it started
+  with no check and no warning, and any tenant without SMART was open to whoever reached the port. It
+  is asked for with SMART on as well, since that is only the default of a new tenant. **To upgrade,**
+  give a host behind a gateway a [gateway token](docs/configuration.md#gateway-tokens). Set
+  `allow_unauthenticated` where clients reach the host directly and every tenant has SMART.
 - **Tantivy search support is experimental.** The server logs a warning at start when
   `search.backend = "tantivy"`. Its settings and behavior can change in a minor release.
 - **A search in a UCUM unit finds the values stored in other units of the same dimension.**
