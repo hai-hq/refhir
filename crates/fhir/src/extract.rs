@@ -973,10 +973,14 @@ impl Extractor {
         }
     }
 
+    /// Whether the resource has a value for the parameter, for `:missing`. An element that is there
+    /// with an extension and no value is missing (R4 search.html 3.1.1.4.4).
     fn has_value(&self, resource: &Value, path_model: &Model, host: &dyn Host) -> bool {
         !self.indexed_values(resource, path_model, host).is_empty()
             || match &self.source {
-                Source::Path(expr) => !eval_items(expr, resource, path_model, host).is_empty(),
+                Source::Path(expr) => eval_items(expr, resource, path_model, host)
+                    .iter()
+                    .any(|item| !item.lacks_value()),
                 Source::Age => !age_years(resource, host).is_empty(),
                 Source::Narrative => !narrative_text(resource).is_empty(),
                 Source::Content => resource_strings(resource).next().is_some(),
@@ -4561,7 +4565,9 @@ mod direct_reads {
     use refhir_fhirpath::{EmptyHost, Model};
     use serde_json::{json, Map, Value};
 
-    use super::{compile_parameter, path_strings, path_strings_by_evaluating, Source};
+    use super::{
+        compile_parameter, eval_items, path_strings, path_strings_by_evaluating, IndexId, Source,
+    };
 
     /// What the StructureDefinitions say of one element.
     struct Element {
@@ -4837,6 +4843,141 @@ mod direct_reads {
         ] {
             assert!(walked_codes.contains(wanted), "{wanted} was not walked");
         }
+    }
+
+    /// `resource` with every other primitive left without its value, in place: an extension says why
+    /// in `_name`, and `null` stands for it where the element repeats.
+    fn without_some_values(resource: &Value, position: &mut usize) -> Value {
+        let unknown = json!({"extension": [{
+            "url": "http://hl7.org/fhir/StructureDefinition/data-absent-reason",
+            "valueCode": "unknown"
+        }]});
+        match resource {
+            Value::Object(members) => {
+                let mut kept = Map::new();
+                for (name, value) in members {
+                    let primitive = |value: &Value| !value.is_object() && !value.is_array();
+                    let list = value.as_array().filter(|items| items.iter().all(primitive));
+                    if matches!(name.as_str(), "resourceType" | "id") {
+                        kept.insert(name.clone(), value.clone());
+                    } else if let Some(items) = list {
+                        let mut items = items.clone();
+                        let mut siblings = vec![Value::Null; items.len()];
+                        items[0] = Value::Null;
+                        siblings[0] = unknown.clone();
+                        kept.insert(name.clone(), Value::Array(items));
+                        kept.insert(format!("_{name}"), Value::Array(siblings));
+                    } else if primitive(value) {
+                        *position += 1;
+                        if *position % 2 == 0 {
+                            kept.insert(name.clone(), value.clone());
+                        } else {
+                            kept.insert(format!("_{name}"), unknown.clone());
+                        }
+                    } else {
+                        kept.insert(name.clone(), without_some_values(value, position));
+                    }
+                }
+                Value::Object(kept)
+            }
+            Value::Array(items) => Value::Array(
+                items
+                    .iter()
+                    .map(|item| without_some_values(item, position))
+                    .collect(),
+            ),
+            other => other.clone(),
+        }
+    }
+
+    /// `resource` as it is with only the elements that have a value.
+    fn only_values(resource: &Value) -> Value {
+        match resource {
+            Value::Object(members) => Value::Object(
+                members
+                    .iter()
+                    .filter(|(name, _)| !name.starts_with('_'))
+                    .map(|(name, value)| (name.clone(), only_values(value)))
+                    .collect(),
+            ),
+            Value::Array(items) => Value::Array(
+                items
+                    .iter()
+                    .filter(|item| !item.is_null())
+                    .map(only_values)
+                    .collect(),
+            ),
+            other => other.clone(),
+        }
+    }
+
+    #[test]
+    fn an_element_without_a_value_is_no_value_of_any_parameter() {
+        let shapes = load();
+        let model = Model::from_definitions(&shapes.definitions);
+        let parameters = super::r4_fixtures("SearchParameter-");
+        let kinds: BTreeMap<String, String> = parameters
+            .iter()
+            .map(|parameter| {
+                (
+                    parameter["url"].as_str().unwrap().to_string(),
+                    parameter["type"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect();
+        let variant = Variant {
+            full: true,
+            stringly: false,
+        };
+        let mut resources: BTreeMap<String, (Value, Value)> = BTreeMap::new();
+        let index = IndexId::new("any");
+        let (mut compared, mut missing) = (0, 0);
+        let mut differ = BTreeSet::new();
+        for parameter in &parameters {
+            let Some(extractor) = compile_parameter(parameter, &kinds) else {
+                continue;
+            };
+            for base in parameter["base"].as_array().into_iter().flatten() {
+                let Some(base) = base.as_str() else { continue };
+                let (marked, plain) = resources.entry(base.to_string()).or_insert_with(|| {
+                    let marked = without_some_values(&shapes.resource(base, variant), &mut 0);
+                    let plain = only_values(&marked);
+                    (marked, plain)
+                });
+                let read = |resource: &Value| {
+                    (
+                        extractor.keys(resource, "r1", &index, &model, &EmptyHost),
+                        extractor.has_value(resource, &model, &EmptyHost),
+                    )
+                };
+                let found = read(marked);
+                if found != read(plain) {
+                    differ.insert(format!("{base}.{}", parameter["code"].as_str().unwrap()));
+                }
+                // A path that is walked gives the element where evaluating it does.
+                if let Source::Path(expr) = &extractor.source {
+                    if let Some(walked) = refhir_fhirpath::member_values(expr, marked, &model) {
+                        let evaluated = eval_items(expr, marked, &model, &EmptyHost);
+                        let evaluated: Vec<_> = evaluated
+                            .iter()
+                            .filter_map(refhir_fhirpath::Value::node_json)
+                            .collect();
+                        assert_eq!(walked, evaluated, "{base}.{}", parameter["code"]);
+                    }
+                }
+                compared += 1;
+                missing += usize::from(!found.1);
+            }
+        }
+        assert!(compared > 1000, "{compared}");
+        assert!(
+            missing > compared / 20,
+            "{missing} of {compared} are missing"
+        );
+        // The one parameter that asks whether its element exists: `Patient.deceased.exists() and
+        // Patient.deceased != false` is `false` where there is no element, and has no answer where
+        // there is one that does not say.
+        assert_eq!(differ, BTreeSet::from(["Patient.deceased".to_string()]));
     }
 
     fn evaluated_is_empty(

@@ -328,6 +328,7 @@ fn holds(
     })?;
     match result.as_slice() {
         [] => Ok(false),
+        [value] if value.lacks_value() => Ok(false),
         [PathValue::Boolean { value, .. }] => Ok(*value),
         _ => Err(cannot(format!(
             "the expression {text:?} must give true or false"

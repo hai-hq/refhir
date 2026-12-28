@@ -264,6 +264,10 @@ A history of a resource, of a type, or of the server comes in pages, newest firs
   `Slot?status=free,busy`, `HealthcareService?_id=a,b`. Write `\,` for a comma that is part of a
   value. A value lists at most 1000 alternatives. With `:not` and `:not-in`, a list leaves out
   every value in it, and `:missing` takes one value.
+- An element that is there with an extension and no value, such as a `_birthDate` that holds only a
+  `data-absent-reason`, has no value to search. `birthdate:missing=true` finds it, as R4 says, and
+  no date does. In FHIRPath the element exists: `birthDate.exists()` is true, `birthDate.hasValue()`
+  is false, and a comparison with it is empty.
 - Giving a parameter twice is AND (`date=ge2026-01-01&date=lt2026-02-01`) in a query string, in the
   URL of a Bundle entry and in Subscription criteria. Each occurrence is judged against the
   resource on its own, so a resource that repeats an element can satisfy both with different

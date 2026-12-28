@@ -130,7 +130,12 @@ pub fn eval_text(
     };
     let expr = parse(&expression).map_err(|err| err.to_string())?;
     let values = evaluate(&expr, root, &model, &host).map_err(|err| err.to_string())?;
-    Ok(values.iter().map(value_json).collect())
+    // An answer is a value: an element that is there without one gives none.
+    Ok(values
+        .iter()
+        .filter(|value| !value.lacks_value())
+        .map(value_json)
+        .collect())
 }
 
 pub fn bind_variables(
@@ -315,7 +320,7 @@ fn substitute(
         };
         let expr = parse(inner).map_err(|err| err.to_string())?;
         let values = evaluate(&expr, root, &model, &host).unwrap_or_default();
-        if let Some(first) = values.first() {
+        if let Some(first) = values.iter().find(|value| !value.lacks_value()) {
             out.push_str(
                 &value_json(first)
                     .as_str()
