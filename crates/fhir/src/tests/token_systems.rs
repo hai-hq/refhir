@@ -64,6 +64,13 @@ fn a_system_alone_reads_only_the_rows_of_that_system() {
         assert_eq!(ids, ["t0", "t1", "t2"], "{query:?}");
         assert_eq!(work.rows, 3, "{query:?}");
     }
+    // A code with no system has no rows of its own. Those of the code in any system are read, and
+    // checked.
+    for query in [("code", "|c1"), ("owner:identifier", "|u1")] {
+        let (ids, work) = search(&harness, "Task", &[query]);
+        assert_eq!(ids, [""; 0], "{query:?}");
+        assert_eq!((work.rows, work.checked), (1, 1), "{query:?}");
+    }
     // The value of an identifier names one patient, and its system every patient of the clinic: the
     // other parameter is read in its place.
     let (ids, work) = search(

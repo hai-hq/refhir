@@ -1,5 +1,6 @@
-//! A token search that names a system and no code (`identifier=[system]|`), asked in each way a
-//! client can ask it: REST, a batch, GraphQL, and a live query over `/sync`.
+//! A token search that names a system and no code (`identifier=[system]|`), and one that names a
+//! code and no system (`identifier=|[code]`), asked in each way a client can ask them: REST, a
+//! batch, GraphQL, and a live query over `/sync`.
 
 use std::sync::{Arc, RwLock};
 
@@ -21,7 +22,15 @@ fn task(id: &str, system: &str, value: &str) -> Value {
         "owner": {"identifier": {"system": system, "value": value}}})
 }
 
-/// A server with two Tasks that staff took, and one that an agent did.
+/// A Task whose own identifier, and its owner's, have no system.
+fn plain_task(id: &str, value: &str, owner: &str) -> Value {
+    json!({"resourceType": "Task", "id": id, "status": "requested", "intent": "order",
+        "identifier": [{"value": value}],
+        "owner": {"identifier": {"value": owner}}})
+}
+
+/// A server with two Tasks that staff took, one that an agent did, and one that names no system: it
+/// has the value of `t1`, and its owner the value of the owner of `t1`.
 fn desk() -> axum::Router {
     let store = Arc::new(SqlitePersistence::open_in_memory().unwrap());
     let db = Arc::new(Database::open(store.clone()).unwrap());
@@ -32,6 +41,7 @@ fn desk() -> axum::Router {
         task("t1", STAFF, "ada"),
         task("t2", STAFF, "bola"),
         task("t3", "urn:agent", "ada"),
+        plain_task("plain", "t1", "ada"),
     ] {
         import_resource(&db, &catalog.read().unwrap(), &resource).unwrap();
     }
@@ -59,16 +69,29 @@ async fn a_system_alone_is_answered_over_rest_in_a_batch_and_in_graphql() {
     assert_eq!(ids(&taken.body), ["t1", "t2"]);
     let all = send(&app, "GET", "/Task?identifier=urn:desk%7C", None, None).await;
     assert_eq!(ids(&all.body), ["t1", "t2", "t3"]);
+    for (query, expected) in [
+        ("identifier=%7Ct1", vec!["plain"]),
+        ("identifier=t1", vec!["plain", "t1"]),
+        ("owner:identifier=%7Cada", vec!["plain"]),
+        ("owner:identifier=ada", vec!["plain", "t1", "t3"]),
+    ] {
+        let found = send(&app, "GET", &format!("/Task?{query}"), None, None).await;
+        assert_eq!(ids(&found.body), expected, "{query}: {}", found.body);
+    }
 
     let batch = json!({"resourceType": "Bundle", "type": "batch", "entry": [
         {"request": {"method": "GET", "url": staff}},
-        {"request": {"method": "GET", "url": "Task?identifier=urn:other%7C,urn:desk%7Ct3"}}
+        {"request": {"method": "GET", "url": "Task?identifier=urn:other%7C,urn:desk%7Ct3"}},
+        {"request": {"method": "GET", "url": "Task?owner:identifier=%7Cada"}},
+        {"request": {"method": "GET", "url": "Task?identifier:not=%7Ct1"}}
     ]});
     let answer = send(&app, "POST", "/", Some(batch), None).await;
     assert_eq!(answer.status, StatusCode::OK, "{}", answer.body);
     let entries = &answer.body["entry"];
     assert_eq!(ids(&entries[0]["resource"]), ["t1", "t2"]);
     assert_eq!(ids(&entries[1]["resource"]), ["t3"]);
+    assert_eq!(ids(&entries[2]["resource"]), ["plain"]);
+    assert_eq!(ids(&entries[3]["resource"]), ["t1", "t2", "t3"]);
 
     let query = json!({"query": "{ TaskList(identifier: \"urn:desk|\") { id } }"});
     let listed = send(&app, "POST", "/graphql", Some(query), None).await;
@@ -83,6 +106,9 @@ async fn a_system_alone_is_answered_over_rest_in_a_batch_and_in_graphql() {
             json!({"id": "t3"})
         ]
     );
+    let query = json!({"query": "{ TaskList(identifier: \"|t1\") { id } }"});
+    let listed = send(&app, "POST", "/graphql", Some(query), None).await;
+    assert_eq!(listed.body["data"]["TaskList"], json!([{"id": "plain"}]));
 }
 
 #[tokio::test]
@@ -127,5 +153,57 @@ async fn a_live_query_of_a_system_follows_what_starts_and_stops_matching() {
         let update = &pushed["modifications"][0];
         assert_eq!(update["type"], "QueryUpdated", "{what}: {pushed}");
         assert_eq!(ids(&update["value"]), expected, "{what}");
+    }
+}
+
+#[tokio::test]
+async fn a_live_query_of_a_code_with_no_system_follows_a_system_that_comes_and_goes() {
+    let app = desk();
+    let addr = serve(app.clone()).await;
+    for (name, plain, in_system) in [
+        (
+            "identifier",
+            plain_task("t1", "t1", "x"),
+            task("plain", STAFF, "x"),
+        ),
+        (
+            "owner:identifier",
+            plain_task("t1", "x", "t1"),
+            task("plain", STAFF, "t1"),
+        ),
+    ] {
+        // The value stays the same all along, and so do the index rows that the query reads.
+        let mut start = plain.clone();
+        start["id"] = json!("plain");
+        let put = |id: &'static str, body: Value| {
+            let app = app.clone();
+            async move {
+                let written = send(&app, "PUT", &format!("/Task/{id}"), Some(body), None).await;
+                assert!(written.status.is_success(), "{id}: {}", written.body);
+            }
+        };
+        put("plain", start).await;
+        put("t1", task("t1", STAFF, "t1")).await;
+        let (mut socket, _) = connect(&format!("ws://{addr}/sync")).await;
+        add(&mut socket, 0, 1, "Task/search", json!({name: "|t1"})).await;
+        let first = next_json(&mut socket).await;
+        assert_eq!(
+            ids(&first["modifications"][0]["value"]),
+            ["plain"],
+            "{name}"
+        );
+
+        let mut in_system = in_system;
+        in_system["identifier"][0]["value"] = json!("t1");
+        for (id, body, expected) in [
+            ("t1", plain, vec!["plain", "t1"]),
+            ("plain", in_system, vec!["t1"]),
+        ] {
+            put(id, body).await;
+            let pushed = next_json(&mut socket).await;
+            let update = &pushed["modifications"][0];
+            assert_eq!(update["type"], "QueryUpdated", "{name} {id}: {pushed}");
+            assert_eq!(ids(&update["value"]), expected, "{name} {id}");
+        }
     }
 }
