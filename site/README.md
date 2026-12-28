@@ -55,6 +55,7 @@ behaviour as a fact. When a fix merges, update its pages in the same change:
    `date` (`2026-12-14`) and an `author`. That is all: the sidebar and the
    articles index (`/docs/articles/`) list articles newest first, and the date
    and author show under the title. `draft: true` keeps one out of the build.
+   While there is no article, the site has no Articles links and does not build the index.
 4. `npm test` checks that every synced page is in the sidebar and every sidebar slug has a page.
    The build fails on any link that does not resolve.
 

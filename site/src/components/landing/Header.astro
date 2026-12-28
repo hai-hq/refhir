@@ -1,6 +1,9 @@
 ---
 // Site header: the logo (a light and a reversed file, swapped by theme) and the links a visitor
-// needs first. The in-page links hide on a phone, where the section order does the work.
+// needs first. Articles shows once there is an article.
+import { publishedArticles } from '../../lib/articles';
+
+const hasArticles = (await publishedArticles()).length > 0;
 ---
 
 <header class="site-header">
@@ -10,11 +13,8 @@
       <img class="logo logo--dark" src="/brand/refhir-logo-reversed.svg" alt="" width="116" height="26" />
     </a>
     <nav class="site-header__nav" aria-label="Main">
-      <a class="hide-sm" href="#how">How it works</a>
-      <a class="hide-sm" href="#build">Build with it</a>
-      <a class="hide-sm" href="#features">Features</a>
       <a class="hide-xxs" href="/docs/introduction/">Docs</a>
-      <a class="hide-sm" href="/docs/articles/">Articles</a>
+      {hasArticles && <a class="hide-sm" href="/docs/articles/">Articles</a>}
       <a class="hide-xs" href="https://github.com/hai-hq/refhir">GitHub</a>
       <a class="btn btn--primary btn--small" href="/docs/getting-started/">Get started</a>
     </nav>

@@ -39,7 +39,7 @@ ReFHIR moves that work into the server.
 - **The data changes.** A typical server leaves you to ask again, or to wire up notifications, which
   say that something changed and not what the list looks like now. ReFHIR re-runs your question and
   sends the new list.
-- **A medication is stopped.** It leaves the list, and the new list simply does not contain it.
+- **A medication is stopped.** It leaves the list, and the new list does not contain it.
 - **An AI agent is working.** It can check that what it read is still true before it acts.
 - **Software that already speaks FHIR** can use it, because ReFHIR is also a standard FHIR server: REST,
   search, transactions and [SMART on FHIR](/docs/guides/smart/) authorization.

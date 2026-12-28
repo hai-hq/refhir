@@ -1,0 +1,69 @@
+---
+// What a FHIR Subscription and a live query each send while the same five things happen. The
+// Subscription column is docs/concepts/vs-subscriptions: a notification for each matching record
+// created or updated, and nothing when a record stops matching. The live column is the tutorial's
+// output. No other product is named.
+type Cell = { text: string; kind?: 'msg' | 'none' | 'gap' | 'lit' };
+const rows: { event: string; sub: Cell[]; live: Cell[] }[] = [
+  { event: 'You ask', sub: [{ text: 'subscribed', kind: 'none' }], live: [{ text: '0 active' }] },
+  { event: 'Ann is created', sub: [{ text: 'Ann' }], live: [{ text: '1 active: Ann' }] },
+  { event: 'Bee is created', sub: [{ text: 'Bee' }], live: [{ text: '2 active: Ann, Bee' }] },
+  {
+    event: 'Ann leaves the list',
+    sub: [{ text: 'nothing sent', kind: 'gap' }],
+    live: [{ text: '1 active: Bee', kind: 'lit' }],
+  },
+  {
+    event: 'Cho and Dee, one transaction',
+    sub: [{ text: 'Cho' }, { text: 'Dee' }],
+    live: [{ text: '3 active: Bee, Cho, Dee', kind: 'lit' }],
+  },
+];
+---
+
+<section class="section compare" id="subscriptions" aria-labelledby="subscriptions-title">
+  <div class="wrap compare__grid">
+    <div class="compare__text">
+      <p class="kicker">Compare</p>
+      <h2 id="subscriptions-title">But FHIR already has <span class="compare__muted">Subscriptions.</span></h2>
+      <p>
+        It does, and ReFHIR supports them too. But a Subscription only tells your app that a resource changed, so your
+        app still has to search again and rebuild the list. A live query sends the list itself, already up to date.
+      </p>
+      <p>Follow the same events down the table, and watch what happens when Ann leaves the list.</p>
+      <p class="more"><a href="/docs/concepts/vs-subscriptions/">Read the full comparison</a></p>
+    </div>
+
+    <div class="table-wrap compare__table">
+      <table class="stream">
+        <caption class="sr-only">What a Subscription and a live query each send as the same things happen</caption>
+        <thead>
+          <tr>
+            <th scope="col">What happens</th>
+            <th scope="col">Subscription</th>
+            <th scope="col" class="is-live">Live query</th>
+          </tr>
+        </thead>
+        <tbody>
+          {
+            rows.map((row) => (
+              <tr>
+                <th scope="row">{row.event}</th>
+                {[
+                  ['Subscription', row.sub],
+                  ['Live query', row.live],
+                ].map(([label, cells]) => (
+                  <td data-label={label as string} class={label === 'Live query' ? 'is-live' : undefined}>
+                    {(cells as Cell[]).map((cell) => (
+                      <span class={`msg msg--${cell.kind ?? 'msg'}`}>{cell.text}</span>
+                    ))}
+                  </td>
+                ))}
+              </tr>
+            ))
+          }
+        </tbody>
+      </table>
+    </div>
+  </div>
+</section>

@@ -1,20 +1,176 @@
 ---
-import Terminal from './Terminal.astro';
+// The demo opens one change in: Lisinopril is stopped, so the plain search already shows a stale row.
+// That first state is in the HTML, so it tells the story without JavaScript. The demo runs in the
+// browser with example data and no server.
+const start = ['Metformin 500 mg', 'Lisinopril 10 mg', 'Atorvastatin 20 mg'];
+const now = ['Metformin 500 mg', 'Atorvastatin 20 mg'];
 ---
 
-<section class="hero">
-  <div class="wrap hero__grid">
-    <div class="hero__copy">
-      <h1>FHIR data that <span class="echo">updates itself.</span></h1>
+<section class="hero" aria-labelledby="hero-title">
+  <div class="wrap">
+    <p class="kicker">Open-source FHIR server</p>
+    <h1 id="hero-title">FHIR data that <span class="echo">updates itself.</span></h1>
+    <div class="hero__row">
       <p class="lede">
-        FHIR is the standard way healthcare software shares patient data. ReFHIR is an open-source FHIR server that
-        keeps your query results live: ask once, and the new answer arrives whenever the data changes.
+        Run a FHIR search once, and ReFHIR keeps its result current for you. Whenever the data changes, your app gets
+        the new answer by itself, so you no longer write polling or refresh code.
       </p>
       <p class="actions">
         <a class="btn btn--primary" href="/docs/getting-started/">Get started</a>
-        <a class="btn" href="#playground">See it work</a>
+        <a class="btn" href="#how">How it works</a>
       </p>
     </div>
-    <Terminal />
+
+    <div class="demo" data-play>
+      <div class="demo__top">
+        <p class="demo__event"><span class="demo__dot" aria-hidden="true"></span><span data-event>Lisinopril is stopped.</span></p>
+        <code class="demo__query">GET /MedicationRequest?<wbr />patient=Patient/123&amp;<wbr />status=active</code>
+      </div>
+
+      <div class="demo__panes">
+        <div class="pane" role="group" aria-labelledby="pane-std">
+          <p class="pane__head"><span class="pane__title" id="pane-std">Plain FHIR search</span><span class="pane__tag">Asked once</span></p>
+          <ul class="meds" data-list="std">
+            {
+              start.map((m) =>
+                now.includes(m) ? (
+                  <li class="med">{m}</li>
+                ) : (
+                  <li class="med med--stale">
+                    {m}
+                    <span class="med__tag">Stale</span>
+                  </li>
+                )
+              )
+            }
+          </ul>
+          <div class="pane__status">
+            <p class="is-stale" data-status="std">Out of date. Missed 1 change.</p>
+            <button type="button" class="btn btn--small" data-refresh hidden>Search again</button>
+          </div>
+        </div>
+
+        <div class="pane pane--live" role="group" aria-labelledby="pane-live">
+          <p class="pane__head"><span class="pane__title" id="pane-live">ReFHIR live query</span><span class="pane__tag pane__tag--live">Kept open</span></p>
+          <ul class="meds" data-list="live">
+            {now.map((m) => <li class="med">{m}</li>)}
+          </ul>
+          <div class="pane__status">
+            <p>Up to date, with no refresh code.</p>
+          </div>
+        </div>
+      </div>
+
+      <div class="demo__controls" data-controls>
+        <button type="button" class="btn btn--primary btn--small" data-next>Start Amlodipine</button>
+        <button type="button" class="btn btn--small" data-reset>Start over</button>
+      </div>
+      <p class="sr-only" data-log aria-live="polite"></p>
+      <noscript><p class="note">The buttons need JavaScript.</p></noscript>
+    </div>
   </div>
 </section>
+
+<script>
+  const root = document.querySelector<HTMLElement>('[data-play]');
+  if (root) {
+    const lists = [
+      ['Metformin 500 mg', 'Lisinopril 10 mg', 'Atorvastatin 20 mg'],
+      ['Metformin 500 mg', 'Atorvastatin 20 mg'],
+      ['Metformin 500 mg', 'Atorvastatin 20 mg', 'Amlodipine 5 mg'],
+      ['Metformin 500 mg', 'Amlodipine 5 mg', 'Rosuvastatin 10 mg'],
+      [] as string[],
+    ];
+    const labels = [
+      'Stop Lisinopril',
+      'Start Amlodipine',
+      'Swap Atorvastatin for Rosuvastatin in one transaction',
+      'Discharge the patient',
+    ];
+    const says = [
+      'No changes yet.',
+      'Lisinopril is stopped.',
+      'Amlodipine is started.',
+      'Atorvastatin is swapped for Rosuvastatin in one transaction.',
+      'The patient is discharged, and every order is stopped.',
+    ];
+
+    const q = <T extends Element>(s: string) => root.querySelector<T>(s)!;
+    const controls = q<HTMLElement>('[data-controls]');
+    const next = q<HTMLButtonElement>('[data-next]');
+    const reset = q<HTMLButtonElement>('[data-reset]');
+    const refresh = q<HTMLButtonElement>('[data-refresh]');
+    const event = q<HTMLElement>('[data-event]');
+    const log = q<HTMLElement>('[data-log]');
+    const stdList = q<HTMLElement>('[data-list="std"]');
+    const liveList = q<HTMLElement>('[data-list="live"]');
+    const stdStatus = q<HTMLElement>('[data-status="std"]');
+
+    let step = 1;
+    let seen = 0;
+
+    const paint = (el: HTMLElement, items: string[], marked: (m: string) => boolean, kind: string, tag: string) => {
+      el.replaceChildren(
+        ...items.map((text) => {
+          const li = document.createElement('li');
+          li.className = 'med';
+          li.textContent = text;
+          if (marked(text)) {
+            li.classList.add(`med--${kind}`);
+            const span = document.createElement('span');
+            span.className = 'med__tag';
+            span.textContent = tag;
+            li.append(span);
+          }
+          return li;
+        })
+      );
+      if (items.length === 0) {
+        const li = document.createElement('li');
+        li.className = 'med med--empty';
+        li.textContent = 'No active medications';
+        el.append(li);
+      }
+    };
+
+    // Hiding the control that has focus would drop focus onto the page; hand it to another control first.
+    const hide = (el: HTMLElement, shouldHide: boolean, fallback: HTMLElement) => {
+      if (shouldHide && document.activeElement === el) fallback.focus();
+      el.hidden = shouldHide;
+    };
+
+    const render = () => {
+      const current = lists[step];
+      const before = lists[Math.max(step - 1, 0)];
+      const missed = step - seen;
+      event.textContent = says[step];
+      paint(stdList, lists[seen], (m) => !current.includes(m), 'stale', 'Stale');
+      paint(liveList, current, (m) => step > 0 && !before.includes(m), 'new', 'New');
+      stdStatus.textContent = missed === 0 ? 'Up to date.' : `Out of date. Missed ${missed} change${missed === 1 ? '' : 's'}.`;
+      stdStatus.classList.toggle('is-stale', missed > 0);
+      hide(refresh, missed === 0, reset);
+      hide(next, step >= labels.length, reset);
+      if (step < labels.length) next.textContent = labels[step];
+    };
+
+    next.addEventListener('click', () => {
+      step += 1;
+      render();
+      log.textContent = `${says[step]} The live query shows it. The plain search does not.`;
+    });
+    refresh.addEventListener('click', () => {
+      seen = step;
+      render();
+      log.textContent = 'The plain search ran again, and now shows the current list.';
+    });
+    reset.addEventListener('click', () => {
+      step = 0;
+      seen = 0;
+      render();
+      log.textContent = 'Both screens show the starting list.';
+    });
+
+    render();
+    controls.classList.add('is-ready');
+  }
+</script>

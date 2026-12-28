@@ -16,26 +16,36 @@ const steps = [
 ---
 
 <section class="section band" id="agents" aria-labelledby="agents-title">
-  <div class="wrap">
-    <p class="kicker">For agents</p>
-    <h2 id="agents-title">Live context for AI agents.</h2>
-
-    <ol class="loop" aria-label="An agent's loop">
-      {
-        steps.map((step, i) => (
-          <li class={i === 3 ? 'loop__write' : undefined}>
-            <span class="loop__num">{i + 1}</span>
-            <strong>{step.name}</strong>
-            <span>{step.note}</span>
-          </li>
-        ))
-      }
-    </ol>
-    <p class="loop__back" aria-hidden="true">changed? re-plan, and go round again</p>
-
-    <div class="agents__out">
-      <Code code={printed} lang="text" theme="github-dark" />
+  <div class="wrap agents">
+    <div class="agents__text">
+      <p class="kicker">For agents</p>
+      <h2 id="agents-title">This matters even more for AI agents.</h2>
+      <p class="intro">
+        An agent reads a patient’s records and then thinks for seconds or minutes before it acts. While it thinks, a live
+        query keeps what it read up to date. And if the records behind its write changed in the meantime, ReFHIR
+        refuses the write, and the agent can look again before it acts.
+      </p>
+      <div class="agents__out">
+        <Code code={printed} lang="text" theme="github-dark" />
+      </div>
+      <p class="note">
+        Your agent connects over MCP at <code>/mcp</code>. <a href="/docs/guides/mcp-first-query/">Try a first query</a>
+      </p>
     </div>
-    <p class="note">AI clients connect over MCP at <code>/mcp</code>. <a href="/docs/guides/mcp-first-query/">Try a first query</a></p>
+
+    <div class="ring">
+      <ol class="ring__steps" aria-label="An agent's loop">
+        {
+          steps.map((step, i) => (
+            <li class={i === 3 ? 'ring__write' : undefined}>
+              <span class="ring__num">{i + 1}</span>
+              <strong>{step.name}</strong>
+              <span>{step.note}</span>
+            </li>
+          ))
+        }
+      </ol>
+      <p class="ring__back">changed? re-plan, and go round again</p>
+    </div>
   </div>
 </section>

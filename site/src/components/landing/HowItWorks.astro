@@ -1,7 +1,7 @@
 ---
-// "A write only wakes the queries it can change." The steps follow "How a write becomes a
-// live-query update" in docs/design.md. The figure is an illustration with example queries: which
-// queries a write wakes depends on which parts of the search index each one read.
+// The figure follows "How a write becomes a live-query update" in docs/design.md, with example
+// queries: which queries a write wakes depends on which parts of the search index each one read.
+// The three cards are docs/sync-protocol.md ("Transactions") and README.md ("Live sync").
 const queries = [
   { key: 'obs', text: 'Observation?patient=Patient/123' },
   { key: 'med', text: 'MedicationRequest?patient=Patient/123&status=active' },
@@ -16,20 +16,35 @@ const writes = [
   { key: 'other', label: 'Another patient’s medication', request: 'PUT /MedicationRequest/789', wakes: [] },
 ];
 
-const flow = ['A write commits', 'Only queries that read it wake', 'Each gets the whole new answer'];
+const gets = [
+  {
+    title: 'The whole result, every time',
+    text: 'Each update carries the full search result, so your app swaps in the new list instead of patching the old one.',
+  },
+  {
+    title: 'Transactions arrive together',
+    text: 'When a transaction Bundle changes several records, your app sees all of those changes at once, never half of them.',
+  },
+  {
+    title: 'You read your own writes',
+    text: 'After your app writes, its next REST read waits until a replica has that write, so it never sees older data.',
+  },
+];
 ---
 
 <section class="section" id="how" aria-labelledby="how-title">
   <div class="wrap">
     <p class="kicker">How it works</p>
-    <h2 id="how-title">A write wakes only the queries it can change.</h2>
-
-    <ol class="flow">
-      {flow.map((step) => <li>{step}</li>)}
-    </ol>
+    <h2 id="how-title">So how does ReFHIR know what to update?</h2>
+    <p class="intro">
+      When your app opens a live query, ReFHIR remembers what that query read. Later, when a write commits, ReFHIR finds
+      the queries that this write could change. It runs only those queries again and sends each one its new result,
+      while every other query stays quiet. Pick a write below to see it happen.
+    </p>
 
     <div class="how" data-how>
-      <div class="how__writes" role="group" aria-label="Pick a write" data-writes hidden>
+      <div class="how__writes" role="group" aria-labelledby="writes-label" data-writes>
+        <p class="how__label" id="writes-label">Pick a write</p>
         {
           writes.map((w, i) => (
             <button type="button" class="chip" aria-pressed={i === 0 ? 'true' : 'false'} data-write={w.key}>
@@ -38,26 +53,42 @@ const flow = ['A write commits', 'Only queries that read it wake', 'Each gets th
           ))
         }
       </div>
-      <p class="write">
-        <span class="write__pill"><code data-request>{writes[0].request}</code></span>
-        <span class="write__commit">commits</span>
-      </p>
-      <div class="tiles" role="group" aria-label="Four live queries">
-        {
-          queries.map((query) => (
-            <div class={`tile${writes[0].wakes.includes(query.key) ? ' tile--lit' : ''}`} data-tile={query.key}>
-              <code set:html={query.text.replace(/&/g, '&amp;').replace(/(\?|&amp;)/g, '$1<wbr>')} />
-              <span class="tile__note" data-note>
-                {writes[0].wakes.includes(query.key) ? 'Re-runs. New answer pushed.' : 'Not touched'}
-              </span>
-            </div>
-          ))
-        }
+      <div class="how__out">
+        <p class="write">
+          <span class="write__pill"><code data-request>{writes[0].request}</code></span>
+          <span class="write__commit">commits</span>
+        </p>
+        <ul class="wake" aria-label="Four live queries">
+          {
+            queries.map((query) => (
+              <li class={`wake__row${writes[0].wakes.includes(query.key) ? ' is-lit' : ''}`} data-tile={query.key}>
+                <span class="wake__wire" aria-hidden="true">
+                  <span class="wake__run" />
+                </span>
+                <span class="wake__tile">
+                  <code set:html={query.text.replace(/&/g, '&amp;').replace(/(\?|&amp;)/g, '$1<wbr>')} />
+                  <span class="wake__note">New result sent</span>
+                </span>
+              </li>
+            ))
+          }
+        </ul>
+        <p class="how__status" aria-live="polite" data-how-status>1 of the 4 queries could change, so ReFHIR runs it again.</p>
       </div>
-      <p class="sr-only" aria-live="polite" data-how-status></p>
-      <noscript><p class="note">This figure needs JavaScript to pick a write. It shows a write to a medication request.</p></noscript>
-      <p class="how__caption" data-how-note></p>
+      <noscript><p class="note">Picking a write needs JavaScript.</p></noscript>
     </div>
+
+    <p class="how__lead">Because this all happens inside the server, your app also gets three things without any extra work.</p>
+    <ul class="gets">
+      {
+        gets.map((item) => (
+          <li>
+            <strong>{item.title}</strong>
+            <span>{item.text}</span>
+          </li>
+        ))
+      }
+    </ul>
   </div>
 </section>
 
@@ -71,34 +102,23 @@ const flow = ['A write commits', 'Only queries that read it wake', 'Each gets th
       name: 'PUT /Patient/123',
       other: 'PUT /MedicationRequest/789',
     };
-    const names: Record<string, string> = {
-      obs: 'the Observation query',
-      med: 'the MedicationRequest query',
-      enc: 'the Encounter query',
-      pat: 'the Patient query',
-    };
     const buttons = [...how.querySelectorAll<HTMLButtonElement>('[data-write]')];
-    const tiles = [...how.querySelectorAll<HTMLElement>('[data-tile]')];
+    const rows = [...how.querySelectorAll<HTMLElement>('[data-tile]')];
     const code = how.querySelector<HTMLElement>('[data-request]')!;
-    const note = how.querySelector<HTMLElement>('[data-how-note]')!;
     const status = how.querySelector<HTMLElement>('[data-how-status]')!;
 
     const show = (key: string) => {
+      const n = wake[key].length;
       buttons.forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.write === key)));
       code.textContent = request[key];
-      tiles.forEach((tile) => {
-        const lit = wake[key].includes(tile.dataset.tile ?? '');
-        tile.classList.toggle('tile--lit', lit);
-        tile.querySelector('[data-note]')!.textContent = lit ? 'Re-runs. New answer pushed.' : 'Not touched';
-      });
+      rows.forEach((row) => row.classList.toggle('is-lit', wake[key].includes(row.dataset.tile ?? '')));
       status.textContent =
-        wake[key].length === 0
-          ? `${request[key]} commits. No live query wakes.`
-          : `${request[key]} commits. It wakes ${wake[key].map((k) => names[k]).join(' and ')}.`;
-      note.textContent = key === 'other' ? 'No live query here read that part of the index, so nothing re-runs.' : '';
+        n === 0
+          ? 'None of the 4 queries could change, so they all stay quiet.'
+          : `${n} of the 4 queries could change, so ReFHIR runs ${n === 1 ? 'it' : 'them'} again.`;
     };
 
     buttons.forEach((b) => b.addEventListener('click', () => show(b.dataset.write ?? 'med')));
-    how.querySelector<HTMLElement>('[data-writes]')!.hidden = false;
+    how.querySelector<HTMLElement>('[data-writes]')!.classList.add('is-ready');
   }
 </script>
