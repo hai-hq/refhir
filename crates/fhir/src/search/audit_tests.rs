@@ -110,24 +110,31 @@ fn a_limited_caller_cannot_chain_past_its_compartment() {
             "code": {"text": "x"}, "subject": {"reference": "Patient/p1"},
             "performer": [{"reference": "Patient/p2"}]}),
     );
-    let chain = json!({"performer:Patient.name": "Other"});
-    let open = op(&harness, "Observation/search", chain.clone()).unwrap();
-    assert_eq!(ids(&open), ["o1"]);
-    let mut limited = chain;
-    limited["_patientCompartment"] = json!("Patient/p1");
-    let found = op(&harness, "Observation/search", limited).unwrap();
-    assert!(ids(&found).is_empty(), "{found}");
+    // The limit holds for a chain that names its type and for one that does not.
+    for name in ["performer:Patient.name", "performer.name"] {
+        let chain = json!({ name: "Other" });
+        let open = op(&harness, "Observation/search", chain.clone()).unwrap();
+        assert_eq!(ids(&open), ["o1"], "{name}");
+        let mut limited = chain;
+        limited["_patientCompartment"] = json!("Patient/p1");
+        let found = op(&harness, "Observation/search", limited).unwrap();
+        assert!(ids(&found).is_empty(), "{name}: {found}");
+    }
     let has = json!({"_has:Observation:subject:performer": "Patient/p2",
         "_patientCompartment": "Patient/p1"});
     assert_eq!(ids(&op(&harness, "Patient/search", has).unwrap()), ["p1"]);
 
     // An Organization is in no patient's compartment, so the limit does not hold there, and it does
     // for what the Organization leads to.
-    for (family, expected) in [("Own", &["p1"][..]), ("Other", &[])] {
-        let through = json!({"organization:Organization._has:Patient:organization:family": family,
-            "_patientCompartment": "Patient/p1"});
-        let found = op(&harness, "Patient/search", through).unwrap();
-        assert_eq!(ids(&found), expected, "{family}");
+    for name in [
+        "organization:Organization._has:Patient:organization:family",
+        "organization._has:Patient:organization:family",
+    ] {
+        for (family, expected) in [("Own", &["p1"][..]), ("Other", &[])] {
+            let through = json!({ name: family, "_patientCompartment": "Patient/p1" });
+            let found = op(&harness, "Patient/search", through).unwrap();
+            assert_eq!(ids(&found), expected, "{name}={family}");
+        }
     }
 
     // A scope limited by a search is not applied inside a sub-search, so it is refused there.
@@ -333,14 +340,22 @@ fn no_search_reads_a_linked_type_that_the_caller_may_not_search() {
     }
 
     // A chain with no types can lead to every type at each link, and each is followed once for a
-    // link: to follow every way there would not end. A name that is too long is not followed.
+    // link: to follow every way there would not end. A name that leads nowhere or is too long is
+    // not followed.
     for (name, expected) in [
-        ("a.b.c.d.e", "search of Account"),
+        ("a.b.c.d.e", "unsupported search parameter a on Patient"),
         ("a.b.c.d.e.f", "more than 4"),
     ] {
         let result = run_as("user/Patient.rs", "Patient/search", json!({ name: "x" }));
         hold(name.into(), result, expected);
     }
+    let subscription = json!({"resourceType": "Subscription", "status": "requested", "reason": "x",
+        "criteria": "Task?focus:Task.focus.focus.focus.status=requested",
+        "channel": {"type": "websocket"}});
+    let scopes = "user/Subscription.c user/Task.rs";
+    let args = json!({ "resource": subscription });
+    let result = run_as(scopes, "Subscription/create", args);
+    hold("a Subscription".into(), result, "search of Account");
 
     // A conditional write, a conditional reference and an entry of a transaction search too, and
     // say whether they found something.

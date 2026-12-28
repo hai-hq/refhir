@@ -344,6 +344,14 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
 - **The whole name of a `_has` is read.** What came after the fourth part of the name was ignored, so
   `_has:Encounter:subject:service-provider:Organization.name:exact` was not exact, and a `_has` that
   leads to another `_has` was a `400`.
+- **A chain with no type works when the parameter and its element have different names.**
+  `Patient?general-practitioner.identifier=urn:x|abc` was a `400` that named AdverseEvent, because
+  the server looked for an element called `general-practitioner`. Now the server takes the types from
+  the `SearchParameter`. A type that does not have the chained parameter is left out, so
+  `Observation?subject.name=ann` works too: it was refused because a Group has no `name`. The search
+  is a `400` only when no type has the parameter, and the message names the types. A chain that leads
+  to more than 2,000 types is also a `400`. Chains that name their type, and `_has`, are unchanged.
+  See [Search](docs/fhir-api.md#search).
 - **A full tenant refuses writes over `/sync` too.** A tenant over its `storage_bytes` limit refused
   REST writes with `507`, but took every write a `/sync` socket sent. Now such a mutation fails with
   a `too-costly` outcome, also on a socket that was open before. Reads and deletes go on. See

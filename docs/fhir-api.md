@@ -270,11 +270,19 @@ A history of a resource, of a type, or of the server comes in pages, newest firs
   packages, and `SearchParameter` resources you write, are added and backfilled in the
   background.
 - Chaining (`Observation?subject:Patient.name=ann`), reverse chaining (`_has`), `_include` and
-  `_revinclude`, and compartment search (`GET /Patient/123/Observation`) all work. Name the target
-  type in a chain when a reference parameter can point at more than one type.
+  `_revinclude`, and compartment search (`GET /Patient/123/Observation`) all work.
+- **A chain that names no type searches each type that its reference parameter can refer to.**
+  `Patient?general-practitioner.identifier=urn:x|abc` searches Practitioner, Organization and
+  PractitionerRole. A type that does not have the parameter after the point is left out:
+  `Observation?subject.name=ann` searches Patient and Location, because a Group and a Device have no
+  `name`. The search is a `400` when no type has it, and the message names the types. With SMART, the
+  token needs the scope to search each type that the chain searches. A type in the chain
+  (`subject:Patient.name`) makes the search smaller.
 - **One search has limits.** A search past a limit is a `400` that names the limit:
   - A chain or `_has` has at most 4 links. `Observation?subject:Patient.organization.name=x` has
     2. A `_has` can lead to a chain or to another `_has`, and each counts.
+  - A chain leads to at most 2,000 types, counted once for each way there. Several links that can
+    each refer to any type need a type in the chain (`Task?focus.focus.focus.focus.status=…`).
   - A chain or `_has` cannot end at a control such as `_count`, `_sort`, or `_include`.
   - The search behind a chain or `_has` finds at most 10,000 resources. To stay below it, narrow
     that search with another parameter.
@@ -1101,8 +1109,9 @@ which version it is; read the resource for its current state. As R4 defines it:
 
 **Who may write one.** A Subscription is sent everything its criteria match, so with SMART the
 token that writes one, or opens its `$websocket`, must be allowed to search all of that without a
-query limit: the criteria's type and every type its `_has` and chained parameters reach. A token
-limited to one patient may do neither.
+query limit: the criteria's type, the type of each `_has`, and every type that a chained parameter
+can refer to. A type that does not have the parameter now also counts, because a package installed
+later can add it. A token limited to one patient may do neither.
 
 **`rest-hook`.** Each notification is a `POST` to `channel.endpoint`. The body follows
 `channel.payload`, as R4 describes:

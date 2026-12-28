@@ -1307,14 +1307,14 @@ fn check_search_param(
             rest,
         }) => {
             check_param(deidentifier, catalog, type_name, param, None)?;
-            let targets: Vec<String> = match target_type {
-                Some(target) => vec![target.to_string()],
-                None => catalog
-                    .get(type_name)
-                    .ok()
-                    .and_then(|model| model.ready_param(param))
-                    .map(|param| param.extractor.targets().to_vec())
-                    .unwrap_or_default(),
+            let targets = match (target_type, catalog.get(type_name)) {
+                (Some(target), _) => vec![target.to_string()],
+                (None, Ok(model)) => match model.ready_param(param) {
+                    Some(param) => crate::search::chained_types(catalog, model, param, rest)?,
+                    // The search says it has no such parameter.
+                    None => Vec::new(),
+                },
+                (None, Err(_)) => Vec::new(),
             };
             for target in targets {
                 if catalog.contains(&target) {

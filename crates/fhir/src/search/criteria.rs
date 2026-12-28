@@ -77,7 +77,7 @@ impl Query {
             match clause {
                 Clause::Chain {
                     param,
-                    target_type,
+                    types,
                     target_param,
                     modifier,
                     value,
@@ -85,7 +85,7 @@ impl Query {
                     let key = named(&target_param, modifier.as_deref());
                     let asked = BTreeMap::from([(key, value)]);
                     let mut targets = Vec::new();
-                    for target in target_types(catalog, model, &param, target_type.as_deref()) {
+                    for target in types {
                         let Ok(found) = catalog.get(&target) else {
                             continue;
                         };

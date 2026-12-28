@@ -274,7 +274,7 @@ pub fn criteria_within_scopes(
     }
     let mut types = std::collections::BTreeSet::from([type_name.to_string()]);
     if let Ok(model) = catalog.get(type_name) {
-        types.extend(crate::search::reached_types(
+        types.extend(crate::search::reachable_types(
             catalog,
             model,
             &crate::patch::parse_query(query),
