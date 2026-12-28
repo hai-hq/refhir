@@ -2548,7 +2548,6 @@ async fn system_history(
 async fn conditional_update(
     State(app): State<AppState>,
     Path(resource_type): Path<String>,
-    Query(params): Query<Vec<(String, String)>>,
     headers: HeaderMap,
     uri: axum::http::Uri,
     body: Bytes,
@@ -2563,11 +2562,8 @@ async fn conditional_update(
         Ok(value) => value,
         Err(response) => return response,
     };
-    let query = search_object(params)
-        .iter()
-        .map(|(key, value)| format!("{key}={}", value.as_str().unwrap_or("")))
-        .collect::<Vec<_>>()
-        .join("&");
+    // As it was sent: the engine decodes it.
+    let query = uri.query().unwrap_or("");
     let mut args = json!({"resource": resource, "query": query});
     if let Err(err) = stamp_preconditions(&headers, &mut args) {
         return error_response(err);
@@ -2596,15 +2592,11 @@ async fn conditional_update(
 async fn conditional_delete(
     State(app): State<AppState>,
     Path(resource_type): Path<String>,
-    Query(params): Query<Vec<(String, String)>>,
     headers: HeaderMap,
     uri: axum::http::Uri,
 ) -> Response {
-    let query = search_object(params)
-        .iter()
-        .map(|(key, value)| format!("{key}={}", value.as_str().unwrap_or("")))
-        .collect::<Vec<_>>()
-        .join("&");
+    // As it was sent: the engine decodes it.
+    let query = uri.query().unwrap_or("");
     let mut args = json!({"query": query});
     if let Err(err) = stamp_preconditions(&headers, &mut args) {
         return error_response(err);

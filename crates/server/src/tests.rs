@@ -1254,6 +1254,34 @@ async fn if_none_match_keeps_a_write_from_what_is_there() {
     }
 }
 
+/// A conditional update or delete searches for the value the client sent. One that is searched for
+/// as something else finds nobody, and the update makes a second resource.
+#[tokio::test]
+async fn a_conditional_write_finds_a_value_with_characters_that_are_encoded() {
+    let (db, catalog, store) = memory();
+    let app = app(db, catalog, store);
+    let mut answers = Vec::new();
+    for (id, value, sent) in [
+        ("plus", "+2348012345678", "%2B2348012345678"),
+        ("ampersand", "a&b=c", "a%26b%3Dc"),
+        ("percent", "5%2B", "5%252B"),
+    ] {
+        let mut resource = patient(id);
+        resource["identifier"] = json!([{"system": "http://example.org", "value": value}]);
+        let uri = format!("/Patient/{id}");
+        let made = send(&app, "PUT", &uri, Some(resource.clone()), None).await;
+        assert_eq!(made.status, StatusCode::CREATED, "{id}: {}", made.body);
+        resource.as_object_mut().unwrap().remove("id");
+        let search = format!("/Patient?identifier=http://example.org%7C{sent}");
+        let updated = send(&app, "PUT", &search, Some(resource), None).await;
+        let deleted = send(&app, "DELETE", &search, None, None).await;
+        let found = updated.body["id"] == id;
+        answers.push((id, updated.status.as_u16(), found, deleted.status.as_u16()));
+    }
+    let every = ["plus", "ampersand", "percent"].map(|id| (id, 200, true, 204));
+    assert_eq!(answers, every);
+}
+
 /// R4's conditional read: `304` and no body for a version the caller has.
 #[tokio::test]
 async fn a_read_with_if_none_match_answers_304_for_the_version_the_caller_has() {

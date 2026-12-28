@@ -299,6 +299,10 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
 - **A conditional write finds a name with an accent.** The search of a conditional create, update or
   delete, and of a `GET` entry in a `batch`, was not read as UTF-8, so `name=Zo%C3%AB` found nobody,
   and a create or an update made a second resource.
+- **A conditional update or delete searches for the value that was sent.** The search of
+  `PUT [type]?...` and `DELETE [type]?...` was decoded twice, so a phone number sent as `%2B234...`
+  was searched with a space for its `+` and found nobody, and the update made a second resource. An
+  `&` in a value (`%26`) cut the search in two.
 - **A replica refuses an `X-Refhir-Assumptions` header that is not ASCII.** It sent the write to the
   primary without the header, and the primary wrote it with nothing checked. Now the replica answers
   `400`, as the primary does.
