@@ -10,6 +10,10 @@ type CommonOptions = {
   baseURL?: string;
   token?: string;
   runtime?: "browser" | "node";
+  /** As `DialOptions.allowInsecure`. */
+  allowInsecure?: boolean;
+  /** As `DialOptions.tokenInQuery`. */
+  tokenInQuery?: boolean;
   enabled?: boolean;
 };
 
@@ -71,6 +75,8 @@ export function useFHIRQueryWith(
           (await connect(options.baseURL ?? "http://127.0.0.1:8080", {
             token: options.token,
             runtime: options.runtime,
+            allowInsecure: options.allowInsecure,
+            tokenInQuery: options.tokenInQuery,
           }));
         if (!shared) pendingOwned = client;
         if (attempt.cancelled) {
@@ -125,6 +131,8 @@ export function useFHIRQueryWith(
     options.baseURL,
     options.token,
     options.runtime,
+    options.allowInsecure,
+    options.tokenInQuery,
   ]);
 
   return { data, error, loading };

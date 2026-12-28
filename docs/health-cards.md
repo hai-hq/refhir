@@ -90,6 +90,18 @@ When the patient has nothing to put in the card, the answer is an empty `Paramet
 
 Resources that are entered in error or refuted are not put in a card.
 
+The server does not put a resource that a patient wrote in a card. A card says that the issuer
+vouches for what it holds, and the issuer cannot vouch for what a patient entered. When a
+patient-scoped token creates, updates, or patches a resource, the server adds this tag to
+`meta.tag`:
+
+| `system` | `code` |
+|---|---|
+| `https://refhir.dev/CodeSystem/source` | `patient-written` |
+
+A patient-scoped token cannot remove the tag with `$meta-delete`. To vouch for the resource,
+update it with a token that is not limited to one patient and send it without the tag.
+
 ### Over /sync
 
 A client that talks to the server over [`/sync`](sync-protocol.md) asks for a card with a

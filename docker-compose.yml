@@ -1,13 +1,17 @@
+# A local server without SMART. The port is published on this machine only.
 services:
   refhir:
     build: .
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"
     volumes:
       - refhir-data:/data
       - ./refhir.toml.example:/etc/refhir/refhir.toml:ro
     environment:
       REFHIR_PACKAGE_CACHE: /data/package-cache
+      # The server listens on 0.0.0.0 in the container, which needs this without SMART. Keep the
+      # port on 127.0.0.1: anyone who reaches it can read, change and delete every resource.
+      REFHIR_ALLOW_UNAUTHENTICATED: "1"
 
 volumes:
   refhir-data:

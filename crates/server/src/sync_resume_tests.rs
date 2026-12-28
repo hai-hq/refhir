@@ -86,7 +86,7 @@ impl World {
             message["resumable"] = json!(true);
         }
         socket
-            .send(Message::Text(message.to_string()))
+            .send(Message::Text(message.to_string().into()))
             .await
             .unwrap();
         let mut client = Client {
@@ -111,7 +111,7 @@ impl World {
         for _ in 0..40 {
             let message = json!({"type": "Resume", "session": client.session, "version": client.version, "queries": queries});
             socket
-                .send(Message::Text(message.to_string()))
+                .send(Message::Text(message.to_string().into()))
                 .await
                 .unwrap();
             let answer = next_json(&mut socket).await;
@@ -274,7 +274,7 @@ async fn a_resume_the_server_cannot_answer_says_so_and_a_full_start_follows() {
     let (mut socket, _) = connect(&world.url).await;
     let message = json!({"type": "Resume", "session": "nobody", "version": 3, "queries": []});
     socket
-        .send(Message::Text(message.to_string()))
+        .send(Message::Text(message.to_string().into()))
         .await
         .unwrap();
     let answer = next_json(&mut socket).await;
@@ -282,7 +282,10 @@ async fn a_resume_the_server_cannot_answer_says_so_and_a_full_start_follows() {
     // The connection is open, at version 0.
     let add = json!({"type": "ModifyQuerySet", "baseVersion": 0, "newVersion": 1, "modifications": [
         {"type": "Add", "queryId": 1, "udfPath": "Patient/search", "args": query_args("Moss")}]});
-    socket.send(Message::Text(add.to_string())).await.unwrap();
+    socket
+        .send(Message::Text(add.to_string().into()))
+        .await
+        .unwrap();
     let answer = next_json(&mut socket).await;
     assert_eq!(answer["startVersion"], 0);
     assert_eq!(
@@ -297,7 +300,7 @@ async fn a_resume_the_server_cannot_answer_says_so_and_a_full_start_follows() {
     let (mut socket, _) = connect(&world.url).await;
     let message = json!({"type": "Resume", "session": client.session, "version": client.version + 5, "queries": []});
     socket
-        .send(Message::Text(message.to_string()))
+        .send(Message::Text(message.to_string().into()))
         .await
         .unwrap();
     let answer = next_json(&mut socket).await;
@@ -330,7 +333,7 @@ async fn a_resume_must_come_first_and_old_clients_get_no_session() {
     let mut socket = client.socket;
     let message = json!({"type": "Resume", "session": "x", "version": 1, "queries": []});
     socket
-        .send(Message::Text(message.to_string()))
+        .send(Message::Text(message.to_string().into()))
         .await
         .unwrap();
     let answer = next_json(&mut socket).await;
@@ -357,7 +360,10 @@ async fn another_caller_cannot_resume_a_connection() {
     let (mut socket, _) = connect(&format!("ws://{addr}/sync?access_token=p1-reader")).await;
     let add = json!({"type": "ModifyQuerySet", "baseVersion": 0, "newVersion": 1, "resumable": true,
         "modifications": [{"type": "Add", "queryId": 1, "udfPath": "Observation/search", "args": {}}]});
-    socket.send(Message::Text(add.to_string())).await.unwrap();
+    socket
+        .send(Message::Text(add.to_string().into()))
+        .await
+        .unwrap();
     let answer = next_json(&mut socket).await;
     let session = answer["session"].as_str().unwrap().to_string();
     let _ = socket.close(None).await;
@@ -366,7 +372,7 @@ async fn another_caller_cannot_resume_a_connection() {
     let message = json!({"type": "Resume", "session": session, "version": 1,
         "queries": [{"queryId": 1, "udfPath": "Observation/search", "args": {}}]});
     other
-        .send(Message::Text(message.to_string()))
+        .send(Message::Text(message.to_string().into()))
         .await
         .unwrap();
     let answer = next_json(&mut other).await;

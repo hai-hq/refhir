@@ -81,3 +81,14 @@ export function callerKey(ip: string): string {
     .map((group) => group.toString(16))
     .join(':')}::/64`;
 }
+
+/**
+ * The network a caller key is in: the /24 of an IPv4 address, or the /48 of an IPv6 one. A limiter
+ * that is full counts new callers by it.
+ */
+export function callerPrefix(key: string): string {
+  const v6 = /^([0-9a-f]+):([0-9a-f]+):([0-9a-f]+):[0-9a-f]+::\/64$/.exec(key);
+  if (v6) return `${v6[1]}:${v6[2]}:${v6[3]}::/48`;
+  const v4 = /^(\d+\.\d+\.\d+)\.\d+$/.exec(key);
+  return v4 ? `${v4[1]}.0/24` : key;
+}

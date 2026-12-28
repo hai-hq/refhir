@@ -4,6 +4,7 @@ import {
   errNotSent,
   OutcomeError,
   QueryError,
+  SocketOpenError,
   UpgradeError,
 } from "./errors.js";
 import type { Assumption } from "./assume.js";
@@ -42,11 +43,22 @@ export type DialOptions = {
    * final: a redial tries again after the usual backoff, and `dial` rejects with it.
    *
    * In a browser a refused upgrade cannot be told from any other failure, so every failure is
-   * retried, asking the function each time.
+   * retried, asking the function each time, until the socket has closed before it opened ten times
+   * in a row. Then the session ends with `SocketOpenError`.
    */
   token?: string | TokenSource;
   /** Default: browser when `window` exists, else Node (`ws` + Authorization header). */
   runtime?: "browser" | "node";
+  /**
+   * Allow `http:` and `ws:` to a host that is not loopback. Default: false, and `dial` throws for
+   * such a URL, since the token and the data would cross the network in clear text.
+   */
+  allowInsecure?: boolean;
+  /**
+   * Browser only: send the token as `?access_token=` on `/sync`, for a server that does not take the
+   * `refhir.bearer.` subprotocol. Default: false. A URL can end up in proxy logs and history.
+   */
+  tokenInQuery?: boolean;
   /**
    * Echo the highest commit timestamp seen as `X-Refhir-Min-Ts` on REST calls so
    * a replica never serves a read older than this client's own writes.
@@ -142,6 +154,10 @@ export class Client {
   /** Why the session ended, when the server ended it (an upgrade it refused for good). */
   private terminal: Error | null = null;
   private wakeReconnect: (() => void) | null = null;
+  /** When the current socket opened. */
+  private openedAt = 0;
+  /** How far the redial backoff has grown. */
+  private attempt = 0;
 
   private readonly subs = new Map<number, Subscription>();
   private queue: QueryModification[] = [];
@@ -290,6 +306,7 @@ export class Client {
       return;
     }
     this.gen += 1;
+    this.openedAt = Date.now();
     const gen = this.gen;
     socket.onMessage((text) => {
       if (gen !== this.gen) return;
@@ -339,9 +356,16 @@ export class Client {
     return true;
   }
 
-  /** Dial again until it works or the client closes: 50ms doubling to 1s, with jitter. */
+  /**
+   * Dial again until it works or the client closes. Each wait is random up to a limit that starts at
+   * `baseMs` and doubles to `capMs`. A socket that dropped soon after it opened waits before the
+   * first dial, so a server that accepts and then closes is not dialled in a tight loop.
+   */
   private async reconnect(): Promise<void> {
-    let backoff = RECONNECT_MIN_MS;
+    const stable = Date.now() - this.openedAt >= reconnectTiming.stableMs;
+    if (stable) this.attempt = 0;
+    else await this.pause(this.backoff(0));
+    let failedOpens = 0;
     while (!this.closing) {
       let retryAfter = 0;
       try {
@@ -356,19 +380,42 @@ export class Client {
           }
           retryAfter = err.retryAfterMs;
         }
-        // fall through to the delay
+        if (err instanceof SocketOpenError) {
+          failedOpens += 1;
+          if (failedOpens >= reconnectTiming.maxFailedOpens) {
+            this.end(
+              new SocketOpenError(
+                `refhir: the /sync socket closed before it opened ${failedOpens} times in a row`,
+              ),
+            );
+            return;
+          }
+        } else {
+          failedOpens = 0;
+        }
       }
-      const delay = Math.max(backoff / 2 + Math.random() * (backoff / 2), retryAfter);
-      await new Promise<void>((resolve) => {
-        const timer = setTimeout(resolve, delay);
-        this.wakeReconnect = () => {
-          clearTimeout(timer);
-          resolve();
-        };
-      });
-      this.wakeReconnect = null;
-      backoff = Math.min(backoff * 2, RECONNECT_MAX_MS);
+      await this.pause(this.backoff(retryAfter));
     }
+  }
+
+  /** The next wait: full jitter, and at least what the server asked for. */
+  private backoff(retryAfter: number): number {
+    const limit = Math.min(reconnectTiming.capMs, reconnectTiming.baseMs * 2 ** this.attempt);
+    this.attempt = Math.min(this.attempt + 1, 30);
+    return Math.max(Math.random() * limit, retryAfter);
+  }
+
+  /** Wait `ms`, or less if the client closes. */
+  private async pause(ms: number): Promise<void> {
+    if (this.closing) return;
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, ms);
+      this.wakeReconnect = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+    });
+    this.wakeReconnect = null;
   }
 
   /** The server refused the session for good: end it, and say why to everything waiting on it. */
@@ -448,7 +495,7 @@ export class Client {
     }
     switch (env.type) {
       case "Transition":
-        this.onTransition(JSON.parse(text) as TransitionMessage);
+        this.onTransition(env as unknown as TransitionMessage);
         break;
       case "ResumeFailed":
         if (!this.resuming) {
@@ -461,16 +508,16 @@ export class Client {
         this.version = 0;
         this.resubscribe();
         break;
-      case "MutationResponse": {
-        const msg = JSON.parse(text) as {
-          requestId: number;
-          success: boolean;
-          result: JsonValue;
-          ts?: string | number | null;
-        };
-        this.onMutation(msg);
+      case "MutationResponse":
+        this.onMutation(
+          env as unknown as {
+            requestId: number;
+            success: boolean;
+            result: JsonValue;
+            ts?: string | number | null;
+          },
+        );
         break;
-      }
       case "FatalError":
         void this.dropSocket();
         break;
@@ -673,8 +720,15 @@ function parseTs(raw: string | number | bigint | null | undefined): bigint | und
   return ts <= U64_MAX ? ts : undefined;
 }
 
-const RECONNECT_MIN_MS = 50;
-const RECONNECT_MAX_MS = 1000;
+/** @internal Redial timing. Tests shorten it. */
+export const reconnectTiming = {
+  baseMs: 50,
+  capMs: 30_000,
+  /** A socket up this long earns an immediate redial when it drops. */
+  stableMs: 10_000,
+  /** Closes before open in a row that end the session. */
+  maxFailedOpens: 10,
+};
 
 const U64_MAX = (1n << 64n) - 1n;
 

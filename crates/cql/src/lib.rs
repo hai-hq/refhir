@@ -70,6 +70,76 @@ mod tests {
         assert!(compile::compile(&format!("{}1{}", "(".repeat(20), ")".repeat(20))).is_ok());
     }
 
+    #[test]
+    fn long_chains_and_long_sources_are_refused_not_a_stack_overflow() {
+        for long in [
+            format!("1{}", " + 1".repeat(5_000)),
+            format!("a{}", ".b".repeat(5_000)),
+            format!("true{}", " and true".repeat(5_000)),
+        ] {
+            let error = compile::compile(&long).unwrap_err();
+            assert!(error.contains("chains more than"), "{error}");
+        }
+        assert!(compile::compile(&format!("1{}", " + 1".repeat(100))).is_ok());
+        let error = compile::compile(&"x".repeat(70_000)).unwrap_err();
+        assert!(error.contains("longer than"), "{error}");
+    }
+
+    #[test]
+    fn text_with_characters_of_several_bytes_does_not_panic() {
+        for source in [
+            "éééé",
+            "library éé",
+            "library L using é\u{2603}\n1",
+            "using FHIR é\u{2603}é",
+        ] {
+            let _ = compile::compile(source);
+        }
+    }
+
+    fn library(defs: Json) -> String {
+        json!({"library": {"statements": {"def": defs}}}).to_string()
+    }
+
+    #[test]
+    fn a_statement_that_refers_to_itself_is_refused() {
+        let mut data = Rows(vec![]);
+        let looped = library(json!([
+            {"name": "A", "expression": {"type": "ExpressionRef", "name": "A"}}
+        ]));
+        let error = run(&looped, "A", &json!({}), &BTreeMap::new(), &mut data).unwrap_err();
+        assert!(error.contains("refers to itself"), "{error}");
+        let mutual = library(json!([
+            {"name": "A", "expression": {"type": "ExpressionRef", "name": "B"}},
+            {"name": "B", "expression": {"type": "Not", "operand": {"type": "ExpressionRef", "name": "A"}}}
+        ]));
+        let error = run(&mutual, "A", &json!({}), &BTreeMap::new(), &mut data).unwrap_err();
+        assert!(error.contains("refers to itself"), "{error}");
+        let shared = library(json!([
+            {"name": "A", "expression": {"type": "Add", "operand": [
+                {"type": "ExpressionRef", "name": "B"}, {"type": "ExpressionRef", "name": "B"}
+            ]}},
+            {"name": "B", "expression": {"type": "Literal", "valueType": "Integer", "value": 2}}
+        ]));
+        let got = run(&shared, "A", &json!({}), &BTreeMap::new(), &mut data).unwrap();
+        assert_eq!(got, vec![json!(4)]);
+    }
+
+    #[test]
+    fn a_query_with_too_many_rows_is_refused() {
+        let many: Vec<Json> = (0..400)
+            .map(|value| json!({"type": "Literal", "valueType": "Integer", "value": value}))
+            .collect();
+        let source =
+            |alias: &str| json!({"alias": alias, "expression": {"type": "List", "element": many}});
+        let query = library(json!([{"name": "Q", "expression": {
+            "type": "Query", "source": [source("a"), source("b"), source("c")]
+        }}]));
+        let mut data = Rows(vec![]);
+        let error = run(&query, "Q", &json!({}), &BTreeMap::new(), &mut data).unwrap_err();
+        assert!(error.contains("rows"), "{error}");
+    }
+
     struct Rows(Vec<Json>);
 
     impl DataSource for Rows {

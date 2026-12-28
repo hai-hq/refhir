@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -6,7 +7,7 @@ use regex::Regex;
 use rust_decimal::Decimal;
 use serde_json::{Map, Value as Json};
 
-use crate::ast::{BinOp, Expr, UnaryOp};
+use crate::ast::{BinOp, Expr, Func, UnaryOp};
 use crate::error::Error;
 use crate::host::{civil_from_days, days_from_civil, Host};
 use crate::model::{simple_name, Model};
@@ -35,7 +36,13 @@ struct Ctx<'c, 'a> {
     /// `as()` applies to each item, as in an R4 invariant, and nothing else changes. R4 search
     /// parameters need it: `Observation.component.value as Quantity` reads every component.
     cast_each: bool,
+    /// The work this evaluation may still do, shared by every scope of it.
+    budget: &'c Cell<u64>,
 }
+
+/// The work one evaluation may do: a unit for each step, each item a step yields, and each
+/// 64 comparisons of a set operation. Real invariants and search parameters use a small part.
+pub const MAX_WORK: u64 = 5_000_000;
 
 pub fn evaluate_expr<'a>(
     expr: &Expr,
@@ -130,6 +137,7 @@ fn evaluate_focused<'a>(
         focus_path,
         Vec::new(),
     );
+    let budget = Cell::new(MAX_WORK);
     let ctx = Ctx {
         resource,
         root_resource,
@@ -141,6 +149,7 @@ fn evaluate_focused<'a>(
         total: None,
         r4_invariant,
         cast_each,
+        budget: &budget,
     };
     let outcome = ctx.eval(expr, std::slice::from_ref(&focus_node), true)?;
     Ok(outcome.items)
@@ -163,7 +172,42 @@ struct Outcome<'a> {
 }
 
 impl<'c, 'a> Ctx<'c, 'a> {
+    /// Takes `units` from the budget, or fails when it is spent.
+    fn spend(&self, units: usize) -> Result<(), Error> {
+        let left = self.budget.get();
+        match left.checked_sub(units as u64) {
+            Some(rest) => {
+                self.budget.set(rest);
+                Ok(())
+            }
+            None => {
+                self.budget.set(0);
+                Err(Error::eval(format!(
+                    "expression does more than {MAX_WORK} units of work"
+                )))
+            }
+        }
+    }
+
+    /// Charges comparing each of `left` items with each of `right`.
+    fn spend_pairs(&self, left: usize, right: usize) -> Result<(), Error> {
+        self.spend(left.saturating_mul(right) / 64)
+    }
+
+    #[inline]
     fn eval(&self, expr: &Expr, focus: &[Value<'a>], ordered: bool) -> Result<Outcome<'a>, Error> {
+        self.spend(1)?;
+        let outcome = self.eval_node(expr, focus, ordered)?;
+        self.spend(outcome.items.len())?;
+        Ok(outcome)
+    }
+
+    fn eval_node(
+        &self,
+        expr: &Expr,
+        focus: &[Value<'a>],
+        ordered: bool,
+    ) -> Result<Outcome<'a>, Error> {
         match expr {
             Expr::Empty => Ok(Outcome {
                 items: vec![],
@@ -250,6 +294,7 @@ impl<'c, 'a> Ctx<'c, 'a> {
             Expr::Call {
                 focus: call_focus,
                 name,
+                func,
                 args,
             } => {
                 let input = if let Some(call_focus) = call_focus {
@@ -260,7 +305,7 @@ impl<'c, 'a> Ctx<'c, 'a> {
                         ordered,
                     }
                 };
-                self.call(name, &input, args, focus)
+                self.call(*func, name, &input, args, focus)
             }
         }
     }
@@ -508,6 +553,8 @@ impl<'c, 'a> Ctx<'c, 'a> {
             return Ok(one(Value::String(format!("{left}{right}"))));
         }
         if matches!(op, BinOp::Union) {
+            let all = left_out.items.len() + right_out.items.len();
+            self.spend_pairs(all, all)?;
             return Ok(Outcome {
                 items: union(&left_out.items, &right_out.items),
                 ordered: true,
@@ -601,7 +648,7 @@ impl<'c, 'a> Ctx<'c, 'a> {
         let value = bool_operand(&self.eval(expr, focus, ordered)?.items)?;
         let type_test = match expr {
             Expr::Is(..) => true,
-            Expr::Call { name, .. } => name == "is",
+            Expr::Call { func, .. } => *func == Func::Is,
             _ => false,
         };
         if value.is_none() && type_test && self.r4_invariant {
@@ -696,27 +743,21 @@ impl<'c, 'a> Ctx<'c, 'a> {
             return Ok(None);
         };
         let both_int = matches!(left, Value::Integer(_)) && matches!(right, Value::Integer(_));
+        // A result that does not fit is empty, as a division by zero is.
         match op {
-            BinOp::Add => Ok(Some(number_value(
-                left_n + right_n,
-                left_scale.max(right_scale),
-                both_int,
-            ))),
-            BinOp::Sub => Ok(Some(number_value(
-                left_n - right_n,
-                left_scale.max(right_scale),
-                both_int,
-            ))),
-            BinOp::Mul => Ok(Some(number_value(
-                left_n * right_n,
-                left_scale.saturating_add(right_scale),
-                both_int,
-            ))),
+            BinOp::Add => Ok(left_n
+                .checked_add(right_n)
+                .map(|value| number_value(value, left_scale.max(right_scale), both_int))),
+            BinOp::Sub => Ok(left_n
+                .checked_sub(right_n)
+                .map(|value| number_value(value, left_scale.max(right_scale), both_int))),
+            BinOp::Mul => Ok(left_n.checked_mul(right_n).map(|value| {
+                number_value(value, left_scale.saturating_add(right_scale), both_int)
+            })),
             BinOp::Div => {
-                if right_n.is_zero() {
+                let Some(value) = left_n.checked_div(right_n) else {
                     return Ok(None);
-                }
-                let value = left_n / right_n;
+                };
                 let scale = if value.fract().is_zero() {
                     0
                 } else {
@@ -724,57 +765,57 @@ impl<'c, 'a> Ctx<'c, 'a> {
                 };
                 Ok(Some(Value::Decimal { value, scale }))
             }
-            BinOp::TruncDiv => {
-                if right_n.is_zero() {
-                    return Ok(None);
-                }
-                Ok(Some(Value::Integer(
-                    (left_n / right_n).trunc().try_into().unwrap_or(0),
-                )))
-            }
-            BinOp::Mod => {
-                if right_n.is_zero() {
-                    return Ok(None);
-                }
-                Ok(Some(number_value(
-                    left_n % right_n,
-                    left_scale.max(right_scale),
-                    both_int,
-                )))
-            }
+            BinOp::TruncDiv => Ok(left_n
+                .checked_div(right_n)
+                .and_then(|value| value.trunc().try_into().ok())
+                .map(Value::Integer)),
+            BinOp::Mod => Ok(left_n
+                .checked_rem(right_n)
+                .map(|value| number_value(value, left_scale.max(right_scale), both_int))),
             _ => Ok(None),
         }
     }
 
     fn call(
         &self,
+        func: Func,
         name: &str,
         input: &Outcome<'a>,
         args: &[Expr],
         outer: &[Value<'a>],
     ) -> Result<Outcome<'a>, Error> {
-        match name {
-            "where" | "select" | "repeat" | "all" | "exists" | "aggregate" | "iif" | "trace"
-            | "sort" | "is" | "as" => self.call_expr(name, input, args, outer),
+        match func {
+            Func::Where
+            | Func::Select
+            | Func::Repeat
+            | Func::All
+            | Func::Exists
+            | Func::Aggregate
+            | Func::Iif
+            | Func::Trace
+            | Func::Sort
+            | Func::Is
+            | Func::As => self.call_expr(func, name, input, args, outer),
             _ => {
                 let mut values = Vec::new();
                 for arg in args {
                     values.push(self.eval(arg, outer, true)?.items);
                 }
-                self.call_values(name, input, &values)
+                self.call_values(func, name, input, &values)
             }
         }
     }
 
     fn call_expr(
         &self,
+        func: Func,
         name: &str,
         input: &Outcome<'a>,
         args: &[Expr],
         outer: &[Value<'a>],
     ) -> Result<Outcome<'a>, Error> {
-        match name {
-            "where" => {
+        match func {
+            Func::Where => {
                 let criteria = args
                     .first()
                     .ok_or_else(|| Error::eval("where() criteria required"))?;
@@ -789,7 +830,7 @@ impl<'c, 'a> Ctx<'c, 'a> {
                     ordered: input.ordered,
                 })
             }
-            "select" => {
+            Func::Select => {
                 let projection = args
                     .first()
                     .ok_or_else(|| Error::eval("select() projection required"))?;
@@ -808,7 +849,7 @@ impl<'c, 'a> Ctx<'c, 'a> {
                     ordered: input.ordered,
                 })
             }
-            "all" => {
+            Func::All => {
                 let criteria = args
                     .first()
                     .ok_or_else(|| Error::eval("all() criteria required"))?;
@@ -819,7 +860,7 @@ impl<'c, 'a> Ctx<'c, 'a> {
                 }
                 Ok(one(Value::system_bool(true)))
             }
-            "exists" => {
+            Func::Exists => {
                 if args.is_empty() {
                     return Ok(one(Value::system_bool(
                         input.items.iter().any(|item| !is_null_node(item)),
@@ -833,7 +874,7 @@ impl<'c, 'a> Ctx<'c, 'a> {
                 }
                 Ok(one(Value::system_bool(false)))
             }
-            "repeat" => {
+            Func::Repeat => {
                 let projection = args
                     .first()
                     .ok_or_else(|| Error::eval("repeat() projection required"))?;
@@ -864,7 +905,7 @@ impl<'c, 'a> Ctx<'c, 'a> {
                     ordered: true,
                 })
             }
-            "aggregate" => {
+            Func::Aggregate => {
                 let projection = args
                     .first()
                     .ok_or_else(|| Error::eval("aggregate() expression required"))?;
@@ -886,7 +927,7 @@ impl<'c, 'a> Ctx<'c, 'a> {
                     ordered: true,
                 }))
             }
-            "iif" => {
+            Func::Iif => {
                 if input.items.len() > 1 {
                     return Err(Error::eval("iif() expected at most one item"));
                 }
@@ -922,16 +963,16 @@ impl<'c, 'a> Ctx<'c, 'a> {
                     }),
                 }
             }
-            "trace" => Ok(Outcome {
+            Func::Trace => Ok(Outcome {
                 items: input.items.clone(),
                 ordered: input.ordered,
             }),
-            "sort" => self.sort(input, args),
-            "is" => {
+            Func::Sort => self.sort(input, args),
+            Func::Is => {
                 let target = type_arg(args.first());
                 Ok(bool_outcome(self.is_type(&input.items, &target)?))
             }
-            "as" => {
+            Func::As => {
                 let target = type_arg(args.first());
                 Ok(Outcome {
                     items: self.cast(&input.items, &target)?,
@@ -1021,35 +1062,40 @@ impl<'c, 'a> Ctx<'c, 'a> {
             total,
             r4_invariant: self.r4_invariant,
             cast_each: self.cast_each,
+            budget: self.budget,
         }
     }
 
     fn call_values(
         &self,
+        func: Func,
         name: &str,
         input: &Outcome<'a>,
         args: &[Vec<Value<'a>>],
     ) -> Result<Outcome<'a>, Error> {
-        if matches!(name, "skip" | "take" | "first" | "last" | "tail" | "single") {
+        if matches!(
+            func,
+            Func::Skip | Func::Take | Func::First | Func::Last | Func::Tail | Func::Single
+        ) {
             self.require_ordered(input)?;
         }
-        match name {
-            "empty" => Ok(one(Value::system_bool(input.items.is_empty()))),
-            "count" => Ok(one(Value::Integer(input.items.len() as i64))),
-            "not" => Ok(bool_outcome(not_of(&input.items))),
-            "first" => Ok(input.items.first().cloned().map(one).unwrap_or(Outcome {
+        match func {
+            Func::Empty => Ok(one(Value::system_bool(input.items.is_empty()))),
+            Func::Count => Ok(one(Value::Integer(input.items.len() as i64))),
+            Func::Not => Ok(bool_outcome(not_of(&input.items))),
+            Func::First => Ok(input.items.first().cloned().map(one).unwrap_or(Outcome {
                 items: vec![],
                 ordered: true,
             })),
-            "last" => Ok(input.items.last().cloned().map(one).unwrap_or(Outcome {
+            Func::Last => Ok(input.items.last().cloned().map(one).unwrap_or(Outcome {
                 items: vec![],
                 ordered: true,
             })),
-            "tail" => Ok(Outcome {
+            Func::Tail => Ok(Outcome {
                 items: input.items.iter().skip(1).cloned().collect(),
                 ordered: true,
             }),
-            "single" => {
+            Func::Single => {
                 if input.items.len() > 1 {
                     return Err(Error::eval("single() expected one item"));
                 }
@@ -1058,7 +1104,7 @@ impl<'c, 'a> Ctx<'c, 'a> {
                     ordered: true,
                 })
             }
-            "skip" => {
+            Func::Skip => {
                 let count = self
                     .singleton_int(args.first().unwrap_or(&vec![]))?
                     .unwrap_or(0)
@@ -1068,7 +1114,7 @@ impl<'c, 'a> Ctx<'c, 'a> {
                     ordered: true,
                 })
             }
-            "take" => {
+            Func::Take => {
                 let count = self
                     .singleton_int(args.first().unwrap_or(&vec![]))?
                     .unwrap_or(0)
@@ -1078,14 +1124,20 @@ impl<'c, 'a> Ctx<'c, 'a> {
                     ordered: true,
                 })
             }
-            "distinct" => Ok(Outcome {
-                items: union(&input.items, &[]),
-                ordered: true,
-            }),
-            "isDistinct" => Ok(one(Value::system_bool(
-                union(&input.items, &[]).len() == input.items.len(),
-            ))),
-            "combine" => {
+            Func::Distinct => {
+                self.spend_pairs(input.items.len(), input.items.len())?;
+                Ok(Outcome {
+                    items: union(&input.items, &[]),
+                    ordered: true,
+                })
+            }
+            Func::IsDistinct => {
+                self.spend_pairs(input.items.len(), input.items.len())?;
+                Ok(one(Value::system_bool(
+                    union(&input.items, &[]).len() == input.items.len(),
+                )))
+            }
+            Func::Combine => {
                 let mut items = input.items.clone();
                 if let Some(extra) = args.first() {
                     items.extend(extra.clone());
@@ -1095,8 +1147,9 @@ impl<'c, 'a> Ctx<'c, 'a> {
                     ordered: true,
                 })
             }
-            "intersect" => {
+            Func::Intersect => {
                 let right = args.first().map(Vec::as_slice).unwrap_or(&[]);
+                self.spend_pairs(input.items.len(), right.len() + input.items.len())?;
                 let mut items = Vec::new();
                 for item in &input.items {
                     let kept = right
@@ -1114,8 +1167,9 @@ impl<'c, 'a> Ctx<'c, 'a> {
                     ordered: true,
                 })
             }
-            "exclude" => {
+            Func::Exclude => {
                 let right = args.first().map(Vec::as_slice).unwrap_or(&[]);
+                self.spend_pairs(input.items.len(), right.len())?;
                 Ok(Outcome {
                     items: input
                         .items
@@ -1130,9 +1184,10 @@ impl<'c, 'a> Ctx<'c, 'a> {
                     ordered: true,
                 })
             }
-            "subsetOf" | "supersetOf" => {
+            Func::SubsetOf | Func::SupersetOf => {
                 let right = args.first().map(Vec::as_slice).unwrap_or(&[]);
-                let (left, right) = if name == "subsetOf" {
+                self.spend_pairs(input.items.len(), right.len())?;
+                let (left, right) = if func == Func::SubsetOf {
                     (input.items.as_slice(), right)
                 } else {
                     (right, input.items.as_slice())
@@ -1145,31 +1200,31 @@ impl<'c, 'a> Ctx<'c, 'a> {
                 });
                 Ok(one(Value::system_bool(value)))
             }
-            "allTrue" => Ok(one(Value::system_bool(
+            Func::AllTrue => Ok(one(Value::system_bool(
                 input
                     .items
                     .iter()
                     .all(|item| item.as_singleton_bool() == Some(true)),
             ))),
-            "anyTrue" => Ok(one(Value::system_bool(
+            Func::AnyTrue => Ok(one(Value::system_bool(
                 input
                     .items
                     .iter()
                     .any(|item| item.as_singleton_bool() == Some(true)),
             ))),
-            "allFalse" => Ok(one(Value::system_bool(
+            Func::AllFalse => Ok(one(Value::system_bool(
                 input
                     .items
                     .iter()
                     .all(|item| item.as_singleton_bool() == Some(false)),
             ))),
-            "anyFalse" => Ok(one(Value::system_bool(
+            Func::AnyFalse => Ok(one(Value::system_bool(
                 input
                     .items
                     .iter()
                     .any(|item| item.as_singleton_bool() == Some(false)),
             ))),
-            "ofType" => {
+            Func::OfType => {
                 let target = arg_type(args.first().unwrap_or(&vec![]));
                 Ok(Outcome {
                     items: input
@@ -1181,7 +1236,7 @@ impl<'c, 'a> Ctx<'c, 'a> {
                     ordered: input.ordered,
                 })
             }
-            "extension" => {
+            Func::Extension => {
                 let url = arg_string(args.first().unwrap_or(&vec![])).unwrap_or_default();
                 let mut items = Vec::new();
                 for item in &input.items {
@@ -1192,10 +1247,10 @@ impl<'c, 'a> Ctx<'c, 'a> {
                     ordered: true,
                 })
             }
-            "hasValue" => Ok(one(Value::system_bool(
+            Func::HasValue => Ok(one(Value::system_bool(
                 input.items.iter().any(|item| item.has_primitive_value()),
             ))),
-            "htmlChecks" => {
+            Func::HtmlChecks => {
                 // Defined by FHIR for the xhtml of a narrative. Nothing in, nothing to say.
                 let Some(item) = singleton(&input.items)? else {
                     return Ok(Outcome {
@@ -1212,11 +1267,11 @@ impl<'c, 'a> Ctx<'c, 'a> {
                     text.is_some_and(crate::xhtml::html_checks),
                 )))
             }
-            "resolve" => self.resolve(input),
-            "memberOf" => self.member_of(input, args),
-            "weight" | "ordinal" => self.weight(input),
-            "sum" => self.sum(input),
-            "avg" => {
+            Func::Resolve => self.resolve(input),
+            Func::MemberOf => self.member_of(input, args),
+            Func::Weight | Func::Ordinal => self.weight(input),
+            Func::Sum => self.sum(input),
+            Func::Avg => {
                 if input.items.is_empty() {
                     return Ok(Outcome {
                         items: vec![],
@@ -1239,8 +1294,12 @@ impl<'c, 'a> Ctx<'c, 'a> {
                     }),
                 }
             }
-            "min" | "max" => {
-                let wanted = if name == "min" { BinOp::Lt } else { BinOp::Gt };
+            Func::Min | Func::Max => {
+                let wanted = if func == Func::Min {
+                    BinOp::Lt
+                } else {
+                    BinOp::Gt
+                };
                 let mut best: Option<&Value<'a>> = None;
                 for item in &input.items {
                     best = match best {
@@ -1261,7 +1320,7 @@ impl<'c, 'a> Ctx<'c, 'a> {
                     ordered: true,
                 }))
             }
-            "type" => {
+            Func::Type => {
                 let item = singleton(&input.items)?
                     .ok_or_else(|| Error::eval("type() expected one item"))?;
                 let (namespace, name) = item.type_name();
@@ -1270,15 +1329,15 @@ impl<'c, 'a> Ctx<'c, 'a> {
                     name: name.into(),
                 }))
             }
-            "children" => Ok(Outcome {
+            Func::Children => Ok(Outcome {
                 items: self.children_of(&input.items),
                 ordered: false,
             }),
-            "descendants" => Ok(Outcome {
-                items: self.descendants_of(&input.items),
+            Func::Descendants => Ok(Outcome {
+                items: self.descendants_of(&input.items)?,
                 ordered: false,
             }),
-            "today" => {
+            Func::Today => {
                 let mut now = self.host.now();
                 now.hour = None;
                 now.minute = None;
@@ -1287,8 +1346,8 @@ impl<'c, 'a> Ctx<'c, 'a> {
                 now.offset = None;
                 Ok(one(Value::Date(now)))
             }
-            "now" => Ok(one(Value::DateTime(self.host.now()))),
-            "timeOfDay" => {
+            Func::Now => Ok(one(Value::DateTime(self.host.now()))),
+            Func::TimeOfDay => {
                 let now = self.host.now();
                 Ok(one(Value::Time(Temporal {
                     year: None,
@@ -1297,20 +1356,32 @@ impl<'c, 'a> Ctx<'c, 'a> {
                     ..now
                 })))
             }
-            "toString" | "toInteger" | "toDecimal" | "toBoolean" | "toDate" | "toDateTime"
-            | "toTime" | "toQuantity" | "convertsToString" | "convertsToInteger"
-            | "convertsToDecimal" | "convertsToBoolean" | "convertsToDate"
-            | "convertsToDateTime" | "convertsToTime" | "convertsToQuantity" => {
-                self.convert(name, input)
-            }
-            "union" => {
+            Func::ToString
+            | Func::ToInteger
+            | Func::ToDecimal
+            | Func::ToBoolean
+            | Func::ToDate
+            | Func::ToDateTime
+            | Func::ToTime
+            | Func::ToQuantity
+            | Func::ConvertsToString
+            | Func::ConvertsToInteger
+            | Func::ConvertsToDecimal
+            | Func::ConvertsToBoolean
+            | Func::ConvertsToDate
+            | Func::ConvertsToDateTime
+            | Func::ConvertsToTime
+            | Func::ConvertsToQuantity => self.convert(name, input),
+            Func::Union => {
                 let right = args.first().cloned().unwrap_or_default();
+                let all = input.items.len() + right.len();
+                self.spend_pairs(all, all)?;
                 Ok(Outcome {
                     items: union(&input.items, &right),
                     ordered: true,
                 })
             }
-            "conformsTo" => {
+            Func::ConformsTo => {
                 let url = arg_string(args.first().unwrap_or(&vec![])).unwrap_or_default();
                 let json = input
                     .items
@@ -1330,15 +1401,33 @@ impl<'c, 'a> Ctx<'c, 'a> {
                 let actual = json.get("resourceType").and_then(|value| value.as_str());
                 Ok(one(Value::system_bool(actual.unwrap_or("") == expected)))
             }
-            "length" | "upper" | "lower" | "toChars" | "indexOf" | "substring" | "startsWith"
-            | "endsWith" | "contains" | "replace" | "matches" | "matchesFull"
-            | "replaceMatches" => self.strings(name, input, args),
-            "abs" | "ceiling" | "floor" | "truncate" | "round" | "sqrt" | "exp" | "ln" | "log"
-            | "power" => self.math(name, input, args),
-            "lowBoundary" | "highBoundary" | "precision" | "comparable" => {
-                self.boundaries(name, input, args)
+            Func::Length
+            | Func::Upper
+            | Func::Lower
+            | Func::ToChars
+            | Func::IndexOf
+            | Func::Substring
+            | Func::StartsWith
+            | Func::EndsWith
+            | Func::Contains
+            | Func::Replace
+            | Func::Matches
+            | Func::MatchesFull
+            | Func::ReplaceMatches => self.strings(func, name, input, args),
+            Func::Abs
+            | Func::Ceiling
+            | Func::Floor
+            | Func::Truncate
+            | Func::Round
+            | Func::Sqrt
+            | Func::Exp
+            | Func::Ln
+            | Func::Log
+            | Func::Power => self.math(func, input, args),
+            Func::LowBoundary | Func::HighBoundary | Func::Precision | Func::Comparable => {
+                self.boundaries(func, input, args)
             }
-            other => Err(Error::eval(format!("unsupported function {other}"))),
+            _ => Err(Error::eval(format!("unsupported function {name}"))),
         }
     }
 
@@ -1524,6 +1613,7 @@ impl<'c, 'a> Ctx<'c, 'a> {
 
     fn strings(
         &self,
+        func: Func,
         name: &str,
         input: &Outcome<'a>,
         args: &[Vec<Value<'a>>],
@@ -1540,27 +1630,27 @@ impl<'c, 'a> Ctx<'c, 'a> {
                 ordered: true,
             });
         };
-        match name {
-            "length" => Ok(one(Value::Integer(text.chars().count() as i64))),
-            "upper" => Ok(one(Value::String(text.to_uppercase()))),
-            "lower" => Ok(one(Value::String(text.to_lowercase()))),
-            "toChars" => Ok(Outcome {
+        match func {
+            Func::Length => Ok(one(Value::Integer(text.chars().count() as i64))),
+            Func::Upper => Ok(one(Value::String(text.to_uppercase()))),
+            Func::Lower => Ok(one(Value::String(text.to_lowercase()))),
+            Func::ToChars => Ok(Outcome {
                 items: text
                     .chars()
                     .map(|ch| Value::String(ch.to_string()))
                     .collect(),
                 ordered: true,
             }),
-            "startsWith" => Ok(one(Value::system_bool(text.starts_with(
+            Func::StartsWith => Ok(one(Value::system_bool(text.starts_with(
                 &arg_string(args.first().unwrap_or(&vec![])).unwrap_or_default(),
             )))),
-            "endsWith" => Ok(one(Value::system_bool(text.ends_with(
+            Func::EndsWith => Ok(one(Value::system_bool(text.ends_with(
                 &arg_string(args.first().unwrap_or(&vec![])).unwrap_or_default(),
             )))),
-            "contains" => Ok(one(Value::system_bool(text.contains(
-                &arg_string(args.first().unwrap_or(&vec![])).unwrap_or_default(),
-            )))),
-            "indexOf" => {
+            Func::Contains => Ok(one(Value::system_bool(
+                text.contains(&arg_string(args.first().unwrap_or(&vec![])).unwrap_or_default()),
+            ))),
+            Func::IndexOf => {
                 let Some(needle) = arg_string(args.first().unwrap_or(&vec![])) else {
                     return Ok(Outcome {
                         items: vec![],
@@ -1573,7 +1663,7 @@ impl<'c, 'a> Ctx<'c, 'a> {
                     .unwrap_or(-1);
                 Ok(one(Value::Integer(index)))
             }
-            "substring" => {
+            Func::Substring => {
                 let Some(start) = self.singleton_int(args.first().unwrap_or(&vec![]))? else {
                     return Ok(Outcome {
                         items: vec![],
@@ -1603,7 +1693,7 @@ impl<'c, 'a> Ctx<'c, 'a> {
                     chars[start..end.min(chars.len())].iter().collect(),
                 )))
             }
-            "replace" => {
+            Func::Replace => {
                 let Some(pattern) = arg_string(args.first().unwrap_or(&vec![])) else {
                     return Ok(Outcome {
                         items: vec![],
@@ -1641,23 +1731,22 @@ impl<'c, 'a> Ctx<'c, 'a> {
                 }
                 Ok(one(Value::String(text.replace(&pattern, &substitution))))
             }
-            "matches" | "matchesFull" => {
+            Func::Matches | Func::MatchesFull => {
                 let Some(pattern) = arg_string(args.first().unwrap_or(&vec![])) else {
                     return Ok(Outcome {
                         items: vec![],
                         ordered: true,
                     });
                 };
-                let pattern = if name == "matchesFull" {
+                let pattern = if func == Func::MatchesFull {
                     format!("^(?:{pattern})$")
                 } else {
                     pattern
                 };
-                let regex = Regex::new(&format!("(?s){pattern}"))
-                    .map_err(|err| Error::eval(err.to_string()))?;
+                let regex = compiled(&format!("(?s){pattern}"))?;
                 Ok(one(Value::system_bool(regex.is_match(&text))))
             }
-            "replaceMatches" => {
+            Func::ReplaceMatches => {
                 let Some(pattern) = arg_string(args.first().unwrap_or(&vec![])) else {
                     return Ok(Outcome {
                         items: vec![],
@@ -1673,8 +1762,7 @@ impl<'c, 'a> Ctx<'c, 'a> {
                 if pattern.is_empty() {
                     return Ok(one(Value::String(text)));
                 }
-                let regex = Regex::new(&format!("(?s){pattern}"))
-                    .map_err(|err| Error::eval(err.to_string()))?;
+                let regex = compiled(&format!("(?s){pattern}"))?;
                 // Built a match at a time so that a substitution repeating groups (`$1$1…`) stops
                 // at the limit instead of after it.
                 // Each `$` group is part of its match, so one expansion is at most the
@@ -1706,7 +1794,7 @@ impl<'c, 'a> Ctx<'c, 'a> {
 
     fn math(
         &self,
-        name: &str,
+        func: Func,
         input: &Outcome<'a>,
         args: &[Vec<Value<'a>>],
     ) -> Result<Outcome<'a>, Error> {
@@ -1717,7 +1805,7 @@ impl<'c, 'a> Ctx<'c, 'a> {
             });
         };
         if let Value::Quantity { value, scale, unit } = item {
-            if name == "abs" {
+            if func == Func::Abs {
                 return Ok(one(Value::Quantity {
                     value: value.abs(),
                     scale: *scale,
@@ -1731,12 +1819,12 @@ impl<'c, 'a> Ctx<'c, 'a> {
                 ordered: true,
             });
         };
-        let result = match name {
-            "abs" => value.abs(),
-            "ceiling" => value.ceil(),
-            "floor" => value.floor(),
-            "truncate" => value.trunc(),
-            "round" => {
+        let result = match func {
+            Func::Abs => value.abs(),
+            Func::Ceiling => value.ceil(),
+            Func::Floor => value.floor(),
+            Func::Truncate => value.trunc(),
+            Func::Round => {
                 let places = args
                     .first()
                     .and_then(|arg| singleton_int_pure(arg))
@@ -1747,7 +1835,7 @@ impl<'c, 'a> Ctx<'c, 'a> {
                     scale: places,
                 }));
             }
-            "sqrt" => {
+            Func::Sqrt => {
                 if value.is_sign_negative() {
                     return Ok(Outcome {
                         items: vec![],
@@ -1756,9 +1844,9 @@ impl<'c, 'a> Ctx<'c, 'a> {
                 }
                 Decimal::from_f64_retain(f64_of(value).sqrt()).unwrap_or(Decimal::ZERO)
             }
-            "exp" => Decimal::from_f64_retain(f64_of(value).exp()).unwrap_or(Decimal::ZERO),
-            "ln" => Decimal::from_f64_retain(f64_of(value).ln()).unwrap_or(Decimal::ZERO),
-            "log" => {
+            Func::Exp => Decimal::from_f64_retain(f64_of(value).exp()).unwrap_or(Decimal::ZERO),
+            Func::Ln => Decimal::from_f64_retain(f64_of(value).ln()).unwrap_or(Decimal::ZERO),
+            Func::Log => {
                 let base = args
                     .first()
                     .and_then(|arg| arg.first())
@@ -1767,7 +1855,7 @@ impl<'c, 'a> Ctx<'c, 'a> {
                     .unwrap_or(10.0);
                 Decimal::from_f64_retain(f64_of(value).log(base)).unwrap_or(Decimal::ZERO)
             }
-            "power" => {
+            Func::Power => {
                 let exp = args
                     .first()
                     .and_then(|arg| arg.first())
@@ -1785,7 +1873,9 @@ impl<'c, 'a> Ctx<'c, 'a> {
             _ => value,
         };
         let _ = scale;
-        if matches!(name, "ceiling" | "floor" | "truncate") && matches!(item, Value::Integer(_)) {
+        if matches!(func, Func::Ceiling | Func::Floor | Func::Truncate)
+            && matches!(item, Value::Integer(_))
+        {
             return Ok(one(Value::Integer(result.try_into().unwrap_or(0))));
         }
         Ok(one(Value::Decimal {
@@ -1796,7 +1886,7 @@ impl<'c, 'a> Ctx<'c, 'a> {
 
     fn boundaries(
         &self,
-        name: &str,
+        func: Func,
         input: &Outcome<'a>,
         args: &[Vec<Value<'a>>],
     ) -> Result<Outcome<'a>, Error> {
@@ -1806,7 +1896,7 @@ impl<'c, 'a> Ctx<'c, 'a> {
                 ordered: true,
             });
         };
-        if name == "precision" {
+        if func == Func::Precision {
             return Ok(precision_of(item)
                 .map(|value| one(Value::Integer(value)))
                 .unwrap_or(Outcome {
@@ -1814,7 +1904,7 @@ impl<'c, 'a> Ctx<'c, 'a> {
                     ordered: true,
                 }));
         }
-        if name == "comparable" {
+        if func == Func::Comparable {
             let other = args.first().and_then(|arg| arg.first());
             let comparable = match (measured(item), other.and_then(measured)) {
                 (Some(left), Some(right)) => left.unit.dim == right.unit.dim,
@@ -1823,7 +1913,7 @@ impl<'c, 'a> Ctx<'c, 'a> {
             return Ok(one(Value::system_bool(comparable)));
         }
         let precision = args.first().and_then(|arg| singleton_int_pure(arg));
-        boundary(item, name == "lowBoundary", precision)
+        boundary(item, func == Func::LowBoundary, precision)
     }
 
     fn variable(&self, name: &str) -> Result<Value<'a>, Error> {
@@ -1874,6 +1964,30 @@ impl<'c, 'a> Ctx<'c, 'a> {
 /// short expression (`replace('', s)` chained, or `&` of a string with itself nested) asks for
 /// gigabytes. A result no longer than the input it came from is always allowed.
 const MAX_STRING_BYTES: usize = 1024 * 1024;
+
+/// Most patterns `compiled` keeps for each thread.
+const MAX_CACHED_PATTERNS: usize = 128;
+
+thread_local! {
+    static PATTERNS: std::cell::RefCell<std::collections::HashMap<String, Regex>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// The compiled `pattern`, from this thread's cache when it was compiled before.
+fn compiled(pattern: &str) -> Result<Regex, Error> {
+    if let Some(regex) = PATTERNS.with(|cache| cache.borrow().get(pattern).cloned()) {
+        return Ok(regex);
+    }
+    let regex = Regex::new(pattern).map_err(|err| Error::eval(err.to_string()))?;
+    PATTERNS.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.len() >= MAX_CACHED_PATTERNS {
+            cache.clear();
+        }
+        cache.insert(pattern.to_string(), regex.clone());
+    });
+    Ok(regex)
+}
 
 fn check_string_growth(length: usize, longest_input: usize) -> Result<(), Error> {
     if length > MAX_STRING_BYTES && length > longest_input {
@@ -2148,8 +2262,9 @@ fn compare(left: &Value, right: &Value, op: BinOp) -> Option<bool> {
         if left_q.unit.dim != right_q.unit.dim || left_q.unit.factor.is_zero() {
             None
         } else {
-            let right = right_q.value * right_q.unit.factor / left_q.unit.factor;
-            Some(left_q.value.cmp(&right))
+            left_q
+                .converted(&right_q)
+                .map(|right| left_q.value.cmp(&right))
         }
     } else if let (Some(left), Some(right)) = (number_of(left), number_of(right)) {
         Some(left.0.cmp(&right.0))
@@ -2504,7 +2619,11 @@ fn quantity_math(
                 *dim.entry(name.clone()).or_insert(0) += *exp;
             }
             dim.retain(|_, exp| *exp != 0);
-            let value = left.value * left.unit.factor * right.value * right.unit.factor;
+            let value = left
+                .value
+                .checked_mul(left.unit.factor)?
+                .checked_mul(right.value)?
+                .checked_mul(right.unit.factor)?;
             let scale = left_scale.saturating_add(right_scale).saturating_add(2);
             Some(Value::Quantity {
                 value,
@@ -2521,7 +2640,10 @@ fn quantity_math(
                 *dim.entry(name.clone()).or_insert(0) -= *exp;
             }
             dim.retain(|_, exp| *exp != 0);
-            let value = (left.value * left.unit.factor) / (right.value * right.unit.factor);
+            let value = left
+                .value
+                .checked_mul(left.unit.factor)?
+                .checked_div(right.value.checked_mul(right.unit.factor)?)?;
             Some(Value::Quantity {
                 value,
                 scale: 0,
@@ -2529,11 +2651,11 @@ fn quantity_math(
             })
         }
         BinOp::Add | BinOp::Sub if left.unit.dim == right.unit.dim => {
-            let right_value = right.value * right.unit.factor / left.unit.factor;
+            let right_value = left.converted(right)?;
             let value = if matches!(op, BinOp::Add) {
-                left.value + right_value
+                left.value.checked_add(right_value)?
             } else {
-                left.value - right_value
+                left.value.checked_sub(right_value)?
             };
             Some(Value::Quantity {
                 value,
@@ -3125,17 +3247,18 @@ impl<'c, 'a> Ctx<'c, 'a> {
         children
     }
 
-    fn descendants_of(&self, items: &[Value<'a>]) -> Vec<Value<'a>> {
+    fn descendants_of(&self, items: &[Value<'a>]) -> Result<Vec<Value<'a>>, Error> {
         let mut all = Vec::new();
         let mut pending = self.children_of(items);
         let mut guard = 0;
         while !pending.is_empty() && guard < 64 {
             guard += 1;
+            self.spend(pending.len())?;
             let next = self.children_of(&pending);
             all.extend(pending);
             pending = next;
         }
-        all
+        Ok(all)
     }
 }
 

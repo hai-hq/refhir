@@ -15,6 +15,8 @@ use crate::ops::decorate;
 use crate::resolve::TxHost;
 use crate::spatial::Near;
 
+#[cfg(test)]
+mod audit_tests;
 mod criteria;
 mod index;
 mod text_scan;
@@ -197,6 +199,8 @@ struct Controls {
     /// Where the search's one `near` is, which each entry's distance and `_sort=near` are measured
     /// from. Not set by `controls_from`: it comes from the clauses.
     near: Option<Near>,
+    /// The page needs the ids of the matches, not their documents: the search behind a chain.
+    ids_only: bool,
 }
 
 /// A compartment a search is limited to.
@@ -228,7 +232,12 @@ impl Controls {
     /// Whether the resources of the page are used at all: `_summary=count` shows none, and
     /// follows no `_include` or `_revinclude` out of them.
     fn needs_documents(&self) -> bool {
-        self.summary.as_deref() != Some("count")
+        self.summary.as_deref() != Some("count") && !self.ids_only
+    }
+
+    /// The compartment the server limited the caller to, if it did.
+    fn limit(&self) -> Option<&Within> {
+        self.compartments.iter().find(|within| within.limit)
     }
 }
 
@@ -245,7 +254,7 @@ struct IncludeSpec {
 enum Clause {
     /// The ids a resource may have: a comma between them is OR.
     Id(Vec<String>),
-    Filter(String),
+    Filter(Filter),
     Param {
         name: String,
         modifier: Option<String>,
@@ -481,15 +490,32 @@ pub(crate) fn search_counted(
     if let Some(at) = controls.at {
         tx.rewind(at);
     }
-    let chain_ids = chain_sets(tx, catalog, model, &clauses)?;
+    let (page, total, work) = find_page(tx, catalog, model, &clauses, &controls)?;
+    let mut bundle = assemble(tx, catalog, model, &ran, &controls, page, total)?;
+    // `_summary=count` has no entries to put the outcome in; its `self` link shows what ran.
+    if controls.summary.as_deref() != Some("count") {
+        report_ignored(&mut bundle, &ignored);
+    }
+    Ok((bundle, work))
+}
+
+/// The page of matches of `clauses`, how many there are, and the work it took.
+fn find_page(
+    tx: &mut Transaction,
+    catalog: &Catalog,
+    model: &ResourceModel,
+    clauses: &[Clause],
+    controls: &Controls,
+) -> Result<Page, FhirError> {
+    let chain_ids = chain_sets(tx, catalog, model, clauses, controls.limit())?;
     let scan = if catalog.text_rows().ready {
-        text_scan::choose_with_text(tx, model, &clauses)?
+        text_scan::choose_with_text(tx, model, clauses)?
     } else {
-        choose_index(tx, model, &clauses, true)?
+        choose_index(tx, model, clauses, true)?
     };
     let sized = scan.sized;
     let (mut scan, has_first) =
-        narrow_by_reference(tx, catalog, model, &clauses, &controls, &chain_ids, scan)?;
+        narrow_by_reference(tx, catalog, model, clauses, controls, &chain_ids, scan)?;
     scan.sized = sized;
     // Three costs used to grow with the number of matches, whatever `_count` asked for: reading and
     // decoding every document in the index range, checking the parameter against each one again,
@@ -497,13 +523,13 @@ pub(crate) fn search_counted(
     // already decides every clause, only the ids are read and only the page's documents are
     // fetched; otherwise rows are decoded and checked one at a time (the clause the range decided
     // is not checked again), only the page is kept, and the scan stops once nothing more is needed.
-    let (page, total, work) = if scan.decides_all(&clauses)
+    let (page, total, work) = if scan.decides_all(clauses)
         && controls.compartments.is_empty()
         && controls.sort.is_empty()
         && controls.page_is_cheap_to_fetch()
     {
         // A `_has` is never decided by a range, so there is none here.
-        let (page, total, mut work) = page_from_index(tx, &scan, &controls)?;
+        let (page, total, mut work) = page_from_index(tx, &scan, controls)?;
         work.index_pages = 1;
         (page, total, work)
     } else {
@@ -511,7 +537,7 @@ pub(crate) fn search_counted(
         // are left, not of every resource that could match it.
         let rows = scan.text(tx)?;
         let mut checks = Checks {
-            clauses: &clauses,
+            clauses,
             proven: scan.proven,
             chain_ids: &chain_ids,
             has_ids: &[],
@@ -522,7 +548,7 @@ pub(crate) fn search_counted(
             catalog,
             model,
             &checks,
-            &controls,
+            controls,
             (&rows, &has_first),
             true,
         )?;
@@ -535,7 +561,7 @@ pub(crate) fn search_counted(
             rows,
             decoded,
             &checks,
-            &controls,
+            controls,
             &scan.order,
         )?;
         work.probed = has_work.probed;
@@ -552,12 +578,7 @@ pub(crate) fn search_counted(
         ..work
     };
     SPENT.set(SPENT.get().plus(&work));
-    let mut bundle = assemble(tx, catalog, model, &ran, &controls, page, total)?;
-    // `_summary=count` has no entries to put the outcome in; its `self` link shows what ran.
-    if controls.summary.as_deref() != Some("count") {
-        report_ignored(&mut bundle, &ignored);
-    }
-    Ok((bundle, work))
+    Ok((page, total, work))
 }
 
 fn without_ignored<'a>(
@@ -725,6 +746,8 @@ fn page_by_checking(
     };
     // The matches that sort before the page, the page, and nothing after it.
     let wanted = controls.offset.saturating_add(limit);
+    // A deep page that ranks many matches keeps only their keys, and reads its documents by id.
+    let mut keep_documents = true;
     let mut kept = Vec::new();
     let mut ranked = Vec::new();
     let mut total = 0usize;
@@ -767,15 +790,27 @@ fn page_by_checking(
                 ranked.push(Ranked {
                     keys,
                     id,
-                    json,
+                    json: keep_documents.then_some(json),
                     ts: row.ts,
                 });
                 work.retained = work.retained.max(ranked.len());
                 trim_ranked(&mut ranked, wanted, &descending);
+                if keep_documents
+                    && wanted > MAX_RANKED_DOCUMENTS
+                    && ranked.len() > MAX_RANKED_DOCUMENTS
+                {
+                    keep_documents = false;
+                    ranked.iter_mut().for_each(|item| item.json = None);
+                }
             }
         } else if total >= controls.offset && kept.len() < limit {
             let id = row.id.id_str().unwrap_or("").to_string();
-            kept.push((id.clone(), decorate(json, &id, row.ts)));
+            let resource = if controls.ids_only {
+                Value::Null
+            } else {
+                decorate(json, &id, row.ts)
+            };
+            kept.push((id, resource));
         }
         total += 1;
         if total >= stop_at {
@@ -784,12 +819,36 @@ fn page_by_checking(
     }
     if sorted {
         ranked.sort_by(|left, right| left.compare(right, &descending));
-        let page = ranked
+        let chosen: Vec<Ranked> = ranked
             .into_iter()
             .skip(controls.offset)
             .take(limit)
-            .map(|item| (item.id.clone(), decorate(item.json, &item.id, item.ts)))
             .collect();
+        if keep_documents {
+            let page = chosen
+                .into_iter()
+                .map(|item| {
+                    let json = item.json.unwrap_or(Value::Null);
+                    (item.id.clone(), decorate(json, &item.id, item.ts))
+                })
+                .collect();
+            return Ok((page, total, work));
+        }
+        let intervals: Vec<Interval> = chosen
+            .iter()
+            .map(|item| Interval::point(exact_key(&item.id)))
+            .collect();
+        let lists = tx.index_ranges_text(&model.by_id(), &intervals)?;
+        work.fetched += chosen.len();
+        let mut page = Vec::with_capacity(chosen.len());
+        for (item, rows) in chosen.into_iter().zip(lists) {
+            let (json, ts) = match rows.into_iter().next() {
+                Some(row) => (row.json()?, row.ts),
+                None => (Value::Null, item.ts),
+            };
+            work.decoded += 1;
+            page.push((item.id.clone(), decorate(json, &item.id, ts)));
+        }
         return Ok((page, total, work));
     }
     Ok((kept, total, work))
@@ -874,7 +933,7 @@ pub(crate) fn search_reference_reading(
     let (clauses, _) = clauses_from(catalog, model, params, Handling::Strict)?;
     let mut controls = controls_from(params)?;
     controls.near = near_of(model, &clauses);
-    let chain_ids = chain_sets(tx, catalog, model, &clauses)?;
+    let chain_ids = chain_sets(tx, catalog, model, &clauses, controls.limit())?;
     let scan = choose_index(tx, model, &clauses, measured)?;
     let (scan, has_first) = if measured {
         narrow_by_reference(tx, catalog, model, &clauses, &controls, &chain_ids, scan)?
@@ -1038,6 +1097,7 @@ fn controls_from(params: &BTreeMap<String, String>) -> Result<Controls, FhirErro
         revinclude: include_specs(params, "_revinclude")?,
         compartments,
         near: None,
+        ids_only: false,
     })
 }
 
@@ -1195,12 +1255,9 @@ fn check_clause(
     match clause {
         Clause::Id(_) => Ok(()),
         // The syntax of a `_filter` was refused, and the parameters it names checked, with the clause.
-        Clause::Filter(value) => {
-            let Ok(filter) = parse_filter(value) else {
-                return Ok(());
-            };
+        Clause::Filter(filter) => {
             let mut comparisons = Vec::new();
-            filter_comparisons(&filter, &mut comparisons);
+            filter_comparisons(filter, &mut comparisons);
             for (param, op, text) in comparisons {
                 let Some(found) = model.ready_param(param) else {
                     continue;
@@ -1454,18 +1511,47 @@ fn clause_from(model: &ResourceModel, name: &str, value: &str) -> Result<Clause,
             }
         }
         check_filter_ids(model, &filter)?;
-        return Ok(Clause::Filter(value.to_string()));
+        return Ok(Clause::Filter(filter));
     }
+    let links = name.matches('.').count() + name.matches("_has:").count();
+    if links > MAX_CHAIN_LINKS {
+        return Err(FhirError::Invalid(format!(
+            "search parameter {} has more than {MAX_CHAIN_LINKS} chain or _has links",
+            shown(name)
+        )));
+    }
+    let linked_control = |linked: &str| {
+        let (base, _) = split_modifier(linked);
+        (is_control(&base) || base == "_query").then(|| {
+            FhirError::Invalid(format!(
+                "search parameter {} cannot chain to {base}",
+                shown(name)
+            ))
+        })
+    };
     if let Some(clause) = parse_has(name, value) {
+        if let Clause::Has { search_param, .. } = &clause {
+            if let Some(error) = linked_control(search_param) {
+                return Err(error);
+            }
+        }
         return Ok(clause);
     }
     if let Some(clause) = parse_chain(name, value) {
-        if let Clause::Chain { param, .. } = &clause {
+        if let Clause::Chain {
+            param,
+            target_param,
+            ..
+        } = &clause
+        {
             if model.ready_param(param).is_none() {
                 return Err(FhirError::Invalid(format!(
                     "unsupported search parameter {param} on {}",
                     model.name
                 )));
+            }
+            if let Some(error) = linked_control(target_param) {
+                return Err(error);
             }
         }
         return Ok(clause);
@@ -2306,6 +2392,7 @@ fn narrow_by_reference(
             model,
             other,
             (ref_param, search_param, modifier.as_deref(), value),
+            controls.limit(),
         )?;
         has_first[position] = Some(ids.clone());
         keep(ids, &mut known);
@@ -2475,6 +2562,7 @@ fn chain_sets(
     catalog: &Catalog,
     model: &ResourceModel,
     clauses: &[Clause],
+    limit: Option<&Within>,
 ) -> Result<Vec<BTreeSet<String>>, FhirError> {
     let mut sets = Vec::new();
     for clause in clauses {
@@ -2495,27 +2583,77 @@ fn chain_sets(
             let Ok(target) = catalog.get(&type_name) else {
                 continue;
             };
-            let mut params = BTreeMap::new();
             let key = match modifier {
                 Some(modifier) => format!("{target_param}:{modifier}"),
                 None => target_param.clone(),
             };
-            params.insert(key, value.clone());
-            let bundle = search(tx, catalog, target, &params)?;
-            for entry in bundle
-                .get("entry")
-                .and_then(|value| value.as_array())
-                .into_iter()
-                .flatten()
-            {
-                if let Some(id) = entry.pointer("/resource/id").and_then(|item| item.as_str()) {
-                    ids.insert(format!("{type_name}/{id}"));
-                }
+            let params = linked_params(catalog, target, key, value, limit);
+            for (id, _) in linked_search(tx, catalog, target, &params, false)? {
+                ids.insert(format!("{type_name}/{id}"));
             }
         }
         sets.push(ids);
     }
     Ok(sets)
+}
+
+/// Most links a chained parameter name may have: each `.` and each `_has:` is one.
+pub(crate) const MAX_CHAIN_LINKS: usize = 4;
+
+/// Most matches the search behind one chain or `_has` may find.
+const MAX_LINKED: usize = 10_000;
+
+/// Whether resources of `model` belong to the compartment of `type_name`.
+fn belongs_to(catalog: &Catalog, model: &ResourceModel, type_name: &str) -> bool {
+    model.name == type_name
+        || catalog
+            .compartment(type_name)
+            .is_some_and(|compartment| compartment.params_for(&model.name).is_some())
+}
+
+/// The parameters of the search behind a chain or `_has` on `target`. The caller's compartment
+/// limit holds for it when `target` belongs to that compartment, as it does for `_include`.
+fn linked_params(
+    catalog: &Catalog,
+    target: &ResourceModel,
+    key: String,
+    value: &str,
+    limit: Option<&Within>,
+) -> BTreeMap<String, String> {
+    let mut params = BTreeMap::from([(key, value.to_string())]);
+    if let Some(within) = limit.filter(|within| belongs_to(catalog, target, &within.type_name)) {
+        params.insert(
+            PATIENT_COMPARTMENT.to_string(),
+            format!("{}/{}", within.type_name, within.id),
+        );
+    }
+    params.insert("_count".into(), (MAX_LINKED + 1).to_string());
+    params.insert("_total".into(), "none".into());
+    params
+}
+
+/// The matches of the search behind a chain or `_has`, with their documents when `documents` is
+/// set. More than `MAX_LINKED` is refused.
+fn linked_search(
+    tx: &mut Transaction,
+    catalog: &Catalog,
+    model: &ResourceModel,
+    params: &BTreeMap<String, String>,
+    documents: bool,
+) -> Result<Vec<(String, Value)>, FhirError> {
+    catalog.deny_response_read(&model.name)?;
+    let (clauses, _) = clauses_from(catalog, model, params, Handling::Strict)?;
+    let mut controls = controls_from(params)?;
+    controls.near = near_of(model, &clauses);
+    controls.ids_only = !documents;
+    let (page, _, _) = find_page(tx, catalog, model, &clauses, &controls)?;
+    if page.len() > MAX_LINKED {
+        return Err(FhirError::Invalid(format!(
+            "a chain or _has finds more than {MAX_LINKED} {} resources: narrow it",
+            model.name
+        )));
+    }
+    Ok(page)
 }
 
 /// What `has_sets` finds: for each clause the ids it lets through, the work it took, and the
@@ -2550,7 +2688,10 @@ fn has_sets(
     let mut left: Option<Option<Narrowed>> = None;
     // A reference stored as a URL is found by the first way and not by looking one up, and only a
     // server that takes such references can have them.
-    let exact = probing && catalog.reference_policy() == ReferencePolicy::Strict;
+    // A probe does not hold the caller's compartment limit, so a limited search takes the first way.
+    let exact = probing
+        && catalog.reference_policy() == ReferencePolicy::Strict
+        && controls.limit().is_none();
     for (position, clause) in checks.clauses.iter().enumerate() {
         if let Some(Some(ids)) = found.get(position) {
             work.searched += 1;
@@ -2594,6 +2735,7 @@ fn has_sets(
             model,
             other,
             (ref_param, search_param, modifier.as_deref(), value),
+            controls.limit(),
         )?);
     }
     // What was decoded to find the places is handed on, so the page does not decode it again.
@@ -2615,28 +2757,21 @@ fn has_set_by_search(
     model: &ResourceModel,
     other: &ResourceModel,
     (ref_param, search_param, modifier, value): (&str, &str, Option<&str>, &str),
+    limit: Option<&Within>,
 ) -> Result<BTreeSet<String>, FhirError> {
-    let mut params = BTreeMap::new();
     let key = match modifier {
         Some(modifier) => format!("{search_param}:{modifier}"),
         None => search_param.to_string(),
     };
-    params.insert(key, value.to_string());
-    let bundle = search(tx, catalog, other, &params)?;
+    let params = linked_params(catalog, other, key, value, limit);
+    let found = linked_search(tx, catalog, other, &params, true)?;
     let mut ids = BTreeSet::new();
     let Some(param) = other.ready_param(ref_param) else {
         return Ok(ids);
     };
-    for entry in bundle
-        .get("entry")
-        .and_then(|value| value.as_array())
-        .into_iter()
-        .flatten()
-    {
-        let Some(resource) = entry.get("resource") else {
-            continue;
-        };
-        let host = TxHost::new(tx, catalog);
+    let host = TxHost::new(tx, catalog);
+    let suffix = format!("/{}", model.name);
+    for (_, resource) in &found {
         for reference in param
             .extractor
             .indexed(resource, catalog.path_model(), &host)
@@ -2644,7 +2779,7 @@ fn has_set_by_search(
             let Some((type_name, id)) = reference.rsplit_once('/') else {
                 continue;
             };
-            if type_name == model.name || type_name.ends_with(&format!("/{}", model.name)) {
+            if type_name == model.name || type_name.ends_with(&suffix) {
                 ids.insert(id.to_string());
             }
         }
@@ -2937,7 +3072,7 @@ fn row_matches(
                     .get("id")
                     .and_then(|item| item.as_str())
                     .is_some_and(|id| ids.iter().any(|wanted| wanted == id)),
-                Clause::Filter(value) => eval_filter(value, catalog, model, resource, host),
+                Clause::Filter(filter) => eval_filter_expr(filter, catalog, model, resource, host),
                 Clause::Param {
                     name,
                     modifier,
@@ -3152,7 +3287,7 @@ fn in_compartment(
                 .extractor
                 .indexed(resource, catalog.path_model(), host)
                 .iter()
-                .any(|reference| reference == &token || reference.ends_with(&format!("/{token}")))
+                .any(|reference| reference == &token)
         })
     })
 }
@@ -3250,9 +3385,16 @@ fn sort_keys(
 struct Ranked {
     keys: Vec<Vec<u8>>,
     id: String,
-    json: Value,
+    /// `None` on a deep page, which reads the documents of the page by id.
+    json: Option<Value>,
     ts: Option<Timestamp>,
 }
+
+/// Most of `_offset + _count` for which a sorted search keeps the documents it ranks.
+const MAX_RANKED_DOCUMENTS: usize = 1000;
+
+/// Largest `_offset`, or offset in a `_cursor`.
+const MAX_OFFSET: usize = 100_000;
 
 impl Ranked {
     fn compare(&self, other: &Self, descending: &[bool]) -> std::cmp::Ordering {
@@ -3465,12 +3607,25 @@ fn too_many_iterated() -> FhirError {
     ))
 }
 
+/// Most resources the plain `_include` and `_revinclude` rules may add to one page.
+const MAX_INCLUDED: usize = 5000;
+
+fn too_many_included() -> FhirError {
+    FhirError::Invalid(format!(
+        "_include and _revinclude would add more than {MAX_INCLUDED} resources: search for fewer \
+         resources"
+    ))
+}
+
 /// The resources the rules of one pass add. `room` is how many it may hold, and a pass that would
-/// hold more is refused where it reads them, not after it has read them all. Only the `:iterate`
-/// rules have one: they follow references out of resources the search did not match.
+/// hold more is refused where it reads them, not after it has read them all.
 struct Added {
     found: Vec<Value>,
     room: Option<usize>,
+    /// The pass applies the `:iterate` rules, whose limit is their own.
+    iterating: bool,
+    /// Rows `prefetch_referencing` has read.
+    referrers: usize,
     /// What refers to a resource through a reference index, for the resources and rules that were
     /// read ahead (`prefetch_referencing`), by index and `Type/id`. A rule finds its documents here
     /// before it asks storage.
@@ -3485,10 +3640,12 @@ struct Added {
 }
 
 impl Added {
-    fn new(room: Option<usize>) -> Self {
+    fn new(room: Option<usize>, iterating: bool) -> Self {
         Self {
             found: Vec::new(),
             room,
+            iterating,
+            referrers: 0,
             prefetched: BTreeMap::new(),
             fetched: BTreeMap::new(),
             targets: BTreeMap::new(),
@@ -3592,6 +3749,10 @@ impl Added {
                 let intervals: Vec<Interval> =
                     tokens.iter().map(|token| token_interval(token)).collect();
                 let lists = tx.index_ranges_text(&index, &intervals)?;
+                self.referrers += lists.iter().map(Vec::len).sum::<usize>();
+                if self.room.is_some_and(|room| self.referrers > room) {
+                    return Err(self.too_many());
+                }
                 for (token, rows) in tokens.iter().zip(lists) {
                     let mut documents = Vec::with_capacity(rows.len());
                     for row in rows {
@@ -3612,8 +3773,16 @@ impl Added {
     fn push(&mut self, resource: Value) -> Result<(), FhirError> {
         self.found.push(resource);
         match self.room {
-            Some(room) if self.found.len() > room => Err(too_many_iterated()),
+            Some(room) if self.found.len() > room => Err(self.too_many()),
             _ => Ok(()),
+        }
+    }
+
+    fn too_many(&self) -> FhirError {
+        if self.iterating {
+            too_many_iterated()
+        } else {
+            too_many_included()
         }
     }
 }
@@ -3662,7 +3831,7 @@ fn include_entries(
         .map(|(id, _)| format!("{}/{}", model.name, id))
         .collect();
     let matches: Vec<&Value> = page.iter().map(|(_, resource)| resource).collect();
-    let mut plain = Added::new(None);
+    let mut plain = Added::new(Some(MAX_INCLUDED), false);
     plain.prefetch_forward(tx, catalog, controls, &matches, &seen)?;
     plain.prefetch_referencing(tx, catalog, controls, &matches)?;
     apply_rules(
@@ -3675,7 +3844,7 @@ fn include_entries(
         .chain(&controls.revinclude)
         .any(|spec| spec.iterate)
     {
-        let mut fresh = Added::new(Some(max_iterated()));
+        let mut fresh = Added::new(Some(max_iterated()), true);
         let sources: Vec<&Value> = matches.iter().copied().chain(added.iter()).collect();
         apply_rules(tx, catalog, controls, &mut seen, &sources, true, &mut fresh)?;
         let mut iterated = 0;
@@ -3740,11 +3909,7 @@ fn outside_limit(
     else {
         return false;
     };
-    let belongs = model.name == *type_name
-        || catalog
-            .compartment(type_name)
-            .is_some_and(|compartment| compartment.params_for(&model.name).is_some());
-    if !belongs {
+    if !belongs_to(catalog, model, type_name) {
         return false;
     }
     let host = TxHost::new(tx, catalog);
@@ -3876,32 +4041,34 @@ type Fetched = Option<(Value, Option<Timestamp>)>;
 type Referrer = (String, Value, Option<Timestamp>);
 
 /// The documents that have a key for `token` in `index`, as their id, JSON and revision timestamp.
-/// With a `room`, the range is read no further than one row past it and a range that holds more is
-/// refused, so a resource that millions point at costs a few reads, not all of them.
+/// With a `room`, the range is read no further than one row past it, and `None` says it holds
+/// more, so a resource that millions point at costs a few reads, not all of them.
 fn referencing(
     tx: &mut Transaction,
     index: &IndexId,
     token: &str,
     room: Option<usize>,
-) -> Result<Vec<Referrer>, FhirError> {
+) -> Result<Option<Vec<Referrer>>, FhirError> {
     let interval = token_interval(token);
     let Some(room) = room else {
-        return Ok(tx
-            .index_range(index, interval)?
-            .into_iter()
-            .map(|row| (row.id.id_str().unwrap_or("").to_string(), row.json, row.ts))
-            .collect());
+        return Ok(Some(
+            tx.index_range(index, interval)?
+                .into_iter()
+                .map(|row| (row.id.id_str().unwrap_or("").to_string(), row.json, row.ts))
+                .collect(),
+        ));
     };
     let (rows, _) = tx.index_range_first(index, interval, room.saturating_add(1))?;
     if rows.len() > room {
-        return Err(too_many_iterated());
+        return Ok(None);
     }
     let documents = tx.entries_json(&rows)?;
-    Ok(rows
-        .iter()
-        .zip(documents)
-        .map(|(row, (json, ts))| (row.id.id_str().unwrap_or("").to_string(), json, ts))
-        .collect())
+    Ok(Some(
+        rows.iter()
+            .zip(documents)
+            .map(|(row, (json, ts))| (row.id.id_str().unwrap_or("").to_string(), json, ts))
+            .collect(),
+    ))
 }
 
 /// Finds what points at `resource` through the reference parameter of `spec` (`_revinclude`), and
@@ -3947,7 +4114,10 @@ fn push_reverse(
             .remove(&(index.as_str().to_string(), token.clone()))
         {
             Some(found) => found,
-            None => referencing(tx, &index, &token, into.room)?,
+            None => match referencing(tx, &index, &token, into.room)? {
+                Some(found) => found,
+                None => return Err(into.too_many()),
+            },
         };
         for (other_id, json, ts) in documents {
             if !param
@@ -3981,13 +4151,23 @@ fn page_offset(params: &BTreeMap<String, String>) -> Result<(usize, Option<Times
                 "cursor does not match this search".into(),
             ));
         }
-        return Ok((offset, at));
+        return Ok((checked_offset(offset)?, at));
     }
-    params
+    let offset = params
         .get("_offset")
         .map(|text| parse_usize(text, "_offset"))
-        .transpose()
-        .map(|offset| (offset.unwrap_or(0), None))
+        .transpose()?
+        .unwrap_or(0);
+    Ok((checked_offset(offset)?, None))
+}
+
+fn checked_offset(offset: usize) -> Result<usize, FhirError> {
+    if offset > MAX_OFFSET {
+        return Err(FhirError::Invalid(format!(
+            "a page cannot start past match {MAX_OFFSET}: narrow the search"
+        )));
+    }
+    Ok(offset)
 }
 
 fn cursor_canonical(params: &BTreeMap<String, String>) -> String {
@@ -4137,9 +4317,22 @@ pub(crate) enum Filter {
     },
 }
 
+/// Longest `_filter` expression, in bytes.
+const MAX_FILTER_LEN: usize = 4096;
+
+/// Deepest nesting of parentheses in a `_filter` expression.
+const MAX_FILTER_DEPTH: usize = 32;
+
 pub(crate) fn parse_filter(input: &str) -> Result<Filter, String> {
+    if input.len() > MAX_FILTER_LEN {
+        return Err(format!("_filter is longer than {MAX_FILTER_LEN} bytes"));
+    }
     let tokens = filter_tokens(input)?;
-    let mut parser = FilterParser { tokens, pos: 0 };
+    let mut parser = FilterParser {
+        tokens,
+        pos: 0,
+        depth: 0,
+    };
     let filter = parser.parse_or()?;
     if parser.pos != parser.tokens.len() {
         return Err("invalid _filter".into());
@@ -4150,6 +4343,7 @@ pub(crate) fn parse_filter(input: &str) -> Result<Filter, String> {
 struct FilterParser {
     tokens: Vec<String>,
     pos: usize,
+    depth: usize,
 }
 
 impl FilterParser {
@@ -4179,10 +4373,17 @@ impl FilterParser {
 
     fn parse_primary(&mut self) -> Result<Filter, String> {
         if self.eat("(") {
+            self.depth += 1;
+            if self.depth > MAX_FILTER_DEPTH {
+                return Err(format!(
+                    "_filter nests parentheses deeper than {MAX_FILTER_DEPTH}"
+                ));
+            }
             let inner = self.parse_or()?;
             if !self.eat(")") {
                 return Err("invalid _filter".into());
             }
+            self.depth -= 1;
             return Ok(inner);
         }
         let name = self.next().ok_or_else(|| "invalid _filter".to_string())?;
@@ -4273,19 +4474,6 @@ fn filter_tokens(input: &str) -> Result<Vec<String>, String> {
     Ok(tokens)
 }
 
-fn eval_filter(
-    input: &str,
-    catalog: &Catalog,
-    model: &ResourceModel,
-    resource: &Value,
-    host: &TxHost<'_>,
-) -> bool {
-    let Ok(filter) = parse_filter(input) else {
-        return false;
-    };
-    eval_filter_expr(&filter, catalog, model, resource, host)
-}
-
 fn eval_filter_expr(
     filter: &Filter,
     catalog: &Catalog,
@@ -4338,7 +4526,7 @@ mod tests {
                         .map(|_| format!("k{}", next(7)).into_bytes())
                         .collect(),
                     id: format!("id{n:05}"),
-                    json: json!({"n": n}),
+                    json: Some(json!({"n": n})),
                     ts: None,
                 };
                 let all: Vec<Ranked> = (0..1500).map(|n| make(n, &mut next)).collect();
@@ -4390,7 +4578,7 @@ mod tests {
             .map(|n| Ranked {
                 keys: vec![format!("k{}", n % 3).into_bytes()],
                 id: format!("id{n:03}"),
-                json: Value::Null,
+                json: None,
                 ts: None,
             })
             .collect();

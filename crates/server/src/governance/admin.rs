@@ -211,6 +211,45 @@ fn audit_filter(params: &Params) -> Result<AuditFilter, Response> {
 }
 
 /// Run a store call off the async worker threads.
+/// How a tenant is shown the ids of its rows: through a keyed permutation where tenants share one
+/// sequence of ids, so the gaps between them say nothing of the others; as they are elsewhere.
+struct IdMask(Option<[u8; 32]>);
+
+impl IdMask {
+    fn of(store: &dyn GovernanceStore) -> Result<Self, PersistError> {
+        store.id_key().map(Self)
+    }
+
+    fn round(key: &[u8; 32], round: u8, half: u32) -> u32 {
+        use hmac::{Hmac, Mac};
+        let mut mac = Hmac::<sha2::Sha256>::new_from_slice(key).expect("any key length");
+        mac.update(&[round]);
+        mac.update(&half.to_le_bytes());
+        let out = mac.finalize().into_bytes();
+        u32::from_le_bytes([out[0], out[1], out[2], out[3]])
+    }
+
+    /// The id as the tenant sees it.
+    fn show(&self, id: u64) -> u64 {
+        let Some(key) = &self.0 else { return id };
+        let (mut left, mut right) = ((id >> 32) as u32, id as u32);
+        for round in 0..4 {
+            (left, right) = (right, left ^ Self::round(key, round, right));
+        }
+        (u64::from(left) << 32) | u64::from(right)
+    }
+
+    /// The stored id of one the tenant was shown.
+    fn take(&self, shown: u64) -> u64 {
+        let Some(key) = &self.0 else { return shown };
+        let (mut left, mut right) = ((shown >> 32) as u32, shown as u32);
+        for round in (0..4).rev() {
+            (left, right) = (right ^ Self::round(key, round, left), left);
+        }
+        (u64::from(left) << 32) | u64::from(right)
+    }
+}
+
 async fn from_store<T: Send + 'static>(
     store: std::sync::Arc<dyn GovernanceStore>,
     work: impl FnOnce(&dyn GovernanceStore) -> Result<T, PersistError> + Send + 'static,
@@ -283,16 +322,19 @@ pub(crate) async fn audit_events(
     let governance = app.governance.clone();
     governance.flush().await;
     let limit = filter.limit as usize;
-    let rows = match from_store(governance.store().clone(), move |store| {
+    let (rows, mask) = match from_store(governance.store().clone(), move |store| {
+        let mask = IdMask::of(store)?;
         // One more than asked for says whether there is another page.
-        store.audit_query(&AuditFilter {
+        let rows = store.audit_query(&AuditFilter {
             limit: filter.limit + 1,
+            before_id: filter.before_id.map(|shown| mask.take(shown)),
             ..filter
-        })
+        })?;
+        Ok((rows, mask))
     })
     .await
     {
-        Ok(rows) => rows,
+        Ok(found) => found,
         Err(response) => return response,
     };
     let more = rows.len() > limit;
@@ -301,7 +343,7 @@ pub(crate) async fn audit_events(
     if more {
         if let Some(last) = rows.last() {
             links.push(
-                json!({"relation": "next", "url": link(&app, "/_audit", &params, Some(last.id))}),
+                json!({"relation": "next", "url": link(&app, "/_audit", &params, Some(mask.show(last.id)))}),
             );
         }
     }
@@ -311,10 +353,12 @@ pub(crate) async fn audit_events(
             "resourceType": "Bundle",
             "type": "searchset",
             "link": links,
-            "entry": rows.iter().map(|row| json!({
-                "fullUrl": format!("AuditEvent/{}", row.id),
-                "resource": audit::audit_event(row)
-            })).collect::<Vec<_>>()
+            "entry": rows.iter().map(|row| {
+                let shown = mask.show(row.id).to_string();
+                let mut event = audit::audit_event(row);
+                event["id"] = json!(shown);
+                json!({"fullUrl": format!("AuditEvent/{shown}"), "resource": event})
+            }).collect::<Vec<_>>()
         }),
     )
 }
@@ -361,16 +405,17 @@ pub(crate) async fn audit_verify(
     };
     governance.flush().await;
     let key = governance.config.audit.chain_key.clone();
-    let report = match from_store(governance.store().clone(), move |store| {
-        verify_audit_chain(
+    let (report, mask) = match from_store(governance.store().clone(), move |store| {
+        let report = verify_audit_chain(
             store,
             key.as_ref(),
             checkpoint.as_ref().map(|(id, hash)| (*id, hash.as_slice())),
-        )
+        )?;
+        Ok((report, IdMask::of(store)?))
     })
     .await
     {
-        Ok(report) => report,
+        Ok(found) => found,
         Err(response) => return response,
     };
     let keyed = governance.config.audit.chain_key.is_some();
@@ -379,10 +424,10 @@ pub(crate) async fn audit_verify(
         "keyed": keyed,
         "checked": report.checked,
         "unchained": report.unchained,
-        "firstId": report.first_id,
-        "lastId": report.last_id,
-        "head": report.head.as_ref().map(|(id, hash)| json!({"id": id, "hash": to_hex(hash)})),
-        "breaks": report.breaks.iter().map(|found| json!({"id": found.id, "problem": found.problem.as_str()})).collect::<Vec<_>>(),
+        "firstId": report.first_id.map(|id| mask.show(id)),
+        "lastId": report.last_id.map(|id| mask.show(id)),
+        "head": report.head.as_ref().map(|(id, hash)| json!({"id": mask.show(*id), "hash": to_hex(hash)})),
+        "breaks": report.breaks.iter().map(|found| json!({"id": mask.show(found.id), "problem": found.problem.as_str()})).collect::<Vec<_>>(),
         "breaksTotal": report.breaks_total,
         "checkpoint": report.checkpoint.map(|result| result.as_str()),
         "note": if keyed {
@@ -515,28 +560,31 @@ pub(crate) async fn requests(
     let governance = app.governance.clone();
     governance.flush().await;
     let limit = filter.limit as usize;
-    let rows = match from_store(governance.store().clone(), move |store| {
-        store.request_log_query(&RequestLogFilter {
+    let (rows, mask) = match from_store(governance.store().clone(), move |store| {
+        let mask = IdMask::of(store)?;
+        let rows = store.request_log_query(&RequestLogFilter {
             limit: filter.limit + 1,
+            before_id: filter.before_id.map(|shown| mask.take(shown)),
             ..filter
-        })
+        })?;
+        Ok((rows, mask))
     })
     .await
     {
-        Ok(rows) => rows,
+        Ok(found) => found,
         Err(response) => return response,
     };
     let more = rows.len() > limit;
     let rows = &rows[..rows.len().min(limit)];
     let next = if more {
         rows.last()
-            .map(|last| link(&app, "/_requests", &params, Some(last.id)))
+            .map(|last| link(&app, "/_requests", &params, Some(mask.show(last.id))))
     } else {
         None
     };
     Json(json!({
         "requests": rows.iter().map(|row| json!({
-            "id": row.id,
+            "id": mask.show(row.id),
             "time": civil::instant_string(row.ts_ms),
             "requestId": row.request_id,
             "principal": row.principal,
@@ -558,6 +606,20 @@ pub(crate) async fn requests(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_masked_id_is_taken_back_and_hides_its_neighbors() {
+        let mask = IdMask(Some([7; 32]));
+        let shown: Vec<u64> = (1000..1010).map(|id| mask.show(id)).collect();
+        for (id, shown) in (1000..1010).zip(&shown) {
+            assert_eq!(mask.take(*shown), id);
+        }
+        assert!(shown
+            .windows(2)
+            .all(|pair| pair[0].abs_diff(pair[1]) > 1_000_000));
+        assert_eq!(IdMask(None).show(42), 42);
+        assert_ne!(IdMask(Some([8; 32])).show(1000), shown[0]);
+    }
 
     fn params(pairs: &[(&str, &str)]) -> Params {
         pairs

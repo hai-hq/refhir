@@ -1641,7 +1641,7 @@ async fn match_over_sync(app: axum::Router, query: &str) -> Value {
     socket
         .send(Message::Text(
             json!({"type": "Mutation", "requestId": 1, "udfPath": "Patient/$match", "args": request})
-                .to_string(),
+                .to_string().into(),
         ))
         .await
         .unwrap();

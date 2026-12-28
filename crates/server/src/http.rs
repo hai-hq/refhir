@@ -7,7 +7,7 @@ use std::sync::{Arc, RwLock};
 use axum::body::{Body, Bytes};
 use axum::extract::ws::Message;
 use axum::extract::{Extension, OriginalUri, Path, Query, RawQuery, State, WebSocketUpgrade};
-use axum::http::{header, HeaderMap, Request, StatusCode, Uri};
+use axum::http::{header, HeaderMap, Method, Request, StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -41,6 +41,9 @@ pub struct ServerConfig {
     pub smart_dcr_token: Option<String>,
     /// Secret for the built-in `confidential` client. Generated when unset.
     pub smart_confidential_secret: Option<String>,
+    /// The scopes the built-in `public` client may be granted. `None` leaves it as registered;
+    /// an empty list turns it off.
+    pub smart_public_client_scopes: Option<Vec<String>>,
     /// Sign users in through an external OpenID Connect provider. This is the login for real
     /// deployments.
     pub oidc: Option<crate::auth::OidcConfig>,
@@ -176,6 +179,7 @@ impl Default for ServerConfig {
             smart_fhir_user: None,
             smart_dcr_token: None,
             smart_confidential_secret: None,
+            smart_public_client_scopes: None,
             oidc: None,
             smart_demo_login: false,
             smart: None,
@@ -440,102 +444,105 @@ pub fn tenant_app(
         .route("/_requests", get(crate::governance::requests))
         .route("/$export", post(export_system))
         .route("/$changes", get(crate::feed::changes))
-        .route("/export/:job", get(export_status))
-        .route("/export/:job/file", get(export_file))
+        .route("/export/{job}", get(export_status))
+        .route("/export/{job}/file", get(export_file))
         .route("/", post(bundle_post))
         .route(
-            "/:resource_type",
+            "/{resource_type}",
             get(search)
                 .post(create)
                 .put(conditional_update)
                 .delete(conditional_delete),
         )
-        .route("/:resource_type/_history", get(type_history))
-        .route("/:resource_type/$validate", post(validate_op))
-        .route("/:resource_type/$populate", post(populate_type))
-        .route("/:resource_type/$assemble", post(assemble_type))
-        .route("/:resource_type/$next-question", post(next_question_type))
-        .route("/:resource_type/$behavior", post(behavior_type))
-        .route("/:resource_type/$extract", post(extract_type))
-        .route("/:resource_type/$install", post(install_op))
+        .route("/{resource_type}/_history", get(type_history))
+        .route("/{resource_type}/$validate", post(validate_op))
+        .route("/{resource_type}/$populate", post(populate_type))
+        .route("/{resource_type}/$assemble", post(assemble_type))
+        .route("/{resource_type}/$next-question", post(next_question_type))
+        .route("/{resource_type}/$behavior", post(behavior_type))
+        .route("/{resource_type}/$extract", post(extract_type))
+        .route("/{resource_type}/$install", post(install_op))
         .route(
-            "/:resource_type/$expand",
+            "/{resource_type}/$expand",
             post(expand_op).get(terminology_get),
         )
-        .route("/:resource_type/$expandability", post(expandability_op))
+        .route("/{resource_type}/$expandability", post(expandability_op))
         .route(
-            "/:resource_type/$validate-code",
+            "/{resource_type}/$validate-code",
             post(validate_code_op).get(terminology_get),
         )
         .route(
-            "/:resource_type/$lookup",
+            "/{resource_type}/$lookup",
             post(lookup_op).get(terminology_get),
         )
         .route(
-            "/:resource_type/$translate",
+            "/{resource_type}/$translate",
             post(translate_op).get(terminology_get),
         )
         .route(
-            "/:resource_type/$subsumes",
+            "/{resource_type}/$subsumes",
             post(subsumes_op).get(terminology_get),
         )
-        .route("/:resource_type/$match", post(match_op))
-        .route("/:resource_type/$submit", post(submit_op))
-        .route("/:resource_type/$export", post(export_type))
+        .route("/{resource_type}/$match", post(match_op))
+        .route("/{resource_type}/$submit", post(submit_op))
+        .route("/{resource_type}/$export", post(export_type))
         .route(
-            "/:resource_type/$summary",
+            "/{resource_type}/$summary",
             get(summary_type).post(summary_type),
         )
-        .route("/:resource_type/:id/_history/:vid", get(vread))
-        .route("/:resource_type/:id/_history", get(instance_history))
-        .route("/:resource_type/:id/$meta", get(meta_get).post(meta_post))
-        .route("/:resource_type/:id/$validate", post(validate_instance))
+        .route("/{resource_type}/{id}/_history/{vid}", get(vread))
+        .route("/{resource_type}/{id}/_history", get(instance_history))
+        .route("/{resource_type}/{id}/$meta", get(meta_get).post(meta_post))
+        .route("/{resource_type}/{id}/$validate", post(validate_instance))
         .route(
-            "/:resource_type/:id/$expand",
+            "/{resource_type}/{id}/$expand",
             post(terminology_instance_post).get(terminology_get),
         )
         .route(
-            "/:resource_type/:id/$validate-code",
+            "/{resource_type}/{id}/$validate-code",
             post(terminology_instance_post).get(terminology_get),
         )
         .route(
-            "/:resource_type/:id/$subsumes",
+            "/{resource_type}/{id}/$subsumes",
             post(terminology_instance_post).get(terminology_get),
         )
         .route(
-            "/:resource_type/:id/$translate",
+            "/{resource_type}/{id}/$translate",
             post(terminology_instance_post).get(terminology_get),
         )
-        .route("/:resource_type/:id/$populate", post(populate_instance))
-        .route("/:resource_type/:id/$assemble", post(assemble_instance))
+        .route("/{resource_type}/{id}/$populate", post(populate_instance))
+        .route("/{resource_type}/{id}/$assemble", post(assemble_instance))
         .route(
-            "/:resource_type/:id/$next-question",
+            "/{resource_type}/{id}/$next-question",
             post(next_question_instance),
         )
-        .route("/:resource_type/:id/$behavior", post(behavior_instance))
-        .route("/:resource_type/:id/$extract", post(extract_instance))
-        .route("/:resource_type/:id/$apply", post(apply_op))
-        .route("/:resource_type/:id/$everything", get(everything))
-        .route("/:resource_type/:id/$document", get(document_op))
+        .route("/{resource_type}/{id}/$behavior", post(behavior_instance))
+        .route("/{resource_type}/{id}/$extract", post(extract_instance))
+        .route("/{resource_type}/{id}/$apply", post(apply_op))
+        .route("/{resource_type}/{id}/$everything", get(everything))
+        .route("/{resource_type}/{id}/$document", get(document_op))
         .route(
-            "/:resource_type/:id/$summary",
+            "/{resource_type}/{id}/$summary",
             get(summary_instance).post(summary_instance),
         )
         .route(
-            "/:resource_type/:id/$health-cards-issue",
+            "/{resource_type}/{id}/$health-cards-issue",
             post(health_cards_issue),
         )
         .route(
             "/health-cards/.well-known/jwks.json",
             get(health_cards_jwks),
         )
-        .route("/:resource_type/:id/$websocket", get(subscription_socket))
-        .route("/:resource_type/:id/$export", post(export_instance))
+        .route("/{resource_type}/{id}/$websocket", get(subscription_socket))
+        .route("/{resource_type}/{id}/$export", post(export_instance))
         .route(
-            "/:resource_type/:id",
+            "/{resource_type}/{id}",
             get(read).put(update).delete(remove).patch(patch_op),
         )
-        .route("/:resource_type/:id/:compartment", get(compartment_search));
+        .route(
+            "/{resource_type}/{id}/{compartment}",
+            get(compartment_search),
+        );
     // Without a store from the caller, SMART state lives in memory and ends with the process.
     let smart = config.smart.clone().unwrap_or_else(|| {
         let secret = config
@@ -764,6 +771,8 @@ tokio::task_local! {
     static CARRIES_ASSUMPTIONS: bool;
     /// The search work of the operation `run_engine` ran, for [`SEARCH_WORK_HEADER`].
     static SEARCH_WORK: std::cell::Cell<Option<refhir_fhir::SearchWork>>;
+    /// The content of the raw `Binary` the operation writes (see [`raw_binary`]).
+    static RAW_BODY: refhir_fhir::RawBinary;
 }
 
 /// The response header that states the work of a search, when [`SEARCH_WORK_ENV`] is `1`.
@@ -847,13 +856,22 @@ async fn run_engine(
     // interaction against these, whatever the request said it would do. What the client put
     // under the name is not the server's word, so it is replaced.
     let mut args = args;
-    if let Ok(scopes) = crate::auth::CALLER_SCOPES.try_with(|scopes| scopes.clone()) {
-        if let Some(object) = args.as_object_mut() {
+    if let Some(object) = args.as_object_mut() {
+        if let Ok(scopes) = crate::auth::CALLER_SCOPES.try_with(|scopes| scopes.clone()) {
             object.insert("_readScopes".into(), json!(*scopes));
+        }
+        // The compartment a patient-scoped token is limited to, for every operation the request
+        // runs. The engine holds each read and write to it.
+        if let Some(patient) = crate::auth::request_patient() {
+            object.remove(refhir_fhir::PATIENT_COMPARTMENT);
+            if let Some(patient) = patient {
+                object.insert(refhir_fhir::PATIENT_COMPARTMENT.into(), json!(patient));
+            }
         }
     }
     // The pseudonym key is the server's; see `crate::view`.
     crate::view::stamp(&mut args);
+    let charge = crate::governance::admit_operation(path, &args)?;
     // Whoever is running this is attributed in the audit trail by what the engine reports it
     // did, not by what the request said it would.
     let mut audit = crate::governance::begin_audit(path, &args);
@@ -866,8 +884,13 @@ async fn run_engine(
     let catalog = catalog.clone();
     let store = store.clone();
     let path = path.to_string();
+    let raw = RAW_BODY.try_with(Arc::clone).ok();
     let outcome = match tokio::task::spawn_blocking(move || {
-        let run = || refhir_fhir::commit_operation(store.as_ref(), &db, &catalog, &path, &args);
+        let commit = || refhir_fhir::commit_operation(store.as_ref(), &db, &catalog, &path, &args);
+        let run = || match &raw {
+            Some(raw) => refhir_fhir::with_raw_binary(raw.clone(), commit),
+            None => commit(),
+        };
         let read = || match reads {
             Reads::Content => run(),
             Reads::References => refhir_fhir::with_object_references(run),
@@ -906,11 +929,13 @@ async fn run_engine(
     if let Some(audit) = audit {
         audit.finish(&outcome);
     }
+    charge.settle(&outcome);
     outcome
 }
 
 async fn metadata(State(app): State<AppState>, headers: HeaderMap) -> Response {
-    let mut statement = app.catalog.read().expect("catalog").capability_statement();
+    let cached = app.catalog.read().expect("catalog").capability_statement();
+    let mut statement = Value::clone(&cached);
     if crate::auth::advertised(&app) {
         if let Some(rest) = statement
             .pointer_mut("/rest/0")
@@ -989,6 +1014,25 @@ async fn origin_registered(app: &AppState, origin: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Refuse a request that a page on another site sent through the browser. A request with an
+/// `Origin` must come from this server or a registered client. A page with the same origin as
+/// `Host` is this server's only when `Host` names it, which stops DNS rebinding.
+pub(crate) async fn foreign_browser(app: &AppState, headers: &HeaderMap) -> Option<Response> {
+    let host = headers
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok());
+    let refused = || Some(forbidden_response("this request's origin is not allowed"));
+    let origin = headers.get(header::ORIGIN)?;
+    let Ok(origin) = origin.to_str() else {
+        return refused();
+    };
+    if crate::auth::origin_is_ours(app, origin, host) || origin_registered(app, origin).await {
+        None
+    } else {
+        refused()
+    }
+}
+
 fn apply_cors(headers: &mut HeaderMap, path: &str, origin: Option<&str>, origin_ok: bool) {
     let allow = if is_discovery(path) {
         Some("*".to_string())
@@ -1001,28 +1045,26 @@ fn apply_cors(headers: &mut HeaderMap, path: &str, origin: Option<&str>, origin_
         if let Ok(value) = allow.parse() {
             headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, value);
             if allow != "*" {
-                headers.append(header::VARY, "Origin".parse().unwrap());
+                headers.append(header::VARY, header::HeaderValue::from_static("Origin"));
             }
         }
     }
     headers.insert(
         header::ACCESS_CONTROL_ALLOW_METHODS,
-        "GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS"
-            .parse()
-            .unwrap(),
+        header::HeaderValue::from_static("GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS"),
     );
     headers.insert(
         header::ACCESS_CONTROL_ALLOW_HEADERS,
-        "Authorization, Content-Type, Accept, Prefer, If-Match, If-None-Match, X-Refhir-Min-Ts"
-            .parse()
-            .unwrap(),
+        header::HeaderValue::from_static(
+            "Authorization, Content-Type, Accept, Prefer, If-Match, If-None-Match, X-Refhir-Min-Ts",
+        ),
     );
     headers.insert(
         header::ACCESS_CONTROL_EXPOSE_HEADERS,
-        "Location, Content-Location, ETag, WWW-Authenticate, X-Refhir-Commit-Ts, Retry-After, \
-         X-Refhir-Checkpoint, Link, X-Request-Id, RateLimit-Limit, RateLimit-Remaining, RateLimit-Reset, Preference-Applied"
-            .parse()
-            .unwrap(),
+        header::HeaderValue::from_static(
+            "Location, Content-Location, ETag, WWW-Authenticate, X-Refhir-Commit-Ts, Retry-After, \
+             X-Refhir-Checkpoint, Link, X-Request-Id, RateLimit-Limit, RateLimit-Remaining, RateLimit-Reset, Preference-Applied",
+        ),
     );
 }
 
@@ -1060,7 +1102,7 @@ fn log_http_request(
     elapsed_ms: f64,
     search_path: Option<&str>,
 ) {
-    let redacted = redact_query(query);
+    let redacted = log_query(query);
     let query = redacted.as_deref();
     if status.is_server_error() {
         tracing::error!(
@@ -1095,40 +1137,82 @@ fn log_http_request(
     }
 }
 
+/// Query parameters whose values are credentials.
+const SECRET_PARAMS: [&str; 7] = [
+    "access_token",
+    "client_secret",
+    "session",
+    "state",
+    "code",
+    "code_verifier",
+    "refresh_token",
+];
+
+/// Search controls whose values say nothing about a person.
+const PLAIN_PARAMS: [&str; 16] = [
+    "_count",
+    "_offset",
+    "_sort",
+    "_summary",
+    "_total",
+    "_format",
+    "_elements",
+    "_include",
+    "_revinclude",
+    "_include:iterate",
+    "_revinclude:iterate",
+    "_contained",
+    "_containedType",
+    "_since",
+    "_pretty",
+    "verbose",
+];
+
+/// The query with the values of credentials replaced by `REDACTED`.
 pub(crate) fn redact_query(query: Option<&str>) -> Option<String> {
+    rewrite_query(query, |key, pair| {
+        if SECRET_PARAMS.contains(&key) {
+            format!("{key}=REDACTED")
+        } else {
+            pair.to_string()
+        }
+    })
+}
+
+/// The query as a log line holds it: credentials redacted, and search values (names, identifiers,
+/// birth dates) left out, so only the parameter names remain.
+pub(crate) fn log_query(query: Option<&str>) -> Option<String> {
+    rewrite_query(query, |key, pair| {
+        if SECRET_PARAMS.contains(&key) {
+            format!("{key}=REDACTED")
+        } else if PLAIN_PARAMS.contains(&key) || !pair.contains('=') {
+            pair.to_string()
+        } else {
+            key.to_string()
+        }
+    })
+}
+
+fn rewrite_query(query: Option<&str>, each: impl Fn(&str, &str) -> String) -> Option<String> {
     let query = query?;
-    if !query.contains("access_token") {
-        return Some(query.to_string());
-    }
     Some(
         query
             .split('&')
-            .map(|pair| {
-                let key = pair.split_once('=').map(|(key, _)| key).unwrap_or(pair);
-                if key == "access_token" {
-                    "access_token=REDACTED"
-                } else {
-                    pair
-                }
-            })
+            .map(|pair| each(pair.split_once('=').map_or(pair, |(key, _)| key), pair))
             .collect::<Vec<_>>()
             .join("&"),
     )
 }
 
-/// Scope check for a REST request; the patient compartment, if the token is patient-scoped.
-fn guard_request(
-    app: &AppState,
-    headers: &HeaderMap,
-    query: Option<&str>,
-    method: &str,
-    resource: &str,
-    path: &str,
-) -> Result<Option<String>, Response> {
-    if let Some(response) = crate::auth::check(app, headers, query, method, resource, path, None) {
-        return Err(response);
+/// A type or id segment that holds `%`. Valid types and ids never do, and the guard and the
+/// handler must read the same id.
+fn encoded_segment(path: &str) -> bool {
+    let mut segments = path.trim_start_matches('/').split('/');
+    let first = segments.next().unwrap_or("");
+    if matches!(first, "oauth" | ".well-known" | "health-cards") {
+        return false;
     }
-    Ok(crate::auth::patient_compartment(app, headers, query))
+    first.contains('%') || segments.next().is_some_and(|id| id.contains('%'))
 }
 
 async fn smart_guard(
@@ -1136,145 +1220,118 @@ async fn smart_guard(
     mut request: Request<axum::body::Body>,
     next: Next,
 ) -> Response {
-    let mut caller = None;
-    if crate::auth::enforced(&app, request.headers(), request.uri().query()) {
-        let path = request.uri().path().to_string();
-        // `/healthz` stays open for a load balancer. Its `verbose` form shows commit counts,
-        // timings and pool use, and takes a token like any other path.
-        let verbose_health = path == "/healthz"
-            && request.uri().query().is_some_and(|query| {
-                query
-                    .split('&')
-                    .any(|pair| pair.split('=').next() == Some("verbose"))
-            });
-        let open = (path == "/healthz" && !verbose_health)
-            || path == "/metadata"
-            || path.starts_with("/.well-known")
-            || path == "/health-cards/.well-known/jwks.json"
-            || path.starts_with("/oauth/");
-        if !open {
-            let method = request.method().as_str().to_string();
-            let query = request.uri().query().map(str::to_string);
-            // A token that is not cached is read from the database: keep that off the async
-            // worker threads. A cached one is a mutex and a clone, so it is checked in place.
-            let cheap = crate::auth::lookup_is_cheap(&app, request.headers(), query.as_deref());
-            if path == "/sync" || path == "/mcp" {
-                let opened = if cheap {
-                    crate::auth::open_sync_session(&app, request.headers(), query.as_deref())
-                } else {
-                    let (guard_app, headers, query) =
-                        (app.clone(), request.headers().clone(), query.clone());
-                    match run_blocking_with(move || {
-                        crate::auth::open_sync_session(&guard_app, &headers, query.as_deref())
-                    })
-                    .await
-                    {
-                        Ok(opened) => opened,
-                        Err(response) => return response,
-                    }
-                };
-                match opened {
-                    Ok(session) => {
-                        note_identity(&app, request.headers(), query.as_deref());
-                        request.extensions_mut().insert(session);
-                    }
-                    Err(response) if path == "/mcp" => {
-                        return crate::mcp::unauthorized(&app, request.headers(), response);
-                    }
-                    Err(response) => return response,
-                }
-            } else {
-                let resource = fhir_type_from_path(&path);
-                let checked = if cheap {
-                    guard_request(
-                        &app,
-                        request.headers(),
-                        query.as_deref(),
-                        &method,
-                        &resource,
-                        &path,
-                    )
-                } else {
-                    let (guard_app, headers, query) =
-                        (app.clone(), request.headers().clone(), query.clone());
-                    let (guard_method, guard_path) = (method.clone(), path.clone());
-                    match run_blocking_with(move || {
-                        guard_request(
-                            &guard_app,
-                            &headers,
-                            query.as_deref(),
-                            &guard_method,
-                            &resource,
-                            &guard_path,
-                        )
-                    })
-                    .await
-                    {
-                        Ok(checked) => checked,
-                        Err(response) => return response,
-                    }
-                };
-                // A caller refused for want of scope is still known, and the refusal is
-                // attributed to them. One refused for want of a valid token is not.
-                if checked.is_ok()
-                    || matches!(&checked, Err(response) if response.status() == StatusCode::FORBIDDEN)
-                {
-                    note_identity(&app, request.headers(), query.as_deref());
-                }
-                let patient = match checked {
-                    Ok(patient) => patient,
-                    Err(response) => return response,
-                };
-                caller = crate::auth::token_scopes(&app, request.headers(), query.as_deref())
-                    .map(std::sync::Arc::new);
-                // What is not answered by the engine is not de-identified, so a token held to that
-                // view may not ask for it.
-                if let Some(why) = caller
-                    .as_deref()
-                    .filter(|scopes| crate::view::is_deidentified(scopes))
-                    .and_then(|_| crate::view::refused_path(&path))
-                {
-                    return forbidden_response(&format!(
-                        "this token is limited to the de-identified view, and {why}"
-                    ));
-                }
-                if let Some(patient) = patient {
-                    // The body is read and parsed below, so the caller's limits come first: a
-                    // refusal must not cost the work it is meant to spare.
-                    if let Some(scope) = crate::governance::current() {
-                        let class = crate::governance::classify(&method, &path);
-                        if let Err(rejection) = app.governance.admit_once(&scope, class).await {
-                            return rejection.into_response();
-                        }
-                    }
-                    if let Some(response) =
-                        reject_patient_http(&app, &patient, &method, &path, &mut request).await
-                    {
-                        return response;
-                    }
-                }
-            }
-        }
+    if !crate::auth::enforced(&app, request.headers(), request.uri().query()) {
+        return next.run(request).await;
     }
-    match caller {
-        Some(scopes) => {
-            crate::auth::CALLER_SCOPES
-                .scope(scopes, next.run(request))
-                .await
-        }
-        None => next.run(request).await,
+    // The guard reads the path as sent; the routes decode it.
+    if encoded_segment(request.uri().path()) {
+        return outcome(
+            StatusCode::BAD_REQUEST,
+            "invalid",
+            "a resource type or id in the path cannot be percent-encoded",
+        );
     }
-}
-
-/// Tell the request's governance scope who this token belongs to.
-fn note_identity(app: &AppState, headers: &HeaderMap, query: Option<&str>) {
+    let path = request.uri().path().to_string();
+    // `/healthz` stays open for a load balancer. Its `verbose` form shows commit counts,
+    // timings and pool use, and takes a token like any other path.
+    let verbose_health = path == "/healthz"
+        && request.uri().query().is_some_and(|query| {
+            query
+                .split('&')
+                .any(|pair| pair.split('=').next() == Some("verbose"))
+        });
+    let open = (path == "/healthz" && !verbose_health)
+        || path == "/metadata"
+        || path.starts_with("/.well-known")
+        || path == "/health-cards/.well-known/jwks.json"
+        || path.starts_with("/oauth/");
+    if open {
+        return next.run(request).await;
+    }
+    let method = request.method().as_str().to_string();
+    let query = request.uri().query().map(str::to_string);
+    // The caller is resolved once here, and everything after reads it from the request. A token
+    // that is not cached is read from the database: keep that off the async worker threads.
+    let resolved = if crate::auth::lookup_is_cheap(&app, request.headers(), query.as_deref()) {
+        crate::auth::resolve_caller(&app, request.headers(), query.as_deref())
+    } else {
+        let (guard_app, headers, query) = (app.clone(), request.headers().clone(), query.clone());
+        match run_blocking_with(move || {
+            crate::auth::resolve_caller(&guard_app, &headers, query.as_deref())
+        })
+        .await
+        {
+            Ok(resolved) => resolved,
+            Err(response) => return response,
+        }
+    };
+    let record = match &resolved {
+        crate::auth::Caller::Known { record, .. } => record.clone(),
+        crate::auth::Caller::Refused(why) if path == "/mcp" => {
+            return crate::mcp::unauthorized(
+                &app,
+                request.headers(),
+                crate::auth::unauthorized(why),
+            );
+        }
+        crate::auth::Caller::Refused(why) => return crate::auth::unauthorized(why),
+        crate::auth::Caller::Open => {
+            return crate::auth::unauthorized("a bearer token is required")
+        }
+    };
+    // A caller refused for want of scope is still known, and the refusal is attributed to them.
     if let Some(scope) = crate::governance::current() {
-        if let Some(identity) = crate::auth::identity(app, headers, query) {
-            scope.set_identity(identity);
+        scope.set_identity(crate::auth::identity_of(&record));
+    }
+    let caller = Arc::new(crate::auth::RequestCaller::new(resolved));
+    if path == "/sync" || path == "/mcp" {
+        match crate::auth::open_sync_session_for(&app, caller.caller.clone()) {
+            Ok(session) => {
+                request.extensions_mut().insert(session);
+            }
+            Err(response) if path == "/mcp" => {
+                return crate::mcp::unauthorized(&app, request.headers(), response);
+            }
+            Err(response) => return response,
+        }
+        return crate::auth::REQUEST_CALLER
+            .scope(caller, next.run(request))
+            .await;
+    }
+    let resource = fhir_type_from_path(&path);
+    if let Some(response) =
+        crate::auth::check_caller(&app, &caller.caller, &method, &resource, &path)
+    {
+        return response;
+    }
+    // What is not answered by the engine is not de-identified, so a token held to that view may
+    // not ask for it.
+    if crate::view::is_deidentified(&record.scopes) {
+        if let Some(why) = crate::view::refused_path(&path) {
+            return forbidden_response(&format!(
+                "this token is limited to the de-identified view, and {why}"
+            ));
         }
     }
+    if let Some(patient) = caller.patient.clone() {
+        if let Some(response) =
+            reject_patient_http(&app, &patient, &method, &path, &mut request).await
+        {
+            return response;
+        }
+    }
+    let scopes = Arc::new(record.scopes.clone());
+    crate::auth::REQUEST_CALLER
+        .scope(
+            caller,
+            crate::auth::CALLER_SCOPES.scope(scopes, next.run(request)),
+        )
+        .await
 }
 
+/// Refuse what a patient-scoped token may not send. The engine holds every resource the request
+/// reads or writes to the patient; this refuses the request shapes that reach across patients, and
+/// checks the entries of a Bundle, which a transaction runs outside the engine's checks.
 async fn reject_patient_http(
     app: &AppState,
     patient: &str,
@@ -1282,31 +1339,55 @@ async fn reject_patient_http(
     path: &str,
     request: &mut Request<Body>,
 ) -> Option<Response> {
-    let body = match buffered_body(app, request).await {
-        Ok(body) => body,
-        Err(response) => return Some(response),
-    };
-    let operation = match crate::auth::patient_http_operation(method, path, body.as_ref()) {
-        Ok(operation) => operation,
+    let if_none_exist = request.headers().contains_key("if-none-exist");
+    let bundle = match crate::auth::patient_http_shape(method, path, patient, if_none_exist) {
+        Ok(bundle) => bundle,
         Err(message) => return Some(forbidden_response(&message)),
     };
-    let (operation, args) = operation?;
-    let catalog = app.catalog.read().expect("catalog");
-    if let Err(message) =
-        crate::auth::guard_patient_operation(&app.db, &catalog, patient, &operation, &args)
-    {
-        return Some(forbidden_response(&message));
+    if !bundle {
+        return None;
     }
-    None
+    // The body is read and parsed below, so the caller's limits come first: a refusal must not
+    // cost the work it is meant to spare.
+    if let Some(scope) = crate::governance::current() {
+        let class = crate::governance::classify(method, path);
+        if let Err(rejection) = app.governance.admit_once(&scope, class).await {
+            return Some(rejection.into_response());
+        }
+    }
+    let body = match buffered_body(app, request).await {
+        Ok(Some(body)) => body,
+        Ok(None) => return Some(forbidden_response("request body is required")),
+        Err(response) => return Some(response),
+    };
+    let operation = if body.get("type").and_then(Value::as_str) == Some("batch") {
+        "Bundle/batch"
+    } else {
+        "Bundle/transaction"
+    };
+    let (db, catalog, patient) = (app.db.clone(), app.catalog.clone(), patient.to_string());
+    let checked = run_blocking_with(move || {
+        let catalog = catalog.read().expect("catalog");
+        crate::auth::guard_patient_operation(
+            &db,
+            &catalog,
+            &patient,
+            operation,
+            &json!({"resource": body}),
+        )
+    })
+    .await;
+    match checked {
+        Ok(Ok(())) => None,
+        Ok(Err(message)) => Some(forbidden_response(&message)),
+        Err(response) => Some(response),
+    }
 }
 
 async fn buffered_body(
     app: &AppState,
     request: &mut Request<Body>,
 ) -> Result<Option<Value>, Response> {
-    if request.method() == axum::http::Method::GET || request.method() == axum::http::Method::HEAD {
-        return Ok(None);
-    }
     let body = std::mem::replace(request.body_mut(), Body::empty());
     let limit = app.config.max_request_bytes;
     let bytes = read_body(request.headers(), body, limit).await?;
@@ -1314,17 +1395,7 @@ async fn buffered_body(
     if bytes.is_empty() {
         return Ok(None);
     }
-    let segments: Vec<&str> = request
-        .uri()
-        .path()
-        .split('/')
-        .filter(|part| !part.is_empty())
-        .collect();
-    match segments.as_slice() {
-        [kind] => request_resource(kind, None, request.headers(), &bytes, limit).map(Some),
-        [kind, id] => request_resource(kind, Some(id), request.headers(), &bytes, limit).map(Some),
-        _ => parse_body(&bytes).map(Some),
-    }
+    parse_body(&bytes).map(Some)
 }
 
 /// Holds the body of every request to [`ServerConfig::max_request_bytes`], whichever route it is
@@ -1338,6 +1409,9 @@ async fn limit_body(State(app): State<AppState>, request: Request<Body>, next: N
     {
         return next.run(request).await;
     }
+    if let Some(refusal) = form_write(&request) {
+        return refusal;
+    }
     let (parts, body) = request.into_parts();
     match read_body(&parts.headers, body, app.config.max_request_bytes).await {
         Ok(bytes) => {
@@ -1346,6 +1420,44 @@ async fn limit_body(State(app): State<AppState>, request: Request<Body>, next: N
         }
         Err(response) => response,
     }
+}
+
+/// Refuse a write sent as a form or plain text, which a page on any site can make a browser send
+/// with no preflight. The sign-in pages, `_search`, and Binary content take those types.
+fn form_write(request: &Request<Body>) -> Option<Response> {
+    if !matches!(
+        *request.method(),
+        Method::POST | Method::PUT | Method::PATCH
+    ) {
+        return None;
+    }
+    let media = request
+        .headers()
+        .get(header::CONTENT_TYPE)?
+        .to_str()
+        .ok()?
+        .split(';')
+        .next()?
+        .trim()
+        .to_ascii_lowercase();
+    if !matches!(
+        media.as_str(),
+        "text/plain" | "application/x-www-form-urlencoded" | "multipart/form-data"
+    ) {
+        return None;
+    }
+    let path = request.uri().path();
+    if path.contains("/oauth/")
+        || path.ends_with("/_search")
+        || path.split('/').any(|segment| segment == "Binary")
+    {
+        return None;
+    }
+    Some(outcome(
+        StatusCode::UNSUPPORTED_MEDIA_TYPE,
+        "not-supported",
+        "send the body as application/fhir+json, application/json, or application/fhir+xml",
+    ))
 }
 
 /// A request's body, read whole: at most `limit` bytes, or a 413 OperationOutcome. One that says
@@ -1417,7 +1529,7 @@ pub(crate) fn too_large_text(limit: usize) -> String {
     format!("the request is larger than the {limit} bytes this server accepts")
 }
 
-fn forbidden_response(message: &str) -> Response {
+pub(crate) fn forbidden_response(message: &str) -> Response {
     outcome(StatusCode::FORBIDDEN, "forbidden", message)
 }
 
@@ -1446,6 +1558,9 @@ async fn sync_ws(
     session: Option<Extension<crate::auth::SyncSession>>,
 ) -> Response {
     if let Some(refusal) = crate::cluster::tenant_mismatch(&app, &headers) {
+        return refusal;
+    }
+    if let Some(refusal) = foreign_browser(&app, &headers).await {
         return refusal;
     }
     if crate::auth::enforced(&app, &headers, query.as_deref()) && session.is_none() {
@@ -1486,7 +1601,8 @@ async fn sync_ws(
         fallback: crate::auth::issuer(&app, &headers),
     };
     let cap = sync::socket_cap(app.config.max_request_bytes);
-    ws.max_message_size(cap)
+    ws.protocols([crate::auth::SYNC_PROTOCOL])
+        .max_message_size(cap)
         .max_frame_size(cap)
         .on_upgrade(move |socket| async move {
             // The permit is held as long as the connection is.
@@ -1548,16 +1664,18 @@ async fn create(
     uri: axum::http::Uri,
     body: Bytes,
 ) -> Response {
-    let resource = match request_resource(
+    let (resource, raw) = match request_resource_or_raw(
         &resource_type,
         None,
         &headers,
         &body,
         app.config.max_request_bytes,
+        raw_binary(&app),
     ) {
-        Ok(value) => value,
+        Ok(sent) => sent,
         Err(response) => return response,
     };
+    let raw = raw.then_some(&body);
     let if_none_exist = headers
         .get("if-none-exist")
         .and_then(|value| value.to_str().ok());
@@ -1573,7 +1691,7 @@ async fn create(
         )
     };
     stamp_sdc(&app, &headers, &mut args);
-    match execute_write(&app, &headers, uri.query(), &path, args).await {
+    match with_raw_body(raw, execute_write(&app, &headers, uri.query(), &path, args)).await {
         Ok(result) => {
             let id = result.value["id"].as_str().unwrap_or("");
             let location = format!("{resource_type}/{id}/_history/{}", result.ts);
@@ -1584,7 +1702,7 @@ async fn create(
             };
             resource_response(
                 status,
-                result.value,
+                with_content(result, raw),
                 Some(location),
                 prefer_xml(&headers, &[]),
             )
@@ -2068,16 +2186,18 @@ async fn update(
     uri: axum::http::Uri,
     body: Bytes,
 ) -> Response {
-    let resource = match request_resource(
+    let (resource, raw) = match request_resource_or_raw(
         &resource_type,
         Some(&id),
         &headers,
         &body,
         app.config.max_request_bytes,
+        raw_binary(&app),
     ) {
-        Ok(value) => value,
+        Ok(sent) => sent,
         Err(response) => return response,
     };
+    let raw = raw.then_some(&body);
     let mut args = json!({"id": id, "resource": resource});
     if let Some(tag) = headers
         .get(header::IF_MATCH)
@@ -2086,15 +2206,8 @@ async fn update(
         args["ifMatch"] = json!(tag);
     }
     stamp_sdc(&app, &headers, &mut args);
-    match execute_write(
-        &app,
-        &headers,
-        uri.query(),
-        &format!("{resource_type}/update"),
-        args,
-    )
-    .await
-    {
+    let path = format!("{resource_type}/update");
+    match with_raw_body(raw, execute_write(&app, &headers, uri.query(), &path, args)).await {
         Ok(result) => {
             let location = format!("{resource_type}/{id}/_history/{}", result.ts);
             let status = if result.status == 201 {
@@ -2104,7 +2217,7 @@ async fn update(
             };
             resource_response(
                 status,
-                result.value,
+                with_content(result, raw),
                 Some(location),
                 prefer_xml(&headers, &[]),
             )
@@ -2480,6 +2593,15 @@ async fn subscription_socket(
         Ok(result) => result.value,
         Err(err) => return error_response(err),
     };
+    if let Some(refusal) = foreign_browser(&app, &headers).await {
+        return refusal;
+    }
+    let criteria = subscription
+        .get("criteria")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let mut session = None;
     if crate::auth::enforced(&app, &headers, uri.query()) {
         let query = uri.query();
         if crate::auth::patient_compartment(&app, &headers, query).is_some() {
@@ -2487,10 +2609,6 @@ async fn subscription_socket(
                 "a token limited to one patient cannot listen to a Subscription",
             );
         }
-        let criteria = subscription
-            .get("criteria")
-            .and_then(Value::as_str)
-            .unwrap_or("");
         let criteria_type = criteria
             .split('?')
             .next()
@@ -2507,16 +2625,68 @@ async fn subscription_socket(
                 ));
             }
         }
+        session = match crate::auth::open_sync_session(&app, &headers, query) {
+            Ok(session) => Some(session),
+            Err(response) => return response,
+        };
     }
     ws.on_upgrade(move |socket| async move {
-        let mut rx = app.sockets.register(id);
+        let mut rx = app.sockets.register(id.clone());
         let (mut sink, mut stream) = socket.split();
         let stop = app.stop.clone();
+        let checks = session
+            .as_ref()
+            .and_then(crate::auth::SyncSession::token_checks);
+        let mut every = checks
+            .filter(|(every, _)| !every.is_zero())
+            .map(|(every, _)| {
+                let mut interval =
+                    tokio::time::interval_at(tokio::time::Instant::now() + every, every);
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                interval
+            });
+        let expires = checks
+            .map(|(_, remaining)| tokio::time::Instant::now() + remaining.min(SOCKET_LONGEST_WAIT));
         loop {
+            let recheck = async {
+                match every.as_mut() {
+                    Some(every) => {
+                        every.tick().await;
+                    }
+                    None => std::future::pending().await,
+                }
+            };
+            let expiry = async {
+                match expires {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending().await,
+                }
+            };
             tokio::select! {
                 _ = stop.stopped() => break,
+                _ = recheck => {
+                    if let Some(session) = &session {
+                        if !session.is_live().await {
+                            break;
+                        }
+                    }
+                }
+                _ = expiry => {
+                    if let Some(session) = &session {
+                        if !session.is_live().await {
+                            break;
+                        }
+                    }
+                }
                 payload = rx.recv() => {
                     let Some(payload) = payload else { break };
+                    // What the token was checked for: a Subscription whose criteria changed since
+                    // may send what the token cannot read, so the socket closes.
+                    if session.is_some()
+                        && !subscription_unchanged(&app, &id, &criteria).await
+                    {
+                        break;
+                    }
                     if sink.send(Message::Text(payload)).await.is_err() {
                         break;
                     }
@@ -2530,6 +2700,31 @@ async fn subscription_socket(
         }
     })
     .into_response()
+}
+
+/// A token that lives longer than this is not given its own timer; the periodic check covers it.
+const SOCKET_LONGEST_WAIT: std::time::Duration = std::time::Duration::from_secs(10 * 365 * 86_400);
+
+/// Whether the Subscription `id` still has `criteria` and is still active.
+async fn subscription_unchanged(app: &AppState, id: &str, criteria: &str) -> bool {
+    let Ok(result) = execute(
+        &app.db,
+        &app.catalog,
+        &app.store,
+        "Subscription/read",
+        json!({"id": id}),
+    )
+    .await
+    else {
+        return false;
+    };
+    result
+        .value
+        .get("criteria")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        == criteria
+        && result.value.get("status").and_then(Value::as_str) != Some("off")
 }
 
 async fn compartment_search(
@@ -3225,7 +3420,9 @@ pub(crate) fn stamp_sdc(app: &AppState, headers: &HeaderMap, args: &mut Value) {
     if app.config.sdc_archiver {
         args["_sdcArchiver"] = json!(true);
     }
-    if crate::auth::enforced(app, headers, None) {
+    if let Ok(scopes) = crate::auth::CALLER_SCOPES.try_with(|scopes| json!(**scopes)) {
+        args["_readScopes"] = scopes;
+    } else if crate::auth::enforced(app, headers, None) {
         args["_readScopes"] =
             json!(crate::auth::token_scopes(app, headers, None).unwrap_or_default());
     }
@@ -3287,6 +3484,19 @@ fn request_resource(
     body: &[u8],
     limit: usize,
 ) -> Result<Value, Response> {
+    request_resource_or_raw(resource_type, id, headers, body, limit, None).map(|(value, _)| value)
+}
+
+/// [`request_resource`]; with `direct`, raw content over that many bytes is left out of the
+/// resource, and `true` says so: the commit takes it as it was sent (see [`raw_binary`]).
+fn request_resource_or_raw(
+    resource_type: &str,
+    id: Option<&str>,
+    headers: &HeaderMap,
+    body: &[u8],
+    limit: usize,
+    direct: Option<usize>,
+) -> Result<(Value, bool), Response> {
     let raw = (resource_type == "Binary")
         .then(|| headers.get(header::CONTENT_TYPE))
         .flatten()
@@ -3297,7 +3507,7 @@ fn request_resource(
             !media.is_empty() && !is_fhir_media_type(&media)
         });
     let Some(content_type) = raw else {
-        return parse_body(body);
+        return parse_body(body).map(|value| (value, false));
     };
     // Stored as base64 it is a third larger. Content the server could not take back as the
     // resource (a `PUT` of what a read returned, a `/sync` mutation) is refused here, so that
@@ -3334,13 +3544,51 @@ fn request_resource(
     {
         binary.insert("securityContext".into(), json!({"reference": context}));
     }
-    if !body.is_empty() {
+    let left_out = direct.is_some_and(|limit| body.len() > limit);
+    if !body.is_empty() && !left_out {
         binary.insert(
             "data".into(),
             json!(base64::engine::general_purpose::STANDARD.encode(body)),
         );
     }
-    Ok(Value::Object(binary))
+    Ok((Value::Object(binary), left_out))
+}
+
+/// The inline limit of the object store that raw `Binary` content may go to as it was sent: one
+/// is set, and this server commits and runs the hook that moves content there.
+fn raw_binary(app: &AppState) -> Option<usize> {
+    app.config
+        .objects
+        .as_ref()
+        .filter(|_| !app.db.is_read_only() && app.db.has_before_commit())
+        .map(|objects| objects.inline_limit())
+}
+
+/// `work`, whose commit takes `body` as the content of the `Binary` it writes.
+async fn with_raw_body<T>(raw: Option<&Bytes>, work: impl std::future::Future<Output = T>) -> T {
+    match raw {
+        Some(body) => RAW_BODY.scope(Arc::new(body.clone()), work).await,
+        None => work.await,
+    }
+}
+
+/// The response's `Binary` with `body` back in it, when the write took `body` as it was sent.
+fn with_content(result: RunResult, raw: Option<&Bytes>) -> Value {
+    use base64::Engine as _;
+    let mut value = result.value;
+    if let Some(body) = raw.filter(|body| result.wrote && !body.is_empty()) {
+        if value.get("resourceType").and_then(Value::as_str) == Some("Binary")
+            && value.get("data").is_none()
+        {
+            if let Some(object) = value.as_object_mut() {
+                object.insert(
+                    "data".into(),
+                    json!(base64::engine::general_purpose::STANDARD.encode(body)),
+                );
+            }
+        }
+    }
+    value
 }
 
 /// `type/subtype` of a `Content-Type` or of one range of an `Accept`, lower case, with no
@@ -3457,29 +3705,36 @@ async fn binary_file(
         return binary_content(value);
     };
     let key = objects.binary_key(&sha256);
-    let store = objects.clone();
-    let redirect = objects.redirects();
-    let opened = tokio::task::spawn_blocking(move || {
-        let signed = redirect
-            .then(|| store.store().signed_url(&key, refhir_fhir::BINARY_URL_TTL))
-            .flatten();
-        match signed {
-            Some(url) => Ok(Err(url)),
-            None => store.store().get(&key).map(Ok),
+    // The store sends the content as a download of the Binary's own type: objects are keyed by
+    // their bytes, and another Binary with the same bytes may have stored them as another type.
+    if objects.redirects() {
+        let content_type = value
+            .get("contentType")
+            .and_then(Value::as_str)
+            .unwrap_or("application/octet-stream");
+        if let Some(url) =
+            objects
+                .store()
+                .signed_download(&key, refhir_fhir::BINARY_URL_TTL, content_type)
+        {
+            return crate::jobs::redirect(&url);
         }
-    })
-    .await;
+    }
+    let store = objects.clone();
+    let opened = tokio::task::spawn_blocking(move || store.store().get(&key)).await;
     match opened {
-        Ok(Ok(Err(url))) => crate::jobs::redirect(&url),
-        Ok(Ok(Ok(reader))) => binary_response(
+        Ok(Ok(reader)) => binary_response(
             &value,
             axum::body::Body::from_stream(crate::jobs::read_stream(reader)),
         ),
-        Ok(Err(err)) => outcome(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "transient",
-            &format!("{}: {err}", refhir_fhir::UNAVAILABLE),
-        ),
+        Ok(Err(err)) => {
+            tracing::error!(error = %err, "could not read Binary content from the object store");
+            outcome(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "transient",
+                refhir_fhir::UNAVAILABLE,
+            )
+        }
         Err(_) => outcome(
             StatusCode::INTERNAL_SERVER_ERROR,
             "exception",
@@ -3644,7 +3899,6 @@ pub(crate) fn error_response(err: RunError) -> Response {
             tracing::warn!(status = 503, code = "transient", diagnostics = %message, "fhir operation failed");
             return overloaded_response(message);
         }
-        RunError::Fhir(fhir) => (fhir_status(fhir), outcome_code(fhir), fhir.to_string()),
         RunError::Commit(CommitError::Occ(_)) => {
             tracing::warn!(
                 status = 503,
@@ -3657,11 +3911,13 @@ pub(crate) fn error_response(err: RunError) -> Response {
         RunError::Commit(CommitError::ReadOnly) => {
             return crate::cluster::read_only_response(crate::cluster::READ_ONLY_MESSAGE)
         }
-        RunError::Commit(other) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "exception",
-            other.to_string(),
-        ),
+        RunError::Fhir(FhirError::Storage(detail)) => {
+            return internal_error(detail, STORAGE_FAILED);
+        }
+        RunError::Commit(other) => {
+            return internal_error(&other.to_string(), &other.client_message())
+        }
+        RunError::Fhir(fhir) => (fhir_status(fhir), outcome_code(fhir), fhir.to_string()),
     };
     tracing::warn!(
         status = status.as_u16(),
@@ -3670,6 +3926,15 @@ pub(crate) fn error_response(err: RunError) -> Response {
         "fhir operation failed"
     );
     outcome(status, code, &diagnostics)
+}
+
+/// A 500 that names the request and not the storage error, which is logged.
+fn internal_error(detail: &str, shown: &str) -> Response {
+    outcome(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "exception",
+        &hidden_detail(detail, shown),
+    )
 }
 
 /// The HTTP status `error_response` answers with.
@@ -3682,6 +3947,10 @@ pub(crate) fn run_error_status(err: &RunError) -> StatusCode {
         RunError::Commit(_) => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }
+
+/// Diagnostics for a storage failure. The database's own message, which can name its tables and
+/// hold row values, goes to the log only.
+pub(crate) const STORAGE_FAILED: &str = "The database failed. The server log has the details.";
 
 /// Diagnostics for a write that lost every OCC retry to other writes.
 pub(crate) const OCC_EXHAUSTED: &str =
@@ -3709,13 +3978,29 @@ pub(crate) fn outcome_value(err: &RunError) -> Value {
         return value.clone();
     }
     let (code, diagnostics) = match err {
+        RunError::Fhir(FhirError::Storage(detail)) => {
+            ("exception", hidden_detail(detail, STORAGE_FAILED))
+        }
         RunError::Fhir(fhir) => (outcome_code(fhir), fhir.to_string()),
         RunError::Commit(CommitError::Occ(_)) => ("transient", OCC_EXHAUSTED.into()),
         RunError::Commit(CommitError::ReadOnly) => ("transient", other_read_only()),
         RunError::Commit(CommitError::Unavailable(message)) => ("transient", message.clone()),
-        RunError::Commit(other) => ("exception", other.to_string()),
+        RunError::Commit(other) => (
+            "exception",
+            hidden_detail(&other.to_string(), &other.client_message()),
+        ),
     };
     outcome_json(code, &diagnostics)
+}
+
+/// Log a storage error and give back what a client is told in its place.
+fn hidden_detail(detail: &str, shown: &str) -> String {
+    let request = crate::governance::current().map(|scope| scope.request_id.clone());
+    tracing::error!(request_id = request.as_deref(), diagnostics = %detail, "fhir operation failed");
+    match request {
+        Some(id) => format!("{shown} (request {id})"),
+        None => shown.to_string(),
+    }
 }
 
 /// An `OperationOutcome` of one error: what every refusal the server writes itself looks like.

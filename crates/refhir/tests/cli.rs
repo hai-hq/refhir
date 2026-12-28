@@ -345,3 +345,192 @@ fn a_gateway_token_lets_a_server_without_smart_listen_on_every_address() {
     assert!(!log.contains(TOKEN), "{log}");
     assert!(log.contains("without a right gateway token"), "{log}");
 }
+
+/// Runs `refhir` with `env` until it exits, and returns what it wrote to stderr.
+fn refused(dir: &std::path::Path, args: &[&str], env: &[(&str, &str)]) -> String {
+    let mut child = start(dir, args, env, Stdio::null(), Stdio::piped());
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("`refhir {}` was still running", args.join(" "));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(1), "{args:?}");
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+/// A host of many tenants on an address other machines reach used to start without SMART and
+/// serve every tenant made without it open, with no refusal and no warning.
+#[test]
+fn a_host_of_tenants_without_smart_elsewhere_is_refused_unless_allowed() {
+    let dir = Scratch::new("cli-host-open");
+    let args = [
+        "--all-tenants",
+        "--postgres",
+        UNUSABLE_POSTGRES,
+        "--bind",
+        "0.0.0.0:0",
+    ];
+    let said = refused(&dir, &args, &[]);
+    assert!(
+        said.contains("a tenant created without SMART") && said.contains("allow_unauthenticated"),
+        "{said}"
+    );
+    // Allowed, it goes on, and stops at the database it cannot use.
+    let said = refused(
+        &dir,
+        &args,
+        &[
+            ("REFHIR_ALLOW_UNAUTHENTICATED", "1"),
+            (
+                "REFHIR_SIGNING_KEY_PASSPHRASE",
+                "a passphrase for this test",
+            ),
+        ],
+    );
+    assert!(!said.contains("allow_unauthenticated"), "{said}");
+}
+
+/// SMART on an address other machines reach stored its signing key unencrypted, with a warning.
+#[test]
+fn smart_elsewhere_without_a_signing_key_passphrase_is_refused_unless_allowed() {
+    let dir = Scratch::new("cli-passphrase");
+    let args = [
+        "--memory",
+        "--smart",
+        "--smart-demo-login",
+        "--public-url",
+        "https://refhir.example",
+        "--bind",
+        "0.0.0.0:0",
+    ];
+    let said = refused(&dir, &args, &[]);
+    assert!(said.contains("REFHIR_SIGNING_KEY_PASSPHRASE"), "{said}");
+    assert!(said.contains("allow_unencrypted_signing_key"), "{said}");
+    // With either, the next check speaks: demo login is for loopback.
+    for env in [
+        ("REFHIR_ALLOW_UNENCRYPTED_SIGNING_KEY", "1"),
+        (
+            "REFHIR_SIGNING_KEY_PASSPHRASE",
+            "a passphrase for this test",
+        ),
+    ] {
+        let said = refused(&dir, &args, &[env]);
+        assert!(
+            !said.contains("REFHIR_SIGNING_KEY_PASSPHRASE"),
+            "{env:?}: {said}"
+        );
+        assert!(said.contains("demo login"), "{env:?}: {said}");
+    }
+    // The passphrase may come from a file.
+    let file = dir.join("passphrase");
+    std::fs::write(&file, "a passphrase for this test\n").unwrap();
+    let said = refused(
+        &dir,
+        &args,
+        &[("REFHIR_SIGNING_KEY_PASSPHRASE_FILE", file.to_str().unwrap())],
+    );
+    assert!(said.contains("demo login"), "{said}");
+}
+
+/// A misspelt setting under [smart.oidc] was ignored, and left sign-in open to every account the
+/// provider has.
+#[test]
+fn a_misspelt_sign_in_restriction_is_refused() {
+    let dir = Scratch::new("cli-oidc-typo");
+    let config = dir.join("refhir.toml");
+    std::fs::write(
+        &config,
+        "[smart]\nenabled = true\n[smart.oidc]\nissuer = \"https://idp.example\"\n\
+         client_id = \"refhir\"\nallowed_email_domain = [\"example.com\"]\n",
+    )
+    .unwrap();
+    let said = refused(
+        &dir,
+        &["--config", config.to_str().unwrap(), "--memory"],
+        &[],
+    );
+    assert!(
+        said.contains("unknown field `allowed_email_domain`"),
+        "{said}"
+    );
+
+    // A provider named while SMART is off protects nothing.
+    std::fs::write(
+        &config,
+        "[smart.oidc]\nissuer = \"https://idp.example\"\nclient_id = \"refhir\"\n",
+    )
+    .unwrap();
+    let said = refused(
+        &dir,
+        &["--config", config.to_str().unwrap(), "--memory"],
+        &[],
+    );
+    assert!(said.contains("SMART is off"), "{said}");
+}
+
+/// Proxy hops with no proxy networks let a client that connects directly choose its address.
+#[test]
+fn proxy_hops_without_proxy_networks_elsewhere_are_refused() {
+    let dir = Scratch::new("cli-proxy");
+    let config = dir.join("refhir.toml");
+    std::fs::write(&config, "[server]\ntrusted_proxy_hops = 1\n").unwrap();
+    let said = refused(
+        &dir,
+        &[
+            "--config",
+            config.to_str().unwrap(),
+            "--memory",
+            "--bind",
+            "0.0.0.0:0",
+        ],
+        &[("REFHIR_ALLOW_UNAUTHENTICATED", "1")],
+    );
+    assert!(said.contains("trusted_proxy_peers"), "{said}");
+}
+
+/// A secret on the command line shows in the process list; a `--...-file` flag reads it instead.
+#[test]
+fn secrets_can_be_read_from_files_named_on_the_command_line() {
+    let dir = Scratch::new("cli-secret-files");
+    let url = dir.join("postgres-url");
+    std::fs::write(&url, format!("{UNUSABLE_POSTGRES}\n")).unwrap();
+    let said = refused(
+        &dir,
+        &[
+            "--postgres-file",
+            url.to_str().unwrap(),
+            "--bind",
+            "127.0.0.1:0",
+        ],
+        &[],
+    );
+    assert!(
+        said.contains("connection string"),
+        "the file was not used: {said}"
+    );
+
+    let missing = dir.join("missing");
+    for flag in [
+        "--postgres-file",
+        "--smart-dcr-token-file",
+        "--smart-confidential-secret-file",
+    ] {
+        let said = refused(&dir, &[flag, missing.to_str().unwrap()], &[]);
+        assert!(
+            said.contains(flag) && said.contains("cannot read"),
+            "{said}"
+        );
+    }
+    // The file flag names a database as --postgres does.
+    let said = refused(
+        &dir,
+        &["--memory", "--postgres-file", url.to_str().unwrap()],
+        &[],
+    );
+    assert_eq!(said, format!("refhir: {ONE_DATABASE}\n"));
+}

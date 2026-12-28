@@ -19,7 +19,9 @@ bind = "0.0.0.0:8080"
 # trusted_proxy_hops = 1
 # The networks those proxies connect from. X-Forwarded-For is then believed only on a connection
 # from one of them; without this a client that reaches the server directly (a node port, a pod
-# address) can write the header itself and choose, or frame, an address.
+# address) can write the header itself and choose, or frame, an address. On a bind other than
+# loopback the server refuses trusted_proxy_hops without this. To believe every connection, list
+# ["0.0.0.0/0", "::/0"].
 # trusted_proxy_peers = ["10.0.0.0/8", "fd00::/8"]
 # How many matches a search returns when it names no _count; the rest follow behind the `next`
 # link of the Bundle. A client that asks for _count gets what it asked for. 0 returns every match
@@ -35,11 +37,15 @@ bind = "0.0.0.0:8080"
 # which refuse it if a result changed. Each is a search, so a write with more is refused (400)
 # before any runs; 0 refuses every write that carries one. REFHIR_MAX_ASSUMPTIONS.
 # max_assumptions = 16
+# The most entries one transaction or batch Bundle may hold. A larger Bundle is refused (400,
+# `too-costly`) before any entry runs. Each entry counts against the rate limit and the quotas.
+# A batch also stops running entries once its response is past 64 MiB.
+# max_bundle_entries = 10000
 # Without SMART, a bind other than loopback lets anyone who reaches the server read, change and
 # delete every resource, so the server refuses to start that way unless this says a gateway in
 # front decides who gets through. REFHIR_ALLOW_UNAUTHENTICATED. Prefer gateway_tokens, with which
-# the server starts without this. A server of every tenant ([tenants] serve_all) needs one of the
-# two on such a bind, with SMART or not: any of its tenants can be without it.
+# the server starts without this. A server of every tenant ([tenants] serve_all) with SMART on starts
+# with neither, and then serves no tenant that has SMART off.
 # allow_unauthenticated = false
 # The secrets of the gateway in front: every request must carry one of them in the
 # X-Refhir-Gateway-Token header, or it is refused with 401, whatever tenant it names and SMART or
@@ -47,12 +53,18 @@ bind = "0.0.0.0:8080"
 # (`openssl rand -hex 32`). List two while you replace one. A replica sends the first to its primary,
 # so give every process the same ones. Prefer REFHIR_GATEWAY_TOKENS (comma-separated).
 # gateway_tokens = ["..."]
+# The most threads that run database and engine work at once, and how long an idle one waits for
+# work before it stops. Run a load test before you lower the cap. REFHIR_MAX_BLOCKING_THREADS,
+# REFHIR_BLOCKING_KEEP_ALIVE_SECONDS.
+# max_blocking_threads = 512
+# blocking_keep_alive_seconds = 60
 
 [database]
 kind = "sqlite" # sqlite | memory | postgres
 sqlite_path = "/data/refhir.sqlite"
 # postgres_url = "postgresql://refhir:refhir@postgres:5432/refhir"
-# Or set REFHIR_POSTGRES_URL instead of postgres_url.
+# Or set REFHIR_POSTGRES_URL (or REFHIR_POSTGRES_URL_FILE) instead of postgres_url. A file that
+# holds a password must be readable by the server's user only (chmod 600).
 # tenant = "acme" # serve one tenant of a Postgres database that many tenants share; REFHIR_TENANT
 # TLS: no sslmode means no TLS. In production use
 #   ?sslmode=verify-full&sslrootcert=/etc/refhir-pg-tls/ca.crt
@@ -122,6 +134,12 @@ enabled = false
 # encounter = "example-encounter"
 # fhir_user = "Practitioner/example"   # demo login only
 # REFHIR_SMART_DCR_TOKEN / REFHIR_SMART_CONFIDENTIAL_SECRET in production
+# The signing key is kept in the database, encrypted with REFHIR_SIGNING_KEY_PASSPHRASE. On a bind
+# other than loopback the server refuses to start without it, unless this is true.
+# REFHIR_ALLOW_UNENCRYPTED_SIGNING_KEY.
+# allow_unencrypted_signing_key = false
+# The scopes the built-in `public` client can get. An empty list turns the client off.
+# public_client_scopes = ["launch/patient", "openid", "fhirUser", "patient/*.rs"]
 #
 # SMART needs a login. Use an OpenID Connect provider for real deployments:
 # [smart.oidc]
@@ -286,8 +304,8 @@ enabled = false
 requests_per_second = 50  # sustained rate, in cost units a second
 burst = 100               # the most a caller can spend at once (must be >= the dearest cost)
 auth_failures_per_minute = 20   # per address, before more unknown tokens are refused unlooked-up
-max_sync_connections = 10       # /sync connections one caller may hold
-max_live_queries = 100          # live queries one /sync connection may hold
+max_sync_connections = 10       # /sync connections one caller may hold, also with enabled = false
+max_live_queries = 100          # live queries one /sync connection may hold, also with enabled = false
 # How many servers share these limits, each taking an equal part. Unset, servers count one
 # another through the database (a heartbeat every ten seconds) and follow a fleet as it grows.
 # Set 1 where a balancer sends each caller to a single server.

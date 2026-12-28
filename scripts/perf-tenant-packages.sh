@@ -102,7 +102,8 @@ scenario() { # name, then extra host arguments; tenant packages in $TPK
     RF_PID=$!
   else
     docker run -d --name "$RF" --network "$NET" -p 127.0.0.1:18180:8080 -p 127.0.0.1:18181:8081 \
-      -e REFHIR_ADMIN_TOKEN=$TOKEN -e REFHIR_ALLOW_UNAUTHENTICATED=1 -v "$PKG_A":/packages/a:ro -v "$PKG_B":/packages/b:ro "$IMG" \
+      -e REFHIR_ADMIN_TOKEN=$TOKEN -e REFHIR_ALLOW_UNAUTHENTICATED=1 \
+      -e REFHIR_ALLOW_UNENCRYPTED_SIGNING_KEY=1 -v "$PKG_A":/packages/a:ro -v "$PKG_B":/packages/b:ro "$IMG" \
       --postgres "postgres://refhir:pw@$PG:5432/perf" --all-tenants --bind 0.0.0.0:8080 \
       --admin-bind 0.0.0.0:8081 --public-url http://127.0.0.1:18180 --update-as-create "$@" >/dev/null
   fi

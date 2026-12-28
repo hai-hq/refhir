@@ -1,6 +1,7 @@
 image:
   repository: ghcr.io/hai-hq/refhir
-  tag: latest
+  # Empty: the chart's appVersion.
+  tag: ""
   pullPolicy: IfNotPresent
 
 service:
@@ -24,7 +25,7 @@ server:
   # the ingress, so per-address limits and the audit trail see one caller. See deploy/production.md.
   trustedProxyHops: 0
   # The networks the proxies connect from, such as ["10.0.0.0/8"]: X-Forwarded-For is then
-  # believed only on a connection from one of them. Unset, it is believed on every connection.
+  # believed only on a connection from one of them. Needed when trustedProxyHops is above 0.
   trustedProxyPeers: []
 
 database:
@@ -34,6 +35,8 @@ database:
   # with a `ca.crt` key is reached as sslrootcert=/etc/refhir-pg-tls/ca.crt.
   tlsSecret: ""
   sqlitePath: /data/refhir.sqlite
+  # Stored in the chart's Secret and passed as REFHIR_POSTGRES_URL, never in the ConfigMap. Or leave
+  # it empty and set REFHIR_POSTGRES_URL in secretEnv.
   postgresUrl: ""
   # The tenant these pods serve, in a Postgres database that many tenants share. Create it first
   # with `refhir tenant create NAME`. Install one release per tenant, all with the same
@@ -76,6 +79,13 @@ smart:
   enabled: false
   # Testing only: accepts any username with no credential check.
   demoLogin: false
+  # Encrypts the signing keys the server stores in the database (REFHIR_SIGNING_KEY_PASSPHRASE).
+  # With smart.enabled, name an existing Secret here, or set the variable in secretEnv.
+  signingKeyPassphrase:
+    existingSecret: ""
+    key: passphrase
+  # Store the signing keys unencrypted. The server refuses to start that way unless this is true.
+  allowUnencryptedSigningKey: false
   # OpenID Connect sign-in. Put the client secret in secretEnv as REFHIR_OIDC_CLIENT_SECRET.
   oidc:
     issuer: ""
@@ -99,9 +109,38 @@ smart:
 #   REFHIR_POSTGRES_URL: "postgresql://..."
 #   REFHIR_SMART_DCR_TOKEN: "..."
 #   REFHIR_OIDC_CLIENT_SECRET: "..."
+#   REFHIR_SIGNING_KEY_PASSPHRASE: "..."
 secretEnv: {}
 
 resources: {}
+
+# The image runs as user 10001. The root filesystem is read-only: the server writes to /data and
+# /tmp, which are volumes.
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  runAsGroup: 10001
+  fsGroup: 10001
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop: ["ALL"]
+
+# A NetworkPolicy that lets in only the peers listed here and the release's own pods. Off by
+# default. Example, for an ingress controller in the ingress-nginx namespace:
+# networkPolicy:
+#   enabled: true
+#   ingressFrom:
+#     - namespaceSelector:
+#         matchLabels:
+#           kubernetes.io/metadata.name: ingress-nginx
+networkPolicy:
+  enabled: false
+  ingressFrom: []
 
 # Any other refhir.toml sections, appended as they are. Usage, the request log and the audit
 # trail are on without this; this is where limits go. Example:

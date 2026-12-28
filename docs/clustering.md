@@ -18,6 +18,10 @@ refhir --postgres $URL --role replica --primary-url http://primary:8080 # reads
 - **Writer lease.** The primary holds a lease on the database (a Postgres advisory lock, or a file
   lock `<db>.lock` for SQLite). If it loses the lease the process exits, and a paused primary that
   wakes up after a standby took over is fenced off and exits instead of writing.
+  On Postgres, both ends of the lease session send TCP keepalives: after 30 seconds idle, then
+  every 10 seconds, three times. A TCP user timeout of 30 seconds also applies. If a network
+  failure drops the link without a reset, Postgres ends the session and frees the lock in about a
+  minute. A standby can then take over.
 - **Conformance changes.** Installing a package, or writing a SearchParameter, CodeSystem,
   ValueSet or ConceptMap, changes the catalog the processes serve from. A replica notices within a
   moment and reloads it in the background, answering from the old catalog until the new one is
@@ -38,9 +42,9 @@ refhir --postgres $URL --role replica --primary-url http://primary:8080 # reads
   waits briefly for its snapshot to reach it, then asks the primary. A replica that has no
   `--primary-url` to ask answers `503` with `Retry-After: 1` instead of an older snapshot. The Go
   and TypeScript clients do this on their own.
-- **`/sync`** works on a replica: queries are answered and invalidated locally; mutations go to
-  the primary on a connection of their own. `$websocket` subscriptions, Subscription delivery and
-  `$export` live on the primary.
+- **`/sync`** works on a replica. Queries are answered and invalidated locally. Mutations go to
+  the primary, on one connection for each client socket. `$websocket` subscriptions, Subscription
+  delivery and `$export` live on the primary.
 - **Subscription delivery** stores its checkpoint in the database. A standby that takes over
   continues from that checkpoint, so it sends the notifications that the old primary did not
   send. See [Subscriptions](fhir-api.md#subscriptions).
@@ -175,7 +179,11 @@ refhir --postgres $URL --tenant acme --role replica --primary-url http://acme:80
   period (7 days unless `--grace` says otherwise), and `refhir tenant restore NAME` undoes it until
   then. `--grace 0` removes it and everything it holds at once; that refuses while a primary of
   the tenant runs and cannot be undone, so take a backup first. `refhir tenant purge` removes the
-  tenants whose grace period is over, and exits with status 1 if one could not be removed. The same
+  tenants whose grace period is over, and exits with status 1 if one could not be removed. Before
+  it removes a row, it checks that the database role may delete from each table. If the role may
+  not delete from a table, the tenant stays whole. The one exception is `audit_log`: when only the
+  table's owner may delete audit rows (see [Governance](governance.md)), the tenant is removed and
+  its audit rows stay. To delete them, connect as the owner. The same
   can be done over HTTP: see
   [the admin API](#the-admin-api).
 - **Connections.** Every process opens its pool. A primary also keeps a connection that holds the
@@ -224,11 +232,10 @@ release and the same settings.
   [gateway token](configuration.md#gateway-tokens) (`REFHIR_GATEWAY_TOKENS`) and have the gateway send
   it in `X-Refhir-Gateway-Token`. A request without it is a `401` that is the same for a tenant that
   exists and one that does not, so a mistake in the network's rules opens nothing. Keep the host on
-  a private network all the same. On a bind other than loopback the host does not start without a
-  token, since a tenant without SMART can be made at any time. Where clients reach it directly and
-  every tenant has SMART, say so with `[server] allow_unauthenticated = true`
-  (`REFHIR_ALLOW_UNAUTHENTICATED=1`). Leave that off when you have a token: with it, a token that was
-  forgotten is only a warning in the log.
+  a private network all the same. On a bind other than loopback, a host with no token does not start
+  with SMART off, and with SMART on it neither creates nor serves a tenant that has it off. `[server]
+  allow_unauthenticated = true` (`REFHIR_ALLOW_UNAUTHENTICATED=1`) lifts both. Leave that off when you
+  have a token: with it, a token that was forgotten is only a warning in the log.
 - **Subscription endpoints.** `[features] subscription_allowed_endpoints` is the host's, so it holds
   for every tenant: whoever may write a Subscription in one can have notifications sent to a listed
   origin. List the few receivers that need it, not `subscription_private_endpoints`, which would let
@@ -279,7 +286,7 @@ before the server's CPU was. It keeps:
 
 | What | How many | Shared by |
 |------|----------|-----------|
-| The pool | `--db-pool` (default 16) | every tenant. A connection says which tenant it serves, for row-level security, when it is checked out for a tenant other than the one it served last |
+| The pool | `--db-pool` (default 16) | every tenant. A connection says which tenant it serves, for row-level security, when it is checked out for a tenant other than the one it served last. One connection is kept for commits, so reads cannot hold every connection |
 | The writer leases | 1 session | every tenant the process is the primary of. An advisory lock lives as long as its session, and one session can hold any number |
 | Announcements | 1 connection | every tenant's commits. `NOTIFY` names its channel and needs no tenant |
 | Listening (replicas) | 1 connection | every tenant's channel |
@@ -355,8 +362,8 @@ and in its own `limits`, when it is created or [later](#a-tenants-limits):
 
 | Limit | Effect |
 |-------|--------|
-| `requests_per_second`, `burst` | Past it, a request is refused with `429` and `Retry-After`. Each process counts its own, so a deployment of several allows up to that many times the rate. A tenant's own [rate limits and quotas](operations.md) (`[rate_limit]`, `[quota]`) apply as well, on top |
-| `storage_bytes` | The rows of the tenant's document log and search index, and [the files it keeps in the object store](#files-in-the-object-store), measured every `storage_check_interval` (5 minutes). Past it, requests that could store more are refused with `507` until it is under again; reads and deletes are not. A `/sync` mutation that could store more is refused the same way, on a socket that is already open too, with a `too-costly` outcome. So is a create or an update by an [MCP](mcp.md#writes) tool, and a GraphQL mutation other than a delete is a `507` |
+| `requests_per_second`, `burst` | Past it, a request is refused with `429` and `Retry-After`. Each process counts its own, so a deployment of several allows up to that many times the rate. A tenant's own [rate limits and quotas](operations.md) (`[rate_limit]`, `[quota]`) apply as well, on top. With SMART on, a request without a credential, or with one that fails, is charged to a separate bucket for each address, so it cannot use up the tenant's limit |
+| `storage_bytes` | The rows of the tenant's document log and search index, and [the files it keeps in the object store](#files-in-the-object-store), measured when the tenant opens and every `storage_check_interval` (5 minutes). Between two measurements, the size of each request that stores more is added to the last measurement. Past it, requests that could store more are refused with `507` until it is under again; reads and deletes are not. A `/sync` mutation that could store more is refused the same way, on a socket that is already open too, with a `too-costly` outcome. So is a create or an update by an [MCP](mcp.md#writes) tool, and a GraphQL mutation other than a delete is a `507` |
 | `connections` | The tenant's share of the pool, above |
 
 Counters for each tenant (responses by class, throttled and refused requests, requests in flight,
@@ -368,8 +375,10 @@ in the Prometheus text format, with a `tenant` label.
 The admin API is authenticated apart from FHIR, with a bearer token of its own: `REFHIR_ADMIN_TOKEN`
 (or `[tenants] admin_token`). No SMART token stands in for it, and without a token the API refuses
 everything (`403`); a wrong or missing one is a `401`. Treat the token as a database password: it
-must have 16 characters or more (`openssl rand -hex 32` makes a good one), and after 60 wrong tokens
-in a minute the API answers `429` to everyone for the rest of that minute.
+must have 16 characters or more (`openssl rand -hex 32` makes a good one). After 60 wrong tokens
+in a minute from one address, the API answers `429` to that address for the rest of that minute.
+A wrong token sent to `/healthz` counts too. The log records the address of each wrong token. The
+audit trail of a tenant records its creation, deletion, and restore, with the address they came from.
 `--admin-bind host:port` (or `[tenants] admin_bind`) serves the admin API and the probes on a
 listener of their own, so that only the network that manages tenants reaches them; the public
 listener then answers `404` for `/admin`. Put a proxy that requires client certificates in front of

@@ -107,6 +107,10 @@ pub fn eval_text(
         return run_query(chart, &expression);
     }
     if language.contains("cql") {
+        // ELM comes from a Library, not from the text of an expression.
+        if expression.trim_start().starts_with('{') {
+            return Err("an inline CQL expression must be CQL text, not ELM".into());
+        }
         let mut params = BTreeMap::new();
         for (name, values) in vars {
             if let Some(first) = values.first() {

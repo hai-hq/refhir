@@ -215,13 +215,14 @@ impl TenantsConfig {
 
 /// Running several processes against one database. See `Role`.
 #[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct ClusterSection {
     /// `primary` (default), `standby`, or `replica`.
     pub role: Option<String>,
     /// Where a replica sends writes and reads that need a newer snapshot than it has.
     pub primary_url: Option<String>,
     /// Most Postgres connections to open (default 8). On SQLite, the read connections opened
-    /// next to the one writer (default 4).
+    /// next to the one writer (default: the CPU count, at least 4 and at most 16).
     pub db_pool: Option<usize>,
     /// How replicas hear of commits: `database` (default) or `primary`.
     pub commit_bus: Option<String>,
@@ -282,6 +283,7 @@ impl Role {
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct ServerSection {
     pub bind: Option<String>,
     pub public_url: Option<String>,
@@ -300,15 +302,24 @@ pub struct ServerSection {
     /// The most assumptions one write may carry. See `[server] max_assumptions` in
     /// `refhir.toml.example`.
     pub max_assumptions: Option<usize>,
+    /// The most entries one transaction or batch Bundle may hold. See `[server]
+    /// max_bundle_entries` in `refhir.toml.example`.
+    pub max_bundle_entries: Option<usize>,
     /// Serve without SMART on an address other than loopback. See `[server]
     /// allow_unauthenticated` in `refhir.toml.example`.
     pub allow_unauthenticated: Option<bool>,
     /// The secrets a gateway in front sends, any one of which a request needs. See `[server]
     /// gateway_tokens` in `refhir.toml.example`.
     pub gateway_tokens: Option<Vec<String>>,
+    /// The most threads that run blocking work at once. See `[server] max_blocking_threads` in
+    /// `refhir.toml.example`.
+    pub max_blocking_threads: Option<usize>,
+    /// How long an idle blocking thread waits for work before it stops.
+    pub blocking_keep_alive_seconds: Option<u64>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct DatabaseSection {
     /// `sqlite` (default), `memory`, or `postgres`.
     pub kind: Option<String>,
@@ -320,12 +331,14 @@ pub struct DatabaseSection {
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct FhirSection {
     /// Bundled core for this release (`r4` today). Future: `r5`.
     pub version: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct ConformanceSection {
     /// Optional implementation guides for `[fhir].version`, installed after release defaults.
     pub packages: Option<Vec<String>>,
@@ -345,6 +358,7 @@ pub struct ConformanceSection {
 
 /// SMART Health Cards. The server issues them when it has a key to sign them with.
 #[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct HealthCardsSection {
     /// A PEM file holding the signing key: an unencrypted PKCS#8 private key on P-256.
     /// `REFHIR_HEALTH_CARDS_KEY_FILE` sets it too.
@@ -359,6 +373,7 @@ pub struct HealthCardsSection {
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct SmartSection {
     pub enabled: Option<bool>,
     pub patient: Option<String>,
@@ -368,11 +383,16 @@ pub struct SmartSection {
     pub confidential_secret: Option<String>,
     /// Accept any username with no credential check. Testing only.
     pub demo_login: Option<bool>,
+    /// Store signing keys without `REFHIR_SIGNING_KEY_PASSPHRASE` on a bind other than loopback.
+    pub allow_unencrypted_signing_key: Option<bool>,
+    /// The scopes the built-in `public` client may be granted; empty turns it off.
+    pub public_client_scopes: Option<Vec<String>>,
     /// Sign users in through an OpenID Connect provider.
     pub oidc: Option<OidcSection>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct OidcSection {
     pub issuer: Option<String>,
     pub client_id: Option<String>,
@@ -392,6 +412,7 @@ pub struct OidcSection {
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct FhirUserLookupSection {
     /// `Practitioner` (default), `Patient`, `RelatedPerson` or `Person`.
     pub resource_type: Option<String>,
@@ -404,6 +425,7 @@ pub struct FhirUserLookupSection {
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct ExportSection {
     pub dir: Option<String>,
 }
@@ -608,6 +630,7 @@ fn resolve_objects(section: &ObjectsSection) -> Result<Option<ObjectsConfig>, St
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct TerminologySection {
     pub urls: Option<Vec<String>>,
 }
@@ -656,6 +679,7 @@ pub struct TantivySection {
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct FeaturesSection {
     pub trace_engine: Option<bool>,
     pub sdc_archiver: Option<bool>,
@@ -789,6 +813,11 @@ pub enum PackagePlan {
     Bundled(FhirRelease, Vec<String>),
 }
 
+/// Tokio's own default cap on blocking threads.
+pub const DEFAULT_MAX_BLOCKING_THREADS: usize = 512;
+/// Longer than Tokio's 10 s, so a pause between bursts does not end the threads.
+pub const DEFAULT_BLOCKING_KEEP_ALIVE: Duration = Duration::from_secs(60);
+
 /// Resolved settings used to start the server (file + env + CLI).
 #[derive(Debug, Clone)]
 pub struct ResolvedConfig {
@@ -808,6 +837,7 @@ pub struct ResolvedConfig {
     pub smart_fhir_user: Option<String>,
     pub smart_dcr_token: Option<String>,
     pub smart_confidential_secret: Option<String>,
+    pub smart_public_client_scopes: Option<Vec<String>>,
     pub smart_demo_login: bool,
     /// The PEM file with the key that signs SMART Health Cards; `None` issues none.
     pub health_cards_key_file: Option<String>,
@@ -839,6 +869,12 @@ pub struct ResolvedConfig {
     pub allow_unauthenticated: bool,
     /// The secrets of the gateway in front: a request without one of them is refused.
     pub gateway_tokens: Option<refhir_server::GatewayTokens>,
+    /// Store signing keys in the database without a passphrase on a bind other than loopback.
+    pub allow_unencrypted_signing_key: bool,
+    /// The cap on the runtime's blocking threads.
+    pub max_blocking_threads: usize,
+    /// How long an idle blocking thread is kept.
+    pub blocking_keep_alive: Duration,
     /// Observing by default: usage, the request log and the audit trail are on, and nothing is
     /// limited until an operator sizes a limit for their traffic.
     pub governance: GovernanceConfig,
@@ -880,6 +916,7 @@ impl ResolvedConfig {
             smart_fhir_user: None,
             smart_dcr_token: None,
             smart_confidential_secret: None,
+            smart_public_client_scopes: None,
             smart_demo_login: false,
             health_cards_key_file: None,
             health_cards_issuer: None,
@@ -898,6 +935,9 @@ impl ResolvedConfig {
             max_assumptions: refhir_server::DEFAULT_MAX_ASSUMPTIONS,
             allow_unauthenticated: false,
             gateway_tokens: None,
+            allow_unencrypted_signing_key: false,
+            max_blocking_threads: DEFAULT_MAX_BLOCKING_THREADS,
+            blocking_keep_alive: DEFAULT_BLOCKING_KEEP_ALIVE,
             governance: GovernanceConfig::observing(),
             role: Role::Primary,
             primary_url: None,
@@ -959,6 +999,15 @@ impl ResolvedConfig {
             }
             self.max_request_bytes = bytes;
         }
+        if let Some(threads) = file.server.max_blocking_threads {
+            if threads == 0 {
+                return Err("server.max_blocking_threads must be a positive number".into());
+            }
+            self.max_blocking_threads = threads;
+        }
+        if let Some(seconds) = file.server.blocking_keep_alive_seconds {
+            self.blocking_keep_alive = Duration::from_secs(seconds);
+        }
 
         match file.database.kind.as_deref() {
             Some("memory") => {
@@ -971,7 +1020,9 @@ impl ResolvedConfig {
                     self.postgres = Some(url.clone());
                     self.memory = false;
                     self.sqlite = None;
-                } else if env_value("REFHIR_POSTGRES_URL").is_none() {
+                } else if env_value("REFHIR_POSTGRES_URL").is_none()
+                    && env_value("REFHIR_POSTGRES_URL_FILE").is_none()
+                {
                     // Falling back to a local SQLite file would put clinical data on the wrong disk.
                     return Err(
                         "[database] kind = \"postgres\" needs postgres_url or REFHIR_POSTGRES_URL"
@@ -1059,6 +1110,12 @@ impl ResolvedConfig {
         }
         if let Some(v) = file.smart.demo_login {
             self.smart_demo_login = v;
+        }
+        if let Some(v) = file.smart.allow_unencrypted_signing_key {
+            self.allow_unencrypted_signing_key = v;
+        }
+        if file.smart.public_client_scopes.is_some() {
+            self.smart_public_client_scopes = file.smart.public_client_scopes.clone();
         }
         if file.health_cards.key_file.is_some() {
             self.health_cards_key_file = file.health_cards.key_file.clone();
@@ -1272,6 +1329,12 @@ impl ResolvedConfig {
 
     fn apply_governance(&mut self, file: &FileConfig) -> Result<(), String> {
         let governance = &mut self.governance;
+        if let Some(entries) = file.server.max_bundle_entries {
+            if entries == 0 {
+                return Err("[server] max_bundle_entries must be at least 1".into());
+            }
+            governance.max_bundle_entries = entries;
+        }
         if let Some(hops) = file.server.trusted_proxy_hops {
             governance.proxy.trusted_hops = hops;
         }
@@ -1560,7 +1623,7 @@ pub fn apply_env(cfg: &mut ResolvedConfig) -> Result<(), String> {
     if let Some(bus) = env_value("REFHIR_COMMIT_BUS") {
         cfg.commit_bus = CommitBusKind::parse(&bus)?;
     }
-    if let Some(secret) = env_value("REFHIR_CLUSTER_SECRET") {
+    if let Some(secret) = secret_env("REFHIR_CLUSTER_SECRET")? {
         cfg.cluster_secret = Some(secret);
     }
     if let Some(tenant) = env_value("REFHIR_TENANT") {
@@ -1574,7 +1637,7 @@ pub fn apply_env(cfg: &mut ResolvedConfig) -> Result<(), String> {
             .iter()
             .any(|off| on.trim().eq_ignore_ascii_case(off));
     }
-    if let Some(token) = env_value("REFHIR_ADMIN_TOKEN") {
+    if let Some(token) = secret_env("REFHIR_ADMIN_TOKEN")? {
         cfg.tenants.admin_token = Some(token);
     }
     if let Some(on) = env_value("REFHIR_ALLOW_ROW_SECURITY_BYPASS") {
@@ -1588,7 +1651,7 @@ pub fn apply_env(cfg: &mut ResolvedConfig) -> Result<(), String> {
                 .ok_or_else(|| format!("REFHIR_DB_POOL must be a positive number, not `{size}`"))?,
         );
     }
-    if let Some(url) = env_value("REFHIR_POSTGRES_URL") {
+    if let Some(url) = postgres_url_from_env()? {
         cfg.postgres = Some(url);
         cfg.memory = false;
         cfg.sqlite = None;
@@ -1602,12 +1665,38 @@ pub fn apply_env(cfg: &mut ResolvedConfig) -> Result<(), String> {
     }
     // Set but empty is not "unset": it is what a secret that was not filled in looks like, and the
     // server would start without asking for one.
-    if let Ok(list) = std::env::var("REFHIR_GATEWAY_TOKENS") {
+    let tokens = match secret_env("REFHIR_GATEWAY_TOKENS")? {
+        None => std::env::var("REFHIR_GATEWAY_TOKENS").ok(),
+        tokens => tokens,
+    };
+    if let Some(list) = tokens {
         let tokens: Vec<&str> = list.split(',').map(str::trim).collect();
         cfg.gateway_tokens = Some(
             refhir_server::GatewayTokens::new(&tokens)
                 .map_err(|err| format!("REFHIR_GATEWAY_TOKENS: {err}"))?,
         );
+    }
+    if let Some(value) = env_value("REFHIR_ALLOW_UNENCRYPTED_SIGNING_KEY") {
+        cfg.allow_unencrypted_signing_key =
+            matches!(value.to_ascii_lowercase().as_str(), "1" | "true" | "yes");
+    }
+    if let Some(threads) = env_value("REFHIR_MAX_BLOCKING_THREADS") {
+        cfg.max_blocking_threads = threads
+            .parse::<usize>()
+            .ok()
+            .filter(|threads| *threads > 0)
+            .ok_or_else(|| {
+                format!("REFHIR_MAX_BLOCKING_THREADS must be a positive number, not `{threads}`")
+            })?;
+    }
+    if let Some(seconds) = env_value("REFHIR_BLOCKING_KEEP_ALIVE_SECONDS") {
+        cfg.blocking_keep_alive =
+            seconds
+                .parse::<u64>()
+                .map(Duration::from_secs)
+                .map_err(|_| {
+                    format!("REFHIR_BLOCKING_KEEP_ALIVE_SECONDS must be a number, not `{seconds}`")
+                })?;
     }
     if let Some(size) = env_value("REFHIR_DEFAULT_PAGE_SIZE") {
         cfg.default_page_size = size.parse::<usize>().map_err(|_| {
@@ -1633,16 +1722,22 @@ pub fn apply_env(cfg: &mut ResolvedConfig) -> Result<(), String> {
     }
     // The key to the audit chain is a secret and stays out of the config file; the database it
     // protects must not be where it lives.
-    if let Some(key) = env_value("REFHIR_AUDIT_KEY") {
+    if let Some(key) = secret_env("REFHIR_AUDIT_KEY")? {
         cfg.governance.audit.chain_key = Some(refhir_persistence::ChainKey::new(key.into_bytes()));
     }
-    if let Some(token) = env_value("REFHIR_SMART_DCR_TOKEN") {
+    if let Some(token) = secret_env("REFHIR_SMART_DCR_TOKEN")? {
         cfg.smart_dcr_token = Some(token);
     }
-    if let Some(secret) = env_value("REFHIR_SMART_CONFIDENTIAL_SECRET") {
+    if let Some(secret) = secret_env("REFHIR_SMART_CONFIDENTIAL_SECRET")? {
         cfg.smart_confidential_secret = Some(secret);
     }
-    if let Some(key) = env_value("REFHIR_EVENTS_PSEUDONYM_KEY") {
+    // The server crate reads the passphrase from the environment.
+    if let Some(passphrase) = secret_env("REFHIR_SIGNING_KEY_PASSPHRASE")? {
+        if env_value("REFHIR_SIGNING_KEY_PASSPHRASE").is_none() {
+            std::env::set_var("REFHIR_SIGNING_KEY_PASSPHRASE", passphrase);
+        }
+    }
+    if let Some(key) = secret_env("REFHIR_EVENTS_PSEUDONYM_KEY")? {
         cfg.events.pseudonym_key = Some(key);
     }
     if let Some(path) = env_value("REFHIR_HEALTH_CARDS_KEY_FILE") {
@@ -1658,7 +1753,7 @@ pub fn apply_env(cfg: &mut ResolvedConfig) -> Result<(), String> {
     }
     let issuer = env_value("REFHIR_OIDC_ISSUER");
     let client_id = env_value("REFHIR_OIDC_CLIENT_ID");
-    let client_secret = env_value("REFHIR_OIDC_CLIENT_SECRET");
+    let client_secret = secret_env("REFHIR_OIDC_CLIENT_SECRET")?;
     if issuer.is_some() || client_id.is_some() || client_secret.is_some() {
         let oidc = cfg
             .oidc
@@ -1678,6 +1773,111 @@ pub fn apply_env(cfg: &mut ResolvedConfig) -> Result<(), String> {
 
 fn env_value(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|value| !value.is_empty())
+}
+
+/// The secret in `name`, or in the file that `name` with `_FILE` added names.
+fn secret_env(name: &str) -> Result<Option<String>, String> {
+    let file_var = format!("{name}_FILE");
+    match (env_value(name), env_value(&file_var)) {
+        (Some(_), Some(_)) => Err(format!("set {name} or {file_var}, not both")),
+        (Some(value), None) => Ok(Some(value)),
+        (None, Some(path)) => read_secret_file(&file_var, &path).map(Some),
+        (None, None) => Ok(None),
+    }
+}
+
+/// `REFHIR_POSTGRES_URL`, or the file `REFHIR_POSTGRES_URL_FILE` names.
+pub fn postgres_url_from_env() -> Result<Option<String>, String> {
+    secret_env("REFHIR_POSTGRES_URL")
+}
+
+/// A secret kept in a file, without the line ending after it.
+pub fn read_secret_file(what: &str, path: &str) -> Result<String, String> {
+    let text =
+        fs::read_to_string(path).map_err(|err| format!("{what}: cannot read {path}: {err}"))?;
+    let value = text.trim_end_matches(['\r', '\n']);
+    if value.is_empty() {
+        return Err(format!("{what}: {path} is empty"));
+    }
+    Ok(value.to_string())
+}
+
+/// Whether a user other than the owner can read `path`. Always false off Unix.
+pub fn readable_by_others(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(path).is_ok_and(|meta| meta.permissions().mode() & 0o044 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+/// The settings in `file` that hold a secret.
+fn secrets_in(file: &FileConfig) -> Vec<&'static str> {
+    let mut found = Vec::new();
+    if file
+        .database
+        .postgres_url
+        .as_deref()
+        .is_some_and(postgres_url_has_password)
+    {
+        found.push("[database] postgres_url");
+    }
+    if file
+        .server
+        .gateway_tokens
+        .as_ref()
+        .is_some_and(|tokens| !tokens.is_empty())
+    {
+        found.push("[server] gateway_tokens");
+    }
+    if file.smart.dcr_token.is_some() {
+        found.push("[smart] dcr_token");
+    }
+    if file.smart.confidential_secret.is_some() {
+        found.push("[smart] confidential_secret");
+    }
+    if file
+        .smart
+        .oidc
+        .as_ref()
+        .is_some_and(|oidc| oidc.client_secret.is_some())
+    {
+        found.push("[smart.oidc] client_secret");
+    }
+    if file.tenants.admin_token.is_some() {
+        found.push("[tenants] admin_token");
+    }
+    found
+}
+
+/// A key-value `password=`, or a URL with `user:password@`.
+fn postgres_url_has_password(url: &str) -> bool {
+    if url.contains("password=") {
+        return true;
+    }
+    url.split_once("://")
+        .and_then(|(_, rest)| rest.split(['/', '?']).next())
+        .and_then(|authority| authority.rsplit_once('@'))
+        .is_some_and(|(user, _)| user.contains(':'))
+}
+
+/// What to say at start-up about the config file at `path`.
+pub fn file_warnings(path: &Path, file: &FileConfig) -> Vec<String> {
+    let secrets = secrets_in(file);
+    if secrets.is_empty() || !readable_by_others(path) {
+        return Vec::new();
+    }
+    vec![format!(
+        "{} holds {} and other users can read it: run chmod 600 on it, or move the secrets to \
+         environment variables",
+        path.display(),
+        secrets.join(", ")
+    )]
 }
 
 /// The value after `--sqlite` or `--postgres`. A word that starts with `--` is the next flag,
@@ -2019,7 +2219,18 @@ mod tests {
                 "{bad}: {err}"
             );
         }
+        // Left empty, it does not hide the file that holds them.
+        let path = std::env::temp_dir().join(format!("refhir-gateway-{}", std::process::id()));
+        fs::write(&path, "first-token-of-two,second-token-of-two\n").unwrap();
+        std::env::set_var("REFHIR_GATEWAY_TOKENS", "");
+        std::env::set_var("REFHIR_GATEWAY_TOKENS_FILE", &path);
+        let mut cfg = ResolvedConfig::defaults();
+        let applied = apply_env(&mut cfg);
+        std::env::remove_var("REFHIR_GATEWAY_TOKENS_FILE");
         std::env::remove_var("REFHIR_GATEWAY_TOKENS");
+        fs::remove_file(&path).ok();
+        applied.unwrap();
+        assert_eq!(count(&cfg), Some(2));
         let short: FileConfig = toml::from_str("[server]\ngateway_tokens = [\"short\"]\n").unwrap();
         let err = ResolvedConfig::defaults().apply_file(&short).unwrap_err();
         assert!(err.contains("[server] gateway_tokens"), "{err}");
@@ -2266,6 +2477,148 @@ mod tests {
     }
 
     #[test]
+    fn a_misspelt_key_in_any_section_is_an_error() {
+        for typo in [
+            "[server]\nbnd = \"0.0.0.0:8080\"\n",
+            "[server]\nallow_unauthenticate = true\n",
+            "[database]\npostgres = \"postgres://x\"\n",
+            "[fhir]\nversions = \"r4\"\n",
+            "[conformance]\npackage = [\"a@1\"]\n",
+            "[health_cards]\nkeyfile = \"/k.pem\"\n",
+            "[smart]\nenable = true\n",
+            "[smart.oidc]\nallowed_email_domain = [\"example.com\"]\n",
+            "[smart.oidc]\nallowed_claim = { org = [\"a\"] }\n",
+            "[smart.oidc.fhir_user_lookup]\nsearch_parameter = \"identifier\"\n",
+            "[export]\ndirectory = \"/data\"\n",
+            "[terminology]\nurl = [\"https://tx.example\"]\n",
+            "[features]\ntrace = true\n",
+            "[cluster]\nrole_ = \"primary\"\n",
+        ] {
+            let err = toml::from_str::<FileConfig>(typo).expect_err(typo);
+            assert!(err.to_string().contains("unknown field"), "{typo}: {err}");
+        }
+    }
+
+    #[test]
+    fn the_runtime_pool_comes_from_the_file_then_the_environment() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::remove_var("REFHIR_MAX_BLOCKING_THREADS");
+        std::env::remove_var("REFHIR_BLOCKING_KEEP_ALIVE_SECONDS");
+        let cfg = ResolvedConfig::defaults();
+        assert_eq!(cfg.max_blocking_threads, 512);
+        assert_eq!(cfg.blocking_keep_alive, Duration::from_secs(60));
+        let mut cfg =
+            resolved("[server]\nmax_blocking_threads = 64\nblocking_keep_alive_seconds = 5\n");
+        assert_eq!(cfg.max_blocking_threads, 64);
+        assert_eq!(cfg.blocking_keep_alive, Duration::from_secs(5));
+        std::env::set_var("REFHIR_MAX_BLOCKING_THREADS", "32");
+        std::env::set_var("REFHIR_BLOCKING_KEEP_ALIVE_SECONDS", "120");
+        let applied = apply_env(&mut cfg);
+        std::env::remove_var("REFHIR_BLOCKING_KEEP_ALIVE_SECONDS");
+        applied.unwrap();
+        assert_eq!(cfg.max_blocking_threads, 32);
+        assert_eq!(cfg.blocking_keep_alive, Duration::from_secs(120));
+        std::env::set_var("REFHIR_MAX_BLOCKING_THREADS", "0");
+        let refused = apply_env(&mut cfg);
+        std::env::remove_var("REFHIR_MAX_BLOCKING_THREADS");
+        assert!(refused.unwrap_err().contains("REFHIR_MAX_BLOCKING_THREADS"));
+        let file: FileConfig = toml::from_str("[server]\nmax_blocking_threads = 0\n").unwrap();
+        assert!(ResolvedConfig::defaults().apply_file(&file).is_err());
+    }
+
+    #[test]
+    fn a_secret_comes_from_the_file_its_variable_with_file_added_names() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("refhir-secret-files-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let write = |name: &str, text: &str| {
+            let path = dir.join(name);
+            fs::write(&path, text).unwrap();
+            path.to_string_lossy().into_owned()
+        };
+        let url = write("url", "postgres://u:p@db/refhir\n");
+        let token = write("token", "dcr-token-from-a-file");
+        let empty = write("empty", "\n");
+        for name in ["REFHIR_POSTGRES_URL", "REFHIR_SMART_DCR_TOKEN"] {
+            std::env::remove_var(name);
+        }
+        std::env::set_var("REFHIR_POSTGRES_URL_FILE", &url);
+        std::env::set_var("REFHIR_SMART_DCR_TOKEN_FILE", &token);
+        let mut cfg = ResolvedConfig::defaults();
+        let applied = apply_env(&mut cfg);
+        std::env::remove_var("REFHIR_SMART_DCR_TOKEN_FILE");
+        applied.unwrap();
+        assert_eq!(cfg.postgres.as_deref(), Some("postgres://u:p@db/refhir"));
+        assert_eq!(
+            cfg.smart_dcr_token.as_deref(),
+            Some("dcr-token-from-a-file")
+        );
+
+        // Both, an empty file, and a missing file are refused, and say which variable.
+        std::env::set_var("REFHIR_POSTGRES_URL", "postgres://other");
+        let both = apply_env(&mut ResolvedConfig::defaults()).unwrap_err();
+        std::env::remove_var("REFHIR_POSTGRES_URL");
+        assert!(both.contains("not both"), "{both}");
+        std::env::set_var("REFHIR_POSTGRES_URL_FILE", &empty);
+        let err = apply_env(&mut ResolvedConfig::defaults()).unwrap_err();
+        assert!(
+            err.contains("REFHIR_POSTGRES_URL_FILE") && err.contains("empty"),
+            "{err}"
+        );
+        std::env::set_var("REFHIR_POSTGRES_URL_FILE", dir.join("missing").as_os_str());
+        let err = apply_env(&mut ResolvedConfig::defaults()).unwrap_err();
+        std::env::remove_var("REFHIR_POSTGRES_URL_FILE");
+        assert!(err.contains("cannot read"), "{err}");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_postgres_url_with_a_password_is_told_from_one_without() {
+        for url in [
+            "postgresql://refhir:secret@db:5432/refhir",
+            "host=db user=refhir password=secret",
+            "postgres://refhir:p%40ss@db/refhir?sslmode=verify-full",
+        ] {
+            assert!(postgres_url_has_password(url), "{url}");
+        }
+        for url in [
+            "postgresql://refhir@db:5432/refhir",
+            "postgres://db/refhir?sslrootcert=/etc/a:b",
+            "host=db user=refhir",
+        ] {
+            assert!(!postgres_url_has_password(url), "{url}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_config_file_with_secrets_that_others_can_read_is_named_at_start() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("refhir-config-mode-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("refhir.toml");
+        let with_secret = "[server]\ngateway_tokens = [\"s3cret-value-of-the-gateway\"]\n\
+                           [smart]\nconfidential_secret = \"s3cret-value\"\n";
+        fs::write(&path, with_secret).unwrap();
+        let file: FileConfig = toml::from_str(with_secret).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        let warnings = file_warnings(&path, &file);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("[server] gateway_tokens, [smart] confidential_secret"));
+        assert!(
+            !warnings[0].contains("s3cret-value"),
+            "the value is never said"
+        );
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(file_warnings(&path, &file).is_empty());
+        // A file with no secret in it may be read by anyone.
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        let plain: FileConfig = toml::from_str("[server]\nbind = \"0.0.0.0:8080\"\n").unwrap();
+        assert!(file_warnings(&path, &plain).is_empty());
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn the_configurations_that_ship_with_the_server_parse_and_pass_validation() {
         for (name, text) in [
             (
@@ -2275,6 +2628,14 @@ mod tests {
             (
                 "deploy/refhir.production.toml",
                 include_str!("../../../deploy/refhir.production.toml"),
+            ),
+            (
+                "deploy/docker/refhir.toml",
+                include_str!("../../../deploy/docker/refhir.toml"),
+            ),
+            (
+                "deploy/inferno/refhir.toml",
+                include_str!("../../../deploy/inferno/refhir.toml"),
             ),
         ] {
             let file: FileConfig =

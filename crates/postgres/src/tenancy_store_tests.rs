@@ -158,3 +158,21 @@ fn the_conformance_store_is_per_tenant() {
         conformance::exercise_package_versions(&store, &format!("{tag}ver"), true);
     });
 }
+
+#[test]
+fn each_tenant_has_a_key_of_its_own_for_the_ids_it_is_shown() {
+    let Some(admin) = test_url("tenant id keys") else {
+        return;
+    };
+    let url = shared(&admin, "tidkeys", &["a", "b"]);
+    let a = open(&url, "a")
+        .id_key()
+        .unwrap()
+        .expect("a key for tenant a");
+    let b = open(&url, "b")
+        .id_key()
+        .unwrap()
+        .expect("a key for tenant b");
+    assert_ne!(a, b);
+    assert_eq!(open(&url, "a").id_key().unwrap(), Some(a));
+}

@@ -22,13 +22,14 @@ x-refhir: &refhir
     REFHIR_POSTGRES_URL: postgres://refhir_app:refhir_app@postgres:5432/refhir
     REFHIR_DB_POOL: "8"
     # SMART is off below, so serving on the container's network has to be allowed in so many
-    # words. Turn SMART on, or keep the load balancer's port on this machine, before anyone else
-    # can reach it.
+    # words. The load balancer publishes its ports on this machine only: turn SMART on before you
+    # publish them anywhere else.
     REFHIR_ALLOW_UNAUTHENTICATED: "1"
-    # With SMART enabled every process must be given the same two values, or it refuses to
-    # start. Generate your own; these are placeholders.
+    # With SMART enabled every process must be given the same values, or it refuses to start.
+    # Generate your own; these are placeholders.
     # REFHIR_SMART_DCR_TOKEN: change-me
     # REFHIR_SMART_CONFIDENTIAL_SECRET: change-me-too
+    # REFHIR_SIGNING_KEY_PASSPHRASE: change-me-three
     # REFHIR_PUBLIC_URL: http://localhost:8080
 
 services:
@@ -104,9 +105,10 @@ services:
 
   lb:
     image: haproxy:2.9-alpine
+    # This machine only. The status page on 8404 has no password.
     ports:
-      - "8080:8080"
-      - "8404:8404"
+      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:8404:8404"
     volumes:
       - ./haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
     depends_on:

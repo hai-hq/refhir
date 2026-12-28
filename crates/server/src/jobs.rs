@@ -17,10 +17,11 @@ use std::fs;
 use std::io::Write;
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use axum::extract::ws::Utf8Bytes;
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -34,7 +35,6 @@ use refhir_persistence::{
 };
 use refhir_types::{rfc3339, Interval, Order, Timestamp};
 use serde_json::{json, Value};
-use tokio::sync::mpsc::error::TrySendError;
 use uuid::Uuid;
 
 use crate::http::{fhir_json_public, AppState, ServerConfig};
@@ -172,15 +172,20 @@ impl JobRunner {
             )));
         }
         let id = Uuid::new_v4().to_string();
+        // Past the limit the job waits in the table, unleased, for the sweep to take it.
+        let room = self.running.lock().expect("running").len() < MAX_RUNNING;
         let (runner, row_id, row_kind) = (self.clone(), id.clone(), kind.to_string());
         let started = tokio::task::spawn_blocking(move || {
-            let lease = JobLease {
+            let lease = room.then(|| JobLease {
                 owner: &runner.owner,
                 ms: runner.lease_ms(),
-            };
+            });
             runner
                 .store
-                .job_create(&row_id, &row_kind, &request, runner.now(), Some(lease))?;
+                .job_create(&row_id, &row_kind, &request, runner.now(), lease)?;
+            if !room {
+                return Ok(None);
+            }
             runner
                 .store
                 .job_start(&row_id, &runner.owner, runner.now(), runner.lease_ms())
@@ -490,6 +495,10 @@ pub fn attach(
         retry: config.subscription_retry,
         saved: Mutex::new(Saved::default()),
         health,
+        terminology_seen: Mutex::new(BTreeMap::new()),
+        terminology_at: Mutex::new(None),
+        #[cfg(test)]
+        commit_reads: AtomicUsize::new(0),
     });
     #[cfg(test)]
     let probe = config.delivery.clone();
@@ -534,7 +543,7 @@ pub fn attach(
                 }
                 save_progress(&relay, false);
                 if delivered && !urls.is_empty() {
-                    fetch_terminology(relay.store.as_ref(), &relay.db, &relay.catalog, &urls);
+                    fetch_terminology(&relay, &urls);
                 }
                 delivered
             })
@@ -617,6 +626,12 @@ impl DeliveryProbe {
             .await;
     }
 
+    /// How many delivery steps read commits from the log.
+    pub(crate) fn commit_reads(&self) -> usize {
+        let relay = self.relay.get().and_then(std::sync::Weak::upgrade);
+        relay.map_or(0, |relay| relay.commit_reads.load(Ordering::Relaxed))
+    }
+
     /// Whether some Subscription has more to be sent than is held for it.
     pub(crate) fn is_behind(&self) -> bool {
         let relay = self.relay.get().and_then(std::sync::Weak::upgrade);
@@ -635,6 +650,9 @@ pub struct ExportCaller {
 /// How long a finished export's file is kept. Files older than this are removed when the next
 /// export is asked for, so repeated exports do not fill the disk.
 const EXPORT_RETENTION: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// How long a signed URL to an export file works. Each status request signs a new one.
+const EXPORT_URL_TTL: Duration = Duration::from_secs(60 * 60);
 
 pub async fn accept_export(
     app: &AppState,
@@ -658,21 +676,6 @@ pub async fn accept_export(
             axum::http::HeaderValue::from_static("600"),
         );
         return response;
-    }
-    match app.config.objects.clone() {
-        None => {
-            let dir = PathBuf::from(&app.config.export_dir);
-            let _ = tokio::task::spawn_blocking(move || remove_old_exports(&dir, EXPORT_RETENTION))
-                .await;
-        }
-        Some(objects) => {
-            let _ = tokio::task::spawn_blocking(move || {
-                if let Err(err) = objects.remove_old_exports(EXPORT_RETENTION) {
-                    tracing::warn!(error = %err, "could not remove old export files from the store");
-                }
-            })
-            .await;
-        }
     }
     // The job is in the database before the 202 goes out, so the id always resolves later. It
     // records who asked and what they may read, so that it holds only that, and only they see it.
@@ -835,7 +838,7 @@ pub async fn file(app: &AppState, caller: &ExportCaller, job: &str) -> Response 
 /// sign one.
 async fn stored_file(objects: Arc<refhir_fhir::Objects>, key: refhir_fhir::BlobKey) -> Response {
     let opened = tokio::task::spawn_blocking(move || {
-        match objects.store().signed_url(&key, EXPORT_RETENTION) {
+        match objects.store().signed_url(&key, EXPORT_URL_TTL) {
             Some(url) => Ok(Err(url)),
             None => objects.store().get(&key).map(Ok),
         }
@@ -873,7 +876,7 @@ pub(crate) fn redirect(url: &str) -> Response {
     response
 }
 
-/// A blocking reader as a body stream, 64 KiB at a time, read on blocking threads.
+/// A blocking reader as a body stream, up to 256 KiB at a time, read on blocking threads.
 pub(crate) fn read_stream(
     reader: Box<dyn std::io::Read + Send>,
 ) -> impl futures_util::Stream<Item = Result<axum::body::Bytes, std::io::Error>> {
@@ -881,7 +884,7 @@ pub(crate) fn read_stream(
         let mut reader = reader?;
         let read = tokio::task::spawn_blocking(move || {
             use std::io::Read as _;
-            let mut buffer = vec![0_u8; 64 * 1024];
+            let mut buffer = vec![0_u8; 256 * 1024];
             let read = reader.read(&mut buffer);
             (reader, buffer, read)
         })
@@ -917,8 +920,22 @@ async fn export_job(
             .and_then(Value::as_str)
             .map(str::to_string)
     };
+    // A token with fewer scopes than the one that asked does not get what that one could read.
+    let covered = |job: &StoredJob| match job.request.get("scopes").and_then(Value::as_array) {
+        None => true,
+        Some(asked) => caller.scopes.as_ref().is_some_and(|scopes| {
+            asked
+                .iter()
+                .filter_map(Value::as_str)
+                .all(|scope| scopes.iter().any(|held| held == scope))
+        }),
+    };
     match found {
-        Ok(Some(job)) if job.kind == EXPORT_KIND && owner(&job) == caller.owner => Ok(job),
+        Ok(Some(job))
+            if job.kind == EXPORT_KIND && owner(&job) == caller.owner && covered(&job) =>
+        {
+            Ok(job)
+        }
         Ok(_) => Err(fhir_json_public(
             StatusCode::NOT_FOUND,
             json!({"resourceType": "OperationOutcome", "issue": [{"severity": "error", "code": "not-found", "diagnostics": "export job was not found"}]}),
@@ -961,7 +978,7 @@ fn status_body(job: &StoredJob, objects: Option<&refhir_fhir::Objects>) -> Value
             .and_then(|key| {
                 objects
                     .store()
-                    .signed_url(&refhir_fhir::BlobKey::new(key), EXPORT_RETENTION)
+                    .signed_url(&refhir_fhir::BlobKey::new(key), EXPORT_URL_TTL)
             });
         if let Some(url) = signed {
             let mut file = json!({"url": url});
@@ -1000,6 +1017,14 @@ impl JobHandler for ExportHandler {
                         .collect()
                 });
         fs::create_dir_all(&self.dir).map_err(|err| err.to_string())?;
+        match &self.objects {
+            None => remove_old_exports(&self.dir, EXPORT_RETENTION),
+            Some(objects) => {
+                if let Err(err) = objects.remove_old_exports(EXPORT_RETENTION) {
+                    tracing::warn!(error = %err, "could not remove old export files from the store");
+                }
+            }
+        }
         let file = format!("{}.ndjson", job.id);
         // Each attempt writes a file of its own and moves it into place when it is whole, so an
         // attempt that lost its lease cannot interleave with the one that took over, and a
@@ -1071,116 +1096,179 @@ pub fn export_everything(
     catalog: &std::sync::RwLock<Catalog>,
     path: &Path,
 ) -> Result<(), String> {
-    write_export(db, catalog, None, None, None, &path.to_path_buf())
+    write_export(db, catalog, None, None, None, path)
 }
 
+/// How many documents the second pass of an export reads at once.
+const EXPORT_BATCH: usize = 500;
+
+/// The first pass finds the current version of each document the export may hold, keeping only
+/// its key. The second reads those documents again in batches and writes them as it goes, so no
+/// more than one batch of bodies is held at a time.
 fn write_export(
     db: &Database,
     catalog: &std::sync::RwLock<Catalog>,
     type_name: Option<&str>,
     id: Option<&str>,
     scopes: Option<&[String]>,
-    path: &PathBuf,
+    path: &Path,
 ) -> Result<(), String> {
     let snapshot = db.latest_ts();
     let end = snapshot
         .succ()
         .map_err(|_| "timestamp overflow".to_string())?;
-    let catalog = catalog.read().expect("catalog");
-    let mut seen = BTreeMap::new();
+    let mut kept = BTreeSet::new();
+    let mut allowed = BTreeMap::<String, bool>::new();
     // The log is read a slice of commits at a time rather than in one query: the store holds its
     // connection for the length of a read, and the lease heartbeat needs it between slices.
+    // Binary content stays in the object store: only the keys are wanted here.
     let mut start = Timestamp::ZERO;
     while start < end {
         let stop = Timestamp::from_u64(start.as_u64().saturating_add(EXPORT_SLICE))
             .map_or(end, |next| next.min(end));
-        let rows = db
-            .reader()
-            .load_documents(
+        let rows = refhir_fhir::with_object_references(|| {
+            db.reader().load_documents(
                 TimestampRange {
                     start_inclusive: start,
                     end_exclusive: stop,
                 },
                 Order::Asc,
             )
-            .map_err(|err| err.to_string())?;
+        })
+        .map_err(|err| err.to_string())?;
+        let catalog = catalog.read().expect("catalog");
         for row in rows {
-            let key = (row.id.tablet.as_str().to_string(), row.id.clone());
-            if row.value.is_none() {
-                seen.remove(&key);
+            let tablet = row.id.tablet.as_str();
+            let may = match allowed.get(tablet) {
+                Some(may) => *may,
+                None => {
+                    let may = export_may_hold(&catalog, tablet, type_name, id, scopes);
+                    allowed.insert(tablet.to_string(), may);
+                    may
+                }
+            };
+            if !may {
                 continue;
             }
-            seen.insert(key, row.value.clone());
+            if row.value.is_none() {
+                kept.remove(&row.id);
+            } else {
+                kept.insert(row.id);
+            }
         }
         start = stop;
     }
-    let members = group_members(&seen, type_name, id);
-    let mut file = fs::File::create(path).map_err(|err| err.to_string())?;
+    let reader = db.reader();
+    let members = match (type_name, id) {
+        (Some("Group"), Some(id)) => {
+            let group = kept
+                .iter()
+                .find(|doc| doc.tablet.as_str() == "Group" && doc.id_str() == Some(id))
+                .cloned();
+            let text = match group {
+                Some(group) => reader
+                    .latest_documents(&[group], snapshot)
+                    .map_err(|err| err.to_string())?
+                    .into_iter()
+                    .flatten()
+                    .next()
+                    .and_then(|entry| entry.value),
+                None => None,
+            };
+            group_members(text.as_deref())
+        }
+        _ => Vec::new(),
+    };
+    let mut file = create_private(path).map_err(|err| err.to_string())?;
     // A Binary with a `securityContext` is read as the resource it names is; that is looked up
     // when the export first meets one.
     let mut lookup = None;
-    for ((tablet, doc_id), value) in &seen {
-        let Some(text) = value.as_deref() else {
-            continue;
-        };
-        // Only the types the caller may read all of: a scope limited by a search is not
-        // applied to an export, so it does not let one hold that type.
-        if let Some(scopes) = scopes {
-            if !scopes.iter().any(|scope| {
-                !scope.contains('?') && refhir_fhir::scope_allows(scope, tablet, "read")
-            }) {
+    let kept: Vec<_> = kept.into_iter().collect();
+    for batch in kept.chunks(EXPORT_BATCH) {
+        let found = reader
+            .latest_documents(batch, snapshot)
+            .map_err(|err| err.to_string())?;
+        let catalog = catalog.read().expect("catalog");
+        for entry in found.into_iter().flatten() {
+            let Some(text) = entry.value.as_deref() else {
+                continue;
+            };
+            let tablet = entry.id.tablet.as_str();
+            if !export_keeps(
+                &catalog,
+                tablet,
+                entry.id.id_str().unwrap_or(""),
+                text,
+                type_name,
+                id,
+                &members,
+            ) {
                 continue;
             }
-        }
-        if !export_keeps(
-            &catalog,
-            tablet,
-            doc_id.id_str().unwrap_or(""),
-            text,
-            type_name,
-            id,
-            &members,
-        ) {
-            continue;
-        }
-        // Base64 content has no quotes, so a Binary without the field is not parsed to find out.
-        if let Some(scopes) =
-            scopes.filter(|_| tablet == "Binary" && text.contains("\"securityContext\""))
-        {
-            let resource: serde_json::Value =
-                serde_json::from_str(text).map_err(|err| err.to_string())?;
-            let tx = lookup.get_or_insert_with(|| db.begin());
-            if !refhir_fhir::binary_readable(tx, &catalog, scopes, &resource)
-                .map_err(|err| err.to_string())?
+            // Base64 content has no quotes, so a Binary without the field is not parsed to find out.
+            if let Some(scopes) =
+                scopes.filter(|_| tablet == "Binary" && text.contains("\"securityContext\""))
             {
-                continue;
+                let resource: serde_json::Value =
+                    serde_json::from_str(text).map_err(|err| err.to_string())?;
+                let tx = lookup.get_or_insert_with(|| db.begin());
+                if !refhir_fhir::binary_readable(tx, &catalog, scopes, &resource)
+                    .map_err(|err| err.to_string())?
+                {
+                    continue;
+                }
             }
+            writeln!(file, "{text}").map_err(|err| err.to_string())?;
         }
-        writeln!(file, "{text}").map_err(|err| err.to_string())?;
     }
     // The job is recorded as completed next; the file must not lag behind that.
     file.sync_all().map_err(|err| err.to_string())?;
     Ok(())
 }
 
-fn group_members(
-    seen: &BTreeMap<(String, refhir_types::DocumentId), Option<String>>,
+/// A new file that only this server's user can read: an export holds clinical records.
+fn create_private(path: &Path) -> std::io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path)
+}
+
+/// Whether an export may hold documents of `tablet` at all, before any is read. Only the types
+/// the caller may read all of: a scope limited by a search is not applied to an export, so it
+/// does not let one hold that type.
+fn export_may_hold(
+    catalog: &Catalog,
+    tablet: &str,
     type_name: Option<&str>,
-    id: Option<&str>,
-) -> Vec<String> {
-    if type_name != Some("Group") {
-        return Vec::new();
-    }
-    let Some(id) = id else {
-        return Vec::new();
-    };
-    let Some(text) = seen.iter().find_map(|((tablet, doc_id), value)| {
-        if tablet == "Group" && doc_id.id_str() == Some(id) {
-            value.as_deref()
-        } else {
-            None
+    focus: Option<&str>,
+    scopes: Option<&[String]>,
+) -> bool {
+    if let Some(scopes) = scopes {
+        if !scopes
+            .iter()
+            .any(|scope| !scope.contains('?') && refhir_fhir::scope_allows(scope, tablet, "read"))
+        {
+            return false;
         }
-    }) else {
+    }
+    if catalog.sdc_archiver() && tablet == "QuestionnaireResponse" {
+        return false;
+    }
+    match (type_name, focus) {
+        (None, _) => true,
+        (Some("Group"), None) => tablet == "Group",
+        (Some("Group" | "Patient"), _) => {
+            tablet == "Group" || tablet == "Patient" || in_patient_compartment(catalog, tablet)
+        }
+        (Some(type_name), _) => tablet == type_name,
+    }
+}
+
+/// The ids of the patients a Group's `member` entries name.
+fn group_members(text: Option<&str>) -> Vec<String> {
+    let Some(text) = text else {
         return Vec::new();
     };
     let Ok(group) = serde_json::from_str::<Value>(text) else {
@@ -1308,6 +1396,20 @@ struct Watch {
     query: String,
     /// What is stored, for its channel.
     subscription: Value,
+    /// [`channel_of`] the Subscription.
+    channel: u64,
+}
+
+/// Where a Subscription's notifications go and what it matches. A notification made under one
+/// value is not sent once the Subscription has another.
+fn channel_of(subscription: &Value) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let text = |pointer: &str| subscription.pointer(pointer).and_then(Value::as_str);
+    text("/channel/type").hash(&mut hasher);
+    text("/channel/endpoint").hash(&mut hasher);
+    text("/criteria").hash(&mut hasher);
+    hasher.finish()
 }
 
 /// Most commits a lane that is behind matches again in one turn.
@@ -1322,9 +1424,11 @@ pub(super) struct Note {
     ts: Timestamp,
     /// The same however often it is sent: the commit, and the version of the resource.
     event: Arc<str>,
-    body: Arc<str>,
+    body: Utf8Bytes,
     /// When it was matched.
     at: Instant,
+    /// [`channel_of`] the Subscription at the commit.
+    channel: u64,
 }
 
 /// The header that carries a rest-hook notification's event id.
@@ -1376,6 +1480,7 @@ fn watch(watches: &mut Watches, id: &str, subscription: Option<Value>) {
     let watch = Watch {
         type_name: type_name.to_string(),
         query: query.to_string(),
+        channel: channel_of(&subscription),
         subscription,
     };
     watches.insert(id.to_string(), watch);
@@ -1390,13 +1495,22 @@ fn watch(watches: &mut Watches, id: &str, subscription: Option<Value>) {
 /// Subscription as it is now, as it is for a retry.
 fn deliver_subscriptions(relay: &Relay) -> bool {
     let latest = relay.db.latest_ts();
-    let (from, watches) = {
-        let mut progress = relay.progress.lock().expect("progress");
+    let (from, none_watched) = {
+        let progress = relay.progress.lock().expect("progress");
         if progress.done >= latest {
             return false;
         }
-        (progress.done, progress.watches.take())
+        let none_watched = progress.watches.as_ref().is_some_and(BTreeMap::is_empty);
+        (progress.done, none_watched)
     };
+    // No Subscription before, and none written since: nothing to match, so no body is read.
+    if none_watched && no_subscription_written(relay, from, latest) {
+        relay.progress.lock().expect("progress").done = latest;
+        return true;
+    }
+    let watches = relay.progress.lock().expect("progress").watches.take();
+    #[cfg(test)]
+    relay.commit_reads.fetch_add(1, Ordering::Relaxed);
     let (changes, to) = match read_commits(&relay.db, from, latest) {
         Ok(read) => read,
         Err(error) => {
@@ -1420,6 +1534,18 @@ fn deliver_subscriptions(relay: &Relay) -> bool {
             false
         }
     }
+}
+
+/// Whether the commits in `(from, to]` are known to write no Subscription.
+fn no_subscription_written(relay: &Relay, from: Timestamp, to: Timestamp) -> bool {
+    let tablet = match relay.catalog.read().expect("catalog").get("Subscription") {
+        Ok(model) => model.tablet(),
+        Err(_) => return false,
+    };
+    relay
+        .db
+        .changed_ids(&tablet, from, to)
+        .is_some_and(|ids| ids.is_empty())
 }
 
 /// Reads back, once, where delivery got to before this process: the commit it had matched, and
@@ -1705,6 +1831,10 @@ fn notify_commit(
     let mut tx = None;
     for (id, watch) in watches {
         let type_name = watch.type_name.as_str();
+        // An archiver keeps QuestionnaireResponse from every read, so no notification carries one.
+        if type_name == "QuestionnaireResponse" && catalog.sdc_archiver() {
+            continue;
+        }
         let written = match written.entry(type_name) {
             Entry::Occupied(known) => known.into_mut(),
             Entry::Vacant(unknown) => unknown.insert(written_of(commit, type_name)),
@@ -1740,7 +1870,10 @@ fn notify_commit(
         if !bodies.is_empty() {
             due.entry(id.clone())
                 .or_default()
-                .extend(bodies.iter().cloned());
+                .extend(bodies.iter().map(|note| Note {
+                    channel: watch.channel,
+                    ..note.clone()
+                }));
         }
     }
     Ok(())
@@ -1765,6 +1898,7 @@ fn written_of(commit: &[DocumentLogEntry], type_name: &str) -> Vec<(Value, Note)
                     event,
                     body,
                     at,
+                    channel: 0,
                 },
             ))
         })
@@ -1801,9 +1935,9 @@ fn send_notifications(relay: &Relay, sends: Vec<Sending>, from: Timestamp, to: T
 /// is a Subscription. Its `channel.header` entries are credentials for its own receiver, so they
 /// are left out of what another Subscription's receiver is sent (a Subscription whose criteria
 /// are `Subscription` is notified of every other one).
-fn notification_body(type_name: &str, resource: &Value, text: &str) -> Arc<str> {
+fn notification_body(type_name: &str, resource: &Value, text: &str) -> Utf8Bytes {
     if type_name != "Subscription" {
-        return text.into();
+        return text.to_owned().into();
     }
     let mut resource = resource.clone();
     if let Some(channel) = resource.get_mut("channel").and_then(Value::as_object_mut) {
@@ -1816,57 +1950,86 @@ fn notification_body(type_name: &str, resource: &Value, text: &str) -> Arc<str> 
 /// (each tenant of a process that serves many) has its own, so a Subscription is only ever told
 /// about the commits of the server it belongs to, whatever id another tenant gives its own.
 #[derive(Default)]
-pub struct Sockets(Mutex<BTreeMap<String, tokio::sync::mpsc::Sender<String>>>);
+pub struct Sockets(Mutex<BTreeMap<String, Vec<SocketSender>>>);
 
-/// How many notifications wait for a `$websocket` client that is slow to read them. A client
-/// that falls this far behind is let go: its socket closes, and it may open another.
+/// How many notifications may wait for a `$websocket` client that is slow to read them. A client
+/// this far behind when more are made is let go: its socket closes, and it may open another.
+/// Delivery never waits for a client.
 const SOCKET_QUEUE: usize = 1024;
 
-/// How long one step of delivery waits in all for room in the queue of a client that does read. A
-/// step can hold more notifications than the queue does, and they are made faster than any client
-/// takes them. Past this the client is too slow, and is let go.
-const SOCKET_PATIENCE: Duration = Duration::from_secs(1);
+/// Where delivery puts one listener's notifications.
+struct SocketSender {
+    tx: tokio::sync::mpsc::UnboundedSender<Utf8Bytes>,
+    waiting: Arc<AtomicUsize>,
+}
+
+/// One `$websocket` client's notifications, in order.
+pub struct SocketListener {
+    rx: tokio::sync::mpsc::UnboundedReceiver<Utf8Bytes>,
+    waiting: Arc<AtomicUsize>,
+}
+
+impl SocketListener {
+    /// The next notification; `None` once the listener has been let go.
+    pub async fn recv(&mut self) -> Option<Utf8Bytes> {
+        let next = self.rx.recv().await;
+        if next.is_some() {
+            self.waiting.fetch_sub(1, Ordering::Relaxed);
+        }
+        next
+    }
+
+    #[cfg(test)]
+    fn try_recv(&mut self) -> Option<Utf8Bytes> {
+        let next = self.rx.try_recv().ok();
+        if next.is_some() {
+            self.waiting.fetch_sub(1, Ordering::Relaxed);
+        }
+        next
+    }
+}
 
 impl Sockets {
-    pub fn register(&self, id: String) -> tokio::sync::mpsc::Receiver<String> {
-        let (tx, rx) = tokio::sync::mpsc::channel(SOCKET_QUEUE);
-        self.0.lock().expect("sockets").insert(id, tx);
-        rx
+    pub fn register(&self, id: String) -> SocketListener {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let waiting = Arc::new(AtomicUsize::new(0));
+        let mut sockets = self.0.lock().expect("sockets");
+        let listeners = sockets.entry(id).or_default();
+        listeners.retain(|sender| !sender.tx.is_closed());
+        listeners.push(SocketSender {
+            tx,
+            waiting: waiting.clone(),
+        });
+        SocketListener { rx, waiting }
     }
 
     fn notify(&self, id: &str, notes: &[Note]) {
-        // Not held while waiting for one client, which other sockets have no part in.
-        let Some(sender) = self.0.lock().expect("sockets").get(id).cloned() else {
+        let mut sockets = self.0.lock().expect("sockets");
+        let Some(listeners) = sockets.get_mut(id) else {
             return;
         };
-        let mut patience = None;
-        for note in notes {
-            let mut message = note.body.to_string();
-            loop {
-                message = match sender.try_send(message) {
-                    Ok(()) => break,
-                    Err(TrySendError::Full(message))
-                        if patience.get_or_insert_with(Instant::now).elapsed()
-                            < SOCKET_PATIENCE =>
-                    {
-                        message
-                    }
-                    // Full (the client stopped reading) or closed: either way it is not listening,
-                    // and what would wait for it must not grow without end.
-                    Err(_) => {
-                        let mut sockets = self.0.lock().expect("sockets");
-                        // Unless another connection has taken its place.
-                        if sockets.get(id).is_some_and(|now| now.same_channel(&sender)) {
-                            sockets.remove(id);
-                        }
-                        return;
-                    }
-                };
-                std::thread::sleep(Duration::from_millis(2));
-            }
+        // Closed, or too far behind: either way not listening, and what would wait for it must
+        // not grow without end.
+        listeners.retain(|sender| Self::deliver(sender, notes));
+        if listeners.is_empty() {
+            sockets.remove(id);
         }
     }
+
+    /// Queues `notes` for one listener without waiting. `false` when it is not listening.
+    fn deliver(sender: &SocketSender, notes: &[Note]) -> bool {
+        if sender.tx.is_closed() || sender.waiting.load(Ordering::Relaxed) >= SOCKET_QUEUE {
+            return false;
+        }
+        sender.waiting.fetch_add(notes.len(), Ordering::Relaxed);
+        notes
+            .iter()
+            .all(|note| sender.tx.send(note.body.clone()).is_ok())
+    }
 }
+
+#[cfg(test)]
+mod sockets_tests;
 
 pub(crate) fn jobs_query(query: &str) -> BTreeMap<String, String> {
     let mut params = BTreeMap::new();
@@ -1880,16 +2043,34 @@ pub(crate) fn jobs_query(query: &str) -> BTreeMap<String, String> {
     params
 }
 
-fn fetch_terminology(
-    store: &dyn ConformanceStore,
-    db: &Database,
-    catalog: &std::sync::RwLock<Catalog>,
-    urls: &[String],
-) {
+/// The least time between two fetches of the terminology URLs.
+const TERMINOLOGY_EVERY: Duration = Duration::from_secs(60);
+
+/// Stores what each URL answers, and repairs the conformance resources once if any answer changed.
+/// Runs at most once each [`TERMINOLOGY_EVERY`].
+fn fetch_terminology(relay: &Relay, urls: &[String]) {
+    {
+        let mut at = relay.terminology_at.lock().expect("terminology");
+        if at.is_some_and(|at| at.elapsed() < TERMINOLOGY_EVERY) {
+            return;
+        }
+        *at = Some(Instant::now());
+    }
+    let store = relay.store.as_ref();
+    let mut changed = false;
     for url in urls {
         let Ok(body) = http_get(url) else {
             continue;
         };
+        let hash = {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            body.hash(&mut hasher);
+            hasher.finish()
+        };
+        if relay.terminology_seen.lock().expect("terminology").get(url) == Some(&hash) {
+            continue;
+        }
         let Ok(value) = serde_json::from_str::<Value>(&body) else {
             continue;
         };
@@ -1910,9 +2091,16 @@ fn fetch_terminology(
         if store.upsert_terminology(package_id, &row).is_err() {
             continue;
         }
-        if refhir_fhir::repair_conformance(store, db, catalog).is_err() {
-            continue;
-        }
+        relay
+            .terminology_seen
+            .lock()
+            .expect("terminology")
+            .insert(url.clone(), hash);
+        changed = true;
+    }
+    if changed && refhir_fhir::repair_conformance(store, &relay.db, &relay.catalog).is_err() {
+        // Fetched again, and repaired, at the next fetch.
+        relay.terminology_seen.lock().expect("terminology").clear();
     }
 }
 
@@ -1961,6 +2149,13 @@ struct Relay {
     /// What was last written to `feed_checkpoints`, and when.
     saved: Mutex<Saved>,
     health: Arc<DeliveryHealth>,
+    /// A hash of what each terminology URL last answered.
+    terminology_seen: Mutex<BTreeMap<String, u64>>,
+    /// When the terminology URLs were last fetched.
+    terminology_at: Mutex<Option<Instant>>,
+    /// How many steps read commits from the log.
+    #[cfg(test)]
+    commit_reads: AtomicUsize,
 }
 
 #[derive(Default)]
@@ -1979,6 +2174,8 @@ struct Target {
     headers: Result<Vec<(String, String)>, String>,
     /// Whether `channel.payload` asks for the resource. Without it the body is empty, as R4 says.
     payload: bool,
+    /// [`channel_of`] the Subscription.
+    channel: u64,
 }
 
 impl Target {
@@ -1999,6 +2196,7 @@ impl Target {
                 .unwrap_or("")
                 .to_string(),
             headers: channel_headers(subscription),
+            channel: channel_of(subscription),
             payload: subscription
                 .pointer("/channel/payload")
                 .and_then(Value::as_str)

@@ -23,6 +23,8 @@ use crate::http::AppState;
 const ACCESS_TTL: u64 = 3600;
 const BACKEND_TTL: u64 = 300;
 const REFRESH_TTL: u64 = 60 * 60 * 24 * 30;
+/// How long a refresh token granted for `online_access` (and not `offline_access`) lives.
+const ONLINE_REFRESH_TTL: u64 = 60 * 60 * 12;
 
 pub fn configuration(app: &AppState, headers: &HeaderMap) -> Response {
     // Where another server issues the tokens, it is the one named, and this one's `/oauth/*` is
@@ -197,7 +199,11 @@ pub fn authorize(
             "client_id is required",
         );
     };
-    let Some(client) = app.smart.client(client_id) else {
+    let Some(client) = app
+        .smart
+        .client(client_id)
+        .and_then(|client| limit_public(app, client))
+    else {
         return oauth_error(
             StatusCode::BAD_REQUEST,
             "invalid_client",
@@ -395,6 +401,7 @@ pub fn introspect(app: &AppState, headers: &HeaderMap, body: &[u8]) -> Response 
     let found = access.or_else(|| {
         app.smart
             .refresh(token)
+            .map(|(record, _)| std::sync::Arc::new(record))
             .filter(|record| record.exp > now())
             .filter(|record| record.client_id == caller.client_id)
             .map(|record| (record, "refresh_token"))
@@ -443,11 +450,12 @@ pub fn revoke(app: &AppState, headers: &HeaderMap, body: &[u8]) -> Response {
         Ok(client) => client,
         Err(response) => return response,
     };
-    if let Some(record) = app
-        .smart
-        .token(&token)
-        .or_else(|| app.smart.refresh(&token))
-    {
+    let refresh = app.smart.refresh(&token);
+    if let Some(record) = app.smart.token(&token).or_else(|| {
+        refresh
+            .as_ref()
+            .map(|(record, _)| std::sync::Arc::new(record.clone()))
+    }) {
         if record.client_id != client.id {
             return oauth_error(
                 StatusCode::UNAUTHORIZED,
@@ -463,7 +471,10 @@ pub fn revoke(app: &AppState, headers: &HeaderMap, body: &[u8]) -> Response {
         );
     }
     app.smart.remove_token(&token);
-    app.smart.take_refresh(&token);
+    // A refresh token takes the access tokens issued from its grant with it.
+    if let Some((_, Some(family))) = app.smart.take_refresh(&token) {
+        app.smart.revoke_family(&family);
+    }
     json_response(StatusCode::OK, json!({"revoked": true}))
 }
 
@@ -658,17 +669,12 @@ pub fn register(app: &AppState, headers: &HeaderMap, body: &[u8]) -> Response {
     json_response(StatusCode::CREATED, body)
 }
 
-fn launcher_authenticated(
-    client: &Client,
-    headers: &HeaderMap,
-    params: &HashMap<String, String>,
-) -> bool {
+fn launcher_authenticated(client: &Client, headers: &HeaderMap) -> bool {
     if client.public {
         return false;
     }
-    let secret = basic_client(headers)
-        .and_then(|(_, secret)| secret)
-        .or_else(|| params.get("client_secret").cloned());
+    // From the Basic header only: a query string is logged and kept.
+    let secret = basic_client(headers).and_then(|(_, secret)| secret);
     secret.is_some_and(|got| client.secret_matches(&got))
 }
 
@@ -711,7 +717,7 @@ pub fn ehr_launch(app: &AppState, headers: &HeaderMap, raw_query: Option<&str>) 
     }
     let iss = issuer(app, headers);
     // Only an authenticated launcher may choose the context; everyone else gets the configured one.
-    let trusted = launcher_authenticated(&client, headers, &params);
+    let trusted = launcher_authenticated(&client, headers);
     let launcher_param = |name: &str| params.get(name).filter(|_| trusted);
     let patient = launcher_param("patient")
         .map(|value| normalize_patient_id(value))
@@ -850,6 +856,7 @@ fn token_authorization_code(
             sub: record.sub,
             nonce: record.nonce.clone(),
             ttl: ACCESS_TTL,
+            family: None,
         },
     )
 }
@@ -866,7 +873,17 @@ fn token_refresh(app: &AppState, headers: &HeaderMap, form: &HashMap<String, Str
             "refresh_token is required",
         );
     };
-    let Some(record) = app.smart.take_refresh(refresh) else {
+    // Checked before it is consumed, so a refused refresh leaves the token usable.
+    let Some((record, family)) = app.smart.refresh(refresh) else {
+        // A refresh token used a second time was copied: every token of its grant is revoked.
+        if let Some(family) = app.smart.used_refresh_family(refresh) {
+            app.smart.revoke_family(&family);
+            return oauth_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_grant",
+                "refresh token was already used",
+            );
+        }
         return oauth_error(
             StatusCode::BAD_REQUEST,
             "invalid_grant",
@@ -881,7 +898,6 @@ fn token_refresh(app: &AppState, headers: &HeaderMap, form: &HashMap<String, Str
         );
     }
     if record.client_id != client.id {
-        let _ = app.smart.put_refresh(refresh.clone(), record);
         return oauth_error(
             StatusCode::BAD_REQUEST,
             "invalid_grant",
@@ -900,6 +916,28 @@ fn token_refresh(app: &AppState, headers: &HeaderMap, form: &HashMap<String, Str
         }
         scopes = next;
     }
+    // A token held to the de-identified view stays held to it.
+    let deidentified = record
+        .scopes
+        .iter()
+        .chain(client.allowed_scopes.iter().flatten())
+        .any(|scope| scope == refhir_fhir::DEIDENTIFIED_SCOPE);
+    if deidentified
+        && !scopes
+            .iter()
+            .any(|scope| scope == refhir_fhir::DEIDENTIFIED_SCOPE)
+    {
+        scopes.push(refhir_fhir::DEIDENTIFIED_SCOPE.to_string());
+    }
+    let Some((record, _)) = app.smart.take_refresh(refresh) else {
+        return oauth_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_grant",
+            "refresh token was already used",
+        );
+    };
+    let family = family.unwrap_or_else(new_family);
+    app.smart.mark_refresh_used(refresh, &family, record.exp);
     let rotated_from = record.clone();
     let response = issue_tokens(
         app,
@@ -916,13 +954,36 @@ fn token_refresh(app: &AppState, headers: &HeaderMap, form: &HashMap<String, Str
                 .unwrap_or_else(|| "smart-user".to_string()),
             nonce: None,
             ttl: ACCESS_TTL,
+            family: Some(family.clone()),
         },
     );
     // The old refresh token was consumed; if the new one could not be stored, give it back.
     if response.status() == StatusCode::SERVICE_UNAVAILABLE {
-        let _ = app.smart.put_refresh(refresh.clone(), rotated_from);
+        let _ = app
+            .smart
+            .put_refresh(refresh.clone(), rotated_from, Some(family));
     }
     response
+}
+
+fn new_family() -> String {
+    format!("fam-{}", uuid::Uuid::new_v4())
+}
+
+/// The built-in `public` client as `[smart] public_client_scopes` limits it. `None` where that
+/// setting turns it off.
+fn limit_public(app: &AppState, mut client: Client) -> Option<Client> {
+    if client.id != "public" {
+        return Some(client);
+    }
+    match &app.config.smart_public_client_scopes {
+        None => Some(client),
+        Some(allowed) if allowed.is_empty() => None,
+        Some(allowed) => {
+            client.allowed_scopes = Some(allowed.clone());
+            Some(client)
+        }
+    }
 }
 
 fn token_client_credentials(
@@ -969,6 +1030,7 @@ fn token_client_credentials(
             sub: "backend".into(),
             nonce: None,
             ttl: BACKEND_TTL,
+            family: None,
         },
     )
 }
@@ -984,6 +1046,8 @@ struct TokenGrant {
     sub: String,
     nonce: Option<String>,
     ttl: u64,
+    /// The grant a refresh continues. A new grant starts one when it issues a refresh token.
+    family: Option<String>,
 }
 
 fn issue_tokens(
@@ -1000,6 +1064,7 @@ fn issue_tokens(
         sub,
         nonce,
         ttl,
+        family,
     } = grant;
     let issuer = issuer(app, headers);
     let now = now();
@@ -1069,6 +1134,24 @@ fn issue_tokens(
     if app.smart.put_token(access.clone(), record.clone()).is_err() {
         return storage_unavailable();
     }
+    let offline = scopes.iter().any(|scope| scope == "offline_access");
+    let refreshes = offline || scopes.iter().any(|scope| scope == "online_access");
+    let family = family.or_else(|| refreshes.then(new_family));
+    if let Some(family) = &family {
+        let refresh_exp = now
+            + if offline {
+                REFRESH_TTL
+            } else {
+                ONLINE_REFRESH_TTL
+            };
+        if app
+            .smart
+            .join_family(family, &access, false, refresh_exp.max(record.exp))
+            .is_err()
+        {
+            return storage_unavailable();
+        }
+    }
     attribute(&client.id, Some(sub.as_str()), fhir_user.as_deref());
     let mut body = json!({
         "access_token": access,
@@ -1091,14 +1174,22 @@ fn issue_tokens(
     if let Some(style) = &record.smart_style_url {
         body["smart_style_url"] = json!(style);
     }
-    if scopes
-        .iter()
-        .any(|scope| scope == "offline_access" || scope == "online_access")
-    {
+    if let (true, Some(family)) = (refreshes, &family) {
         let refresh = format!("rt-{}", uuid::Uuid::new_v4());
         let mut stored = record.clone();
-        stored.exp = now + REFRESH_TTL;
-        if app.smart.put_refresh(refresh.clone(), stored).is_err() {
+        stored.exp = now
+            + if offline {
+                REFRESH_TTL
+            } else {
+                ONLINE_REFRESH_TTL
+            };
+        let exp = stored.exp;
+        if app
+            .smart
+            .put_refresh(refresh.clone(), stored, Some(family.clone()))
+            .is_err()
+            || app.smart.join_family(family, &refresh, true, exp).is_err()
+        {
             return storage_unavailable();
         }
         body["refresh_token"] = json!(refresh);
@@ -1193,7 +1284,11 @@ fn authenticate_client_at(
             form.get("client_secret").cloned(),
         ),
     };
-    let Some(client) = app.smart.client(&id) else {
+    let Some(client) = app
+        .smart
+        .client(&id)
+        .and_then(|client| limit_public(app, client))
+    else {
         return Err(oauth_error(
             StatusCode::UNAUTHORIZED,
             "invalid_client",
@@ -1262,7 +1357,7 @@ fn introspect_authorized(
         record.fhir_user.as_deref(),
     );
     Some(Introspector {
-        client_id: record.client_id,
+        client_id: record.client_id.clone(),
         confidential: false,
     })
 }

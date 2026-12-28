@@ -82,10 +82,13 @@ mod composite_search;
 mod criteria;
 mod date_search;
 mod driving_index;
+mod history_pages;
 mod ingest_work;
 mod page_reads;
 mod quantity_units;
 mod reference_reads;
+mod search_caps;
+mod specialized_unions;
 mod total_count;
 
 fn patient(id: &str, active: bool, family: &str) -> Value {
@@ -3889,6 +3892,7 @@ fn a_bare_id_the_parameter_cannot_place_is_refused_and_says_what_to_send() {
         tx: &mut tx,
         catalog: &catalog,
         scopes: None,
+        patient: None,
     };
     let query = |value: String| [("focus", value)];
     assert_eq!(
@@ -15598,7 +15602,8 @@ fn a_summary_holds_only_what_the_callers_scopes_let_them_read() {
         "Patient/$summary",
         json!({
             "id": "p1",
-            "_readScopes": ["patient/Patient.rs", "patient/Condition.rs"]
+            "_readScopes": ["patient/Patient.rs", "patient/Condition.rs"],
+            "_patientCompartment": "Patient/p1"
         }),
     );
     let ids = entry_ids(&narrow);
@@ -15625,7 +15630,8 @@ fn a_summary_holds_only_what_the_callers_scopes_let_them_read() {
         "Patient/$everything",
         json!({
             "id": "p1",
-            "_readScopes": ["patient/Patient.rs", "patient/Condition.rs"]
+            "_readScopes": ["patient/Patient.rs", "patient/Condition.rs"],
+            "_patientCompartment": "Patient/p1"
         }),
     );
     let types: std::collections::BTreeSet<_> = everything["entry"]
@@ -15658,7 +15664,7 @@ fn a_summary_and_everything_hold_only_what_a_query_limited_scope_finds() {
     let summary = apply(
         harness,
         "Patient/$summary",
-        json!({"id": "p1", "_readScopes": scopes}),
+        json!({"id": "p1", "_readScopes": scopes, "_patientCompartment": "Patient/p1"}),
     );
     let ids = entry_ids(&summary);
     assert!(!ids.contains(&"Condition/c1".to_string()), "{ids:?}");
@@ -15666,7 +15672,7 @@ fn a_summary_and_everything_hold_only_what_a_query_limited_scope_finds() {
     let everything = apply(
         harness,
         "Patient/$everything",
-        json!({"id": "p1", "_readScopes": scopes}),
+        json!({"id": "p1", "_readScopes": scopes, "_patientCompartment": "Patient/p1"}),
     );
     let conditions: Vec<&str> = everything["entry"]
         .as_array()
@@ -16017,6 +16023,7 @@ fn a_card_holds_only_what_the_callers_scopes_let_them_read() {
     let harness = summary_ready();
     let mut args = card_args("p1", json!([credential_type("Immunization")]));
     args["_readScopes"] = json!(["patient/Patient.rs"]);
+    args["_patientCompartment"] = json!("Patient/p1");
     let issued = apply(harness, "Patient/$health-cards-issue", args);
     assert_eq!(issued["credentials"], json!([]));
 }

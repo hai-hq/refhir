@@ -9,11 +9,50 @@
 //! would have deadlocked on that too, so nothing does it today.
 
 use std::ops::{Deref, DerefMut};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::PersistError;
+
+/// How long a request waits for a free connection unless `REFHIR_DB_CHECKOUT_TIMEOUT` says.
+pub const DEFAULT_CHECKOUT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long a statement on a Postgres pool connection may run unless
+/// `REFHIR_DB_STATEMENT_TIMEOUT` says. A package install and a migration have no limit.
+pub const DEFAULT_STATEMENT_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// The longest wait for a free connection: `REFHIR_DB_CHECKOUT_TIMEOUT` in seconds, `0` for no
+/// limit, [`DEFAULT_CHECKOUT_TIMEOUT`] when it is not set.
+pub fn checkout_timeout() -> Option<Duration> {
+    static READ: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
+    *READ.get_or_init(|| seconds_from_env("REFHIR_DB_CHECKOUT_TIMEOUT", DEFAULT_CHECKOUT_TIMEOUT))
+}
+
+/// The longest a statement on a pool connection runs: `REFHIR_DB_STATEMENT_TIMEOUT` in seconds,
+/// `0` for no limit, [`DEFAULT_STATEMENT_TIMEOUT`] when it is not set.
+pub fn statement_timeout() -> Option<Duration> {
+    static READ: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
+    *READ.get_or_init(|| seconds_from_env("REFHIR_DB_STATEMENT_TIMEOUT", DEFAULT_STATEMENT_TIMEOUT))
+}
+
+fn seconds_from_env(name: &str, default: Duration) -> Option<Duration> {
+    let Ok(text) = std::env::var(name) else {
+        return Some(default);
+    };
+    match text.trim().parse::<u64>() {
+        Ok(0) => None,
+        Ok(seconds) => Some(Duration::from_secs(seconds)),
+        Err(_) => {
+            tracing::warn!(
+                target: "refhir",
+                "{name} must be a whole number of seconds, not `{text}`: using {}",
+                default.as_secs()
+            );
+            Some(default)
+        }
+    }
+}
 
 /// Counters a pool keeps. Exposed through `/healthz?verbose=1` and used for the load baseline.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -48,6 +87,10 @@ pub struct Pool<T> {
     state: Mutex<State<T>>,
     available: Condvar,
     max: usize,
+    /// Connections `get` leaves for `get_priority`.
+    reserved: AtomicUsize,
+    /// Longest wait for a connection, in milliseconds. 0 waits for as long as it takes.
+    timeout_ms: AtomicU64,
     make: Factory<T>,
     healthy: Health<T>,
     peak: AtomicU64,
@@ -74,6 +117,8 @@ impl<T> Pool<T> {
             }),
             available: Condvar::new(),
             max,
+            reserved: AtomicUsize::new(0),
+            timeout_ms: AtomicU64::new(0),
             make: Box::new(make),
             healthy: Box::new(healthy),
             peak: AtomicU64::new(0),
@@ -83,30 +128,91 @@ impl<T> Pool<T> {
         }
     }
 
-    /// Takes a connection, waiting if every one is in use.
+    /// Fails a checkout that waits longer than `timeout` with `PersistError::Unavailable`. `None`
+    /// waits for as long as it takes.
+    pub fn set_timeout(&self, timeout: Option<Duration>) {
+        let ms = timeout.map_or(0, |timeout| {
+            timeout.as_millis().clamp(1, u64::MAX as u128) as u64
+        });
+        self.timeout_ms.store(ms, Ordering::Relaxed);
+    }
+
+    /// Keeps `count` connections for `get_priority`: `get` takes one only while more than `count`
+    /// are free. Never all of them, so a pool of one is unchanged.
+    pub fn set_reserved(&self, count: usize) {
+        self.reserved
+            .store(count.min(self.max.saturating_sub(1)), Ordering::Relaxed);
+        self.available.notify_all();
+    }
+
+    /// Takes a connection, waiting if every one is in use, or every one but those reserved.
     pub fn get(&self) -> Result<PoolGuard<'_, T>, PersistError> {
+        self.checkout(self.reserved.load(Ordering::Relaxed), None)
+    }
+
+    /// Takes a connection, the reserved ones included.
+    pub fn get_priority(&self) -> Result<PoolGuard<'_, T>, PersistError> {
+        self.checkout(0, None)
+    }
+
+    /// [`Pool::get`], taking the most recently used idle connection that `prefer` accepts, if any.
+    pub fn get_preferring(
+        &self,
+        prefer: &dyn Fn(&T) -> bool,
+    ) -> Result<PoolGuard<'_, T>, PersistError> {
+        self.checkout(self.reserved.load(Ordering::Relaxed), Some(prefer))
+    }
+
+    /// [`Pool::get_priority`], preferring as [`Pool::get_preferring`] does.
+    pub fn get_priority_preferring(
+        &self,
+        prefer: &dyn Fn(&T) -> bool,
+    ) -> Result<PoolGuard<'_, T>, PersistError> {
+        self.checkout(0, Some(prefer))
+    }
+
+    fn checkout(
+        &self,
+        reserved: usize,
+        prefer: Option<&dyn Fn(&T) -> bool>,
+    ) -> Result<PoolGuard<'_, T>, PersistError> {
         let started = Instant::now();
+        let deadline = match self.timeout_ms.load(Ordering::Relaxed) {
+            0 => None,
+            ms => Some(started + Duration::from_millis(ms)),
+        };
         let mut waited = false;
         let mut state = self.state.lock().expect("pool");
         loop {
-            if let Some(conn) = state.idle.pop() {
-                state.in_use += 1;
-                self.note_checkout(state.in_use, waited, started);
-                return Ok(PoolGuard {
-                    pool: self,
-                    conn: Some(conn),
-                    broken: false,
-                });
+            let free = state.in_use + reserved < self.max;
+            if free {
+                let preferred = prefer.and_then(|prefer| state.idle.iter().rposition(prefer));
+                let conn = match preferred {
+                    Some(at) => Some(state.idle.remove(at)),
+                    None => state.idle.pop(),
+                };
+                if let Some(conn) = conn {
+                    state.in_use += 1;
+                    self.note_checkout(state.in_use, waited, started);
+                    return Ok(PoolGuard {
+                        pool: self,
+                        conn: Some(conn),
+                        broken: false,
+                    });
+                }
             }
-            if state.total < self.max {
+            if free && state.total < self.max {
                 state.total += 1;
+                state.in_use += 1;
                 drop(state);
                 // Opening a connection can take a while, so the pool lock is not held.
                 match (self.make)() {
                     Ok(conn) => {
-                        let mut state = self.state.lock().expect("pool");
-                        state.in_use += 1;
-                        self.note_checkout(state.in_use, waited, started);
+                        self.note_checkout(
+                            self.state.lock().expect("pool").in_use,
+                            waited,
+                            started,
+                        );
                         return Ok(PoolGuard {
                             pool: self,
                             conn: Some(conn),
@@ -116,13 +222,32 @@ impl<T> Pool<T> {
                     Err(err) => {
                         let mut state = self.state.lock().expect("pool");
                         state.total -= 1;
-                        self.available.notify_one();
+                        state.in_use -= 1;
+                        self.available.notify_all();
                         return Err(err);
                     }
                 }
             }
             waited = true;
-            state = self.available.wait(state).expect("pool wait");
+            state = match deadline {
+                None => self.available.wait(state).expect("pool wait"),
+                Some(deadline) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        self.waits.fetch_add(1, Ordering::Relaxed);
+                        self.wait_ns
+                            .fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                        return Err(PersistError::Unavailable(format!(
+                            "no database connection was free within {} ms",
+                            (deadline - started).as_millis()
+                        )));
+                    }
+                    self.available
+                        .wait_timeout(state, deadline - now)
+                        .expect("pool wait")
+                        .0
+                }
+            };
         }
     }
 
@@ -164,7 +289,13 @@ impl<T> Pool<T> {
         } else {
             state.total -= 1;
         }
-        self.available.notify_one();
+        // Every waiter looks: one that may not take a reserved connection must not swallow the
+        // wake-up of one that may.
+        if self.reserved.load(Ordering::Relaxed) > 0 {
+            self.available.notify_all();
+        } else {
+            self.available.notify_one();
+        }
     }
 }
 
@@ -273,6 +404,52 @@ mod tests {
         let replacement = pool.get().unwrap();
         assert_eq!(*replacement, 1);
         assert_eq!(made.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn a_checkout_that_waits_too_long_fails_and_says_the_database_is_unavailable() {
+        let (pool, _) = counter_pool(1);
+        pool.set_timeout(Some(Duration::from_millis(50)));
+        let held = pool.get().unwrap();
+        let started = Instant::now();
+        let err = match pool.get() {
+            Ok(_) => panic!("a second connection from a pool of one"),
+            Err(err) => err,
+        };
+        assert!(matches!(err, PersistError::Unavailable(_)), "{err}");
+        assert!(started.elapsed() >= Duration::from_millis(50));
+        assert!(started.elapsed() < Duration::from_secs(5));
+        drop(held);
+        assert!(pool.get().is_ok());
+    }
+
+    #[test]
+    fn a_reserved_connection_is_left_for_priority_checkouts() {
+        let (pool, _) = counter_pool(2);
+        pool.set_reserved(1);
+        pool.set_timeout(Some(Duration::from_millis(30)));
+        let read = pool.get().unwrap();
+        assert!(pool.get().is_err(), "the last connection is reserved");
+        let write = pool.get_priority().unwrap();
+        drop(read);
+        assert!(pool.get().is_err(), "one free is the one reserved");
+        drop(write);
+        assert!(pool.get().is_ok());
+        // A pool of one has nothing to reserve.
+        let (single, _) = counter_pool(1);
+        single.set_reserved(1);
+        assert!(single.get().is_ok());
+    }
+
+    #[test]
+    fn a_preferred_idle_connection_is_taken_before_the_newest() {
+        let (pool, _) = counter_pool(3);
+        let held: Vec<_> = (0..3).map(|_| pool.get().unwrap()).collect();
+        drop(held);
+        let first = pool.get_preferring(&|conn| *conn == 0).unwrap();
+        let second = pool.get_priority_preferring(&|conn| *conn == 1).unwrap();
+        let newest = pool.get_preferring(&|_| false).unwrap();
+        assert_eq!((*first, *second, *newest), (0, 1, 2));
     }
 
     #[test]

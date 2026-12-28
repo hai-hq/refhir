@@ -137,12 +137,7 @@ fn open_tag(tag: &str, open: &mut Vec<String>, roots: &mut usize) -> bool {
         if key.starts_with("on") {
             return false;
         }
-        if matches!(key.as_str(), "href" | "src")
-            && value
-                .trim_start()
-                .to_ascii_lowercase()
-                .starts_with("javascript:")
-        {
+        if matches!(key.as_str(), "href" | "src") && runs_script(value) {
             return false;
         }
     }
@@ -150,6 +145,77 @@ fn open_tag(tag: &str, open: &mut Vec<String>, roots: &mut usize) -> bool {
         open.push(name);
     }
     true
+}
+
+/// Whether a link runs script, as a browser reads it: entities decoded, and ASCII whitespace and
+/// control characters dropped.
+fn runs_script(value: &str) -> bool {
+    let scheme: String = decode_entities(value)
+        .chars()
+        .filter(|ch| !(ch.is_ascii_whitespace() || ch.is_ascii_control()))
+        .take(16)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    ["javascript:", "vbscript:"]
+        .iter()
+        .any(|bad| scheme.starts_with(bad))
+}
+
+/// `text` with its character references and the named entities a scheme can hide behind decoded.
+fn decode_entities(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find('&') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at + 1..];
+        let (decoded, end) = if let Some(number) = rest.strip_prefix('#') {
+            let (hex, digits) = match number.strip_prefix(['x', 'X']) {
+                Some(digits) => (true, digits),
+                None => (false, number),
+            };
+            let len = digits
+                .bytes()
+                .take_while(|byte| {
+                    if hex {
+                        byte.is_ascii_hexdigit()
+                    } else {
+                        byte.is_ascii_digit()
+                    }
+                })
+                .count();
+            let code = u32::from_str_radix(&digits[..len], if hex { 16 } else { 10 }).ok();
+            let end = rest.len() - digits.len() + len;
+            (
+                code.map(|code| char::from_u32(code).unwrap_or('\u{fffd}')),
+                end,
+            )
+        } else {
+            let end = rest.bytes().take_while(u8::is_ascii_alphanumeric).count();
+            let name = &rest[..end];
+            let decoded = match name {
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                "colon" => Some(':'),
+                "Tab" => Some('\t'),
+                "NewLine" => Some('\n'),
+                _ => None,
+            };
+            (decoded, end)
+        };
+        match decoded {
+            Some(ch) => {
+                out.push(ch);
+                rest = &rest[end..];
+                rest = rest.strip_prefix(';').unwrap_or(rest);
+            }
+            None => out.push('&'),
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// The `name="value"` pairs of a tag, names in lower case. `None` when one is not quoted, which
@@ -226,6 +292,28 @@ mod tests {
         assert!(!html_checks(&div("<p onclick=\"go()\">text</p>")));
         assert!(!html_checks(&div("<a href=\"javascript:go()\">text</a>")));
         assert!(!html_checks(&div("<a href=\" JavaScript:go()\">text</a>")));
+    }
+
+    #[test]
+    fn a_script_link_hidden_by_entities_or_whitespace_is_refused() {
+        for href in [
+            "&#106;avascript:go()",
+            "&#x6A;avascript:go()",
+            "&#0000106avascript:go()",
+            "java&#9;script:go()",
+            "java\tscript:go()",
+            "java&Tab;script&colon;go()",
+            "\u{1}javascript:go()",
+            "jav&#x0A;ascript:go()",
+            "vbscript:go()",
+        ] {
+            let link = format!("<a href=\"{href}\">text</a>");
+            assert!(!html_checks(&div(&link)), "{href}");
+        }
+        assert!(html_checks(&div(
+            "<a href=\"https://example.org/?a=1&amp;b=2\">t</a>"
+        )));
+        assert!(html_checks(&div("<a href=\"#javascript\">text</a>")));
     }
 
     #[test]
