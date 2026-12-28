@@ -96,8 +96,9 @@ helm install refhir ./deploy/helm/refhir \
 - Clients may send `X-Refhir-Min-Ts` with the `X-Refhir-Commit-Ts` they last saw (the Go and
   TypeScript clients do this on their own) to read their own writes from a replica.
 - Without `smart.enabled` a pod refuses to start, since anyone who reaches it could change every
-  resource, unless `server.allowUnauthenticated=true` says a gateway in front decides who gets
-  through.
+  resource, unless `REFHIR_GATEWAY_TOKENS` in `secretEnv` gives it the secret of the gateway in front
+  ([Gateway tokens](../../../docs/configuration.md#gateway-tokens)), or
+  `server.allowUnauthenticated=true` says that the network lets only a gateway through.
 - With `smart.enabled`, set `REFHIR_SMART_DCR_TOKEN` and `REFHIR_SMART_CONFIDENTIAL_SECRET` in
   `secretEnv`. Every pod must use the same values, and a pod refuses to start without them. Every
   pod must also use the same signing key passphrase.

@@ -39,10 +39,13 @@ use uuid::Uuid;
 
 use crate::http::{fhir_json_public, AppState, ServerConfig};
 
+mod hooks;
 mod outbox;
 
+pub use hooks::HookOrigin;
 pub use outbox::HookRetry;
 
+use hooks::Hooks;
 use outbox::Outbox;
 
 /// `kind` of the rows written for `$export`.
@@ -485,7 +488,10 @@ pub fn attach(
         }),
         outbox: Outbox::default(),
         ended: AtomicBool::new(false),
-        hooks: hook_agent(config.subscription_private_endpoints),
+        hooks: Hooks::new(
+            config.subscription_private_endpoints,
+            &config.subscription_allowed_endpoints,
+        ),
         retry: config.subscription_retry,
         saved: Mutex::new(Saved::default()),
         health,
@@ -2137,8 +2143,8 @@ struct Relay {
     outbox: Outbox,
     /// Whether the server these belong to is no longer served.
     ended: AtomicBool,
-    /// What sends the notifications (see [`hook_agent`]).
-    hooks: ureq::Agent,
+    /// What sends the notifications.
+    hooks: Hooks,
     retry: HookRetry,
     /// What was last written to `feed_checkpoints`, and when.
     saved: Mutex<Saved>,
@@ -2373,22 +2379,6 @@ fn http_agent() -> &'static ureq::Agent {
     AGENT.get_or_init(|| agent(5))
 }
 
-/// The agent for notifications. It does not follow redirects: a notification that is redirected
-/// has not been delivered, a 301, 302 or 303 would turn the POST into a GET the receiver never
-/// sees as one, and the headers (which can hold a credential) must not follow it to another host.
-///
-/// Unless `private` is set, it connects only to public addresses. The check is made on the
-/// addresses the name resolves to as it connects, so a name that resolves to a private address
-/// (or to a public one when it is written and a private one later) is refused all the same.
-fn hook_agent(private: bool) -> ureq::Agent {
-    let builder = ureq::AgentBuilder::new().timeout(HTTP_TIMEOUT).redirects(0);
-    if private {
-        builder.build()
-    } else {
-        builder.resolver(PublicOnly).build()
-    }
-}
-
 /// Resolves a name to its public addresses only, and fails where it has none.
 struct PublicOnly;
 
@@ -2458,13 +2448,16 @@ pub(crate) fn is_public(ip: std::net::IpAddr) -> bool {
 }
 
 fn http_post(
-    agent: &ureq::Agent,
+    hooks: &Hooks,
     url: &str,
     headers: &[(String, String)],
     event: &str,
     body: &str,
 ) -> Result<(), String> {
-    let mut request = agent.post(url).set(EVENT_HEADER, event);
+    let Some(request) = hooks.post(url) else {
+        return Err("the endpoint is not an http or https URL".to_string());
+    };
+    let mut request = request.set(EVENT_HEADER, event);
     // The client compares header names case-sensitively, so a `content-type` entry would not
     // replace this one and both would be sent.
     if !body.is_empty()
@@ -2486,9 +2479,6 @@ fn http_post(
             ureq::Error::Status(status, _) => format!("hook status {status}"),
             _ => "the endpoint did not answer as HTTP".to_string(),
         },
-        ureq::ErrorKind::InvalidUrl | ureq::ErrorKind::UnknownScheme => {
-            "the endpoint is not an http or https URL".to_string()
-        }
         // What the client says of a connection that failed (refused, timed out, reset, no such
         // name) tells whoever reads the Subscription what is listening where, so it says only
         // that the endpoint was not reached.
@@ -2520,7 +2510,7 @@ mod tests {
     #[test]
     fn https_endpoints_are_attempted() {
         let err = http_post(
-            &hook_agent(true),
+            &Hooks::new(true, &[]),
             "https://127.0.0.1:1/hook",
             &[],
             "1/Patient/p/_history/1",
@@ -2540,13 +2530,19 @@ mod tests {
             "http://[::ffff:127.0.0.1]:1/",
             "http://localhost:1/",
         ] {
-            let err = http_post(&hook_agent(false), url, &[], "1/Patient/p/_history/1", "{}")
-                .unwrap_err();
+            let err = http_post(
+                &Hooks::new(false, &[]),
+                url,
+                &[],
+                "1/Patient/p/_history/1",
+                "{}",
+            )
+            .unwrap_err();
             assert_eq!(err, NOT_PUBLIC, "{url}");
         }
         // Where private addresses are allowed, a port nobody listens on is only "not reached".
         let err = http_post(
-            &hook_agent(true),
+            &Hooks::new(true, &[]),
             "http://127.0.0.1:1/hook",
             &[],
             "1/Patient/p/_history/1",
@@ -2646,7 +2642,8 @@ mod tests {
     #[test]
     fn a_redirected_notification_is_not_delivered() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}/hook", listener.local_addr().unwrap());
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let url = format!("{origin}/hook");
         std::thread::spawn(move || {
             // Answers every connection, so a client that followed the redirect would find one.
             while let Ok((mut stream, _)) = listener.accept() {
@@ -2665,7 +2662,7 @@ mod tests {
         });
         let headers = [("X-Api-Key".to_string(), "secret".to_string())];
         let err = http_post(
-            &hook_agent(true),
+            &Hooks::new(false, &[HookOrigin::parse(&origin).unwrap()]),
             &url,
             &headers,
             "1/Patient/p/_history/1",

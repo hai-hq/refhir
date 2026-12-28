@@ -308,6 +308,9 @@ pub struct ServerSection {
     /// Serve without SMART on an address other than loopback. See `[server]
     /// allow_unauthenticated` in `refhir.toml.example`.
     pub allow_unauthenticated: Option<bool>,
+    /// The secrets a gateway in front sends, any one of which a request needs. See `[server]
+    /// gateway_tokens` in `refhir.toml.example`.
+    pub gateway_tokens: Option<Vec<String>>,
     /// The most threads that run blocking work at once. See `[server] max_blocking_threads` in
     /// `refhir.toml.example`.
     pub max_blocking_threads: Option<usize>,
@@ -682,6 +685,8 @@ pub struct FeaturesSection {
     pub sdc_archiver: Option<bool>,
     /// `[features] subscription_private_endpoints` in `refhir.toml.example`.
     pub subscription_private_endpoints: Option<bool>,
+    /// `[features] subscription_allowed_endpoints` in `refhir.toml.example`.
+    pub subscription_allowed_endpoints: Option<Vec<String>>,
 }
 
 /// `[subscriptions]`: how a failed rest-hook notification is tried again.
@@ -849,6 +854,8 @@ pub struct ResolvedConfig {
     pub sdc_archiver: bool,
     /// Whether a Subscription's rest-hook may send to a loopback or private address.
     pub subscription_private_endpoints: bool,
+    /// The origins a rest-hook may send to though they are at such an address.
+    pub subscription_allowed_endpoints: Vec<refhir_server::HookOrigin>,
     /// How a failed rest-hook notification is tried again.
     pub subscription_retry: refhir_server::HookRetry,
     /// Matches on the page of a search that names no `_count`; 0 is every match.
@@ -860,6 +867,8 @@ pub struct ResolvedConfig {
     /// Start without SMART on an address other than loopback, where a gateway in front decides
     /// who gets through.
     pub allow_unauthenticated: bool,
+    /// The secrets of the gateway in front: a request without one of them is refused.
+    pub gateway_tokens: Option<refhir_server::GatewayTokens>,
     /// Store signing keys in the database without a passphrase on a bind other than loopback.
     pub allow_unencrypted_signing_key: bool,
     /// The cap on the runtime's blocking threads.
@@ -919,11 +928,13 @@ impl ResolvedConfig {
             trace_engine: false,
             sdc_archiver: false,
             subscription_private_endpoints: false,
+            subscription_allowed_endpoints: Vec::new(),
             subscription_retry: refhir_server::HookRetry::default(),
             default_page_size: refhir_server::DEFAULT_PAGE_SIZE,
             max_request_bytes: refhir_server::DEFAULT_MAX_REQUEST_BYTES,
             max_assumptions: refhir_server::DEFAULT_MAX_ASSUMPTIONS,
             allow_unauthenticated: false,
+            gateway_tokens: None,
             allow_unencrypted_signing_key: false,
             max_blocking_threads: DEFAULT_MAX_BLOCKING_THREADS,
             blocking_keep_alive: DEFAULT_BLOCKING_KEEP_ALIVE,
@@ -972,6 +983,15 @@ impl ResolvedConfig {
         }
         if let Some(allow) = file.server.allow_unauthenticated {
             self.allow_unauthenticated = allow;
+        }
+        if let Some(tokens) = &file.server.gateway_tokens {
+            self.gateway_tokens = match tokens.as_slice() {
+                [] => None,
+                tokens => Some(
+                    refhir_server::GatewayTokens::new(tokens)
+                        .map_err(|err| format!("[server] gateway_tokens: {err}"))?,
+                ),
+            };
         }
         if let Some(bytes) = file.server.max_request_bytes {
             if bytes == 0 {
@@ -1166,6 +1186,20 @@ impl ResolvedConfig {
         }
         if let Some(v) = file.features.subscription_private_endpoints {
             self.subscription_private_endpoints = v;
+        }
+        if let Some(origins) = &file.features.subscription_allowed_endpoints {
+            self.subscription_allowed_endpoints = origins
+                .iter()
+                .enumerate()
+                .map(|(at, origin)| {
+                    refhir_server::HookOrigin::parse(origin).map_err(|err| {
+                        format!(
+                            "[features] subscription_allowed_endpoints: entry {} {err}",
+                            at + 1
+                        )
+                    })
+                })
+                .collect::<Result<_, _>>()?;
         }
         let retry = &file.subscriptions;
         if let Some(attempts) = retry.retry_attempts {
@@ -1629,6 +1663,19 @@ pub fn apply_env(cfg: &mut ResolvedConfig) -> Result<(), String> {
         cfg.allow_unauthenticated =
             matches!(value.to_ascii_lowercase().as_str(), "1" | "true" | "yes");
     }
+    // Set but empty is not "unset": it is what a secret that was not filled in looks like, and the
+    // server would start without asking for one.
+    let tokens = match secret_env("REFHIR_GATEWAY_TOKENS")? {
+        None => std::env::var("REFHIR_GATEWAY_TOKENS").ok(),
+        tokens => tokens,
+    };
+    if let Some(list) = tokens {
+        let tokens: Vec<&str> = list.split(',').map(str::trim).collect();
+        cfg.gateway_tokens = Some(
+            refhir_server::GatewayTokens::new(&tokens)
+                .map_err(|err| format!("REFHIR_GATEWAY_TOKENS: {err}"))?,
+        );
+    }
     if let Some(value) = env_value("REFHIR_ALLOW_UNENCRYPTED_SIGNING_KEY") {
         cfg.allow_unencrypted_signing_key =
             matches!(value.to_ascii_lowercase().as_str(), "1" | "true" | "yes");
@@ -1779,6 +1826,14 @@ fn secrets_in(file: &FileConfig) -> Vec<&'static str> {
         .is_some_and(postgres_url_has_password)
     {
         found.push("[database] postgres_url");
+    }
+    if file
+        .server
+        .gateway_tokens
+        .as_ref()
+        .is_some_and(|tokens| !tokens.is_empty())
+    {
+        found.push("[server] gateway_tokens");
     }
     if file.smart.dcr_token.is_some() {
         found.push("[smart] dcr_token");
@@ -2117,6 +2172,68 @@ mod tests {
         apply_env(&mut cfg).unwrap();
         assert!(!cfg.allow_unauthenticated);
         std::env::remove_var("REFHIR_ALLOW_UNAUTHENTICATED");
+    }
+
+    #[test]
+    fn a_bad_entry_in_the_list_of_subscription_endpoints_is_refused() {
+        let apply = |text: &str| {
+            let file: FileConfig = toml::from_str(text).unwrap();
+            let mut cfg = ResolvedConfig::defaults();
+            cfg.apply_file(&file)
+                .map(|_| cfg.subscription_allowed_endpoints.len())
+        };
+        assert_eq!(apply(""), Ok(0));
+        let list = "[features]\nsubscription_allowed_endpoints = [\"http://ops.internal:3301\"";
+        assert_eq!(apply(&format!("{list}]\n")), Ok(1));
+        let err = apply(&format!("{list}, \"http://ops.internal:3301/hooks\"]\n")).unwrap_err();
+        assert!(
+            err.contains("[features] subscription_allowed_endpoints: entry 2"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn gateway_tokens_come_from_the_file_then_the_environment_and_bad_ones_are_refused() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::remove_var("REFHIR_GATEWAY_TOKENS");
+        let count = |cfg: &ResolvedConfig| cfg.gateway_tokens.as_ref().map(|t| t.count());
+        assert_eq!(count(&ResolvedConfig::defaults()), None);
+        assert_eq!(count(&resolved("[server]\ngateway_tokens = []\n")), None);
+        let mut cfg = resolved("[server]\ngateway_tokens = [\"a-token-of-the-file\"]\n");
+        assert_eq!(count(&cfg), Some(1));
+        apply_env(&mut cfg).unwrap();
+        assert_eq!(count(&cfg), Some(1), "no variable leaves the file's");
+        std::env::set_var(
+            "REFHIR_GATEWAY_TOKENS",
+            "first-token-of-two, second-token-of-two\n",
+        );
+        apply_env(&mut cfg).unwrap();
+        assert_eq!(count(&cfg), Some(2));
+        assert!(!format!("{cfg:?}").contains("token-of-two"), "{cfg:?}");
+        // A variable that was left empty does not turn the check off without a word.
+        for bad in ["", "short", "first-token-of-two,"] {
+            std::env::set_var("REFHIR_GATEWAY_TOKENS", bad);
+            let err = apply_env(&mut ResolvedConfig::defaults()).unwrap_err();
+            assert!(
+                err.contains("REFHIR_GATEWAY_TOKENS") && err.contains("16 characters"),
+                "{bad}: {err}"
+            );
+        }
+        // Left empty, it does not hide the file that holds them.
+        let path = std::env::temp_dir().join(format!("refhir-gateway-{}", std::process::id()));
+        fs::write(&path, "first-token-of-two,second-token-of-two\n").unwrap();
+        std::env::set_var("REFHIR_GATEWAY_TOKENS", "");
+        std::env::set_var("REFHIR_GATEWAY_TOKENS_FILE", &path);
+        let mut cfg = ResolvedConfig::defaults();
+        let applied = apply_env(&mut cfg);
+        std::env::remove_var("REFHIR_GATEWAY_TOKENS_FILE");
+        std::env::remove_var("REFHIR_GATEWAY_TOKENS");
+        fs::remove_file(&path).ok();
+        applied.unwrap();
+        assert_eq!(count(&cfg), Some(2));
+        let short: FileConfig = toml::from_str("[server]\ngateway_tokens = [\"short\"]\n").unwrap();
+        let err = ResolvedConfig::defaults().apply_file(&short).unwrap_err();
+        assert!(err.contains("[server] gateway_tokens"), "{err}");
     }
 
     #[test]
@@ -2480,13 +2597,14 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("refhir-config-mode-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("refhir.toml");
-        let with_secret = "[smart]\nconfidential_secret = \"s3cret-value\"\n";
+        let with_secret = "[server]\ngateway_tokens = [\"s3cret-value-of-the-gateway\"]\n\
+                           [smart]\nconfidential_secret = \"s3cret-value\"\n";
         fs::write(&path, with_secret).unwrap();
         let file: FileConfig = toml::from_str(with_secret).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
         let warnings = file_warnings(&path, &file);
         assert_eq!(warnings.len(), 1, "{warnings:?}");
-        assert!(warnings[0].contains("[smart] confidential_secret"));
+        assert!(warnings[0].contains("[server] gateway_tokens, [smart] confidential_secret"));
         assert!(
             !warnings[0].contains("s3cret-value"),
             "the value is never said"

@@ -618,6 +618,7 @@ async fn serve(stream: Arc<CommitStream>, socket: WebSocket) {
 pub struct CommitFollower {
     url: String,
     secret: String,
+    gateway_tokens: Option<crate::GatewayTokens>,
     follower: String,
     all: bool,
     tenants: RwLock<HashSet<Option<String>>>,
@@ -719,10 +720,17 @@ pub fn stream_url(primary_url: &str) -> Result<String, String> {
 impl CommitFollower {
     /// A follower of the primary at `primary_url`: of every tenant (`all`), or of the tenants
     /// that [`CommitFollower::source`] is asked for.
-    pub fn new(primary_url: &str, secret: &str, all: bool) -> Result<Arc<Self>, String> {
+    /// `gateway_tokens` are what the primary's listener asks for before the secret, if anything.
+    pub fn new(
+        primary_url: &str,
+        secret: &str,
+        gateway_tokens: Option<crate::GatewayTokens>,
+        all: bool,
+    ) -> Result<Arc<Self>, String> {
         Ok(Arc::new(Self {
             url: stream_url(primary_url)?,
             secret: secret.to_string(),
+            gateway_tokens,
             follower: uuid::Uuid::new_v4().to_string(),
             all,
             tenants: RwLock::new(HashSet::new()),
@@ -925,6 +933,11 @@ async fn connect_once(follower: &CommitFollower) -> Result<(), String> {
             .parse()
             .map_err(|_| "the cluster secret is not a valid header value".to_string())?,
     );
+    if let Some(tokens) = &follower.gateway_tokens {
+        request
+            .headers_mut()
+            .insert(crate::GATEWAY_HEADER, tokens.own().clone());
+    }
     let (mut socket, _) = tokio::time::timeout(
         Duration::from_secs(10),
         tokio_tungstenite::connect_async(request),

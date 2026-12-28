@@ -16,7 +16,9 @@ Other users of the same machine can see command-line flags in the process list. 
 
 `[server].default_page_size` (or `REFHIR_DEFAULT_PAGE_SIZE`, and it has no CLI flag) is how many matches a search `GET` returns on a page when it names no `_count`: 100 by default, and `0` returns every match in one response. See [FHIR API](fhir-api.md#search).
 
-`[server].allow_unauthenticated` (or `REFHIR_ALLOW_UNAUTHENTICATED=1`, and it has no CLI flag) lets the server start without SMART on a bind other than loopback. Without SMART every request may read, change and delete every resource, so the server refuses to start that way unless this says a gateway in front decides who gets through; it then warns at start-up. Off by default. The container image listens on `0.0.0.0`, so running it without SMART needs this too: publish the port on `127.0.0.1` (`-p 127.0.0.1:8080:8080`) unless something in front authenticates. A host that serves every tenant (`--all-tenants`) without `--smart` needs this too, because a tenant created without `"smart"` has SMART off. A host started with `--smart` refuses to create a tenant with `"smart": false` unless this is set. It also does not serve an existing tenant that has SMART off. That tenant answers `503` until you set this.
+`[server].allow_unauthenticated` (or `REFHIR_ALLOW_UNAUTHENTICATED=1`, and it has no CLI flag) lets the server start without SMART on a bind other than loopback. Without SMART every request may read, change and delete every resource, so the server refuses to start that way unless this says a gateway in front decides who gets through; it then warns at start-up. Off by default. The container image listens on `0.0.0.0`, so running it without SMART needs this too: publish the port on `127.0.0.1` (`-p 127.0.0.1:8080:8080`) unless something in front authenticates. Where a gateway is what lets this be safe, give the server a gateway token (below) instead: it then starts without this setting. A host that serves every tenant (`--all-tenants`) without `--smart` needs one of the two as well, because a tenant created without `"smart"` has SMART off. A host started with `--smart` and neither of them refuses to create a tenant with `"smart": false`, and does not serve an existing tenant that has SMART off: that tenant answers `503` until you set one.
+
+`[server].gateway_tokens` (or `REFHIR_GATEWAY_TOKENS`, a comma-separated list, and it has no CLI flag) are the secrets of a gateway in front of the server. With any set, every request to the FHIR listener must carry one of them in the `X-Refhir-Gateway-Token` header. See [Gateway tokens](#gateway-tokens).
 
 `[smart].allow_unencrypted_signing_key` (or `REFHIR_ALLOW_UNENCRYPTED_SIGNING_KEY=1`, and it has no CLI flag) lets the server store its signing keys in the database without `REFHIR_SIGNING_KEY_PASSPHRASE`. With SMART on, or on a host that serves every tenant, a server on a bind other than loopback refuses to start without the passphrase unless this is set. Off by default.
 
@@ -56,6 +58,53 @@ To keep the pseudonyms of the de-identified feed the same after a restart, set `
 feed_endpoint = true
 view = "full"
 ```
+
+## Gateway tokens
+
+A server without SMART trusts the gateway in front of it to decide who may do what. By itself it knows
+that gateway only by where it is on the network, so one wrong firewall rule opens every record. A
+gateway token is a secret that the gateway adds to each request and nobody else has:
+
+```bash
+export REFHIR_GATEWAY_TOKENS=$(openssl rand -hex 32)
+```
+
+or, in the file, `[server] gateway_tokens = ["…"]`. The variable replaces the file's list, and
+`REFHIR_GATEWAY_TOKENS_FILE` names a file that holds what the variable would. Treat the token as a
+database password and prefer either of the two.
+
+- **What needs it.** Everything the listener answers: REST, `/metadata` and discovery, GraphQL, MCP,
+  `/sync` and Subscription WebSocket upgrades, a replica's commit stream, and the admin API when it
+  has no listener of its own. A request without a right token gets `401` and an `OperationOutcome`
+  that is the same whatever it asked for, so it does not say which tenants, types or records there are.
+- **What does not.** The process's own `/livez`, `/readyz` and `/healthz`, for probes and load
+  balancers. On a host that serves every tenant, a tenant's own probes (`/t/{tenant}/healthz`) need
+  the token, since their answer says whether there is such a tenant. A separate admin listener
+  (`[tenants] admin_bind`) is not the FHIR listener and asks only for the admin token.
+- **What it is not.** It says that a request came through the gateway, not who is calling. SMART, the
+  admin token and the cluster secret are checked as before, and a client's `Authorization` header is
+  left alone. The gateway must remove any `X-Refhir-Gateway-Token` its own callers send. The token
+  crosses the network with each request, so use TLS, or a network you trust, between the two.
+- **Its form.** 16 characters or more, ASCII, with no space or comma. The server does not start with
+  one that is not, or with a `REFHIR_GATEWAY_TOKENS` that is set and empty. It compares tokens in
+  constant time and never logs one. Refused requests are counted in the log, at most once a minute.
+
+**To replace a token with no stop,** have both accepted for a while: add the new one after the old
+one and restart each process, change the gateway to send the new one, then take the old one out.
+
+**With replicas,** give every process the tokens. A replica sends the first of its own list to its
+primary, with the writes it forwards, `/sync` mutations, tenant changes and the commit stream. So when
+you take the old token out, restart the replicas before the primary.
+
+## Subscription endpoints (`[features]`)
+
+A Subscription's `rest-hook` sends only to public addresses. These settings, in the file only, say
+what else it may reach. See [Subscriptions](fhir-api.md#subscriptions).
+
+| Key | Default | Meaning |
+|---|---|---|
+| `subscription_allowed_endpoints` | `[]` | Origins (`"http://ops.internal:3301"`: scheme, host and port, compared exactly) that are sent to though they are at a private address. This is the one to use for receivers on your own network. An entry that is not an origin stops the start |
+| `subscription_private_endpoints` | `false` | Send to any address at all, so whoever may write a Subscription can have the server call whatever the server can reach |
 
 ## Subscription retries (`[subscriptions]`)
 
@@ -269,7 +318,7 @@ Read when the process is started with `--all-tenants`. See
 | `path_prefix` | `"/t"` | Tenants are at `{path_prefix}/{tenant}/…`. `""` turns it off |
 | `domain` | none | Tenants are at `{tenant}.{domain}` |
 | `public_url` | `--public-url` | Each tenant's address: `https://{tenant}.fhir.example.com`, or `https://fhir.example.com/t/{tenant}`, or a base the path prefix is added to. Required unless the bind is loopback. A tenant given an address of its own over the admin API is reached at that instead ([a tenant's own address](clustering.md#a-tenants-own-address)); Health Cards a tenant issued before its address changed still name the old one as `iss` |
-| `admin_token` | none | Bearer token of the admin API, 16 characters or more; prefer `REFHIR_ADMIN_TOKEN`. Without one the admin API refuses everything |
+| `admin_token` | none | Bearer token of the admin API, 16 characters or more; prefer `REFHIR_ADMIN_TOKEN`. Without one the admin API refuses everything. On the public listener a [gateway token](#gateway-tokens), if set, is needed as well |
 | `admin_bind` | none | A listener of its own for `/admin` and the probes; `/admin` is then not served on the public listener |
 | `allow_row_security_bypass` | `false` | Let an all-tenants host run as a superuser or `BYPASSRLS` role, which row-level security does not bind (`REFHIR_ALLOW_ROW_SECURITY_BYPASS`) |
 | `connections_per_tenant` | half of `--db-pool` | Pool connections one tenant may hold at once |
