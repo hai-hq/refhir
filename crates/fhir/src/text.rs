@@ -10,17 +10,18 @@
 //!
 //! The rows only find candidates: a search checks each candidate in memory, so the answer is exact.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::sync::RwLock;
 
 use refhir_database::{CommitError, Database, IndexPut};
 use refhir_fhirpath::{Host, Model};
 use refhir_persistence::PersistenceGlobalKey;
-use refhir_types::{IndexId, Interval, Order, TabletId};
+use refhir_types::{IndexId, Interval, TabletId};
 use serde_json::Value;
 use unicode_normalization::char::is_combining_mark;
 use unicode_normalization::UnicodeNormalization;
 
+use crate::backfill::{DocumentIds, Limits, StoredKeys};
 use crate::catalog::{Catalog, ResourceModel, SearchParam};
 use crate::error::FhirError;
 use crate::extract::{narrative_text, strip_tags, Extractor};
@@ -344,6 +345,21 @@ pub fn start_text_rows(
     on: bool,
     writer: bool,
 ) -> Result<(), FhirError> {
+    let limits = Limits {
+        batch: BUILD_BATCH,
+        ..Limits::default()
+    };
+    start_text_rows_within(db, catalog, on, writer, limits)
+}
+
+/// [`start_text_rows`], with a build that keeps within the given limits.
+pub fn start_text_rows_within(
+    db: &Database,
+    catalog: &RwLock<Catalog>,
+    on: bool,
+    writer: bool,
+    limits: Limits,
+) -> Result<(), FhirError> {
     let (version, built) = stored_state(db)?;
     let current = built && version == TEXT_ROWS_VERSION;
     if !writer {
@@ -387,7 +403,7 @@ pub fn start_text_rows(
         .collect();
     let mut written = 0;
     for type_name in types {
-        written += build_type(db, catalog, &type_name)?;
+        written += build_type(db, catalog, &type_name, limits)?;
     }
     store_state(db, true)?;
     catalog.write().expect("catalog").set_text_rows(TextRows {
@@ -402,65 +418,76 @@ pub fn start_text_rows(
     Ok(())
 }
 
-type Keys = Vec<(IndexId, Vec<u8>)>;
-
 /// Writes the text rows of every resource of one type, and removes the rows of resources that
 /// are gone or have changed. Returns how many resources it wrote rows for.
 fn build_type(
     db: &Database,
     catalog: &RwLock<Catalog>,
     type_name: &str,
+    limits: Limits,
 ) -> Result<usize, FhirError> {
-    let (indexes, by_id) = {
+    let indexes: Vec<IndexId> = {
         let guard = catalog.read().expect("catalog");
         let model = guard.get(type_name)?;
-        let mut indexes: Vec<IndexId> = model
+        let indexes: BTreeSet<IndexId> = model
             .writer_params()
             .filter_map(|param| text_index(model, param))
             .collect();
-        indexes.sort();
-        indexes.dedup();
-        (indexes, model.by_id())
+        indexes.into_iter().collect()
     };
     if indexes.is_empty() {
         return Ok(0);
     }
-    let reader = db.reader();
-    let at = db.latest_ts();
-    let mut ids: BTreeSet<String> = reader
-        .index_scan_ids(&by_id, at, &Interval::all(), Order::Asc, None)?
-        .into_iter()
-        .filter_map(|row| row.id.id_str().map(str::to_string))
-        .collect();
-    let mut old: HashMap<String, Keys> = HashMap::new();
-    for index in &indexes {
-        for row in reader.index_scan_ids(index, at, &Interval::all(), Order::Asc, None)? {
-            if let Some(id) = row.id.id_str() {
-                ids.insert(id.to_string());
-                old.entry(id.to_string())
-                    .or_default()
-                    .push((index.clone(), row.key));
-            }
-        }
-    }
-    let ids: Vec<String> = ids.into_iter().collect();
+    let mut live = DocumentIds::after(db, type_name, None, limits.page)?;
+    let mut from = String::new();
     let mut written = 0;
-    for batch in ids.chunks(BUILD_BATCH) {
-        let mut attempt = 0;
+    loop {
+        let stored = StoredKeys::load(db, &indexes, &from, limits)?;
+        // The live resources and those with rows, in one order: a resource written while the rows
+        // were not kept has none, and one deleted then has left its rows.
+        let mut with_rows = stored.ids().peekable();
         loop {
-            match build_batch(db, catalog, type_name, batch, &old) {
-                Ok(count) => {
-                    written += count;
-                    break;
+            let mut batch = Vec::with_capacity(limits.batch);
+            while batch.len() < limits.batch {
+                let next = with_rows.peek().copied();
+                let id = live.next_if(|id| {
+                    stored.covers(id) && next.is_none_or(|next| id <= next.as_str())
+                })?;
+                match id {
+                    Some(id) => {
+                        with_rows.next_if(|next| **next == id);
+                        batch.push(id);
+                    }
+                    None => match with_rows.next() {
+                        Some(gone) => batch.push(gone.clone()),
+                        None => break,
+                    },
                 }
-                Err(CommitError::Occ(_)) if attempt < crate::run::MAX_OCC_FAILURES => {
-                    attempt += 1;
-                }
-                Err(err) => return Err(FhirError::Storage(err.to_string())),
             }
+            if batch.is_empty() {
+                break;
+            }
+            let mut attempt = 0;
+            written += loop {
+                match build_batch(db, catalog, type_name, &batch, &stored) {
+                    Ok(count) => break count,
+                    Err(CommitError::Occ(_)) if attempt < crate::run::MAX_OCC_FAILURES => {
+                        attempt += 1;
+                    }
+                    Err(err) => return Err(FhirError::Storage(err.to_string())),
+                }
+            };
+            // The server does not serve yet, so no transaction is open that would be checked
+            // against this commit, and the write log need not keep every key it wrote.
+            db.forget_writes_through(db.latest_ts());
+        }
+        // The next window starts where this one ends, not at the next live resource: one that is
+        // gone may be between them.
+        match &stored.before {
+            Some(before) => from.clone_from(before),
+            None => return Ok(written),
         }
     }
-    Ok(written)
 }
 
 fn build_batch(
@@ -468,7 +495,7 @@ fn build_batch(
     catalog: &RwLock<Catalog>,
     type_name: &str,
     ids: &[String],
-    old: &HashMap<String, Keys>,
+    stored: &StoredKeys,
 ) -> Result<usize, CommitError> {
     let invalid = |err: &dyn std::fmt::Display| CommitError::Invalid(err.to_string());
     let mut tx = db.begin();
@@ -480,34 +507,38 @@ fn build_batch(
     tx.prefetch(&wanted).map_err(|err| invalid(&err))?;
     let mut written = 0;
     for id in ids {
-        let stored = tx
+        let document = tx
             .get(&tablet, id, &model.by_id())
             .map_err(|err| invalid(&err))?;
-        let keys = match stored {
-            Some(stored) => {
+        let keys: BTreeSet<(IndexId, Vec<u8>)> = match document {
+            Some(document) => {
                 let host = TxHost::new(&mut tx, &guard);
                 text_keys(
                     model,
                     model.writer_params(),
-                    &stored.json,
+                    &document.json,
                     id,
                     guard.path_model(),
                     &host,
                 )
+                .into_iter()
+                .collect()
             }
-            None => Vec::new(),
+            None => BTreeSet::new(),
         };
-        let old_keys = old.get(id).cloned().unwrap_or_default();
-        let same = keys.iter().collect::<BTreeSet<_>>() == old_keys.iter().collect::<BTreeSet<_>>();
-        if same {
+        let old_keys = stored.of(id);
+        let added: Vec<_> = keys.difference(&old_keys).cloned().collect();
+        let removed: Vec<_> = old_keys.difference(&keys).cloned().collect();
+        if added.is_empty() && removed.is_empty() {
             continue;
         }
         written += usize::from(!keys.is_empty());
+        // A key the resource keeps keeps its row. Written again, it would be a second row.
         tx.stage_index(IndexPut {
             tablet: tablet.clone(),
             id: id.clone(),
-            keys,
-            old_keys,
+            keys: added,
+            old_keys: removed,
         })
         .map_err(|err| invalid(&err))?;
     }

@@ -6,7 +6,7 @@
 //! A type is read once, whatever number of jobs wait for it: the keys of every pending parameter
 //! come from the same document. What is held in memory does not grow with the type either. The ids
 //! are read in pages ([`DocumentIds`]) and the keys that are stored already in windows
-//! ([`StoredKeys`]).
+//! ([`StoredKeys`]). The build of text rows (`text.rs`) reads a type with the same two.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, RwLock};
@@ -253,7 +253,7 @@ fn pending_indexes(catalog: &Catalog, type_name: &str) -> Vec<IndexId> {
 ///
 /// The id index does not have that order: its keys begin with the length of the id. So the ids of
 /// each length are read as a list of their own, and the lists are merged.
-struct DocumentIds {
+pub(crate) struct DocumentIds {
     reader: Arc<dyn PersistenceReader>,
     index: IndexId,
     at: Timestamp,
@@ -269,7 +269,7 @@ struct IdsOfLength {
 
 impl DocumentIds {
     /// The ids after `after`, or all of them.
-    fn after(
+    pub(crate) fn after(
         db: &Database,
         type_name: &str,
         after: Option<&str>,
@@ -340,7 +340,10 @@ impl DocumentIds {
     }
 
     /// Takes the next id if `wanted` says so.
-    fn next_if(&mut self, wanted: impl Fn(&str) -> bool) -> Result<Option<String>, FhirError> {
+    pub(crate) fn next_if(
+        &mut self,
+        wanted: impl Fn(&str) -> bool,
+    ) -> Result<Option<String>, FhirError> {
         let Some(list) = self.next_list()? else {
             return Ok(None);
         };
@@ -360,19 +363,19 @@ fn key_after(key: &[u8]) -> Vec<u8> {
     next
 }
 
-/// The keys that some documents have in the pending indexes now, read without the documents: those
-/// of the documents from one id on, as many as [`Limits::key_bytes`] allows.
+/// The keys that some documents have in some indexes now, read without the documents: those of the
+/// documents from one id on, as many as [`Limits::key_bytes`] allows.
 ///
 /// The index rows come in the order of their keys, and nothing finds the rows of one document but
-/// reading them all. So each window reads the pending indexes from end to end and keeps the first
-/// documents it has room for. A type is one window until its keys outgrow it: at the default limit,
+/// reading them all. So each window reads the indexes from end to end and keeps the first documents
+/// it has room for. A type is one window until its keys outgrow it: at the default limit,
 /// that is tens of thousands of resources.
-struct StoredKeys {
+pub(crate) struct StoredKeys {
     indexes: Vec<IndexId>,
     /// The keys of each document, packed by [`StoredKeys::add`].
     documents: BTreeMap<String, Vec<u8>>,
     /// The documents before this one are here with every key they have. `None`: so are all.
-    before: Option<String>,
+    pub(crate) before: Option<String>,
     bytes: usize,
 }
 
@@ -383,7 +386,7 @@ const DOCUMENT_BYTES: usize = 96;
 const ENDS_IN_ID: u32 = 1 << 31;
 
 impl StoredKeys {
-    fn load(
+    pub(crate) fn load(
         db: &Database,
         indexes: &[IndexId],
         from: &str,
@@ -418,7 +421,7 @@ impl StoredKeys {
     }
 
     /// Whether every key of document `id` that is stored is here.
-    fn covers(&self, id: &str) -> bool {
+    pub(crate) fn covers(&self, id: &str) -> bool {
         self.before.as_deref().is_none_or(|before| id < before)
     }
 
@@ -449,7 +452,12 @@ impl StoredKeys {
         }
     }
 
-    fn of(&self, id: &str) -> BTreeSet<(IndexId, Vec<u8>)> {
+    /// The documents that have a key here, in the order of their ids.
+    pub(crate) fn ids(&self) -> impl Iterator<Item = &String> {
+        self.documents.keys()
+    }
+
+    pub(crate) fn of(&self, id: &str) -> BTreeSet<(IndexId, Vec<u8>)> {
         let mut keys = BTreeSet::new();
         let mut packed = self.documents.get(id).map_or(&[][..], Vec::as_slice);
         while let Some((index, rest)) = packed.split_first_chunk::<4>() {

@@ -102,4 +102,6 @@ pub mod search_index {
     };
 }
 pub use terms::INSTANCE;
-pub use text::{fold, start_text_rows, TextRows, MAX_TERMS, TEXT_ROWS_VERSION};
+pub use text::{
+    fold, start_text_rows, start_text_rows_within, TextRows, MAX_TERMS, TEXT_ROWS_VERSION,
+};

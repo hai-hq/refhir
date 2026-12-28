@@ -9,10 +9,10 @@ use std::sync::{Arc, RwLock};
 use postgres::{Client, NoTls};
 use refhir_database::{Database, Invalidation, ReadSet};
 use refhir_fhir::{
-    import_resource, install_package_dir, r4_dir, run, start_text_rows, Catalog, TextRows,
-    MAX_TERMS,
+    import_resource, install_package_dir, r4_dir, run, start_text_rows, start_text_rows_within,
+    BackfillLimits, Catalog, TextRows, MAX_TERMS,
 };
-use refhir_persistence::{ConformanceStore, Persistence, PersistenceGlobalKey};
+use refhir_persistence::{ConformanceStore, Persistence, PersistenceGlobalKey, TimestampRange};
 use refhir_postgres::test_support::with_database;
 use refhir_postgres::PostgresPersistence;
 use refhir_sqlite::SqlitePersistence;
@@ -86,6 +86,21 @@ impl Server {
             .unwrap()
             .into_iter()
             .filter_map(|row| row.id.id_str().map(str::to_string))
+            .collect()
+    }
+
+    /// The indexes with a row of the resource `id` that was written or removed from `ts` on.
+    fn written_since(&self, ts: Timestamp, id: &str) -> BTreeSet<String> {
+        self.db
+            .reader()
+            .load_index_writes(TimestampRange {
+                start_inclusive: ts,
+                end_exclusive: Timestamp::MAX_PERSISTED,
+            })
+            .unwrap()
+            .into_iter()
+            .filter(|row| row.key.ends_with(id.as_bytes()))
+            .map(|row| row.index_id.to_string())
             .collect()
     }
 
@@ -467,8 +482,40 @@ fn scenario(server: &Server) {
         Vec::<String>::new()
     );
 
-    // On again: the build writes what was missed and takes away what went stale.
+    // The first patient by id, two beside each other and the last: they leave their rows.
+    let gone = ["p-ann", "p-x05", "p-x06", "p-x29"];
+    for id in gone {
+        server.write("Patient/delete", json!({"id": id}));
+        assert!(
+            server.rows("Patient/_text", Interval::all()).contains(id),
+            "{name}"
+        );
+    }
+
+    // On again: the build writes what was missed and takes away what went stale, also when it can
+    // hold the stored rows of only a few resources at once.
+    let few = BackfillLimits {
+        batch: 2,
+        page: 3,
+        key_bytes: 1000,
+    };
+    let off = server.db.latest_ts();
+    start_text_rows_within(&server.db, &server.catalog, true, true, few).unwrap();
+    for index in ["Patient/_text", "Patient/name:contains"] {
+        let rows = server.rows(index, Interval::all());
+        for id in gone {
+            assert!(!rows.contains(id), "{name}: {index} {id}");
+        }
+    }
+    // The name of this patient changed and the narrative did not, whose rows are left as they are.
+    let written = server.written_since(off, "p-korede");
+    assert!(written.contains("Patient/name:contains"), "{name}");
+    assert!(!written.contains("Patient/_text"), "{name}");
+    // A build that holds all of them at once finds nothing to change.
+    let built = server.db.latest_ts();
+    start_text_rows(&server.db, &server.catalog, false, true).unwrap();
     start_text_rows(&server.db, &server.catalog, true, true).unwrap();
+    assert_eq!(server.db.latest_ts(), built, "{name}");
     assert!(
         !server
             .rows("Patient/name:contains", trigram("ffl"))

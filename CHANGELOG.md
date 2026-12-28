@@ -123,6 +123,11 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   the memory does not grow with the number of resources. A database with many resources of one type
   is ready sooner after an upgrade. If the server stops half way, the next start continues from there,
   as before ([The indexing after an upgrade](docs/migrations.md#the-indexing-after-an-upgrade)).
+- **A build of text rows uses a bounded amount of memory.** With `[search] text_rows = true`, a start
+  that builds the rows again held all the text rows of a resource type in memory. Now it compares
+  them 64 MB at a time. It also leaves a row that is correct as it is. Before, it wrote every text
+  row of a resource again when one of them was out of date
+  ([Search](docs/configuration.md#search-search)).
 - **A live sorted search changes only the entries that a commit wrote.** Before, each write that
   touched a live query ran the whole search again. Now the server keeps the last result of a plain
   sorted search whose page holds every match. It searches only the resources that the commits

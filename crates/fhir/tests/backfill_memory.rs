@@ -13,7 +13,7 @@ use common::{measure, Counting};
 use refhir_database::Database;
 use refhir_fhir::{
     import_resource, install_package_dir, minir4_dir, run_backfills_within, stage_package_dir,
-    BackfillLimits, Catalog, CatalogClock,
+    start_text_rows, start_text_rows_within, BackfillLimits, Catalog, CatalogClock,
 };
 use refhir_sqlite::SqlitePersistence;
 use serde_json::json;
@@ -27,29 +27,39 @@ const LIMITS: BackfillLimits = BackfillLimits {
     key_bytes: 256 << 10,
 };
 
-/// A package with one search parameter, for the numbers that every patient here has forty of.
-fn numbers(dir: &Path) {
+/// A package with two search parameters: `number`, for the numbers that every patient here has
+/// forty of, and `_text`, for the words of the narrative, which has a hundred and fifty.
+fn package(dir: &Path) {
     std::fs::create_dir_all(dir).unwrap();
     std::fs::write(
         dir.join("package.json"),
         r#"{"name":"example.numbers","version":"1.0.0","fhirVersion":"4.0.1"}"#,
     )
     .unwrap();
-    let parameter = json!({
-        "resourceType": "SearchParameter", "url": "http://example.org/SearchParameter/number",
-        "name": "number", "status": "active",
-        "code": "number", "base": ["Patient"], "type": "token", "expression": "Patient.identifier"
-    });
-    std::fs::write(
-        dir.join("SearchParameter-number.json"),
-        parameter.to_string(),
-    )
-    .unwrap();
+    for (code, kind, expression) in [
+        ("number", "token", Some("Patient.identifier")),
+        ("_text", "string", None),
+    ] {
+        let name = code.trim_start_matches('_');
+        let parameter = json!({
+            "resourceType": "SearchParameter", "name": name, "status": "active",
+            "url": format!("http://example.org/SearchParameter/{name}"),
+            "code": code, "base": ["Patient"], "type": kind, "expression": expression
+        });
+        std::fs::write(
+            dir.join(format!("SearchParameter-{name}.json")),
+            parameter.to_string(),
+        )
+        .unwrap();
+    }
 }
 
-/// The most bytes that indexing `patients` patients holds at once: when no key of the parameter is
-/// stored yet, when all are, and when all are and the keys held have no limit.
-fn peaks(patients: usize, scratch: &Path) -> [usize; 3] {
+/// The most bytes held at once: when no key is stored yet, when all are, and when all are and the
+/// keys held have no limit.
+type Peaks = [usize; 3];
+
+/// What indexing `patients` patients holds for the numbers, and then for the words.
+fn peaks(patients: usize, scratch: &Path) -> [Peaks; 2] {
     let file = scratch.join(format!("{patients}.sqlite"));
     let store = SqlitePersistence::open(&file).unwrap();
     {
@@ -61,8 +71,10 @@ fn peaks(patients: usize, scratch: &Path) -> [usize; 3] {
             let identifiers: Vec<_> = (0..40)
                 .map(|m| json!({"system": "http://example.org/numbers", "value": format!("{n}-{m}")}))
                 .collect();
+            let words: Vec<_> = (0..150).map(|m| format!("word{n}x{m}")).collect();
             let body = json!({
-                "resourceType": "Patient", "id": format!("p{n}"), "identifier": identifiers
+                "resourceType": "Patient", "id": format!("p{n}"), "identifier": identifiers,
+                "text": {"status": "generated", "div": format!("<div>{}</div>", words.join(" "))}
             });
             import_resource(&db, &catalog, &body).unwrap();
         }
@@ -83,7 +95,7 @@ fn peaks(patients: usize, scratch: &Path) -> [usize; 3] {
     };
 
     let (db, catalog) = start();
-    stage_package_dir(&store, &db, &catalog, &scratch.join("numbers")).unwrap();
+    stage_package_dir(&store, &db, &catalog, &scratch.join("package")).unwrap();
     let to_write = run(&db, &catalog, LIMITS);
 
     let [to_keep, unlimited] = [LIMITS.key_bytes, usize::MAX].map(|key_bytes| {
@@ -109,7 +121,26 @@ fn peaks(patients: usize, scratch: &Path) -> [usize; 3] {
         assert_eq!(db.latest_ts(), written);
         peak
     });
-    [to_write, to_keep, unlimited]
+    let numbers = [to_write, to_keep, unlimited];
+
+    let build = |limits: BackfillLimits| {
+        let (db, catalog) = start();
+        start_text_rows(&db, &catalog, false, true).unwrap();
+        let before = db.latest_ts();
+        let ran = measure(|| start_text_rows_within(&db, &catalog, true, true, limits).unwrap());
+        (ran.peak, db.latest_ts() > before)
+    };
+    let (to_write, wrote) = build(LIMITS);
+    assert!(wrote);
+    let [to_keep, unlimited] = [LIMITS.key_bytes, usize::MAX].map(|key_bytes| {
+        let (peak, wrote) = build(BackfillLimits {
+            key_bytes,
+            ..LIMITS
+        });
+        assert!(!wrote);
+        peak
+    });
+    [numbers, [to_write, to_keep, unlimited]]
 }
 
 #[test]
@@ -117,20 +148,22 @@ fn indexing_five_times_the_resources_holds_no_more_of_them() {
     let scratch =
         std::env::temp_dir().join(format!("refhir-backfill-memory-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&scratch);
-    numbers(&scratch.join("numbers"));
+    package(&scratch.join("package"));
     let few = peaks(100, &scratch);
     let many = peaks(500, &scratch);
-    for (few, many) in few.into_iter().zip(many).take(2) {
+    for (of, few, many) in [("numbers", few[0], many[0]), ("words", few[1], many[1])] {
+        for (few, many) in few.into_iter().zip(many).take(2) {
+            assert!(
+                many < few * 5 / 4,
+                "{of}: 100 patients peaked at {few} bytes, and 500 at {many}"
+            );
+        }
+        // All the keys at once are more than that, so it is the limit that keeps them out.
+        let [_, limited, unlimited] = many;
         assert!(
-            many < few * 5 / 4,
-            "100 patients peaked at {few} bytes, and 500 at {many}"
+            unlimited > limited * 4,
+            "{of}: 500 patients peaked at {limited} bytes, and at {unlimited} without the limit"
         );
     }
-    // All the keys at once are more than that, so it is the limit that keeps them out.
-    let [_, limited, unlimited] = many;
-    assert!(
-        unlimited > limited * 4,
-        "500 patients peaked at {limited} bytes, and at {unlimited} without the limit"
-    );
     let _ = std::fs::remove_dir_all(&scratch);
 }
