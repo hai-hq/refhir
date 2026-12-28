@@ -39,8 +39,10 @@ This starts the host with [Postgres](https://www.postgresql.org) behind it and
 
 The links and their files are in the `pg-data` volume. Back up the database.
 
-Caddy answers `404` for `/admin/*` and `/metrics`, which only the operator calls. So the admin API
-is not open to the internet. Call it from the machine itself, through the compose network:
+Caddy answers `404` for `/admin/*`, `/metrics`, `/healthz`, and `/readyz`, which only the operator
+calls. So the admin API and the probes are not open to the internet. The container health check
+calls the host directly, and not through Caddy. Call the admin API from the machine itself, through
+the compose network:
 
 ```bash
 docker compose exec caddy wget -qO- --header "Authorization: Bearer $ADMIN_TOKEN" \
@@ -119,7 +121,7 @@ The request a receiver makes needs nothing but the link:
 
 | Request | What it does |
 |---|---|
-| `POST /shl/{id}` | The manifest. A JSON body of `recipient`, and `passcode` and `embeddedLengthMax` when they apply. Answers `{files: [...]}`. Each file has its `contentType` and a `location` to fetch it from. Or it has the file itself in `embedded`, when it fits in the `embeddedLengthMax` that the receiver gave. |
+| `POST /shl/{id}` | The manifest. A JSON body of `recipient`, and `passcode` and `embeddedLengthMax` when they apply. Answers `{files: [...]}`. Each file has its `contentType` and a `location` to fetch it from. Or it has the file itself in `embedded`, when it fits in the receiver's `embeddedLengthMax` and in the host's own caps (`MAX_EMBEDDED_BYTES`, `MAX_EMBEDDED_TOTAL_BYTES`). |
 | `GET /shl/{id}/file/{file}?ticket=...` | One file, to whoever holds the ticket the manifest gave. A ticket lasts a minute. |
 | `GET /shl/{id}?recipient=...` | The file itself, for a link with the `U` flag: no passcode, and one file. |
 
@@ -128,7 +130,7 @@ And the ones for whoever runs the host:
 | Request | What it does |
 |---|---|
 | `GET /healthz` | `200` when it is up. |
-| `GET /readyz` | `200` when it can take work: it can write to its database and is not stopping. `503` otherwise. Point a balancer at this one. |
+| `GET /readyz` | `200` when it can take work: it can write to its database and is not stopping. `503` otherwise. The host checks the database at most once a second. Probes in that second get the same answer. Point a balancer at this one. |
 | `GET /metrics` | Counts, in the Prometheus text format. Needs `Authorization: Bearer <METRICS_TOKEN>`. It is `404` when there is no `METRICS_TOKEN`. |
 
 Each entry of an access list gives `recipient` (who asked, as the caller wrote it), `at`, and the
@@ -168,7 +170,7 @@ not start.
 |---|---|
 | `HOST` | The address to listen on. Default `0.0.0.0`. |
 | `PORT` | The port to listen on. Default `8090`. |
-| `TRUST_PROXY` | How many proxies are in front, so that the host counts callers by their address and not the proxy's. Default `0`. The host takes the address that many places from the right of `X-Forwarded-For`, which is the part that each proxy writes. It does this only for a request whose direct peer is in `TRUSTED_PROXIES`. It says so when `PUBLIC_URL` is `https` and this is `0`. |
+| `TRUST_PROXY` | How many proxies are in front, so that the host counts callers by their address and not the proxy's. Default `0`. The host takes the address that many places from the right of `X-Forwarded-For`, which is the part that each proxy writes. It does this only for a request whose direct peer is in `TRUSTED_PROXIES`. When `PUBLIC_URL` is `https` and this is `0`, the host logs a warning when it starts. It also logs a warning once when a request comes with `X-Forwarded-For` and this is `0`. Behind a proxy with `TRUST_PROXY=0`, every caller counts as the proxy. So all callers share one rate limit and one shut-out. |
 | `TRUSTED_PROXIES` | The addresses and ranges of the proxy that connects to the host, comma-separated (`10.0.0.5`, `172.16.0.0/12`, `fd00::/8`). The host believes `X-Forwarded-For` only from them. A caller that reaches the host some other way is counted by its own address, whatever it writes. Default, when `TRUST_PROXY` is set: loopback and the private ranges (`127.0.0.0/8`, `::1`, `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `fc00::/7`). The host says this default when it starts. When the host shares a private network with anything else, name the proxy. |
 | `CORS_ORIGINS` | The pages that may call what a receiver calls, comma-separated. Default `*`, so a viewer in a browser works anywhere. |
 | `MANAGEMENT_CORS_ORIGINS` | The pages that may call what the owner of a link calls. Default none: a browser on another site cannot make a link. |
@@ -195,7 +197,8 @@ Caddy. Elsewhere, it is a load balancer, an ingress, or the platform's own route
 | `DEFAULT_LIFETIME_DAYS`, `MAX_LIFETIME_DAYS` | How long a link lasts when it is not told, and the longest it may be asked to. Default 30 and 365. |
 | `DEFAULT_ATTEMPTS`, `MAX_ATTEMPTS` | Wrong passcodes a link allows, and the most a sender may ask for. Default 5 and 20. |
 | `MAX_FILE_BYTES`, `MAX_FILES_PER_LINK` | The largest file, and the most files on a link. Default 10 MB and 10. |
-| `MAX_LIVE_LINKS`, `MAX_STORED_BYTES` | The most live links one client may have, and the most bytes of files they may hold together. Default 1000 and 1 GiB (1073741824). A link that has expired or been switched off does not count. More is refused, with a `429` for a link and a `413` for a file. `0` is no limit. Requests made at the same moment may go a little over. |
+| `MAX_LIVE_LINKS`, `MAX_STORED_BYTES` | The most live links one client may have, and the most bytes of files its links may hold together. Default 1000 and 1 GiB (1073741824). A link that has expired or been switched off does not count as a live link. Its files count toward the bytes until the host deletes them. The host deletes them at once when the link is switched off, and at the next sweep when it expires. The host refuses more, with a `429` for a link and a `413` for a file. `0` is no limit. Links made at the same moment may go a few over `MAX_LIVE_LINKS`. Files put at the same moment do not go over `MAX_STORED_BYTES`. |
+| `MAX_EMBEDDED_BYTES`, `MAX_EMBEDDED_TOTAL_BYTES` | The largest file that a manifest embeds, and the most bytes of files that one manifest embeds together. These apply whatever `embeddedLengthMax` the receiver asks for. The manifest gives each other file as a `location`. Default 512 KiB (524288) and 1 MiB (1048576). `0` embeds nothing. These caps bound the memory that one manifest request uses. |
 | `REQUIRE_PASSCODE` | `true` makes every link need a passcode. |
 | `ALLOWED_CONTENT_TYPES` | The media types of file the host keeps, comma-separated, such as `application/fhir+json,application/smart-health-card`. Default any. |
 | `RETENTION_DAYS` | How long a record is kept after its link ends, so that its owner can still read who asked. Default 30. The encrypted files go when the link ends. |
@@ -213,8 +216,9 @@ addresses of one network are one caller.
 | `RATE_LIMIT_PER_LINK` | What anyone may ask of one link in a minute. Default 60. This bounds the work of checking passcodes. |
 | `RATE_LIMIT_MANAGEMENT` | What an owner may ask in a minute, from one address. Default 300. |
 | `RATE_LIMIT_CREATE` | The links one client may make in a minute. Default 60. |
-| `RATE_LIMIT_AUTH_FAILURES` | Wrong tokens from one address in five minutes before the address is shut out of what needs a token. The shut-out lasts for the rest of the five minutes, even with the right token. Default 10. A shut-out is never forgotten early. When the host is counting 10,000 addresses already, it counts every new address together. So a flood of new addresses is shut out as one. |
+| `RATE_LIMIT_AUTH_FAILURES` | Wrong tokens from one address in five minutes before the address is shut out of what needs a token. The shut-out lasts for the rest of the five minutes, even with the right token. Default 10. A shut-out is never forgotten early. When the host already counts 10,000 addresses, it counts each new address together with the others of its network. That network is the `/24` of an IPv4 address, or the `/48` of an IPv6 address. So a flood of new addresses shuts out only its own networks. Callers from other networks keep their access. `shl_rate_limit_overflow_total` counts the requests that the host counts this way. |
 | `MAX_CONCURRENT` | Requests at once. More are told to come back. Default 200. |
+| `MAX_CONCURRENT_UPLOADS` | File uploads at once. More are told to come back. Default 8. |
 
 ### Logging, counts and stopping
 
@@ -385,7 +389,9 @@ working until it ends. To end the links with the client, revoke it with `?endLin
   who keeps getting one wrong is shut out. Nothing that opens a link is ever logged. A log names a
   link by its first eight characters.
 - **The host.** Requests, headers, bodies, time, and concurrency are all limited. Every answer says
-  not to be cached. The host refuses a file that is not encrypted.
+  not to be cached. The host refuses a file that is not shaped as the specification asks. That shape
+  is a compact JWE whose protected header says `alg` `dir` and `enc` `A256GCM`, with a 96-bit IV and
+  a 128-bit tag. The host has no key, so it cannot tell ciphertext from other data of that shape.
 
 Things it cannot do, which are for the sender and the deployment:
 
@@ -407,10 +413,14 @@ Things it cannot do, which are for the sender and the deployment:
   all callers. Without the second, any loopback or private address is taken for a proxy.
 - **Let only the proxy reach the host.** Publish its port on `127.0.0.1`, or keep it on a private
   network as the compose files do. A caller that reaches it directly skips the proxy's HTTPS.
-- **Keep the admin API and `/metrics` off the internet.** The compose files' Caddy answers `404` for
-  them. Elsewhere, block them at the proxy, or set `MANAGEMENT_ALLOW`.
+- **Keep the admin API, `/metrics`, and the probes off the internet.** The compose files' Caddy
+  answers `404` for them. Elsewhere, block them at the proxy. `MANAGEMENT_ALLOW` can also limit the
+  admin API, but it does not cover `/metrics` or the probes.
 - **Back up the database**, with `pg_dump` or `refhir-link-host backup`. It holds each link's settings
   and its encrypted files. It holds no key and nothing readable.
+- **Limit its memory.** The compose files set `mem_limit: 1g` and `NODE_OPTIONS=--max-old-space-size=768`.
+  The host holds each file in memory while it receives or sends it. For uploads, allow about
+  `MAX_CONCURRENT_UPLOADS` × `MAX_FILE_BYTES` × 3 of memory, or lower `MAX_CONCURRENT_UPLOADS`.
 - **Run several copies**, and replace them whenever you like. A new copy may start before the old one
   stops, and they share the one database. With Postgres, they can be on any machines. With SQLite,
   they must be on the one machine. Each copy counts limits on its own, so a caller may ask each copy
@@ -428,7 +438,8 @@ Things it cannot do, which are for the sender and the deployment:
   | `shl_manifest_total{outcome}` | `opened`, `wrong_passcode`, `passcode_required`, `denied`, `not_found`. A rise in `wrong_passcode` is someone guessing. |
   | `shl_links_ended_total{reason}` | Links that ended by `attempts` or `revoked`. |
   | `shl_rate_limited_total{bucket}`, `shl_refused_total{reason}` | Requests that were turned away, and why: `address`, `live-links`, `stored-bytes`. |
-  | `shl_links_live`, `shl_stored_bytes` | What is kept, as of the last sweep. |
+  | `shl_rate_limit_overflow_total{bucket}` | Requests counted by their network because the limiter was full. A rise means a flood of new addresses. |
+  | `shl_links_live`, `shl_stored_bytes` | Live links, and the bytes of all stored files, as of the last sweep. |
   | `shl_in_flight` | Requests being answered. |
 
 - **Plan the database.** A client keeps at most `MAX_STORED_BYTES` of files on at most

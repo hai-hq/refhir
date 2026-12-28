@@ -438,8 +438,11 @@ fn take_turn(relay: &Relay, id: &str, turn: &mut Turn) {
         }) else {
             return;
         };
-        // One that failed is not sent somewhere else than it was.
-        if hook.attempts > 0 && hook.endpoint != target.endpoint {
+        // One that failed is not sent somewhere else than it was, and none is sent once the
+        // endpoint or the criteria it was matched under have changed.
+        if hook.note.channel != target.channel
+            || (hook.attempts > 0 && hook.endpoint != target.endpoint)
+        {
             continue;
         }
         match post(relay, &target, &mut hook) {

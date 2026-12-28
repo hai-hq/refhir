@@ -293,6 +293,7 @@ pub(crate) fn run(
         primary_url: cfg.primary_url.clone(),
         default_limits: cfg.tenants.limits.clone(),
         admin_separate: cfg.tenants.admin_bind.is_some(),
+        gateway_tokens: cfg.gateway_tokens.clone(),
         max_request_bytes: cfg.max_request_bytes,
     });
     let streaming = cfg.commit_bus == crate::config::CommitBusKind::Primary;
@@ -300,7 +301,12 @@ pub(crate) fn run(
     let stream =
         (streaming && role != Role::Replica).then(|| refhir_server::CommitStream::new(&secret));
     let follower = match (streaming && role == Role::Replica, &cfg.primary_url) {
-        (true, Some(primary)) => Some(refhir_server::CommitFollower::new(primary, &secret, true)?),
+        (true, Some(primary)) => Some(refhir_server::CommitFollower::new(
+            primary,
+            &secret,
+            cfg.gateway_tokens.clone(),
+            true,
+        )?),
         _ => None,
     };
     if let Some(follower) = &follower {
@@ -367,7 +373,7 @@ pub(crate) fn run(
     }
 
     let router = match &stream {
-        Some(stream) => stream.router().merge(host.router()),
+        Some(stream) => host.router_with(stream.router()),
         None => host.router(),
     };
     let admin_router = host.admin_router();
@@ -799,6 +805,15 @@ impl Manager {
         }
         let settings = Self::settings_of(tenant);
         let limits = self.limits_of(&settings);
+        // A tenant created before the host refused open tenants, or by `refhir tenant create`.
+        if let Some(refusal) = crate::open_tenant_refusal(&self.cfg, settings.smart) {
+            let err = format!("tenant `{name}` is not served: {refusal}");
+            self.host
+                .set(name, TenantState::Unavailable(err.clone()), limits);
+            self.note_failure(name);
+            return Err(err);
+        }
+        let measure = limits.storage_bytes.is_some();
         self.host.set(name, TenantState::Starting, limits.clone());
         match self.open(name, &settings, &limits, &cancelled) {
             Ok(Some(opened)) => {
@@ -811,10 +826,14 @@ impl Manager {
                     self.host
                         .set(name, TenantState::Ready(opened.app.clone()), limits);
                     if let Some(entry) = entries.get_mut(name) {
-                        entry.opened = Some(opened);
+                        entry.opened = Some(opened.clone());
                     }
                 }
                 self.forget_failures(name);
+                // A storage limit holds from the first request, not from the first measurement.
+                if measure {
+                    self.measure_tenant_storage(name, &opened);
+                }
                 tracing::info!("serving tenant {name}");
                 // Changed while it opened: it was opened as the registry said when it was read.
                 if let Ok(Some(latest)) = self.shared.get_tenant(name) {
@@ -1090,6 +1109,7 @@ impl Manager {
             smart_fhir_user: self.cfg.smart_fhir_user.clone(),
             smart_dcr_token: Some(dcr),
             smart_confidential_secret: Some(confidential),
+            smart_public_client_scopes: self.cfg.smart_public_client_scopes.clone(),
             oidc: self.cfg.oidc.clone(),
             smart_demo_login: self.cfg.smart_demo_login,
             health_cards: health_cards.clone(),
@@ -1103,8 +1123,10 @@ impl Manager {
             sync_token_recheck: Duration::from_secs(30),
             default_page_size: self.cfg.default_page_size,
             max_request_bytes: self.cfg.max_request_bytes,
+            gateway_tokens: self.cfg.gateway_tokens.clone(),
             max_assumptions: self.cfg.max_assumptions,
             subscription_private_endpoints: self.cfg.subscription_private_endpoints,
+            subscription_allowed_endpoints: self.cfg.subscription_allowed_endpoints.clone(),
             subscription_retry: self.cfg.subscription_retry,
             jobs: Some(refhir_server::SharedJobStore::new(Arc::new(
                 persistence.clone(),
@@ -1313,6 +1335,24 @@ impl Manager {
             .iter()
             .filter_map(|(name, entry)| entry.opened.clone().map(|opened| (name.clone(), opened)))
             .collect()
+    }
+
+    /// Records an admin action in tenant `name`'s audit trail, and in the log, with the address
+    /// it came from. The log line is kept also where the trail is not, such as for a tenant
+    /// removed at once.
+    fn record_admin(&self, name: &str, subtype: &str, action: &str, detail: &Value) {
+        let remote = refhir_server::tenancy::admin_peer();
+        tracing::info!(
+            tenant = name,
+            remote = remote.map(|ip| ip.to_string()).as_deref(),
+            "admin {subtype}"
+        );
+        match self.opened(name) {
+            Some(opened) => opened.app.governance.record_admin(subtype, action, detail),
+            None => tracing::warn!(
+                "tenant `{name}` is not open here, so {subtype} is not in its audit trail"
+            ),
+        }
     }
 
     fn measure_storage(&self) {
@@ -1572,6 +1612,9 @@ impl TenantAdmin for Manager {
                  for testing) and start it again",
             ));
         }
+        if let Some(refusal) = crate::open_tenant_refusal(&self.cfg, settings.smart) {
+            return Err(AdminError::invalid(refusal));
+        }
         check_package_specs(&settings.packages)?;
         self.refuse_taken_address(
             &request.name,
@@ -1633,6 +1676,9 @@ impl TenantAdmin for Manager {
             .get_tenant(&name)
             .map_err(Self::admin_error)?
             .unwrap_or(tenant);
+        if created {
+            self.record_admin(&name, "tenant-create", "C", &json!({"tenant": name}));
+        }
         let mut body = self.describe(&tenant);
         if settings.smart {
             body["smart"] = self.credentials(&name);
@@ -1729,6 +1775,13 @@ impl TenantAdmin for Manager {
             .delete_tenant(name, grace.as_secs())
             .map_err(Self::admin_error)?
             .ok_or_else(|| AdminError::not_found(name))?;
+        // Before it stops, which writes out its audit trail.
+        self.record_admin(
+            name,
+            "tenant-delete",
+            "D",
+            &json!({"tenant": name, "export": export, "grace_seconds": grace.as_secs()}),
+        );
         this.stop(name, TenantState::Deleted);
         let mut body = self.describe(&deleted);
         if let Some(path) = &exported {
@@ -1765,6 +1818,7 @@ impl TenantAdmin for Manager {
         }
         this.ensure_open(name, &tenant)
             .map_err(|err| AdminError::new(StatusCode::SERVICE_UNAVAILABLE, err))?;
+        self.record_admin(name, "tenant-restore", "U", &json!({"tenant": name}));
         Ok(self.describe(&tenant))
     }
 
@@ -2125,7 +2179,7 @@ impl Manager {
             // Stopped or opened again meanwhile: whoever opens it installs the list.
             return Ok(Vec::new());
         }
-        let _installing = refhir_fhir::install_guard();
+        let _installing = refhir_fhir::install_guard(&opened.catalog);
         let before = in_force(store)?;
         let result = crate::install_extra_packages(store, &opened.db, &opened.catalog, &wanted);
         let installed: Vec<String> = in_force(store)?

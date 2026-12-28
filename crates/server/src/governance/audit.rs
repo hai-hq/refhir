@@ -280,6 +280,8 @@ pub struct Pending {
     facts: Facts,
     /// The searches and reads the operation's assumptions run, each with its own facts.
     assumed: Vec<Facts>,
+    /// The reads and searches a Bundle's entries ask for, by entry index.
+    entry_reads: Vec<(usize, Facts)>,
     /// Which path answered a search, when the server has a search index.
     search_path: Option<&'static str>,
 }
@@ -310,12 +312,58 @@ pub fn begin(path: &str, args: &Value) -> Option<Pending> {
             Some(Facts::from_call(path, &query, config.include_query))
         })
         .collect();
+    let entry_reads = if matches!(facts.op.as_str(), "transaction" | "batch") {
+        bundle_reads(args, config.include_query)
+    } else {
+        Vec::new()
+    };
     Some(Pending {
         scope,
         facts,
         assumed,
+        entry_reads,
         search_path: None,
     })
+}
+
+/// The entries of the Bundle in `args` that read or search, each as the operation it stands for.
+fn bundle_reads(args: &Value, include_query: bool) -> Vec<(usize, Facts)> {
+    let bundle = match args.get("resource") {
+        Some(resource) if resource.get("entry").is_some() => resource,
+        _ => args,
+    };
+    let Some(entries) = bundle.get("entry").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    entries
+        .iter()
+        .enumerate()
+        .filter_map(|(index, entry)| {
+            let method = entry.pointer("/request/method").and_then(Value::as_str)?;
+            if !matches!(method, "GET" | "HEAD") {
+                return None;
+            }
+            let url = entry.pointer("/request/url").and_then(Value::as_str)?;
+            let (path, query) = url.split_once('?').unwrap_or((url, ""));
+            let mut parts = path.trim_matches('/').split('/');
+            let kind = parts.next().filter(|kind| !kind.is_empty())?;
+            let (op, args) = match parts.next() {
+                Some(id) if !id.is_empty() => ("read", json!({ "id": id })),
+                _ => {
+                    let mut params = Map::new();
+                    for pair in query.split('&').filter(|pair| !pair.is_empty()) {
+                        let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+                        params.insert(name.to_string(), Value::String(value.to_string()));
+                    }
+                    ("search", Value::Object(params))
+                }
+            };
+            Some((
+                index,
+                Facts::from_call(&format!("{kind}/{op}"), &args, include_query),
+            ))
+        })
+        .collect()
 }
 
 impl Pending {
@@ -351,11 +399,22 @@ impl Pending {
         } else {
             Vec::new()
         };
-        let read_only = !is_write(&self.facts.op);
+        // What it wrote decides, not what it is called: `$submit` writes, and so may others.
+        let wrote = outcome
+            .as_ref()
+            .is_ok_and(|result| result.wrote || !result.writes.is_empty());
+        let read_only = !is_write(&self.facts.op) && !wrote;
         if !config.reads && read_only && !failed {
             return;
         }
         rows.extend(assumed);
+        rows.extend(entry_rows(
+            &self.scope,
+            &self.entry_reads,
+            outcome,
+            now,
+            config.reads,
+        ));
         self.scope.governance().push_audit(rows);
     }
 }
@@ -398,6 +457,92 @@ fn assumed_rows(
             row
         })
         .collect()
+}
+
+/// One row for each entry of a Bundle that read or searched, as the same read or search over REST
+/// leaves. Its status is the entry's own, or the Bundle's where the Bundle failed as a whole.
+fn entry_rows(
+    scope: &RequestScope,
+    reads: &[(usize, Facts)],
+    outcome: &Result<RunResult, RunError>,
+    ts_ms: u64,
+    record_reads: bool,
+) -> Vec<AuditRow> {
+    if reads.is_empty() {
+        return Vec::new();
+    }
+    let entries = outcome
+        .as_ref()
+        .ok()
+        .and_then(|result| result.value.get("entry"))
+        .and_then(Value::as_array);
+    let failed_status = match outcome {
+        Ok(_) => None,
+        Err(err) => Some(crate::http::run_error_status(err).as_u16()),
+    };
+    reads
+        .iter()
+        .filter_map(|(index, facts)| {
+            let entry = entries.and_then(|entries| entries.get(*index));
+            let status = failed_status.unwrap_or_else(|| {
+                entry
+                    .and_then(|entry| entry.pointer("/response/status"))
+                    .and_then(Value::as_str)
+                    .and_then(|status| status.split(' ').next())
+                    .and_then(|code| code.parse().ok())
+                    .unwrap_or(200)
+            });
+            if !record_reads && outcome_of(status) == 0 {
+                return None;
+            }
+            let (action, subtype) = interaction_of(
+                facts.op.as_str(),
+                facts.resource_type.as_deref(),
+                facts.resource_id.is_some(),
+            );
+            let mut row = base_row(scope, ts_ms, action, &subtype, status);
+            fill_from_facts(&mut row, facts);
+            if row.patient.is_none() && facts.op == "read" {
+                row.patient = entry
+                    .and_then(|entry| entry.get("resource"))
+                    .and_then(patient_of_resource);
+            }
+            row.detail = Some(format!("bundle entry {}", index + 1));
+            Some(row)
+        })
+        .collect()
+}
+
+/// Record the read a live query made for a session that joined a run another session started:
+/// it was served without the engine, so the engine did not record it.
+pub fn read_by_joiner<'a>(
+    scope: &RequestScope,
+    path: &str,
+    args: &Value,
+    result: impl FnOnce() -> &'a Value,
+) {
+    let governance = scope.governance();
+    let config = &governance.config.audit;
+    if !config.enabled || !config.reads {
+        return;
+    }
+    let facts = Facts::from_call(path, args, config.include_query);
+    if is_terminology(&facts.op) {
+        return;
+    }
+    let (action, subtype) = interaction_of(
+        facts.op.as_str(),
+        facts.resource_type.as_deref(),
+        facts.resource_id.is_some(),
+    );
+    let mut row = base_row(scope, super::now_ms(), action, &subtype, 200);
+    fill_from_facts(&mut row, &facts);
+    if row.patient.is_none() && matches!(facts.op.as_str(), "read" | "vread") {
+        row.patient = patient_of_resource(result());
+    }
+    row.detail = facts.op.starts_with('$').then(|| facts.op.clone());
+    scope.note_audited(1);
+    governance.push_audit(vec![row]);
 }
 
 /// Record an operation that was refused before the engine ran it: a `/sync` message whose
@@ -459,7 +604,7 @@ fn base_row(
         subtype: subtype.to_string(),
         outcome: outcome_of(status),
         status,
-        principal: scope.principal(),
+        principal: scope.principal().to_string(),
         client_id: identity.as_ref().map(|identity| identity.client_id.clone()),
         user: identity.as_ref().and_then(|identity| identity.user.clone()),
         fhir_user: identity.and_then(|identity| identity.fhir_user),
@@ -511,7 +656,7 @@ pub fn rows_for(
         (0, _) => 200,
         (status, _) => status,
     };
-    if is_write(&facts.op) && !result.writes.is_empty() {
+    if !result.writes.is_empty() {
         let created = created_in_response(&result.value);
         return result
             .writes

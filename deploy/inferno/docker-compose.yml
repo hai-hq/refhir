@@ -6,8 +6,9 @@ services:
     build:
       context: ../..
       dockerfile: Dockerfile
+    # This machine only: demo login lets anyone who connects sign in as any user.
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"
     volumes:
       - refhir-data:/data
       - ./refhir.toml:/etc/refhir/refhir.toml:ro
@@ -18,6 +19,7 @@ services:
       REFHIR_ALLOW_REMOTE_DEMO_LOGIN: "1"
       REFHIR_SMART_DCR_TOKEN: inferno-dcr
       REFHIR_SMART_CONFIDENTIAL_SECRET: inferno-confidential
+      REFHIR_SIGNING_KEY_PASSPHRASE: inferno-signing-key
 
 volumes:
   refhir-data:

@@ -125,6 +125,10 @@ from `haihq.org/refhir` to this site.
   630 file the tags declare; robots.txt and the sitemap are right; llms.txt lists a `.md` copy of
   every docs page and no copy has MDX left in it; the release the docs pin is the one in
   `Cargo.toml`. See `CLAIMS.md`.
+- **`csp` fails** when `public/_headers` has no `'inline-script-hashes'` in its
+  `Content-Security-Policy`. The build replaces that placeholder with the hashes of the inline
+  scripts in `dist/`. To load something new, such as a script or an image from another origin, add
+  its source to the policy in `public/_headers`.
 - **The share image** is `docs/brand/og-image.png`. To change it, redesign it at 1200 by 630 and keep
   it under 600 KB; the check fails otherwise.
 - **A Node error** on Cloudflare usually means the project's Node version is older than 22.12. Set

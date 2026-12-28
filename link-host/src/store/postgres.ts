@@ -3,7 +3,7 @@ import { randomBytes } from 'node:crypto';
 import postgres from 'postgres';
 
 import type { AccessEntry, ClientSettings, FileEntry, Link, LinkListed, LinkTx, Store, StoredClient } from '../types.js';
-import { NameTaken, StoreBusy } from '../types.js';
+import { NameTaken, QuotaExceeded, StoreBusy } from '../types.js';
 import { migrate } from './migrate.js';
 
 export interface PostgresOptions {
@@ -174,28 +174,37 @@ export async function postgresStore(options: PostgresOptions): Promise<Store> {
           if (!row) return change(null, absent);
           const link = toLink(row, await filesOf(tx, id));
           const held: LinkTx = {
-            async putFile(file, text) {
+            async putFile(file, text, most) {
               await tx`
                 INSERT INTO link_files (link_id, seq, name, content_type, bytes, body)
                 VALUES (${id}, ${link.files.length}, ${file.id}, ${file.contentType}, ${file.bytes}, ${text})`;
               link.files.push(file);
+              if (!most) return;
+              // The insert's trigger holds the client's count until commit, so uploads at once take turns here.
+              const [count] = await tx<{ bytes: string }[]>`SELECT bytes FROM link_client_bytes WHERE client_id = ${row.client_id ?? row.created_by}`;
+              if (Number(count?.bytes ?? 0) > most) throw new QuotaExceeded();
             },
             async removeFiles() {
               await tx`DELETE FROM link_files WHERE link_id = ${id}`;
               link.files = [];
             },
             async recordAccess(entry: AccessEntry, keep: number) {
+              // One statement: the prune does not see the new entry, so it keeps `keep - 1` of the others.
               await tx`
-                INSERT INTO link_access (link_id, at, recipient, outcome, ip, user_agent)
-                VALUES (${id}, ${entry.at}, ${entry.recipient}, ${entry.outcome}, ${entry.ip ?? null}, ${entry.userAgent ?? null})`;
-              await tx`
+                WITH added AS (
+                  INSERT INTO link_access (link_id, at, recipient, outcome, ip, user_agent)
+                  VALUES (${id}, ${entry.at}, ${entry.recipient}, ${entry.outcome}, ${entry.ip ?? null}, ${entry.userAgent ?? null})
+                )
                 DELETE FROM link_access
                 WHERE link_id = ${id}
-                  AND id NOT IN (SELECT id FROM link_access WHERE link_id = ${id} ORDER BY id DESC LIMIT ${keep})`;
+                  AND id <= (SELECT id FROM link_access WHERE link_id = ${id} ORDER BY id DESC OFFSET ${Math.max(keep - 1, 0)} LIMIT 1)`;
             },
           };
+          const before = { active: link.active, endedAt: link.endedAt, attemptsLeft: link.attemptsLeft };
           const result = await change(link, held);
-          await tx`UPDATE links SET active = ${link.active}, ended_at = ${link.endedAt}, attempts_left = ${link.attemptsLeft} WHERE id = ${id}`;
+          if (link.active !== before.active || link.endedAt !== before.endedAt || link.attemptsLeft !== before.attemptsLeft) {
+            await tx`UPDATE links SET active = ${link.active}, ended_at = ${link.endedAt}, attempts_left = ${link.attemptsLeft} WHERE id = ${id}`;
+          }
           return result;
         })) as T;
       } catch (error) {
@@ -207,6 +216,13 @@ export async function postgresStore(options: PostgresOptions): Promise<Store> {
 
     async getFile(id, name) {
       const [row] = await sql<{ body: string }[]>`SELECT body FROM link_files WHERE link_id = ${id} AND name = ${name}`;
+      return row?.body ?? null;
+    },
+
+    async getLiveFile(id, name, now) {
+      const [row] = await sql<{ body: string }[]>`
+        SELECT f.body FROM link_files f JOIN links l ON l.id = f.link_id
+        WHERE f.link_id = ${id} AND f.name = ${name} AND l.active AND l.expires_at > ${now}`;
       return row?.body ?? null;
     },
 
@@ -234,10 +250,11 @@ export async function postgresStore(options: PostgresOptions): Promise<Store> {
         // One process at a time: the others have nothing to do, and say so.
         const [lock] = await tx<{ ok: boolean }[]>`SELECT pg_try_advisory_xact_lock(hashtext('refhir-link-host-sweep')) AS ok`;
         if (!lock?.ok) return null;
+        // A link that was switched off lost its files then: only links that expired since the last sweep have any.
         const [emptied] = await tx<{ n: number }[]>`
           WITH gone AS (
             DELETE FROM link_files
-            WHERE link_id IN (SELECT id FROM links WHERE NOT active OR expires_at <= ${now})
+            WHERE link_id IN (SELECT id FROM links WHERE active AND ended_at IS NULL AND expires_at <= ${now})
             RETURNING link_id
           ) SELECT count(DISTINCT link_id)::int AS n FROM gone`;
         await tx`UPDATE links SET ended_at = expires_at WHERE ended_at IS NULL AND active AND expires_at <= ${now}`;
@@ -246,9 +263,8 @@ export async function postgresStore(options: PostgresOptions): Promise<Store> {
             DELETE FROM links WHERE ended_at IS NOT NULL AND ended_at < ${now - retainSeconds} RETURNING id
           ) SELECT count(*)::int AS n FROM gone`;
         const [live] = await tx<{ links: number; bytes: string }[]>`
-          SELECT count(DISTINCT l.id)::int AS links, COALESCE(sum(f.bytes), 0)::bigint AS bytes
-          FROM links l LEFT JOIN link_files f ON f.link_id = l.id
-          WHERE l.active AND l.expires_at > ${now}`;
+          SELECT (SELECT count(*)::int FROM links WHERE active AND expires_at > ${now}) AS links,
+                 (SELECT COALESCE(sum(bytes), 0)::bigint FROM link_client_bytes) AS bytes`;
         return {
           links: live?.links ?? 0,
           bytes: Number(live?.bytes ?? 0),
@@ -283,9 +299,8 @@ export async function postgresStore(options: PostgresOptions): Promise<Store> {
 
     async usage(clientId, now) {
       const [row] = await sql<{ links: number; bytes: string }[]>`
-        SELECT count(DISTINCT l.id)::int AS links, COALESCE(sum(f.bytes), 0)::bigint AS bytes
-        FROM links l LEFT JOIN link_files f ON f.link_id = l.id
-        WHERE l.client_id = ${clientId} AND l.active AND l.expires_at > ${now}`;
+        SELECT (SELECT count(*)::int FROM links WHERE client_id = ${clientId} AND active AND expires_at > ${now}) AS links,
+               (SELECT COALESCE(bytes, 0) FROM link_client_bytes WHERE client_id = ${clientId}) AS bytes`;
       return { links: row?.links ?? 0, bytes: Number(row?.bytes ?? 0) };
     },
 

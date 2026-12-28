@@ -19,12 +19,12 @@ own machine, so first set this in `refhir.toml` and restart the server:
 
 ```toml
 [features]
-subscription_private_endpoints = true
+subscription_allowed_endpoints = ["http://127.0.0.1:9000"]
 ```
 
-Leave it off in production unless every receiver is on your own network. Without it, a delivery to
-a loopback, private or other internal address fails, and the Subscription's `error` says
-`the endpoint is not a public address`.
+Each entry is a scheme, a host and a port, and must match the endpoint's exactly. In production, list
+the receivers on your own network in the same way. A delivery to any other loopback, private or
+internal address fails, and the Subscription's `error` says `the endpoint is not a public address`.
 
 Post a `Subscription` whose channel names an endpoint:
 

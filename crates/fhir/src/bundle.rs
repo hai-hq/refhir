@@ -316,14 +316,6 @@ fn request_url(entry: &Value) -> Option<&str> {
         .and_then(|value| value.as_str())
 }
 
-/// `entry.request.ifMatch`: the entry's If-Match, which a version-aware PUT, PATCH or DELETE
-/// checks against the version the resource has now.
-fn request_if_match(entry: &Value) -> Option<&str> {
-    entry
-        .pointer("/request/ifMatch")
-        .and_then(|value| value.as_str())
-}
-
 fn apply_entry(
     tx: &mut Transaction,
     catalog: &Catalog,
@@ -397,7 +389,7 @@ fn apply_entry(
                 ));
             }
             let assigned = entry.get(ASSIGNED).and_then(|value| value.as_str());
-            if let Some(query) = request.get("ifNoneExist").and_then(|value| value.as_str()) {
+            if let Some(query) = if_none_exist(request)? {
                 let resource = entry.get("resource").cloned().unwrap_or(Value::Null);
                 let resource = with_assigned_id(resource, assigned);
                 let resource = crate::sdc::prepare_store(tx, catalog, args, resource)?;
@@ -449,8 +441,8 @@ fn apply_entry(
                 .cloned()
                 .ok_or_else(|| FhirError::Invalid("PUT entry requires a resource".into()))?;
             let resource = crate::sdc::prepare_store(tx, catalog, args, resource)?;
-            let (updated, status) =
-                ops::update_status(tx, catalog, model, &id, resource, request_if_match(entry))?;
+            let when = ops::Preconditions::of(request)?;
+            let (updated, status) = ops::update_status(tx, catalog, model, &id, resource, &when)?;
             Ok(json!({
                 "response": {
                     "status": if status == 201 { "201 Created" } else { "200 OK" },
@@ -462,7 +454,7 @@ fn apply_entry(
         }
         "DELETE" => {
             let id = id.ok_or_else(|| FhirError::Invalid("DELETE url requires an id".into()))?;
-            ops::delete(tx, catalog, model, &id, request_if_match(entry))?;
+            ops::delete(tx, catalog, model, &id, &ops::Preconditions::of(request)?)?;
             Ok(json!({
                 "response": {"status": "204 No Content"}
             }))
@@ -526,6 +518,18 @@ fn authorize_entry(
     Ok(())
 }
 
+/// The `ifNoneExist` of a Bundle entry's `request`. One that is not a string is refused, not left
+/// out: without it, the entry would create a second of what the client asked to have once.
+fn if_none_exist(request: &Value) -> Result<Option<&str>, FhirError> {
+    match request.get("ifNoneExist") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(query)) => Ok(Some(query)),
+        Some(_) => Err(FhirError::Invalid(
+            "invalid ifNoneExist: it is a search, such as identifier=http://example.org|1".into(),
+        )),
+    }
+}
+
 fn parse_url(url: &str) -> Result<(String, Option<String>), FhirError> {
     let url = url.trim_start_matches('/');
     let mut parts = url.split('/');
@@ -568,10 +572,11 @@ fn conditional_entry(
     let resource = entry.get("resource").cloned().unwrap_or(Value::Null);
     match method {
         "POST" | "PUT" => {
+            let when = ops::Preconditions::by_search(&entry["request"])?;
             let assigned = entry.get(ASSIGNED).and_then(|value| value.as_str());
             let resource = crate::sdc::prepare_store(tx, catalog, args, resource)?;
             let (updated, status) =
-                ops::conditional_update_with(tx, catalog, model, resource, query, assigned)?;
+                ops::conditional_update_with(tx, catalog, model, resource, query, &when, assigned)?;
             let code = if status == 201 {
                 "201 Created"
             } else {
@@ -588,7 +593,8 @@ fn conditional_entry(
             }))
         }
         "DELETE" => {
-            ops::conditional_delete(tx, catalog, model, query)?;
+            let when = ops::Preconditions::by_search(&entry["request"])?;
+            ops::conditional_delete(tx, catalog, model, query, &when)?;
             Ok(json!({"response": {"status": "204 No Content"}}))
         }
         "GET" => {
@@ -730,6 +736,23 @@ fn replace_urns(value: &mut Value, assigned: &std::collections::BTreeMap<String,
     }
 }
 
+/// The most bytes of response entries one batch holds. The entries after that are not run.
+pub const MAX_BATCH_RESPONSE: usize = 64 * 1024 * 1024;
+
+/// Counts what is written to it.
+struct Counter(usize);
+
+impl std::io::Write for Counter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 += bytes.len();
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 pub fn batch(
     db: &refhir_database::Database,
     catalog: &Catalog,
@@ -750,16 +773,31 @@ pub fn batch(
     let mut last = db.latest_ts();
     let mut wrote = false;
     let mut writes = Vec::new();
+    let mut size = Counter(0);
     for entry in entries {
-        match batch_entry(db, catalog, args, entry) {
+        if size.0 > MAX_BATCH_RESPONSE {
+            response.push(json!({
+                "response": {
+                    "status": "400 Bad Request",
+                    "outcome": operation_outcome(
+                        "too-costly",
+                        &format!("not run: the response is past {MAX_BATCH_RESPONSE} bytes"),
+                    )
+                }
+            }));
+            continue;
+        }
+        let value = match batch_entry(db, catalog, args, entry) {
             Ok(result) => {
                 wrote |= result.wrote;
                 last = result.ts;
                 writes.extend(result.writes);
-                response.push(result.value);
+                result.value
             }
-            Err(err) => response.push(batch_failure(&err)),
-        }
+            Err(err) => batch_failure(&err),
+        };
+        let _ = serde_json::to_writer(&mut size, &value);
+        response.push(value);
     }
     Ok(crate::run::RunResult {
         value: json!({
@@ -887,49 +925,57 @@ fn batch_call(method: &str, url: &str, entry: &Value) -> Result<(String, Value),
     let (path, query) = url.split_once('?').unwrap_or((url, ""));
     let (type_name, id) = parse_url(path)?;
     let resource = entry.get("resource").cloned();
-    // As the If-Match header is passed on for a plain PUT, PATCH or DELETE; null when absent.
-    let if_match = request_if_match(entry);
+    // Passed on for a PUT, PATCH or DELETE as the headers are; null when absent.
+    let given = |name: &str| entry["request"][name].clone();
     match method {
-        "POST" if !query.is_empty() || entry.pointer("/request/ifNoneExist").is_some() => {
-            let query = if query.is_empty() {
-                entry
-                    .pointer("/request/ifNoneExist")
-                    .and_then(|value| value.as_str())
-                    .unwrap_or("")
+        "POST" => {
+            let condition = if query.is_empty() {
+                if_none_exist(&entry["request"])?
             } else {
-                query
+                Some(query)
             };
-            Ok((
-                format!("{type_name}/conditional-create"),
-                json!({
-                    "resource": resource.unwrap_or(Value::Null),
-                    "ifNoneExist": query
-                }),
-            ))
+            let resource = resource.unwrap_or(Value::Null);
+            Ok(match condition {
+                Some(query) => (
+                    format!("{type_name}/conditional-create"),
+                    json!({"resource": resource, "ifNoneExist": query}),
+                ),
+                None => (format!("{type_name}/create"), json!({"resource": resource})),
+            })
         }
-        "POST" => Ok((
-            format!("{type_name}/create"),
-            json!({"resource": resource.unwrap_or(Value::Null)}),
-        )),
         "PUT" if !query.is_empty() => Ok((
             format!("{type_name}/conditional-update"),
-            json!({"resource": resource.unwrap_or(Value::Null), "query": query}),
+            json!({
+                "resource": resource.unwrap_or(Value::Null),
+                "query": query,
+                "ifMatch": given("ifMatch"),
+                "ifNoneMatch": given("ifNoneMatch")
+            }),
         )),
         "PUT" => Ok((
             format!("{type_name}/update"),
             json!({
                 "id": id.unwrap_or_default(),
                 "resource": resource.unwrap_or(Value::Null),
-                "ifMatch": if_match
+                "ifMatch": given("ifMatch"),
+                "ifNoneMatch": given("ifNoneMatch")
             }),
         )),
         "DELETE" if !query.is_empty() => Ok((
             format!("{type_name}/conditional-delete"),
-            json!({"query": query}),
+            json!({
+                "query": query,
+                "ifMatch": given("ifMatch"),
+                "ifNoneMatch": given("ifNoneMatch")
+            }),
         )),
         "DELETE" => Ok((
             format!("{type_name}/delete"),
-            json!({"id": id.unwrap_or_default(), "ifMatch": if_match}),
+            json!({
+                "id": id.unwrap_or_default(),
+                "ifMatch": given("ifMatch"),
+                "ifNoneMatch": given("ifNoneMatch")
+            }),
         )),
         "GET" if id.is_some() => Ok((
             format!("{type_name}/read"),
@@ -947,7 +993,8 @@ fn batch_call(method: &str, url: &str, entry: &Value) -> Result<(String, Value),
             json!({
                 "id": id.unwrap_or_default(),
                 "patch": resource.unwrap_or(Value::Null),
-                "ifMatch": if_match
+                "ifMatch": given("ifMatch"),
+                "ifNoneMatch": given("ifNoneMatch")
             }),
         )),
         other => Err(FhirError::Unsupported(format!(

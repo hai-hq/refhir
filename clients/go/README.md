@@ -41,6 +41,7 @@ Default `-dir` resolves `fixtures/mock-fhir/library` from the repo root, or `../
 | `-url` | Server origin |
 | `-batch` | Resources per transaction (default 40) |
 | `-token` | SMART bearer |
+| `-insecure` | Allow `http://` to a host that is not loopback |
 | `-timeout` | Overall deadline |
 
 Generating ~100 patients with [Synthea](https://github.com/synthetichealth/synthea), custom org names, and folder layout: [fixtures/mock-fhir/README.md](../../fixtures/mock-fhir/README.md).
@@ -123,6 +124,8 @@ client, err := refhir.Dial(ctx, "http://127.0.0.1:8080")
 
 `baseURL` is the HTTP origin. The client dials `ws://host/sync` (or `wss://` for `https`).
 
+`Dial` accepts `http://` and `ws://` only for a loopback host: `localhost`, `*.localhost`, `127.0.0.0/8`, or `::1`. For any other host, it returns `refhir.ErrInsecureTransport`. The client also refuses to follow a redirect to such a URL.
+
 Options:
 
 ```go
@@ -152,6 +155,12 @@ refhir.Dial(ctx, baseURL, refhir.WithHTTPClient(httpClient))
 ```
 
 `WithHTTPClient` sets the HTTP client for the WebSocket upgrade and for REST calls, for a proxy, your own TLS settings, or connections that you count.
+
+```go
+refhir.Dial(ctx, "http://refhir:8080", refhir.WithInsecureTransport())
+```
+
+`WithInsecureTransport` allows `http://` and `ws://` to a host that is not loopback. Use it only on a network that you trust. The token and the data cross the network unencrypted.
 
 Always call `Close` when finished. It tears down watches and the background session loop.
 
@@ -283,7 +292,7 @@ if errors.As(err, &failed) && failed.Code == refhir.CodeDeleted {
 
 The codes are `CodeDeleted` (a watched resource was deleted, the usual cause), `CodeNotFound`, `CodeForbidden` (scopes), `CodeThrottled` (a rate limit), `CodeTooCostly` (a cap, such as the number of live queries), `CodeInvalid`, `CodeTransient`, and `CodeException`. `Code` is empty for a server that sends none. The query is over once it has failed. To watch again, call `Watch` again. The codes are listed in [the protocol](../../docs/sync-protocol.md#query-failure-codes).
 
-Failed mutations return `*refhir.OutcomeError`. `Outcome` is the `OperationOutcome` JSON from the server.
+Failed mutations return `*refhir.OutcomeError`. `Outcome` is the full `OperationOutcome` JSON from the server. The error message holds only its first 256 bytes.
 
 ```go
 var outcome *refhir.OutcomeError
@@ -302,7 +311,7 @@ meta, err := client.Metadata(ctx) // GET /metadata
 body, err := client.Do(ctx, http.MethodGet, "/Patient/p1", nil)
 ```
 
-Non-2xx responses return `*refhir.HTTPError` with `Status` and `Body`.
+Non-2xx responses return `*refhir.HTTPError` with `Status` and `Body`. `Body` is the full response. The error message holds only its first 256 bytes.
 
 ### Read-your-writes
 
@@ -326,6 +335,8 @@ If the WebSocket drops or the server sends `FatalError`, the client dials again 
 - A `Watch` whose result changed gets the new result through `Next` (or `Latest` after that). A `Watch` whose result did not change gets nothing new.
 - **In-flight mutations are not retried.** They fail with `refhir.ErrDisconnected`, which means "in doubt". The write may have been applied. Check before you send a create again.
 - **A mutation is never held until the redial and sent then.** While the client has no socket, `Mutate` fails at once with `refhir.ErrNotSent`. Nothing was written, so it is safe to try again once `client.Connected()` is true. A `Mutate` or a `Watch` whose `ctx` ends while the client dials again is not sent when the connection returns. A `Watch` made during the redial waits and is added after it.
+
+The client sends a ping every 25 seconds. If the pong does not come in 10 seconds, the client closes the socket and dials again. Each dial has a 10-second timeout. After a failed dial, the client waits a random time before it dials again. The longest possible wait doubles after each failure, up to 30 seconds.
 
 After a reconnect, `Latest` of every `Watch` is the current committed state, or a newer result follows. The protocol side is in [Reconnect and recovery](../../docs/sync-protocol.md#reconnect-and-recovery).
 

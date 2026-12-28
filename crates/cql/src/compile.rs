@@ -4,9 +4,19 @@
 use serde_json::{json, Value as Json};
 
 pub fn compile(source: &str) -> Result<Json, String> {
+    if source.len() > MAX_LENGTH {
+        return Err(format!("cql is longer than {MAX_LENGTH} bytes"));
+    }
     let mut parser = Parser::new(source);
     parser.parse_library()
 }
+
+/// Longest CQL source, in bytes.
+const MAX_LENGTH: usize = 64 * 1024;
+
+/// How many operators and member steps may chain on the parse stack. Each step makes the ELM one
+/// level deeper, which evaluation and drop recurse on.
+const MAX_SPINE: usize = 256;
 
 /// How deeply expressions may nest. CQL comes from a Questionnaire a client can send, and each
 /// level takes stack frames here and when evaluated, so without a limit a few kilobytes of `(`
@@ -17,6 +27,7 @@ struct Parser<'a> {
     source: &'a str,
     index: usize,
     depth: usize,
+    spine: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -25,7 +36,17 @@ impl<'a> Parser<'a> {
             source,
             index: 0,
             depth: 0,
+            spine: 0,
         }
+    }
+
+    /// Counts one more step of a chain, refusing to go past [`MAX_SPINE`].
+    fn grow(&mut self) -> Result<(), String> {
+        self.spine += 1;
+        if self.spine > MAX_SPINE {
+            return Err(format!("cql chains more than {MAX_SPINE} operators"));
+        }
+        Ok(())
     }
 
     /// Runs `parse` one level deeper, refusing to go past [`MAX_DEPTH`].
@@ -93,20 +114,26 @@ impl<'a> Parser<'a> {
     }
 
     fn or_expr(&mut self) -> Result<Json, String> {
+        let mark = self.spine;
         let mut left = self.and_expr()?;
         while self.eat_word("or") {
             let right = self.and_expr()?;
+            self.grow()?;
             left = json!({"type": "Or", "operand": [left, right]});
         }
+        self.spine = mark;
         Ok(left)
     }
 
     fn and_expr(&mut self) -> Result<Json, String> {
+        let mark = self.spine;
         let mut left = self.not_expr()?;
         while self.eat_word("and") {
             let right = self.not_expr()?;
+            self.grow()?;
             left = json!({"type": "And", "operand": [left, right]});
         }
+        self.spine = mark;
         Ok(left)
     }
 
@@ -136,6 +163,7 @@ impl<'a> Parser<'a> {
     }
 
     fn cmp_expr(&mut self) -> Result<Json, String> {
+        let mark = self.spine;
         let mut left = self.add_expr()?;
         loop {
             let op = if self.eat_str("!=") {
@@ -154,12 +182,15 @@ impl<'a> Parser<'a> {
                 break;
             };
             let right = self.add_expr()?;
+            self.grow()?;
             left = json!({"type": op, "operand": [left, right]});
         }
+        self.spine = mark;
         Ok(left)
     }
 
     fn add_expr(&mut self) -> Result<Json, String> {
+        let mark = self.spine;
         let mut left = self.mul_expr()?;
         loop {
             let op = if self.eat('+') {
@@ -170,12 +201,15 @@ impl<'a> Parser<'a> {
                 break;
             };
             let right = self.mul_expr()?;
+            self.grow()?;
             left = json!({"type": op, "operand": [left, right]});
         }
+        self.spine = mark;
         Ok(left)
     }
 
     fn mul_expr(&mut self) -> Result<Json, String> {
+        let mark = self.spine;
         let mut left = self.unary()?;
         loop {
             let op = if self.eat('*') {
@@ -186,8 +220,10 @@ impl<'a> Parser<'a> {
                 break;
             };
             let right = self.unary()?;
+            self.grow()?;
             left = json!({"type": op, "operand": [left, right]});
         }
+        self.spine = mark;
         Ok(left)
     }
 
@@ -203,14 +239,17 @@ impl<'a> Parser<'a> {
     }
 
     fn postfix(&mut self) -> Result<Json, String> {
+        let mark = self.spine;
         let mut left = self.primary()?;
         loop {
             if self.eat('.') {
                 let name = self.ident()?;
                 if self.eat('(') {
                     let args = self.arg_list()?;
+                    self.grow()?;
                     left = json!({"type": name, "operand": args, "source": left});
                 } else {
+                    self.grow()?;
                     left = json!({"type": "Property", "path": name, "source": left});
                 }
             } else if self.eat('(') {
@@ -220,11 +259,13 @@ impl<'a> Parser<'a> {
                     .and_then(|value| value.as_str())
                     .unwrap_or("expr")
                     .to_string();
+                self.grow()?;
                 left = json!({"type": name, "operand": args});
             } else {
                 break;
             }
         }
+        self.spine = mark;
         Ok(left)
     }
 
@@ -358,7 +399,10 @@ impl<'a> Parser<'a> {
     fn eat_word(&mut self, word: &str) -> bool {
         self.skip();
         let rest = &self.source[self.index..];
-        if rest.len() < word.len() || !rest[..word.len()].eq_ignore_ascii_case(word) {
+        if !rest
+            .get(..word.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(word))
+        {
             return false;
         }
         let after = rest[word.len()..].chars().next();
@@ -390,8 +434,8 @@ impl<'a> Parser<'a> {
     }
 
     fn skip_line(&mut self) {
-        while self.peek_char().is_some_and(|ch| ch != '\n') {
-            self.index += 1;
+        while let Some(ch) = self.peek_char().filter(|ch| *ch != '\n') {
+            self.index += ch.len_utf8();
         }
         self.skip();
     }

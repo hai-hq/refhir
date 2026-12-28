@@ -42,13 +42,23 @@ type mutationMessage struct {
 	Assumptions json.RawMessage `json:"assumptions,omitempty"`
 }
 
-type transitionMessage struct {
-	Type          string              `json:"type"`
+// serverMessage holds the fields of every message the server sends, so that each frame is decoded
+// once. Type says which of them are set.
+type serverMessage struct {
+	Type string `json:"type"`
+
+	// Transition.
 	StartVersion  uint64              `json:"startVersion"`
 	EndVersion    uint64              `json:"endVersion"`
 	Modifications []stateModification `json:"modifications"`
 	Session       string              `json:"session"`
 	Resumed       bool                `json:"resumed"`
+
+	// MutationResponse.
+	RequestID uint64          `json:"requestId"`
+	Success   bool            `json:"success"`
+	Result    json.RawMessage `json:"result"`
+	TS        json.RawMessage `json:"ts"`
 }
 
 type stateModification struct {
@@ -57,14 +67,6 @@ type stateModification struct {
 	Value   json.RawMessage `json:"value"`
 	Error   string          `json:"error"`
 	Code    string          `json:"code"`
-}
-
-type mutationResponse struct {
-	Type      string          `json:"type"`
-	RequestID uint64          `json:"requestId"`
-	Success   bool            `json:"success"`
-	Result    json.RawMessage `json:"result"`
-	TS        json.RawMessage `json:"ts"`
 }
 
 type fatalError struct {

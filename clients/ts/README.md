@@ -3,7 +3,7 @@
 Node client for [ReFHIR](https://github.com/hai-hq/refhir): reactive FHIR over `/sync`, plus HTTP for metadata.
 
 Package: `@haihq/refhir`  
-**Node 20+** uses `ws` with `Authorization` on upgrade. **Browsers** use native `WebSocket` and pass SMART tokens as `?access_token=` on `/sync` (the server accepts the header or the query).
+**Node 20+** uses `ws` and sends the token in the `Authorization` header of the `/sync` upgrade. **Browsers** use the native `WebSocket` and send the token in a subprotocol. See [Browser tokens](#browser-tokens).
 
 ## Install
 
@@ -62,6 +62,20 @@ const client = await dialBrowser("https://refhir.example.com", { token: accessTo
 // equivalent: dial(url, { token, runtime: "browser" })
 ```
 
+### Browser tokens
+
+A browser `WebSocket` cannot set the `Authorization` header, so the browser client offers two subprotocols on `/sync`: `refhir.sync` and `refhir.bearer.<token>`. The server selects `refhir.sync`. A subprotocol can hold only the characters of an HTTP token (RFC 7230 `tchar`). A JWT fits. For a token with other characters, `dial` throws.
+
+To send the token as `?access_token=` on `/sync` instead, set `tokenInQuery: true`. Use it only for a server that does not accept the subprotocol. Proxy logs and browser history can keep the URL, and the token with it.
+
+### Cleartext connections
+
+`dial` throws for an `http:` or `ws:` URL whose host is not loopback. Loopback is `localhost`, `*.localhost`, `127.0.0.0/8`, and `[::1]`. To connect to another host without TLS, set `allowInsecure: true`. The token and the data then cross the network as clear text.
+
+### Redirects
+
+The client does not send the token to another origin on a redirect. In Node, a REST call with a token follows redirects in the client and removes `Authorization` when the origin changes. Browsers remove it themselves. The `/sync` upgrade does not follow redirects.
+
 React live search:
 
 ```tsx
@@ -114,7 +128,7 @@ await dial(url, { readYourWrites: false });              // never send the heade
 
 With `readYourWrites: false`, `lastCommitTs` still tracks. In browsers, `fetch` can only read `X-Refhir-Commit-Ts` if the server lists it in `Access-Control-Expose-Headers`. Timestamps from `/sync` mutations always count. Watches are not affected. They follow committed state over `/sync`.
 
-Failed mutations throw `OutcomeError` with `.outcome`. HTTP errors throw `HttpError` with `.status` and `.body`.
+Failed mutations throw `OutcomeError` with `.outcome`. The error message holds only the start of the outcome, and `.outcome` holds all of it. HTTP errors throw `HttpError` with `.status` and `.body`.
 
 ### Writes that rest on a live query
 
@@ -161,9 +175,11 @@ The codes are `deleted` (a watched resource was deleted, the usual cause), `not-
 
 ### Reconnecting
 
-After a dropped socket, the client redials with backoff (50 ms doubling to 1 s, with jitter) until it is back or `close()` is called. Then it resumes the connection. It sends `Resume` with the last version that it saw, and the server sends only the results that changed. When the server cannot resume, the client adds every live query again under the same ids. Watches stay open and see the current result.
+After a dropped socket, the client redials with backoff until it is back or `close()` is called. Each wait is random, up to a limit that starts at 50 ms and doubles to 30 s. When a socket drops less than 10 s after it opened, the client waits before the first redial. When the socket is back, the client resumes the connection. It sends `Resume` with the last version that it saw, and the server sends only the results that changed. When the server cannot resume, the client adds every live query again under the same ids. Watches stay open and see the current result.
 
-**Tokens.** The server ends a socket whose token expired or was revoked. A session that outlives its token therefore needs a new one at the redial. With `token` as a function, the client calls it for each dial. If the server answers with HTTP 401, the client calls the function once more and dials again before it gives up. The function may have renewed the token in the meantime. A second 401 ends the session. So does a function that returns the same token that the 401 refused. HTTP 403 ends it at once. An error thrown by the function is not final. The redial tries again after the backoff, and `dial` rejects with the error. With a plain string token, the client has nothing to ask, so a 401 at a redial ends the session. When the session ends, every watch and `mutate` rejects with an `UpgradeError`. It is a subclass of `HttpError`, with `.status` and `.retryAfterMs`. If the first upgrade is refused, `dial` also rejects with it. Any other refusal is retried after the longer of the backoff and the server's `Retry-After`, up to a minute. Only Node can see why an upgrade failed. In a browser, the client retries every failure, and asks the function each time.
+**Tokens.** The server ends a socket whose token expired or was revoked. A session that outlives its token therefore needs a new one at the redial. With `token` as a function, the client calls it for each dial. If the server answers with HTTP 401, the client calls the function once more and dials again before it gives up. The function may have renewed the token in the meantime. A second 401 ends the session. So does a function that returns the same token that the 401 refused. HTTP 403 ends it at once. An error thrown by the function is not final. The redial tries again after the backoff, and `dial` rejects with the error. With a plain string token, the client has nothing to ask, so a 401 at a redial ends the session. When the session ends, every watch and `mutate` rejects with an `UpgradeError`. It is a subclass of `HttpError`, with `.status` and `.retryAfterMs`. If the first upgrade is refused, `dial` also rejects with it. Any other refusal is retried after the longer of the backoff and the server's `Retry-After`, up to a minute. Only Node can see why an upgrade failed. In a browser, the client retries every failure, and asks the function each time. If ten dials in a row end with a socket that closes before it opens, the session ends with `SocketOpenError`.
+
+**Dead connections.** In Node, the client pings the server every 25 s. If no pong comes within 10 s, the client ends the socket and redials. The opening handshake times out after 10 s. A browser cannot send pings, so a browser client notices a dead connection only when the browser closes the socket.
 
 **Mutations.** They are not retried. Two errors say how far one got:
 
@@ -174,6 +190,23 @@ A `signal` passed to `mutate` or `watch` gives up the call. A call that has not 
 
 Batching and protocol details match the Go client (see [clients/go/README.md](../go/README.md)). The reconnect backoff differs. The protocol side of reconnecting is in [Reconnect and recovery](../../docs/sync-protocol.md#reconnect-and-recovery). The protocol side of tokens is in [Renewing a token](../../docs/sync-protocol.md#renewing-a-token).
 
+## SDC Task response endpoints
+
+`fulfillTask(client, task, response, options?)` completes an SDC Task and posts the response to the Task's `sdc-task-responseEndpoint`. The Task supplies that endpoint, so the client limits where the response can go:
+
+- A relative endpoint must be `Type` or `Type/id`. `Type` must be in `options.resourceTypes`, which is `["QuestionnaireResponse"]` by default. The request goes to the configured server and carries the token.
+- An absolute URL on the configured server follows the same rule.
+- Any other absolute URL must have an origin in `options.allowedOrigins`, or `options.approveEndpoint(url)` must return `true`. The request carries no token unless you set `options.sendToken: true`.
+- An `http:` endpoint must be on a loopback host, unless you set `options.allowInsecure: true`.
+
+`fulfillTask` throws for any other endpoint, before it writes the Task.
+
+```ts
+await fulfillTask(client, task, response, {
+  allowedOrigins: ["https://forms.example.org"],
+});
+```
+
 ## Mock data
 
 Seed JSON from `fixtures/mock-fhir/library` while the server is running. The data names its own ids, so the seed script sends each resource as `PUT [type]/[id]`. This needs a server started with `--update-as-create`:
@@ -181,5 +214,7 @@ Seed JSON from `fixtures/mock-fhir/library` while the server is running. The dat
 ```bash
 cd clients/ts && npm run seed -- -url http://127.0.0.1:8080
 ```
+
+To seed a server on another host over `http:`, add `-insecure`.
 
 You can also use the Go command (`clients/go/cmd/seed`). It uses the same batches and ordering.

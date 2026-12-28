@@ -67,9 +67,9 @@ pub use npm::{
     NpmRegistry, PackageCheck, PackageFetcher, PackageSpec, DOWNLOAD_VARIABLE,
 };
 pub use objects::{
-    binary_reference, with_object_references, BlobError, BlobKey, BlobStore, Listed,
-    LocalBlobStore, Objects, ObjectsOptions, OffloadBinaries, S3BlobStore, Swept, BINARY_URL_TTL,
-    OBJECT_EXTENSION, UNAVAILABLE,
+    binary_reference, with_content_budget, with_object_references, with_raw_binary, BlobError,
+    BlobKey, BlobStore, Listed, LocalBlobStore, Objects, ObjectsOptions, OffloadBinaries,
+    RawBinary, S3BlobStore, Swept, BINARY_URL_TTL, OBJECT_EXTENSION, UNAVAILABLE,
 };
 pub use package::{
     cards_dir, collect_superseded, cross_version_dir, default_r4_registry_specs,
@@ -84,7 +84,7 @@ pub use run::{
     binary_readable, dispatch, import_resource, run, stage_import, stage_transaction,
     stamp_stored_json, RunError, RunResult, CONTROL_ARGS, MAX_OCC_FAILURES, PROVENANCE,
 };
-pub use scopes::scope_allows;
+pub use scopes::{narrow_scopes, scope_allows, ResourceScope};
 pub use search::{
     add_param, definitions_stamp, join_repeated, resource_in_compartment, take_search_work,
     Criteria, SortOrder, Work as SearchWork, AND, DEFAULT_COUNT, HANDLING, PATIENT_COMPARTMENT,

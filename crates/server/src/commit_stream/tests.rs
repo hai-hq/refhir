@@ -99,7 +99,7 @@ impl Replica {
     fn start(path: &std::path::Path, primary: &str, tick: Duration) -> Replica {
         let persistence: Arc<dyn Persistence> = Arc::new(SqlitePersistence::open(path).unwrap());
         let db = Arc::new(Database::open_read_only(persistence.clone()).unwrap());
-        let follower = CommitFollower::new(primary, SECRET, false).unwrap();
+        let follower = CommitFollower::new(primary, SECRET, None, false).unwrap();
         let source = follower.source(None, persistence);
         db.start_follower(source.clone(), tick);
         Replica { db, source }

@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 
 use refhir_database::Transaction;
 use refhir_fhirpath::Model;
-use refhir_sdc::{behavior_document, scope_allows, Chart};
+use refhir_sdc::{behavior_document, Chart};
 use refhir_validate::{TermAnswer, Terminology};
 use serde_json::{json, Value};
 
@@ -21,11 +21,48 @@ pub(crate) struct Bridge<'a> {
     pub(crate) tx: &'a mut Transaction,
     pub(crate) catalog: &'a Catalog,
     pub(crate) scopes: Option<Vec<String>>,
+    /// The patient id the server limited the caller to (`_patientCompartment`).
+    pub(crate) patient: Option<String>,
+}
+
+impl<'a> Bridge<'a> {
+    fn new(tx: &'a mut Transaction, catalog: &'a Catalog, args: &Value) -> Self {
+        Self {
+            tx,
+            catalog,
+            scopes: scopes_of(args),
+            patient: args
+                .get(search::PATIENT_COMPARTMENT)
+                .and_then(Value::as_str)
+                .map(|compartment| {
+                    compartment
+                        .strip_prefix("Patient/")
+                        .unwrap_or(compartment)
+                        .to_string()
+                }),
+        }
+    }
+
+    /// Whether the scopes reach any of `type_name` for `interaction`.
+    fn reaches(&self, type_name: &str, interaction: &str) -> bool {
+        match &self.scopes {
+            None => true,
+            Some(scopes) => crate::scopes::reach(scopes, type_name, interaction).is_ok(),
+        }
+    }
+
+    /// Whether the patient limit holds `type_name`: a type outside the Patient compartment (a
+    /// Questionnaire, a ValueSet) is not held to it.
+    fn limited(&self, type_name: &str) -> Option<&str> {
+        self.patient
+            .as_deref()
+            .filter(|_| crate::run::belongs_to_patient(self.catalog, type_name))
+    }
 }
 
 impl Chart for Bridge<'_> {
     fn read_type(&mut self, type_name: &str, id: &str) -> Result<Option<Value>, String> {
-        if !self.allows(type_name) || self.catalog.deny_response_read(type_name).is_err() {
+        if !self.reaches(type_name, "read") || self.catalog.deny_response_read(type_name).is_err() {
             return Ok(None);
         }
         let Ok(model) = self.catalog.get(type_name) else {
@@ -36,6 +73,11 @@ impl Chart for Bridge<'_> {
             Err(FhirError::NotFound(_)) => return Ok(None),
             Err(err) => return Err(err.to_string()),
         };
+        if let Some(patient) = self.limited(type_name).map(str::to_string) {
+            if !crate::run::in_patient_compartment(self.tx, self.catalog, &value, &patient) {
+                return Ok(None);
+            }
+        }
         let kept =
             crate::run::keep_readable(self.tx, self.catalog, self.scopes.as_deref(), vec![value])
                 .map_err(|err| err.to_string())?;
@@ -47,13 +89,21 @@ impl Chart for Bridge<'_> {
         type_name: &str,
         params: &[(&str, String)],
     ) -> Result<Vec<Value>, String> {
-        if !self.allows(type_name) || self.catalog.deny_response_read(type_name).is_err() {
+        if !self.reaches(type_name, "search") || self.catalog.deny_response_read(type_name).is_err()
+        {
             return Ok(Vec::new());
         }
         let Ok(model) = self.catalog.get(type_name) else {
             return Ok(Vec::new());
         };
-        let (indexed, rest) = split_params(model, params);
+        let (mut indexed, rest) = split_params(model, params);
+        indexed.remove(search::PATIENT_COMPARTMENT);
+        if let Some(patient) = self.limited(type_name) {
+            indexed.insert(
+                search::PATIENT_COMPARTMENT.into(),
+                format!("Patient/{patient}"),
+            );
+        }
         let bundle = match search::search(self.tx, self.catalog, model, &indexed) {
             Ok(bundle) => bundle,
             // An id the parameter cannot place found nothing before the server read bare ids; a
@@ -66,15 +116,29 @@ impl Chart for Bridge<'_> {
             rest.iter()
                 .all(|(name, value)| field_matches(row, name, value))
         });
+        // A search scope limited by a query reaches only what that query finds.
+        if let Some(crate::scopes::Reach::Matching(queries)) = self
+            .scopes
+            .as_deref()
+            .and_then(|scopes| crate::scopes::reach(scopes, type_name, "search").ok())
+        {
+            let mut kept = Vec::with_capacity(rows.len());
+            for row in rows {
+                let id = row.get("id").and_then(Value::as_str).unwrap_or("");
+                if crate::run::matches_any(self.tx, self.catalog, model, id, &queries)
+                    .map_err(|err| err.to_string())?
+                {
+                    kept.push(row);
+                }
+            }
+            rows = kept;
+        }
         crate::run::keep_readable(self.tx, self.catalog, self.scopes.as_deref(), rows)
             .map_err(|err| err.to_string())
     }
 
     fn allows(&self, type_name: &str) -> bool {
-        match &self.scopes {
-            None => true,
-            Some(scopes) => scope_allows(scopes, type_name),
-        }
+        self.reaches(type_name, "read") || self.reaches(type_name, "search")
     }
 
     fn package_resources(&mut self, type_name: &str, url: &str) -> Vec<Value> {
@@ -119,11 +183,7 @@ pub fn operation(
     op: &str,
     args: &Value,
 ) -> Result<Value, FhirError> {
-    let mut chart = Bridge {
-        tx,
-        catalog,
-        scopes: scopes_of(args),
-    };
+    let mut chart = Bridge::new(tx, catalog, args);
     let result = match op {
         "$populate" => {
             expect(type_name, "Questionnaire")?;
@@ -155,6 +215,17 @@ pub fn operation(
         _ => return Err(FhirError::Unsupported(format!("unknown operation {op}"))),
     };
     result.map_err(FhirError::Invalid)
+}
+
+fn subscribed_type(subscription: &Value) -> &str {
+    let criteria = subscription
+        .get("criteria")
+        .and_then(|value| value.as_str())
+        .unwrap_or("");
+    criteria
+        .split_once('?')
+        .map_or(criteria, |(type_name, _)| type_name)
+        .trim_start_matches('/')
 }
 
 /// Validate a completed QuestionnaireResponse before it is stored.
@@ -215,6 +286,13 @@ pub fn prepare_store(
         .and_then(|value| value.as_str())
         == Some("Subscription")
     {
+        if catalog.sdc_archiver() && subscribed_type(&resource) == "QuestionnaireResponse" {
+            return Err(FhirError::Invalid(
+                "this server archives QuestionnaireResponse and never returns one, so a \
+                 Subscription to them is never sent anything"
+                    .into(),
+            ));
+        }
         subscription_within_scopes(catalog, args, &resource)?;
         return Ok(resource);
     }
@@ -228,11 +306,7 @@ pub fn prepare_store(
     if catalog.sdc_archiver() {
         return Ok(resource);
     }
-    let mut chart = Bridge {
-        tx,
-        catalog,
-        scopes: scopes_of(args),
-    };
+    let mut chart = Bridge::new(tx, catalog, args);
     match refhir_sdc::prepare_completed(&mut chart, &resource) {
         Ok(value) => Ok(value),
         Err(outcome) => Err(FhirError::Outcome(outcome)),
@@ -255,11 +329,7 @@ pub fn store_issues(
     {
         return Vec::new();
     }
-    let mut chart = Bridge {
-        tx,
-        catalog,
-        scopes: scopes_of(args),
-    };
+    let mut chart = Bridge::new(tx, catalog, args);
     match refhir_sdc::prepare_completed(&mut chart, resource) {
         Ok(_) => Vec::new(),
         Err(outcome) => outcome

@@ -139,6 +139,11 @@ Another write changed the resource after you read it. This is what `If-Match` is
 current version and decide again. In a `transaction` Bundle the whole bundle is refused and nothing
 is written.
 
+### `412` on `PUT`: `If-None-Match * was given but Patient/p1 exists`
+
+The request asked to create the resource only if nothing has that id, and something does. Nothing
+is written. Read what is there, or use another id.
+
 ### `503` on a write: `OCC retries exhausted under write contention`
 
 Other writes changed the same data each time the server tried to commit this one. The server ran

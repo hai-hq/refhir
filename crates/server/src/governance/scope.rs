@@ -13,7 +13,9 @@ use std::future::Future;
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 
+use super::classify::Class;
 use super::limiter::Decision;
+use super::meter::Totals;
 use super::Governance;
 
 /// How the work reached the server.
@@ -45,6 +47,18 @@ pub struct Identity {
 #[derive(Default)]
 struct State {
     identity: Option<Identity>,
+    principal: Option<Arc<str>>,
+    limiter_key: Option<Arc<str>>,
+    /// The class the request was admitted as.
+    class: Option<Class>,
+    /// The class it is counted as: a write that ran inside an operation is a write.
+    counted_as: Option<Class>,
+    /// How many requests it counts as: a Bundle counts each entry.
+    units: u64,
+    /// What was added to the caller's quota window when it was admitted.
+    reserved: Totals,
+    /// Writes the engine ran for this request, where its class is not a write.
+    writes: u64,
     audited: u32,
     throttled: bool,
     /// The caller's limits have been applied to this request.
@@ -53,6 +67,49 @@ struct State {
     /// of its own.
     forwarded: bool,
     decision: Option<Decision>,
+}
+
+/// A request's scope as it was answered.
+pub(super) struct Settled {
+    pub principal: Arc<str>,
+    pub identified: bool,
+    pub throttled: bool,
+    pub forwarded: bool,
+    pub audited: u32,
+    /// The class it is counted as, and as how many requests.
+    pub class: Class,
+    pub units: u64,
+    pub reserved: Totals,
+}
+
+/// The caller as [`Governance::admit`] reads them.
+pub(super) struct Admitting<'a> {
+    pub identity: Option<&'a Identity>,
+    principal: &'a Option<Arc<str>>,
+    limiter_key: &'a mut Option<Arc<str>>,
+    remote_ip: Option<IpAddr>,
+}
+
+impl Admitting<'_> {
+    pub fn principal(&self) -> Arc<str> {
+        self.principal.clone().unwrap_or_else(anonymous)
+    }
+
+    pub fn limiter_key(&mut self) -> Arc<str> {
+        let remote_ip = self.remote_ip;
+        self.limiter_key
+            .get_or_insert_with(|| ip_key(remote_ip).into())
+            .clone()
+    }
+}
+
+/// What [`Governance::admit`] decided.
+#[derive(Default)]
+pub(super) struct Admission {
+    pub throttled: bool,
+    pub decision: Option<Decision>,
+    pub reserved: Totals,
+    pub admitted: bool,
 }
 
 /// One request, or one message on a long-lived connection.
@@ -87,33 +144,121 @@ impl RequestScope {
     /// Record who the token belongs to. Called as soon as it is known, so that a request that
     /// goes on to be refused is still attributed.
     pub fn set_identity(&self, identity: Identity) {
-        self.state.lock().expect("scope").identity = Some(identity);
+        let principal: Arc<str> = format!("client:{}", identity.client_id).into();
+        let key: Arc<str> =
+            format!("{principal}|{}", identity.user.as_deref().unwrap_or("-")).into();
+        let mut state = self.state.lock().expect("scope");
+        state.identity = Some(identity);
+        state.principal = Some(principal);
+        state.limiter_key = Some(key);
     }
 
     pub fn identity(&self) -> Option<Identity> {
         self.state.lock().expect("scope").identity.clone()
     }
 
+    /// `work` with the caller's identity, without copying it.
+    pub fn with_identity<R>(&self, work: impl FnOnce(Option<&Identity>) -> R) -> R {
+        work(self.state.lock().expect("scope").identity.as_ref())
+    }
+
     /// The caller as usage and audit rows name them: `client:<id>`, or `anonymous` for a request
     /// with no token. Not the address: a table keyed by every address that ever connected is a
     /// way to fill a disk.
-    pub fn principal(&self) -> String {
-        match &self.state.lock().expect("scope").identity {
-            Some(identity) => format!("client:{}", identity.client_id),
-            None => "anonymous".to_string(),
+    pub fn principal(&self) -> Arc<str> {
+        match &self.state.lock().expect("scope").principal {
+            Some(principal) => principal.clone(),
+            None => anonymous(),
         }
     }
 
     /// The caller as the rate limiter tells them apart: a user of a client, or an address.
-    pub fn limiter_key(&self) -> String {
-        match &self.state.lock().expect("scope").identity {
-            Some(identity) => format!(
-                "client:{}|{}",
-                identity.client_id,
-                identity.user.as_deref().unwrap_or("-")
-            ),
-            None => ip_key(self.remote_ip),
+    pub fn limiter_key(&self) -> Arc<str> {
+        let mut state = self.state.lock().expect("scope");
+        state
+            .limiter_key
+            .get_or_insert_with(|| ip_key(self.remote_ip).into())
+            .clone()
+    }
+
+    /// Note `class`, then `read` the caller, under one lock. `None` when `once` and the request
+    /// was already admitted.
+    pub(super) fn admitting<R>(
+        &self,
+        class: Class,
+        once: bool,
+        read: impl FnOnce(Admitting<'_>) -> R,
+    ) -> Option<R> {
+        let mut state = self.state.lock().expect("scope");
+        if once && state.admitted {
+            return None;
         }
+        let state = &mut *state;
+        state.class = Some(class);
+        Some(read(Admitting {
+            identity: state.identity.as_ref(),
+            principal: &state.principal,
+            limiter_key: &mut state.limiter_key,
+            remote_ip: self.remote_ip,
+        }))
+    }
+
+    /// Record what [`Governance::admit`] decided, under one lock.
+    pub(super) fn admitted_as(&self, admission: Admission) {
+        let mut state = self.state.lock().expect("scope");
+        state.throttled |= admission.throttled;
+        if admission.decision.is_some() {
+            state.decision = admission.decision;
+        }
+        state.reserved.add(admission.reserved);
+        state.admitted |= admission.admitted;
+    }
+
+    pub(super) fn class(&self) -> Option<Class> {
+        self.state.lock().expect("scope").class
+    }
+
+    /// Count the request as `class`, as `units` requests at least.
+    pub(super) fn count_as(&self, class: Class, units: u64) {
+        let mut state = self.state.lock().expect("scope");
+        state.counted_as = Some(class);
+        state.units = state.units.max(units);
+    }
+
+    /// The class and the number of requests to count this one as, given its own class.
+    pub(super) fn counted(&self, class: Class) -> (Class, u64, Totals) {
+        let state = self.state.lock().expect("scope");
+        (
+            state.counted_as.unwrap_or(class),
+            state.units.max(1),
+            state.reserved,
+        )
+    }
+
+    /// What [`Governance::finish`] reads, under one lock.
+    pub(super) fn settled(&self, class: Class) -> Settled {
+        let state = self.state.lock().expect("scope");
+        Settled {
+            principal: state.principal.clone().unwrap_or_else(anonymous),
+            identified: state.identity.is_some(),
+            throttled: state.throttled,
+            forwarded: state.forwarded,
+            audited: state.audited,
+            class: state.counted_as.unwrap_or(class),
+            units: state.units.max(1),
+            reserved: state.reserved,
+        }
+    }
+
+    /// Count one more write the engine ran, and say how many there are now.
+    pub(super) fn next_write(&self) -> u64 {
+        let mut state = self.state.lock().expect("scope");
+        state.writes += 1;
+        state.writes
+    }
+
+    pub(super) fn add_reserved(&self, totals: Totals) {
+        self.state.lock().expect("scope").reserved.add(totals);
     }
 
     /// The engine has written audit rows for this request, so it needs no general one.
@@ -122,24 +267,12 @@ impl RequestScope {
         state.audited = state.audited.saturating_add(rows);
     }
 
-    pub fn audited(&self) -> u32 {
-        self.state.lock().expect("scope").audited
-    }
-
     pub fn mark_throttled(&self) {
         self.state.lock().expect("scope").throttled = true;
     }
 
     pub fn throttled(&self) -> bool {
         self.state.lock().expect("scope").throttled
-    }
-
-    pub fn admitted(&self) -> bool {
-        self.state.lock().expect("scope").admitted
-    }
-
-    pub fn mark_admitted(&self) {
-        self.state.lock().expect("scope").admitted = true;
     }
 
     /// The request was sent on to the primary. It is still logged here, as a request this
@@ -151,10 +284,6 @@ impl RequestScope {
 
     pub fn forwarded(&self) -> bool {
         self.state.lock().expect("scope").forwarded
-    }
-
-    pub fn set_decision(&self, decision: Decision) {
-        self.state.lock().expect("scope").decision = Some(decision);
     }
 
     pub fn decision(&self) -> Option<Decision> {
@@ -175,6 +304,11 @@ impl RequestScope {
         }
         scope
     }
+}
+
+fn anonymous() -> Arc<str> {
+    static ANONYMOUS: std::sync::OnceLock<Arc<str>> = std::sync::OnceLock::new();
+    ANONYMOUS.get_or_init(|| "anonymous".into()).clone()
 }
 
 /// An IPv4 address a dual-stack socket reports as IPv4-mapped IPv6 (`::ffff:203.0.113.9`),

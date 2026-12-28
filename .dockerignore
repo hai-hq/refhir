@@ -1,7 +1,11 @@
-target
-.git
-refhir.sqlite
-export
-clients/ts/node_modules
-**/*.md
-!deploy/**
+# Only what the Dockerfile copies goes into the build context.
+*
+!rust-toolchain.toml
+!Cargo.toml
+!Cargo.lock
+!crates/
+!deploy/docker/refhir.toml
+!deploy/fhir-packages.sha256
+!scripts/verify-package-bundle.sh
+!refhir.toml.example
+crates/**/target

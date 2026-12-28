@@ -187,6 +187,31 @@ mod tests {
     }
 
     #[test]
+    fn an_inline_cql_expression_cannot_be_elm() {
+        let elm = r#"{"library": {"statements": {"def": [
+            {"name": "A", "expression": {"type": "ExpressionRef", "name": "A"}}
+        ]}}}"#;
+        let error = crate::evalexpr::eval_text(
+            &mut NullChart,
+            "text/cql-expression",
+            elm,
+            &patient(),
+            &std::collections::BTreeMap::new(),
+        )
+        .unwrap_err();
+        assert!(error.contains("not ELM"), "{error}");
+        let sum = crate::evalexpr::eval_text(
+            &mut NullChart,
+            "text/cql-expression",
+            "1 + 2",
+            &patient(),
+            &std::collections::BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(sum, vec![json!(3)]);
+    }
+
+    #[test]
     fn enable_when_and_calculated_expression() {
         let questionnaire = json!({
             "resourceType": "Questionnaire",

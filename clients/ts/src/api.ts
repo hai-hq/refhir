@@ -2,7 +2,7 @@
  * ReFHIR TypeScript client: `/sync` session for live queries and mutations.
  *
  * Node uses `ws` with Authorization on upgrade. The browser build uses native
- * WebSocket and `?access_token=` on `/sync`.
+ * WebSocket and carries the token in the `refhir.bearer.` subprotocol.
  */
 export { Client } from "./client.js";
 export type { CallOptions, DialOptions, TokenSource, WriteOptions } from "./client.js";
@@ -16,6 +16,7 @@ export {
   QueryError,
   NotSentError,
   DisconnectedError,
+  SocketOpenError,
 } from "./errors.js";
 export { Watch } from "./watch.js";
 export type { Args, JsonValue } from "./types.js";

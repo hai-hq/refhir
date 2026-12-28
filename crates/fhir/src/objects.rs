@@ -27,9 +27,9 @@ use std::time::Duration;
 use base64::Engine as _;
 use refhir_database::{BeforeCommit, CommitError, Transaction};
 use refhir_persistence::{
-    ConflictStrategy, DocumentLogEntry, IndexScanEntry, IndexScanRow, Lease, PersistError,
-    Persistence, PersistenceGlobalKey, PersistenceIndexEntry, PersistenceReader, PoolStats,
-    TimestampRange,
+    ConflictStrategy, DocumentLogEntry, IndexScanEntry, IndexScanRow, Lease, LogFilter,
+    PersistError, Persistence, PersistenceGlobalKey, PersistenceIndexEntry, PersistenceReader,
+    PoolStats, TimestampRange,
 };
 use refhir_types::{DocumentId, IndexId, Interval, Order, Timestamp};
 use serde_json::{json, Value};
@@ -96,6 +96,26 @@ pub trait BlobStore: Send + Sync {
     fn get(&self, key: &BlobKey) -> Result<Box<dyn Read + Send>, BlobError>;
     /// A URL that gives read access for `ttl`, if the store can make one.
     fn signed_url(&self, key: &BlobKey, ttl: Duration) -> Option<String>;
+    /// A URL like [`signed_url`](Self::signed_url) whose answer is a download of type
+    /// `content_type`, whatever the object was stored as. `None` where the store cannot say so.
+    fn signed_download(
+        &self,
+        _key: &BlobKey,
+        _ttl: Duration,
+        _content_type: &str,
+    ) -> Option<String> {
+        None
+    }
+    /// [`put`](Self::put) of content whose SHA-256 (in hex) the caller has worked out already.
+    fn put_hashed(
+        &self,
+        key: &BlobKey,
+        bytes: &[u8],
+        content_type: &str,
+        _sha256: &str,
+    ) -> Result<(), BlobError> {
+        self.put(key, &mut &bytes[..], content_type)
+    }
     /// Deleting an object that is not there succeeds.
     fn delete(&self, key: &BlobKey) -> Result<(), BlobError>;
     /// Every object whose key starts with `prefix`.
@@ -301,6 +321,25 @@ impl BlobStore for S3BlobStore {
         self.client.presign_get(key.as_str(), ttl)
     }
 
+    fn signed_download(&self, key: &BlobKey, ttl: Duration, content_type: &str) -> Option<String> {
+        self.client
+            .presign_download(key.as_str(), ttl, content_type)
+    }
+
+    fn put_hashed(
+        &self,
+        key: &BlobKey,
+        bytes: &[u8],
+        content_type: &str,
+        sha256: &str,
+    ) -> Result<(), BlobError> {
+        if bytes.len() >= self.part_size {
+            return self.put(key, &mut &bytes[..], content_type);
+        }
+        self.client
+            .put_object_hashed(key.as_str(), bytes, content_type, sha256)
+    }
+
     fn delete(&self, key: &BlobKey) -> Result<(), BlobError> {
         self.client.delete_object(key.as_str())
     }
@@ -491,6 +530,11 @@ impl Objects {
         Ok(keys.len())
     }
 
+    /// `Binary` content over this many bytes goes to the store.
+    pub fn inline_limit(&self) -> usize {
+        self.inline_limit
+    }
+
     /// Moves the content of each `Binary` that `tx` writes and that is larger than the inline
     /// limit to the store. The guard keeps the sweep away from the new objects until it drops.
     fn offload(&self, tx: &mut Transaction) -> Result<InFlight<'_>, CommitError> {
@@ -498,27 +542,47 @@ impl Objects {
             objects: self,
             keys: Vec::new(),
         };
-        for json in tx.documents_mut("Binary") {
-            // Base64 is longer than the bytes, so a short document holds no large content.
-            if json.len() <= self.inline_limit && !json.contains(OBJECT_EXTENSION) {
+        let mut raw = RAW_BINARY.with(|slot| slot.borrow().clone());
+        for value in tx.documents_mut("Binary") {
+            // Base64 is longer than the bytes, so short data is no large content.
+            let data_len = value
+                .get("data")
+                .and_then(Value::as_str)
+                .map_or(0, str::len);
+            if raw.is_none() && data_len <= self.inline_limit && !has_reference(value) {
                 continue;
             }
-            let mut value: Value = serde_json::from_str(json)
-                .map_err(|err| CommitError::Invalid(format!("Binary json: {err}")))?;
-            // Only the server sets the extension.
-            let forged = take_reference(&mut value).is_some();
-            let content = match value.get("data").and_then(Value::as_str) {
-                Some(data) => decode(data)
-                    .map_err(|_| CommitError::Invalid("Binary.data is not base64".into()))?,
-                None => Vec::new(),
+            // Only the server sets the extension: every copy a client sent is removed.
+            strip_references(value);
+            let sent = match value.get("data") {
+                None => raw.take(),
+                Some(_) => None,
+            };
+            let decoded;
+            let content: &[u8] = match &sent {
+                Some(sent) => (**sent).as_ref(),
+                None => {
+                    decoded = match value.get("data").and_then(Value::as_str) {
+                        Some(data) => decode(data).map_err(|_| {
+                            CommitError::Invalid("Binary.data is not base64".into())
+                        })?,
+                        None => Vec::new(),
+                    };
+                    &decoded
+                }
             };
             if content.len() <= self.inline_limit {
-                if forged {
-                    *json = to_text(&value)?;
+                if sent.is_some() && !content.is_empty() {
+                    if let Some(object) = value.as_object_mut() {
+                        object.insert(
+                            "data".into(),
+                            json!(base64::engine::general_purpose::STANDARD.encode(content)),
+                        );
+                    }
                 }
                 continue;
             }
-            let sha256 = hex(&Sha256::digest(&content));
+            let sha256 = hex(&Sha256::digest(content));
             let key = self.binary_key(&sha256);
             flight.enter(&key);
             let content_type = value
@@ -527,10 +591,11 @@ impl Objects {
                 .unwrap_or("application/octet-stream")
                 .to_string();
             self.store
-                .put(&key, &mut content.as_slice(), &content_type)
+                .put_hashed(&key, content, &content_type, &sha256)
                 .map_err(|err| {
+                    tracing::error!(key = key.as_str(), error = %err, "could not store Binary content");
                     CommitError::Unavailable(format!(
-                        "{UNAVAILABLE}: the Binary content could not be stored: {err}"
+                        "{UNAVAILABLE}: the Binary content could not be stored"
                     ))
                 })?;
             // Before the commit, so that no version refers to an object that is not counted. If
@@ -540,8 +605,7 @@ impl Objects {
                     raw.write_binary_objects(&[(sha256.clone(), content.len() as u64)], &[])
                 })
                 .map_err(|err| CommitError::Persist(err.to_string()))?;
-            set_reference(&mut value, &sha256);
-            *json = to_text(&value)?;
+            set_reference(value, &sha256);
         }
         Ok(flight)
     }
@@ -564,7 +628,10 @@ impl Objects {
                     .read_to_end(&mut content)
                     .map_err(|err| BlobError::Unavailable(err.to_string()))
             })
-            .map_err(|err| unavailable(format!("{}: {err}", key.as_str())))?;
+            .map_err(|err| {
+                tracing::error!(key = key.as_str(), error = %err, "could not read Binary content");
+                unavailable("the Binary content could not be read".to_string())
+            })?;
         if let Some(object) = value.as_object_mut() {
             object.insert(
                 "data".into(),
@@ -583,11 +650,34 @@ impl Objects {
         }
     }
 
+    /// [`rehydrate_text`](Self::rehydrate_text), or on failure the document without its content
+    /// and without the reference.
+    fn rehydrate_or_omit(&self, id: &DocumentId, text: &mut String) {
+        let Err(err) = self.rehydrate_text(id, text) else {
+            return;
+        };
+        tracing::warn!(id = %id.id_str().unwrap_or(""), error = %err, "Binary content left out of a read");
+        if let Ok(mut value) = serde_json::from_str::<Value>(text) {
+            strip_references(&mut value);
+            if let Ok(stripped) = serde_json::to_string(&value) {
+                *text = stripped;
+            }
+        }
+    }
+
     fn rehydrate_text(&self, id: &DocumentId, text: &mut String) -> Result<(), PersistError> {
         if references_only() || id.tablet.as_str() != "Binary" || !text.contains(OBJECT_EXTENSION) {
             return Ok(());
         }
+        let budget = CONTENT_BUDGET.get();
+        if budget == Some(0) {
+            leave_out_content(text);
+            return Ok(());
+        }
         if let Some(whole) = self.rehydrate(text)? {
+            if let Some(left) = budget {
+                CONTENT_BUDGET.set(Some(left.saturating_sub(whole.len() as u64)));
+            }
             *text = whole;
         }
         Ok(())
@@ -814,8 +904,10 @@ impl BeforeCommit for OffloadBinaries {
     }
 }
 
+/// The detail goes to the log: it names the store's endpoint, bucket, and keys.
 fn store_error(err: BlobError) -> FhirError {
-    FhirError::Storage(format!("{UNAVAILABLE}: {err}"))
+    tracing::error!(error = %err, "object store request failed");
+    FhirError::Storage(UNAVAILABLE.to_string())
 }
 
 fn is_sha256(text: &str) -> bool {
@@ -826,10 +918,6 @@ fn unix_now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_secs())
-}
-
-fn to_text(value: &Value) -> Result<String, CommitError> {
-    serde_json::to_string(value).map_err(|err| CommitError::Invalid(format!("Binary json: {err}")))
 }
 
 /// What the validator accepts: whitespace anywhere, and padding or none.
@@ -872,26 +960,56 @@ fn set_reference(value: &mut Value, sha256: &str) {
         .push(json!({"url": OBJECT_EXTENSION, "valueString": sha256}));
 }
 
+/// Whether `_data` holds the extension.
+fn has_reference(value: &Value) -> bool {
+    value
+        .pointer("/_data/extension")
+        .and_then(Value::as_array)
+        .is_some_and(|extensions| {
+            extensions
+                .iter()
+                .any(|item| item.get("url").and_then(Value::as_str) == Some(OBJECT_EXTENSION))
+        })
+}
+
 /// Removes the extension from `_data` and returns the hash it named.
 fn take_reference(value: &mut Value) -> Option<String> {
-    let object = value.as_object_mut()?;
-    let element = object.get_mut("_data")?.as_object_mut()?;
-    let extensions = element.get_mut("extension")?.as_array_mut()?;
-    let at = extensions
-        .iter()
-        .position(|item| item.get("url").and_then(Value::as_str) == Some(OBJECT_EXTENSION))?;
-    let removed = extensions.remove(at);
+    strip_references(value).1
+}
+
+/// Removes every copy of the extension from `_data`. Says whether there was one, and the hash
+/// the last one named: the server adds its own after whatever else is there.
+fn strip_references(value: &mut Value) -> (bool, Option<String>) {
+    let Some(object) = value.as_object_mut() else {
+        return (false, None);
+    };
+    let Some(element) = object.get_mut("_data").and_then(Value::as_object_mut) else {
+        return (false, None);
+    };
+    let Some(extensions) = element.get_mut("extension").and_then(Value::as_array_mut) else {
+        return (false, None);
+    };
+    let mut found = false;
+    let mut hash = None;
+    extensions.retain(|item| {
+        if item.get("url").and_then(Value::as_str) != Some(OBJECT_EXTENSION) {
+            return true;
+        }
+        found = true;
+        hash = item
+            .get("valueString")
+            .and_then(Value::as_str)
+            .filter(|hash| is_sha256(hash))
+            .map(str::to_string);
+        false
+    });
     if extensions.is_empty() {
         element.remove("extension");
     }
     if element.is_empty() {
         object.remove("_data");
     }
-    removed
-        .get("valueString")
-        .and_then(Value::as_str)
-        .filter(|hash| is_sha256(hash))
-        .map(str::to_string)
+    (found, hash)
 }
 
 /// The SHA-256 a stored `Binary` names, if its content is in the store.
@@ -901,6 +1019,62 @@ pub fn binary_reference(value: &Value) -> Option<String> {
 
 thread_local! {
     static REFERENCES_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static CONTENT_BUDGET: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// The bytes of a `Binary` a client sent as its content alone, for [`with_raw_binary`].
+pub type RawBinary = Arc<dyn AsRef<[u8]> + Send + Sync>;
+
+thread_local! {
+    static RAW_BINARY: std::cell::RefCell<Option<RawBinary>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `body`, whose commit writes one `Binary` with no `data`, with `content` as that
+/// `Binary`'s content. The commit puts it in the store, or in `data` when it is under the inline
+/// limit, so it is never encoded as base64 and decoded again on its way there.
+pub fn with_raw_binary<T>(content: RawBinary, body: impl FnOnce() -> T) -> T {
+    struct Restore(Option<RawBinary>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let previous = self.0.take();
+            RAW_BINARY.with(|slot| *slot.borrow_mut() = previous);
+        }
+    }
+    let _restore = Restore(RAW_BINARY.with(|slot| slot.replace(Some(content))));
+    body()
+}
+
+/// Runs `body` with at most about `bytes` of `Binary` content read from the store, or less when
+/// an outer call allows less. A `Binary` read after that has no `data`, and is tagged
+/// `SUBSETTED`: it is read again by its id.
+pub fn with_content_budget<T>(bytes: u64, body: impl FnOnce() -> T) -> T {
+    struct Restore(Option<u64>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CONTENT_BUDGET.set(self.0);
+        }
+    }
+    let outer = CONTENT_BUDGET.get();
+    let _restore =
+        Restore(CONTENT_BUDGET.replace(Some(outer.map_or(bytes, |left| left.min(bytes)))));
+    body()
+}
+
+/// `text` without its content reference, and tagged `SUBSETTED`.
+fn leave_out_content(text: &mut String) {
+    let Ok(mut value) = serde_json::from_str::<Value>(text) else {
+        return;
+    };
+    strip_references(&mut value);
+    if let Some(object) = value.as_object_mut() {
+        let meta = object.entry("meta").or_insert_with(|| json!({}));
+        if let Some(meta) = meta.as_object_mut() {
+            crate::deidentify::add_coding(meta, "tag", "SUBSETTED", "subsetted");
+        }
+    }
+    if let Ok(left) = serde_json::to_string(&value) {
+        *text = left;
+    }
 }
 
 fn references_only() -> bool {
@@ -947,6 +1121,17 @@ impl ObjectsReader {
         Ok(entries)
     }
 
+    /// A scan of the log: delivery, the change feed, replication. Content that cannot be fetched
+    /// leaves its row without `data`, so that one missing object does not stop the scan.
+    fn scanned(&self, mut entries: Vec<DocumentLogEntry>) -> Vec<DocumentLogEntry> {
+        for entry in &mut entries {
+            if let Some(text) = entry.value.as_mut() {
+                self.objects.rehydrate_or_omit(&entry.id, text);
+            }
+        }
+        entries
+    }
+
     fn entry(
         &self,
         entry: Option<DocumentLogEntry>,
@@ -975,7 +1160,7 @@ impl PersistenceReader for ObjectsReader {
         range: TimestampRange,
         order: Order,
     ) -> Result<Vec<DocumentLogEntry>, PersistError> {
-        self.entries(self.inner.load_documents(range, order)?)
+        Ok(self.scanned(self.inner.load_documents(range, order)?))
     }
 
     fn latest_document(
@@ -1020,6 +1205,32 @@ impl PersistenceReader for ObjectsReader {
         snapshot: Timestamp,
     ) -> Result<Vec<DocumentLogEntry>, PersistError> {
         self.entries(self.inner.document_history(id, snapshot)?)
+    }
+
+    fn document_history_page(
+        &self,
+        id: &DocumentId,
+        snapshot: Timestamp,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Vec<DocumentLogEntry>, PersistError> {
+        self.entries(
+            self.inner
+                .document_history_page(id, snapshot, offset, limit)?,
+        )
+    }
+
+    fn load_documents_page(
+        &self,
+        range: TimestampRange,
+        filter: LogFilter<'_>,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Vec<DocumentLogEntry>, PersistError> {
+        self.entries(
+            self.inner
+                .load_documents_page(range, filter, offset, limit)?,
+        )
     }
 
     fn index_scan(
@@ -1150,6 +1361,28 @@ impl PersistenceReader for ObjectsPersistence {
         snapshot: Timestamp,
     ) -> Result<Vec<DocumentLogEntry>, PersistError> {
         self.direct.document_history(id, snapshot)
+    }
+
+    fn document_history_page(
+        &self,
+        id: &DocumentId,
+        snapshot: Timestamp,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Vec<DocumentLogEntry>, PersistError> {
+        self.direct
+            .document_history_page(id, snapshot, offset, limit)
+    }
+
+    fn load_documents_page(
+        &self,
+        range: TimestampRange,
+        filter: LogFilter<'_>,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Vec<DocumentLogEntry>, PersistError> {
+        self.direct
+            .load_documents_page(range, filter, offset, limit)
     }
 
     fn index_scan(
@@ -1425,6 +1658,19 @@ mod tests {
         store.delete(&key).unwrap();
         store.delete(&key).unwrap();
         assert_eq!(fake.object("t/binary/one"), None);
+    }
+
+    #[test]
+    fn every_copy_of_a_client_sent_reference_is_removed() {
+        let forged = "a".repeat(64);
+        let mut value = json!({"resourceType": "Binary", "contentType": "text/plain"});
+        set_reference(&mut value, &forged);
+        set_reference(&mut value, &forged);
+        let extensions = value["_data"]["extension"].as_array().unwrap().len();
+        assert_eq!(extensions, 2);
+        assert_eq!(strip_references(&mut value), (true, Some(forged)));
+        assert_eq!(value.get("_data"), None, "{value}");
+        assert_eq!(binary_reference(&value), None);
     }
 
     #[test]

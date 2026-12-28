@@ -1512,8 +1512,25 @@ impl MemoryTerminology {
         text_filter: Option<&str>,
         active_only: bool,
     ) -> Option<Json> {
+        self.expand_range(url, text_filter, active_only, 0, None)
+            .map(|(expanded, _)| expanded)
+    }
+
+    /// [`Self::expand_with`] with only the matches from `offset`, at most `count` of them, as
+    /// JSON, and the number of all matches.
+    fn expand_range(
+        &self,
+        url: &str,
+        text_filter: Option<&str>,
+        active_only: bool,
+        offset: usize,
+        count: Option<usize>,
+    ) -> Option<(Json, usize)> {
         let expansion = self.expansion_of(canonical(url))?;
+        let needle = text_filter.map(str::to_ascii_lowercase);
+        let end = count.map_or(usize::MAX, |count| offset.saturating_add(count));
         let mut contains = Vec::new();
+        let mut total = 0;
         for ((system, code), display) in &expansion.codes {
             if active_only
                 && !expansion.inactive_codes.is_empty()
@@ -1523,14 +1540,17 @@ impl MemoryTerminology {
             {
                 continue;
             }
-            if let Some(filter) = text_filter {
+            if let Some(needle) = &needle {
                 let display_text = display.as_deref().unwrap_or("");
-                let needle = filter.to_ascii_lowercase();
-                if !code.to_ascii_lowercase().contains(&needle)
-                    && !display_text.to_ascii_lowercase().contains(&needle)
+                if !contains_ascii_folded(code, needle)
+                    && !contains_ascii_folded(display_text, needle)
                 {
                     continue;
                 }
+            }
+            total += 1;
+            if total <= offset || total > end {
+                continue;
             }
             let mut entry = json!({"code": code});
             if !system.is_empty() {
@@ -1558,13 +1578,14 @@ impl MemoryTerminology {
         if !parameters.is_empty() {
             body["parameter"] = Json::Array(parameters);
         }
-        Some(json!({
+        let expanded = json!({
             "resourceType": "ValueSet",
             "url": canonical(url),
             // R4 requires a status. The definition's own, when the expansion recorded one.
             "status": expansion.status.as_deref().unwrap_or("active"),
             "expansion": body
-        }))
+        });
+        Some((expanded, total))
     }
 
     /// Whether `code` is among the codes `value_set` expands to. `None` when it has no expansion.
@@ -1831,21 +1852,8 @@ impl MemoryTerminology {
         offset: usize,
         count: Option<usize>,
     ) -> Option<Json> {
-        let mut expanded = self.expand_with(url, text_filter, active_only)?;
-        let Some(contains) = expanded
-            .pointer_mut("/expansion/contains")
-            .and_then(|value| value.as_array_mut())
-        else {
-            return Some(expanded);
-        };
-        let total = contains.len();
-        let page: Vec<Json> = contains
-            .iter()
-            .skip(offset)
-            .take(count.unwrap_or(total))
-            .cloned()
-            .collect();
-        *contains = page;
+        let (mut expanded, total) =
+            self.expand_range(url, text_filter, active_only, offset, count)?;
         if let Some(expansion) = expanded
             .get_mut("expansion")
             .and_then(|value| value.as_object_mut())
@@ -3131,6 +3139,17 @@ fn with_abstract_hint(mut answer: Json, code: &str) -> Json {
 
 /// Say on an expansion entry what the expansion records about its code: R4's `abstract` and
 /// `inactive`. An entry that is neither carries neither.
+/// Whether `text` holds `needle`, which is lowercase, when ASCII letters in `text` are folded:
+/// `text.to_ascii_lowercase().contains(needle)` without a copy.
+fn contains_ascii_folded(text: &str, needle: &str) -> bool {
+    let needle = needle.as_bytes();
+    needle.is_empty()
+        || text
+            .as_bytes()
+            .windows(needle.len())
+            .any(|window| window.eq_ignore_ascii_case(needle))
+}
+
 fn flag_entry(expansion: &Expansion, system: &str, code: &str, entry: &mut Json) {
     if expansion.abstract_codes.is_empty() && expansion.inactive_codes.is_empty() {
         return;
@@ -4564,6 +4583,77 @@ mod tests {
                 .unwrap();
             assert_eq!(all["expansion"]["total"], 3);
             assert_eq!(codes(&all), ["old"]);
+        }
+    }
+
+    #[test]
+    fn a_filtered_page_is_the_slice_of_the_filtered_expansion_with_its_total() {
+        let system = "http://example.org/mixed-case";
+        let concepts: Vec<serde_json::Value> = (0..30)
+            .map(|at| {
+                let display = match at % 5 {
+                    0 => format!("Ábc Item {at}"),
+                    1 => format!("aBC item {at}"),
+                    2 => format!("Ünïcode {at}"),
+                    3 => format!("plain {at}"),
+                    _ => format!("ITEM-AB {at}"),
+                };
+                let mut concept = json!({"code": format!("Code{at}"), "display": display});
+                if at % 4 == 0 {
+                    concept["property"] = json!([{"code": "status", "valueCode": "retired"}]);
+                }
+                concept
+            })
+            .collect();
+        let url = "http://example.org/mixed-case-set";
+        let terms = MemoryTerminology::from_resources(&[
+            json!({"resourceType": "CodeSystem", "url": system, "content": "complete",
+                   "property": [{"code": "status", "type": "code"}], "concept": concepts}),
+            json!({"resourceType": "ValueSet", "url": url,
+                   "compose": {"include": [{"system": system}]}}),
+        ]);
+        for active_only in [false, true] {
+            let whole = terms.expand_with(url, None, active_only).unwrap();
+            let entries = whole["expansion"]["contains"].as_array().unwrap().clone();
+            for filter in [
+                None,
+                Some(""),
+                Some("ab"),
+                Some("AB"),
+                Some("Ü"),
+                Some("code1"),
+                Some("zz"),
+            ] {
+                let matched: Vec<serde_json::Value> = entries
+                    .iter()
+                    .filter(|entry| {
+                        filter.is_none_or(|filter| {
+                            let needle = filter.to_ascii_lowercase();
+                            let text =
+                                |key: &str| entry[key].as_str().unwrap_or("").to_ascii_lowercase();
+                            text("code").contains(&needle) || text("display").contains(&needle)
+                        })
+                    })
+                    .cloned()
+                    .collect();
+                for offset in [0, 1, 5, 29, 30, 100] {
+                    for count in [None, Some(0), Some(1), Some(7), Some(usize::MAX)] {
+                        let page = terms
+                            .expand_page_with(url, filter, active_only, offset, count)
+                            .unwrap();
+                        let expected: Vec<serde_json::Value> = matched
+                            .iter()
+                            .skip(offset)
+                            .take(count.unwrap_or(matched.len()))
+                            .cloned()
+                            .collect();
+                        let case = format!("{active_only} {filter:?} {offset} {count:?}");
+                        assert_eq!(page["expansion"]["contains"], json!(expected), "{case}");
+                        assert_eq!(page["expansion"]["total"], matched.len(), "{case}");
+                        assert_eq!(page["expansion"]["offset"], offset, "{case}");
+                    }
+                }
+            }
         }
     }
 

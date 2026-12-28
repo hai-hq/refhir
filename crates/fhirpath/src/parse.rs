@@ -2,15 +2,21 @@
 
 use rust_decimal::Decimal;
 
-use crate::ast::{BinOp, Expr, UnaryOp};
+use crate::ast::{BinOp, Expr, Func, UnaryOp};
 use crate::error::Error;
 use crate::value::Temporal;
 
 pub fn parse(input: &str) -> Result<Expr, Error> {
+    if input.len() > MAX_LENGTH {
+        return Err(Error::parse(format!(
+            "expression is longer than {MAX_LENGTH} bytes"
+        )));
+    }
     let mut parser = Parser {
         tokens: lex(input)?,
         index: 0,
         depth: 0,
+        spine: 0,
     };
     if parser.tokens.is_empty() {
         return Err(Error::parse("empty expression"));
@@ -28,10 +34,18 @@ pub fn parse(input: &str) -> Result<Expr, Error> {
 /// would overflow the stack and abort the whole process. Real expressions stay far below it.
 const MAX_DEPTH: usize = 64;
 
+/// How many operators and member steps may chain on the parse stack. A chain such as `a.b.c` or
+/// `a | b | c` builds a tree one level deeper per step, which evaluation and drop recurse on.
+const MAX_SPINE: usize = 128;
+
+/// Longest expression, in bytes.
+pub const MAX_LENGTH: usize = 64 * 1024;
+
 struct Parser {
     tokens: Vec<Tok>,
     index: usize,
     depth: usize,
+    spine: usize,
 }
 
 impl Parser {
@@ -48,6 +62,17 @@ impl Parser {
         expr
     }
 
+    /// Counts one more step of a chain, refusing to go past [`MAX_SPINE`].
+    fn grow(&mut self) -> Result<(), Error> {
+        self.spine += 1;
+        if self.spine > MAX_SPINE {
+            return Err(Error::parse(format!(
+                "expression chains more than {MAX_SPINE} operators"
+            )));
+        }
+        Ok(())
+    }
+
     fn parse_implies(&mut self) -> Result<Expr, Error> {
         self.nested(Self::parse_implies_level)
     }
@@ -62,6 +87,7 @@ impl Parser {
     }
 
     fn parse_or(&mut self) -> Result<Expr, Error> {
+        let mark = self.spine;
         let mut expr = self.parse_and()?;
         loop {
             let op = if self.eat_ident("or") {
@@ -71,20 +97,26 @@ impl Parser {
             } else {
                 break;
             };
+            self.grow()?;
             expr = Expr::binary(op, expr, self.parse_and()?);
         }
+        self.spine = mark;
         Ok(expr)
     }
 
     fn parse_and(&mut self) -> Result<Expr, Error> {
+        let mark = self.spine;
         let mut expr = self.parse_membership()?;
         while self.eat_ident("and") {
+            self.grow()?;
             expr = Expr::binary(BinOp::And, expr, self.parse_membership()?);
         }
+        self.spine = mark;
         Ok(expr)
     }
 
     fn parse_membership(&mut self) -> Result<Expr, Error> {
+        let mark = self.spine;
         let mut expr = self.parse_equality()?;
         loop {
             let op = if self.eat_ident("in") {
@@ -94,12 +126,15 @@ impl Parser {
             } else {
                 break;
             };
+            self.grow()?;
             expr = Expr::binary(op, expr, self.parse_equality()?);
         }
+        self.spine = mark;
         Ok(expr)
     }
 
     fn parse_equality(&mut self) -> Result<Expr, Error> {
+        let mark = self.spine;
         let mut expr = self.parse_union()?;
         loop {
             let op = if self.eat(&Tok::NotEq) {
@@ -113,12 +148,15 @@ impl Parser {
             } else {
                 break;
             };
+            self.grow()?;
             expr = Expr::binary(op, expr, self.parse_union()?);
         }
+        self.spine = mark;
         Ok(expr)
     }
 
     fn parse_comparison(&mut self) -> Result<Expr, Error> {
+        let mark = self.spine;
         let mut expr = self.parse_add()?;
         loop {
             let op = if self.eat(&Tok::LtEq) {
@@ -132,34 +170,44 @@ impl Parser {
             } else {
                 break;
             };
+            self.grow()?;
             expr = Expr::binary(op, expr, self.parse_add()?);
         }
+        self.spine = mark;
         Ok(expr)
     }
 
     fn parse_type(&mut self) -> Result<Expr, Error> {
+        let mark = self.spine;
         let mut expr = self.parse_comparison()?;
         loop {
             if self.eat_ident("is") {
+                self.grow()?;
                 expr = Expr::Is(Box::new(expr), self.parse_type_name()?);
             } else if self.eat_ident("as") {
+                self.grow()?;
                 expr = Expr::As(Box::new(expr), self.parse_type_name()?);
             } else {
                 break;
             }
         }
+        self.spine = mark;
         Ok(expr)
     }
 
     fn parse_union(&mut self) -> Result<Expr, Error> {
+        let mark = self.spine;
         let mut expr = self.parse_type()?;
         while self.eat(&Tok::Pipe) {
+            self.grow()?;
             expr = Expr::binary(BinOp::Union, expr, self.parse_type()?);
         }
+        self.spine = mark;
         Ok(expr)
     }
 
     fn parse_add(&mut self) -> Result<Expr, Error> {
+        let mark = self.spine;
         let mut expr = self.parse_mul()?;
         loop {
             let op = if self.eat(&Tok::Plus) {
@@ -171,12 +219,15 @@ impl Parser {
             } else {
                 break;
             };
+            self.grow()?;
             expr = Expr::binary(op, expr, self.parse_mul()?);
         }
+        self.spine = mark;
         Ok(expr)
     }
 
     fn parse_mul(&mut self) -> Result<Expr, Error> {
+        let mark = self.spine;
         let mut expr = self.parse_unary()?;
         loop {
             let op = if self.eat(&Tok::Star) {
@@ -190,8 +241,10 @@ impl Parser {
             } else {
                 break;
             };
+            self.grow()?;
             expr = Expr::binary(op, expr, self.parse_unary()?);
         }
+        self.spine = mark;
         Ok(expr)
     }
 
@@ -212,28 +265,34 @@ impl Parser {
     }
 
     fn parse_postfix(&mut self) -> Result<Expr, Error> {
+        let mark = self.spine;
         let mut expr = self.parse_primary()?;
         loop {
             if self.eat(&Tok::Dot) {
                 let name = self.ident()?;
                 if self.eat(&Tok::LParen) {
                     let args = self.parse_args(&name)?;
+                    self.grow()?;
                     expr = Expr::Call {
                         focus: Some(Box::new(expr)),
+                        func: Func::of(&name),
                         name,
                         args,
                     };
                 } else {
+                    self.grow()?;
                     expr = Expr::Member(Box::new(expr), name);
                 }
             } else if self.eat(&Tok::LBrack) {
                 let index = self.parse_implies()?;
                 self.expect(&Tok::RBrack)?;
+                self.grow()?;
                 expr = Expr::Index(Box::new(expr), Box::new(index));
             } else {
                 break;
             }
         }
+        self.spine = mark;
         Ok(expr)
     }
 
@@ -294,6 +353,7 @@ impl Parser {
                 let args = self.parse_args(&name)?;
                 return Ok(Expr::Call {
                     focus: None,
+                    func: Func::of(&name),
                     name,
                     args,
                 });

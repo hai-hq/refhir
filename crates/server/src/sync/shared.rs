@@ -49,7 +49,8 @@ pub(super) fn next_id() -> u64 {
 
 /// A result a run told its watchers.
 pub(super) struct Told {
-    pub value: Value,
+    /// Unset for a searchset made by a step until it is asked for.
+    value: std::sync::OnceLock<Value>,
     /// `value` as JSON text, made once for every socket that sends it.
     pub text: String,
     pub ts: Timestamp,
@@ -57,15 +58,40 @@ pub(super) struct Told {
     fingerprint: std::sync::OnceLock<super::resume::Fingerprint>,
 }
 
+/// What [`Told::shape`] gives for a searchset that has not been parsed.
+static SEARCHSET: LazyLock<Value> =
+    LazyLock::new(|| serde_json::json!({"resourceType": "Bundle", "type": "searchset"}));
+
 impl Told {
     pub(super) fn new(result: RunResult) -> Self {
         Self {
             text: result.value.to_string(),
-            value: result.value,
+            value: std::sync::OnceLock::from(result.value),
             ts: result.ts,
             reads: result.reads,
             fingerprint: std::sync::OnceLock::new(),
         }
+    }
+
+    /// A searchset Bundle known only by its text. The value is parsed from it when asked for.
+    fn searchset(text: String, ts: Timestamp, reads: ReadSet) -> Self {
+        Self {
+            value: std::sync::OnceLock::new(),
+            text,
+            ts,
+            reads,
+            fingerprint: std::sync::OnceLock::new(),
+        }
+    }
+
+    pub(super) fn value(&self) -> &Value {
+        self.value
+            .get_or_init(|| serde_json::from_str(&self.text).expect("text made from a JSON value"))
+    }
+
+    /// The value, or for a searchset not yet parsed, its `resourceType` and `type` only.
+    pub(super) fn shape(&self) -> &Value {
+        self.value.get().unwrap_or(&SEARCHSET)
     }
 
     /// Made once, for the sockets that keep what they told their client.
@@ -81,6 +107,19 @@ pub(super) enum Outcome {
     Updated(Arc<Told>),
     /// The run is over. Each watcher drops its query.
     Failed(Arc<QueryError>),
+}
+
+/// The registry size at which runs that ended are pruned from it.
+static PRUNE_AT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(64);
+
+/// Re-runs of live queries that may run at once in the process. Each holds a blocking thread and
+/// a database read; past this a re-run waits, and the commits it would see are coalesced.
+fn reruns() -> &'static tokio::sync::Semaphore {
+    static RERUNS: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+    RERUNS.get_or_init(|| {
+        let cores = std::thread::available_parallelism().map_or(4, usize::from);
+        tokio::sync::Semaphore::new((cores * 4).max(8))
+    })
 }
 
 /// One socket's watch of a run: told the query id when the run has a new outcome.
@@ -167,7 +206,14 @@ pub(super) fn join(
     });
     run.watch(watcher.socket, watcher.query, watcher.tx);
     if let Some(share) = share {
-        runs.retain(|_, run| run.strong_count() > 0);
+        // Now and then rather than on every new run: the registry is shared by every tenant.
+        if runs.len() >= PRUNE_AT.load(std::sync::atomic::Ordering::Relaxed) {
+            runs.retain(|_, run| run.strong_count() > 0);
+            PRUNE_AT.store(
+                (runs.len() * 2).max(64),
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
         runs.insert(share, Arc::downgrade(&run));
     }
     Joined::First(Starting { run: Some(run) })
@@ -236,6 +282,18 @@ impl Run {
         watchers
             .by_key
             .retain(|(_, query), tx| tx.send(*query).is_ok());
+        // Every socket that watched it is gone: the run ends, as with the last `leave`.
+        if watchers.by_key.is_empty() && !watchers.ended {
+            watchers.ended = true;
+            drop(watchers);
+            self.forget();
+            self.stop.notify_one();
+        }
+    }
+
+    /// A new result that tells the watchers nothing new: joiners get it, watchers are not woken.
+    fn keep_quiet(&self, outcome: Outcome) {
+        self.outcome.send_replace(Some(outcome));
     }
 
     /// Ends the run with `err`, told to each watcher.
@@ -358,6 +416,9 @@ impl Driver {
 
     /// Brings the result up to date and tells it when it is news. False when the run failed.
     async fn refresh(&mut self) -> bool {
+        let Ok(_permit) = reruns().acquire().await else {
+            return false;
+        };
         let started = Instant::now();
         let run = self.run.clone();
         let stepped = match (self.plan.as_ref(), self.kept.as_mut()) {
@@ -376,8 +437,21 @@ impl Driver {
         };
         let incremental = stepped.is_some();
         let result = match stepped {
+            Some(step) if !step.changed => {
+                // Nothing it reads changed: the watchers have this result.
+                self.standing = self.standing.renew(
+                    &self.source.db,
+                    step.reads,
+                    step.ts,
+                    run.id,
+                    &self.inv_tx,
+                    started,
+                );
+                return true;
+            }
+            // The value stays in `kept`, and the text is made from it when it is told.
             Some(step) => RunResult {
-                value: step.value,
+                value: Value::Null,
                 ts: step.ts,
                 reads: step.reads,
                 wrote: false,
@@ -435,7 +509,19 @@ impl Driver {
         // last run is not in a snapshot yet, or failed.
         if self.standing.tells(result.ts != self.told) {
             self.told = result.ts;
-            run.publish(Outcome::Updated(Arc::new(Told::new(result))));
+            let told = match self.kept.as_ref().filter(|_| incremental) {
+                Some(kept) => Told::searchset(kept.text(), result.ts, result.reads),
+                None => Told::new(result),
+            };
+            let told = Arc::new(told);
+            // A result the watchers already have is not sent again.
+            let same =
+                matches!(run.latest(), Some(Outcome::Updated(last)) if last.text == told.text);
+            if same {
+                run.keep_quiet(Outcome::Updated(told));
+            } else {
+                run.publish(Outcome::Updated(told));
+            }
         }
         true
     }

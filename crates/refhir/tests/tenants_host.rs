@@ -153,6 +153,8 @@ impl Host {
         };
         let child = command
             .env("REFHIR_ADMIN_TOKEN", TOKEN)
+            // Read only by a host whose configuration turns the commit stream on.
+            .env("REFHIR_CLUSTER_SECRET", "test-cluster-secret-0123456789")
             // What a host does in the background at its start is for the tests of it to ask for.
             .env("REFHIR_TENANTS_WARM_UP", if warm_up { "1" } else { "0" })
             // The same on every process of a deployment, as tenants' SMART secrets come from them.
@@ -969,6 +971,137 @@ fn a_replica_of_the_host_follows_its_tenants_and_sends_changes_to_the_primary() 
     assert_eq!(family(&replica, "acme", "p1"), (200, json!("Ann")));
 }
 
+/// Every process asks for a gateway token, and a replica still reaches its primary with a write, a
+/// change to the tenants, and the commit stream. It sends a token of its own, not its caller's: here
+/// the callers of the replica still use one that the primary no longer takes.
+#[test]
+fn a_replica_of_a_host_with_gateway_tokens_still_reaches_its_primary() {
+    let Some(admin) = admin_url("tenants host: gateway tokens") else {
+        return;
+    };
+    const NEW: &str = "the-gateways-new-token";
+    const OLD: &str = "the-gateways-old-token";
+    let (_database, app) = database_of_an_ordinary_role(&admin, "hostgateway");
+    let dir = common::Scratch::new("host-gateway");
+    let config = |name: &str, tokens: &str| {
+        let file = dir.join(name);
+        let text =
+            format!("[server]\ngateway_tokens = [{tokens}]\n[cluster]\ncommit_bus = \"primary\"\n");
+        std::fs::write(&file, text).unwrap();
+        file.display().to_string()
+    };
+    let only_new = config("primary.toml", &format!("\"{NEW}\""));
+    let both = config("replica.toml", &format!("\"{NEW}\", \"{OLD}\""));
+
+    let bearer = format!("Bearer {TOKEN}");
+    let ask = |host: &Host, method: &str, path: &str, token: Option<&str>, body: Option<Value>| {
+        let mut headers = vec![("authorization", bearer.as_str())];
+        headers.extend(token.map(|token| (refhir_server::GATEWAY_HEADER, token)));
+        let url = format!("{}{path}", host.base());
+        call(method, &url, &headers, body.as_ref())
+    };
+    let mut primary = Host::start("gw-primary", &app, &["--config", &only_new]);
+    primary.wait_ready();
+    let mut replica = Host::start(
+        "gw-replica",
+        &app,
+        &[
+            "--config",
+            &both,
+            "--role",
+            "replica",
+            "--primary-url",
+            &primary.base(),
+        ],
+    );
+    replica.wait_ready();
+
+    // The admin token alone opens nothing on this listener.
+    for (host, token) in [(&primary, None), (&primary, Some(OLD)), (&replica, None)] {
+        let (status, body) = ask(host, "GET", "/admin/tenants", token, None);
+        assert_eq!(status, 401, "{body}");
+        assert_eq!(body["resourceType"], "OperationOutcome", "{body}");
+    }
+    let made = ask(
+        &replica,
+        "POST",
+        "/admin/tenants",
+        Some(OLD),
+        Some(create_body("acme")),
+    );
+    assert_eq!(made.0, 201, "{}\n{}", made.1, replica.log());
+    wait_until("the replica serving the tenant", &replica, || {
+        ask(&replica, "GET", "/t/acme/metadata", Some(OLD), None).0 == 200
+    });
+    let patient = json!({"resourceType": "Patient", "id": "via", "active": true});
+    let path = "/t/acme/Patient/via";
+    let written = ask(&replica, "PUT", path, Some(OLD), Some(patient));
+    assert_eq!(written.0, 201, "{}", written.1);
+    assert_eq!(ask(&primary, "GET", path, Some(NEW), None).0, 200);
+    wait_until("the commit stream connecting", &replica, || {
+        let (_, health) = ask(&replica, "GET", "/healthz?verbose=1", None, None);
+        health["commit_stream"]["state"] == "connected"
+    });
+    for host in [&primary, &replica] {
+        for token in [NEW, OLD] {
+            assert!(!host.log().contains(token), "{}", host.log());
+        }
+    }
+}
+
+/// Both receivers are on this machine, and the host's settings list only one.
+#[test]
+fn a_tenant_delivers_to_a_private_endpoint_the_host_lists_and_to_no_other() {
+    let Some(admin) = admin_url("tenants host: listed endpoint") else {
+        return;
+    };
+    let (_database, app) = database_of_an_ordinary_role(&admin, "hosthooks");
+    let allowed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let other = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let hook = |listener: &std::net::TcpListener| {
+        format!("http://{}/hook", listener.local_addr().unwrap())
+    };
+    let dir = common::Scratch::new("host-hooks");
+    common::subscription_types(&dir.join("types"));
+    let config = dir.join("refhir.toml");
+    let origin = hook(&allowed).replace("/hook", "");
+    std::fs::write(
+        &config,
+        format!("[features]\nsubscription_allowed_endpoints = [\"{origin}\"]\n"),
+    )
+    .unwrap();
+    let mut host = Host::start("hooks", &app, &["--config", config.to_str().unwrap()]);
+    host.wait_ready();
+    let mut acme = create_body("acme");
+    acme["packages"] = json!([dir.join("types").to_str().unwrap()]);
+    let (status, body) = host.admin("POST", "/admin/tenants", Some(acme));
+    assert_eq!(status, 201, "{body}\n{}", host.log());
+    host.wait_serving("acme");
+
+    let tenant = format!("{}/t/acme", host.base());
+    for (id, endpoint) in [("other", hook(&other)), ("listed", hook(&allowed))] {
+        let subscription = json!({
+            "resourceType": "Subscription", "id": id, "status": "active", "criteria": "Patient",
+            "channel": {"type": "rest-hook", "endpoint": endpoint}
+        });
+        let url = format!("{tenant}/Subscription/{id}");
+        let (status, body) = call("PUT", &url, &[], Some(&subscription));
+        assert_eq!(status, 201, "{body}");
+    }
+    assert_eq!(put_patient(&host, "acme", "p1", "Told"), 201);
+    allowed.set_nonblocking(true).unwrap();
+    wait_until("the listed receiver being called", &host, || {
+        allowed.accept().is_ok()
+    });
+    wait_until("the other endpoint being refused", &host, || {
+        let (_, refused) = call("GET", &format!("{tenant}/Subscription/other"), &[], None);
+        let error = refused["error"].as_str().unwrap_or("");
+        error.ends_with(": the endpoint is not a public address")
+    });
+    other.set_nonblocking(true).unwrap();
+    assert!(other.accept().is_err());
+}
+
 #[test]
 fn a_tenant_that_failed_to_open_is_tried_again_without_a_restart() {
     let Some(admin) = admin_url("tenants host: retry") else {
@@ -1118,7 +1251,9 @@ fn mutate_over_sync(host: &Host, tenant: &str, path: &str, args: Value) -> Value
     let (mut socket, _) = tungstenite::connect(url).expect("open /sync");
     socket
         .send(tungstenite::Message::Text(
-            json!({"type": "Mutation", "requestId": 1, "udfPath": path, "args": args}).to_string(),
+            json!({"type": "Mutation", "requestId": 1, "udfPath": path, "args": args})
+                .to_string()
+                .into(),
         ))
         .unwrap();
     loop {

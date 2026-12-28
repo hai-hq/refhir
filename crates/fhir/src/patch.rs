@@ -344,9 +344,10 @@ pub fn parse_query(query: &str) -> BTreeMap<String, String> {
     params
 }
 
+/// `text` with its `+` and `%XX` decoded. What is not UTF-8 then has U+FFFD in its place.
 fn decode(text: &str) -> String {
     let text = text.replace('+', " ");
-    let mut out = String::new();
+    let mut out = Vec::with_capacity(text.len());
     let bytes = text.as_bytes();
     let mut index = 0;
     while index < bytes.len() {
@@ -355,13 +356,13 @@ fn decode(text: &str) -> String {
                 std::str::from_utf8(&bytes[index + 1..index + 3]).unwrap_or("00"),
                 16,
             ) {
-                out.push(byte as char);
+                out.push(byte);
                 index += 3;
                 continue;
             }
         }
-        out.push(bytes[index] as char);
+        out.push(bytes[index]);
         index += 1;
     }
-    out
+    String::from_utf8_lossy(&out).into_owned()
 }

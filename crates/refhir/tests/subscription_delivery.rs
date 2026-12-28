@@ -17,9 +17,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 mod common;
-use common::{admin_url, free_port, fresh_database, Scratch, TestDatabase};
-
-const SUBSCRIPTION_SD: &str = r#"{"resourceType":"StructureDefinition","url":"http://example.org/StructureDefinition/Subscription","name":"Subscription","status":"active","kind":"resource","abstract":false,"type":"Subscription","fhirVersion":"4.0.1","derivation":"specialization","snapshot":{"element":[{"path":"Subscription","min":0,"max":"*"},{"path":"Subscription.status","min":0,"max":"1","type":[{"code":"code"}]},{"path":"Subscription.criteria","min":0,"max":"1","type":[{"code":"string"}]},{"path":"Subscription.error","min":0,"max":"1","type":[{"code":"string"}]},{"path":"Subscription.channel","min":0,"max":"1","type":[{"code":"BackboneElement"}]},{"path":"Subscription.channel.type","min":0,"max":"1","type":[{"code":"code"}]},{"path":"Subscription.channel.endpoint","min":0,"max":"1","type":[{"code":"url"}]},{"path":"Subscription.channel.payload","min":0,"max":"1","type":[{"code":"code"}]},{"path":"Subscription.channel.header","min":0,"max":"*","type":[{"code":"string"}]}]}}"#;
+use common::{admin_url, free_port, fresh_database, subscription_types, Scratch, TestDatabase};
 
 /// Where a node keeps its data.
 enum Store {
@@ -159,27 +157,22 @@ impl Drop for Node {
     }
 }
 
-/// The scratch directory, its config file and the package with the Subscription type.
 fn setup(tag: &str) -> Scratch {
+    setup_with(tag, "subscription_private_endpoints = true")
+}
+
+/// The scratch directory, its config file and the package with the Subscription type.
+fn setup_with(tag: &str, features: &str) -> Scratch {
     let dir = Scratch::new(tag);
     std::fs::write(
         dir.join("refhir.toml"),
-        "[features]\nsubscription_private_endpoints = true\n\n\
-         [subscriptions]\nretry_attempts = 3\nretry_backoff_ms = 200\nretry_max_backoff_ms = 400\n",
+        format!(
+            "[features]\n{features}\n\n\
+             [subscriptions]\nretry_attempts = 3\nretry_backoff_ms = 200\nretry_max_backoff_ms = 400\n"
+        ),
     )
     .unwrap();
-    let types = dir.join("types");
-    std::fs::create_dir_all(&types).unwrap();
-    std::fs::write(
-        types.join("package.json"),
-        r#"{"name":"example.subscriptions","version":"1.0.0","fhirVersion":"4.0.1"}"#,
-    )
-    .unwrap();
-    std::fs::write(
-        types.join("StructureDefinition-Subscription.json"),
-        SUBSCRIPTION_SD,
-    )
-    .unwrap();
+    subscription_types(&dir.join("types"));
     dir
 }
 
@@ -523,4 +516,41 @@ fn a_failing_endpoint_does_not_hold_up_a_healthy_one_and_ends_in_error() {
         );
         node.kill();
     }
+}
+
+/// Both receivers are on this machine, and only one is in the list.
+#[test]
+fn a_listed_private_endpoint_is_delivered_to_and_another_is_refused() {
+    let listed = Receiver::start(Duration::ZERO);
+    let other = Receiver::start(Duration::ZERO);
+    let dir = setup_with(
+        "subs-listed",
+        &format!(
+            "subscription_allowed_endpoints = [\"http://127.0.0.1:{}\"]",
+            listed.port
+        ),
+    );
+    let store = Store::Sqlite(dir.join("data.sqlite"));
+    let mut node = Node::start(&dir, "listed", &store, &[]);
+    node.wait_ready(60);
+    node.put(&subscription("other", &other.url("/good")));
+    node.put(&subscription("listed", &listed.url("/good")));
+    node.put(&patient("p1"));
+    listed.wait_for("/good", 1, 20);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let refused = node.get("/Subscription/other");
+        if refused["status"] == "error" {
+            let error = refused["error"].as_str().unwrap();
+            assert!(
+                error.ends_with(": the endpoint is not a public address"),
+                "{error}"
+            );
+            break;
+        }
+        assert!(Instant::now() < deadline, "{refused}\n{}", node.log());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(other.hits("/good").is_empty());
+    assert_eq!(node.get("/Subscription/listed")["status"], "active");
 }

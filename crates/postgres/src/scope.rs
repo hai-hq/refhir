@@ -11,6 +11,10 @@
 //! literal. That is safe because the id is an `i32` the registry handed out, never text from a
 //! caller, and it keeps every `$n` placeholder where it was (some statements add a placeholder only
 //! when a bound is given, which a leading `$1` for the tenant would shift).
+//!
+//! The statements a request runs most use the `_at` helpers instead: the id is bound as the last
+//! parameter ([`Scope::param`]), so every tenant runs the same text and a connection of a shared
+//! pool prepares it once, not once for each tenant.
 
 /// The tenant a [`PostgresPersistence`](crate::PostgresPersistence) reads and writes as.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -80,6 +84,46 @@ impl Scope {
         }
     }
 
+    /// The tenant id to bind after a statement's other parameters, for the `_at` helpers.
+    pub(crate) fn param(&self) -> Option<&i32> {
+        match self {
+            Scope::Classic => None,
+            Scope::Tenant(id) => Some(id),
+        }
+    }
+
+    /// [`Scope::vals`] with the id bound as parameter `n`: `$7::int4, `.
+    pub(crate) fn vals_at(self, n: usize) -> String {
+        match self {
+            Scope::Classic => String::new(),
+            Scope::Tenant(_) => format!("${n}::int4, "),
+        }
+    }
+
+    /// [`Scope::and`] with the id bound as parameter `n`: `instance_id = $4 AND `.
+    pub(crate) fn and_at(self, n: usize) -> String {
+        match self {
+            Scope::Classic => String::new(),
+            Scope::Tenant(_) => format!("instance_id = ${n} AND "),
+        }
+    }
+
+    /// [`Scope::and_in`] with the id bound as parameter `n`: `A.instance_id = $4 AND `.
+    pub(crate) fn and_in_at(self, alias: &str, n: usize) -> String {
+        match self {
+            Scope::Classic => String::new(),
+            Scope::Tenant(_) => format!("{alias}.instance_id = ${n} AND "),
+        }
+    }
+
+    /// [`Scope::where_only`] with the id bound as parameter `n`: ` WHERE instance_id = $2`.
+    pub(crate) fn where_at(self, n: usize) -> String {
+        match self {
+            Scope::Classic => String::new(),
+            Scope::Tenant(_) => format!(" WHERE instance_id = ${n}"),
+        }
+    }
+
     /// An `ON CONFLICT` target: `(instance_id, a, b)` for a tenant, `(a, b)` otherwise.
     pub(crate) fn conflict(self, columns: &str) -> String {
         match self {
@@ -129,6 +173,23 @@ mod tests {
             "(instance_id, ts, table_id, id)"
         );
         assert_eq!(scope.channel(), "refhir_published_7");
+    }
+
+    #[test]
+    fn a_bound_tenant_is_a_parameter_and_classic_binds_nothing() {
+        let tenant = Scope::Tenant(7);
+        assert_eq!(tenant.param(), Some(&7));
+        assert_eq!(tenant.vals_at(7), "$7::int4, ");
+        assert_eq!(tenant.and_at(4), "instance_id = $4 AND ");
+        assert_eq!(tenant.and_in_at("B", 4), "B.instance_id = $4 AND ");
+        assert_eq!(tenant.where_at(2), " WHERE instance_id = $2");
+        assert_eq!(Scope::Tenant(3).and_at(4), tenant.and_at(4));
+        let classic = Scope::Classic;
+        assert_eq!(classic.param(), None);
+        assert_eq!(classic.vals_at(7), "");
+        assert_eq!(classic.and_at(4), "");
+        assert_eq!(classic.and_in_at("B", 4), "");
+        assert_eq!(classic.where_at(2), "");
     }
 
     #[test]

@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::ws::{Message, Utf8Bytes, WebSocket, WebSocketUpgrade};
 use axum::extract::State;
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -101,7 +101,7 @@ pub struct CommitStream {
 struct Conn {
     id: u64,
     follower: String,
-    frames: tokio::sync::mpsc::Sender<Arc<str>>,
+    frames: tokio::sync::mpsc::Sender<Utf8Bytes>,
     /// Follows every tenant.
     all: AtomicBool,
     /// The tenants asked for by name.
@@ -160,8 +160,10 @@ impl CommitBus for Feed {
 }
 
 impl Feed {
-    fn following_frame(&self) -> Arc<str> {
-        Arc::from(json!({"type": "Following", "tenant": tenant_json(&self.tenant)}).to_string())
+    fn following_frame(&self) -> Utf8Bytes {
+        json!({"type": "Following", "tenant": tenant_json(&self.tenant)})
+            .to_string()
+            .into()
     }
 
     fn join(&self, conn: &Arc<Conn>) {
@@ -232,7 +234,7 @@ impl Feed {
         }
     }
 
-    fn send(&self, frame: Arc<str>) {
+    fn send(&self, frame: Utf8Bytes) {
         let mut conns = self.conns.lock().expect("conns");
         let mut behind = Vec::new();
         for conn in conns.iter() {
@@ -250,24 +252,23 @@ impl Feed {
     }
 }
 
-fn commit_frame(tenant: &Option<String>, note: &CommitNote) -> Arc<str> {
+fn commit_frame(tenant: &Option<String>, note: &CommitNote) -> Utf8Bytes {
     let b64 = base64::engine::general_purpose::STANDARD;
     let keys: Vec<Value> = note
         .keys
         .iter()
         .map(|(index, key)| json!([index.as_str(), b64.encode(key)]))
         .collect();
-    Arc::from(
-        json!({
-            "type": "Commit",
-            "tenant": tenant_json(tenant),
-            "ts": note.ts.as_u64(),
-            "prev": note.prev_ts.as_u64(),
-            "sent_ms": unix_ms(),
-            "keys": keys,
-        })
-        .to_string(),
-    )
+    json!({
+        "type": "Commit",
+        "tenant": tenant_json(tenant),
+        "ts": note.ts.as_u64(),
+        "prev": note.prev_ts.as_u64(),
+        "sent_ms": unix_ms(),
+        "keys": keys,
+    })
+    .to_string()
+    .into()
 }
 
 /// Moves a feed's notes to its replicas once the recorded watermark covers them, until the
@@ -296,9 +297,16 @@ async fn pump(
             return;
         };
         let recorded = db.recorded_published();
+        // With no replica connected, no frame is built. One that connects later catches up from
+        // the log.
+        let followed = !feed.conns.lock().expect("conns").is_empty();
         while waiting.front().is_some_and(|note| note.ts <= recorded) {
             let note = waiting.pop_front().expect("front");
-            feed.send(commit_frame(&feed.tenant, &note));
+            if followed {
+                feed.send(commit_frame(&feed.tenant, &note));
+            } else {
+                feed.sent.fetch_add(1, Ordering::Relaxed);
+            }
         }
         if announce_check.elapsed() >= PING {
             announce_check = Instant::now();
@@ -410,8 +418,9 @@ impl CommitStream {
     }
 
     fn end_feed(&self, feed: &Feed) {
-        let frame: Arc<str> =
-            Arc::from(json!({"type": "Dropped", "tenant": tenant_json(&feed.tenant)}).to_string());
+        let frame: Utf8Bytes = json!({"type": "Dropped", "tenant": tenant_json(&feed.tenant)})
+            .to_string()
+            .into();
         // Replicas that followed it wait on `NOTIFY` again.
         if !feed.announcing.swap(true, Ordering::SeqCst) {
             if let Some(db) = feed.db.upgrade() {
@@ -495,7 +504,7 @@ fn refuse(status: StatusCode, message: &str) -> Response {
 async fn upgrade(
     State(stream): State<Arc<CommitStream>>,
     headers: HeaderMap,
-    socket: Option<WebSocketUpgrade>,
+    socket: Result<WebSocketUpgrade, axum::extract::ws::rejection::WebSocketUpgradeRejection>,
 ) -> Response {
     if stream.stopped.load(Ordering::SeqCst) {
         return refuse(StatusCode::SERVICE_UNAVAILABLE, "the primary is stopping");
@@ -506,7 +515,7 @@ async fn upgrade(
             "the commit stream is for ReFHIR processes that hold the cluster secret",
         );
     }
-    let Some(socket) = socket else {
+    let Ok(socket) = socket else {
         return refuse(
             StatusCode::BAD_REQUEST,
             "open the commit stream as a WebSocket",
@@ -543,7 +552,9 @@ async fn serve(stream: Arc<CommitStream>, socket: WebSocket) {
     let Some((follower, wants)) = parse_follow(&text) else {
         let _ = sink
             .send(Message::Text(
-                json!({"type": "FatalError", "message": "send Follow first"}).to_string(),
+                json!({"type": "FatalError", "message": "send Follow first"})
+                    .to_string()
+                    .into(),
             ))
             .await;
         return;
@@ -568,7 +579,7 @@ async fn serve(stream: Arc<CommitStream>, socket: WebSocket) {
         tokio::select! {
             frame = queued.recv() => {
                 let Some(frame) = frame else { break };
-                if sink.send(Message::Text(frame.to_string())).await.is_err() {
+                if sink.send(Message::Text(frame)).await.is_err() {
                     break;
                 }
             }
@@ -592,7 +603,7 @@ async fn serve(stream: Arc<CommitStream>, socket: WebSocket) {
                 Some(Ok(_)) => {}
             },
             _ = ping.tick() => {
-                if sink.send(Message::Ping(Vec::new())).await.is_err() {
+                if sink.send(Message::Ping(axum::body::Bytes::new())).await.is_err() {
                     break;
                 }
             }
@@ -607,6 +618,7 @@ async fn serve(stream: Arc<CommitStream>, socket: WebSocket) {
 pub struct CommitFollower {
     url: String,
     secret: String,
+    gateway_tokens: Option<crate::GatewayTokens>,
     follower: String,
     all: bool,
     tenants: RwLock<HashSet<Option<String>>>,
@@ -708,10 +720,17 @@ pub fn stream_url(primary_url: &str) -> Result<String, String> {
 impl CommitFollower {
     /// A follower of the primary at `primary_url`: of every tenant (`all`), or of the tenants
     /// that [`CommitFollower::source`] is asked for.
-    pub fn new(primary_url: &str, secret: &str, all: bool) -> Result<Arc<Self>, String> {
+    /// `gateway_tokens` are what the primary's listener asks for before the secret, if anything.
+    pub fn new(
+        primary_url: &str,
+        secret: &str,
+        gateway_tokens: Option<crate::GatewayTokens>,
+        all: bool,
+    ) -> Result<Arc<Self>, String> {
         Ok(Arc::new(Self {
             url: stream_url(primary_url)?,
             secret: secret.to_string(),
+            gateway_tokens,
             follower: uuid::Uuid::new_v4().to_string(),
             all,
             tenants: RwLock::new(HashSet::new()),
@@ -914,6 +933,11 @@ async fn connect_once(follower: &CommitFollower) -> Result<(), String> {
             .parse()
             .map_err(|_| "the cluster secret is not a valid header value".to_string())?,
     );
+    if let Some(tokens) = &follower.gateway_tokens {
+        request
+            .headers_mut()
+            .insert(crate::GATEWAY_HEADER, tokens.own().clone());
+    }
     let (mut socket, _) = tokio::time::timeout(
         Duration::from_secs(10),
         tokio_tungstenite::connect_async(request),
@@ -923,7 +947,7 @@ async fn connect_once(follower: &CommitFollower) -> Result<(), String> {
     .map_err(|err| format!("connecting: {err}"))?;
     follower.asking.lock().expect("asking").clear();
     socket
-        .send(Wire::Text(follower.follow_message(None)))
+        .send(Wire::Text(follower.follow_message(None).into()))
         .await
         .map_err(|err| err.to_string())?;
     {
@@ -942,7 +966,7 @@ async fn connect_once(follower: &CommitFollower) -> Result<(), String> {
                 let names = std::mem::take(&mut *follower.asking.lock().expect("asking"));
                 if !names.is_empty() {
                     socket
-                        .send(Wire::Text(follower.follow_message(Some(&names))))
+                        .send(Wire::Text(follower.follow_message(Some(&names)).into()))
                         .await
                         .map_err(|err| err.to_string())?;
                 }
