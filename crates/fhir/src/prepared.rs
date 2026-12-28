@@ -31,11 +31,12 @@ use refhir_persistence::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::backfill::run_backfills;
 use crate::catalog::Catalog;
 use crate::error::FhirError;
 use crate::npm::{materialize, parse_package_spec, source_digest, Node, PackageFetcher, Resolver};
 use crate::package::{
-    content_identity, finish_install, held_at_least, package_identity, read_package, run_backfills,
+    content_identity, finish_install, held_at_least, package_identity, read_package,
     stage_given_package, stage_package_in_pieces, PackageHead, PendingBackfill,
 };
 

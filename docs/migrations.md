@@ -92,6 +92,16 @@ Restore-and-test first, then upgrade in place:
 
 To go back, restore the backup taken in step 1.
 
+### The indexing after an upgrade
+
+A migration that changes the keys of an index queues a backfill for each resource type it touches,
+and the server runs these as it starts, before it answers requests. It reads each type once, even
+when several migrations and packages queued a backfill for it. The keys that are stored already are
+compared 64 MB at a time, so the memory it uses does not grow with the number of resources. The
+indexes are read again for each 64 MB, which adds little to a type with a hundred thousand resources
+and more to one with several hundred thousand. If the server stops half way, the next start continues
+from there.
+
 ## The migrations so far
 
 | Version | Name | What it does |

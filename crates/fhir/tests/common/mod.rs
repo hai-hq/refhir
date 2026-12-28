@@ -43,6 +43,7 @@ unsafe impl GlobalAlloc for Counting {
 /// What `work` held on to when it was done, and the most it held at once: both in bytes above
 /// what the program held before it started. What `work` returns is counted in the first, so a
 /// caller that wants only what is kept after dropping it can drop it before reading `NOW` again.
+#[allow(dead_code)]
 pub struct Measured<T> {
     pub value: T,
     /// Bytes held when `work` returned, above what was held before.

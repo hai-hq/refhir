@@ -140,7 +140,8 @@ With `text_rows = true`:
   [Searching text](fhir-api.md#searching-text).
 - The primary builds the rows of all stored resources when it starts, before it serves requests.
   It builds them again only when the rows are not complete, or when a new release changes how
-  they are made.
+  they are made. The rows that are stored already are compared 64 MB at a time, so the memory a
+  build uses does not grow with the number of resources.
 - A SearchParameter that you add or change gets its trigram rows in the same backfill as its
   other rows.
 
