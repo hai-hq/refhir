@@ -148,8 +148,9 @@ fn find_referenced(
             "a conditional reference searches the whole server, which this token may not do".into(),
         ));
     }
-    if let Some(scopes) = crate::scopes::caller_scopes(args) {
-        let reach = crate::scopes::reach(&scopes, type_name, "search")?;
+    let scopes = crate::scopes::caller_scopes(args);
+    if let Some(scopes) = &scopes {
+        let reach = crate::scopes::reach(scopes, type_name, "search")?;
         if type_name == "Binary" || reach != crate::scopes::Reach::All {
             return Err(FhirError::Forbidden(format!(
                 "a conditional reference needs a scope that may search every {type_name}"
@@ -162,6 +163,10 @@ fn find_referenced(
         )));
     }
     let model = catalog.get(type_name)?;
+    if let Some(scopes) = &scopes {
+        let params = crate::patch::parse_query(query);
+        crate::search::linked_within_scopes(catalog, model, &params, scopes)?;
+    }
     let found = ops::search_ids(tx, catalog, model, query)?;
     match found.as_slice() {
         [id] => Ok(format!("{type_name}/{id}")),
@@ -500,11 +505,11 @@ fn authorize_entry(
     let if_none_exist = entry
         .pointer("/request/ifNoneExist")
         .and_then(|value| value.as_str())
-        .is_some_and(|query| !query.trim().is_empty());
+        .filter(|query| !query.trim().is_empty());
     for interaction in crate::scopes::entry_interactions(
         method,
         query,
-        if_none_exist,
+        if_none_exist.is_some(),
         id.is_some(),
         catalog.update_create(),
     ) {
@@ -513,6 +518,13 @@ fn authorize_entry(
                 "scope allows {interaction} of only some {type_name} resources, which a \
                  transaction entry is not checked against"
             )));
+        }
+    }
+    // What the entry searches by can read other types.
+    if let Ok(model) = catalog.get(&type_name) {
+        for query in [query, if_none_exist].into_iter().flatten() {
+            let params = crate::patch::parse_query(query);
+            crate::search::linked_within_scopes(catalog, model, &params, scopes)?;
         }
     }
     Ok(())

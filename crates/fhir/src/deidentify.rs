@@ -33,6 +33,7 @@ use sha2::Sha256;
 
 use crate::catalog::Catalog;
 use crate::error::FhirError;
+use crate::search::{step, Step};
 
 /// The argument a client sends to ask for the de-identified view: `_deidentify=true`.
 pub const DEIDENTIFY: &str = "_deidentify";
@@ -1272,13 +1273,6 @@ fn check_search_param(
     if OPEN_PARAMS.contains(&name) {
         return Ok(());
     }
-    let links = name.matches('.').count() + name.matches("_has:").count();
-    if links > crate::search::MAX_CHAIN_LINKS {
-        return Err(FhirError::Invalid(format!(
-            "search parameter {name} has more than {} chain or _has links",
-            crate::search::MAX_CHAIN_LINKS
-        )));
-    }
     if name == "_sort" {
         for key in value.split(',') {
             let key = key.trim().trim_start_matches('-');
@@ -1297,37 +1291,39 @@ fn check_search_param(
         }
         return Ok(());
     }
-    if let Some(rest) = name.strip_prefix("_has:") {
-        let mut parts = rest.split(':');
-        let (Some(other), Some(_reference), Some(param)) =
-            (parts.next(), parts.next(), parts.next())
-        else {
-            return Ok(());
-        };
-        return check_param(deidentifier, catalog, other, param, parts.next());
-    }
-    // A chain: `subject:Patient.name`, `general-practitioner.organization.name`.
-    if let Some((head, tail)) = name.split_once('.') {
-        let (param, target) = match head.split_once(':') {
-            Some((param, target)) => (param, Some(target)),
-            None => (head, None),
-        };
-        check_param(deidentifier, catalog, type_name, param, None)?;
-        let targets: Vec<String> = match target {
-            Some(target) => vec![target.to_string()],
-            None => catalog
-                .get(type_name)
-                .ok()
-                .and_then(|model| model.ready_param(param))
-                .map(|param| param.extractor.targets().to_vec())
-                .unwrap_or_default(),
-        };
-        for target in targets {
-            if catalog.contains(&target) {
-                check_search_param(deidentifier, catalog, &target, tail, value)?;
-            }
+    match step(name)? {
+        Some(Step::Has {
+            type_name: other,
+            ref_param,
+            rest,
+        }) => {
+            check_param(deidentifier, catalog, other, ref_param, None)?;
+            return check_search_param(deidentifier, catalog, other, rest, value);
         }
-        return Ok(());
+        // `subject:Patient.name`, `general-practitioner.organization.name`.
+        Some(Step::Chain {
+            param,
+            target_type,
+            rest,
+        }) => {
+            check_param(deidentifier, catalog, type_name, param, None)?;
+            let targets = match (target_type, catalog.get(type_name)) {
+                (Some(target), _) => vec![target.to_string()],
+                (None, Ok(model)) => match model.ready_param(param) {
+                    Some(param) => crate::search::chained_types(catalog, model, param, rest)?,
+                    // The search says it has no such parameter.
+                    None => Vec::new(),
+                },
+                (None, Err(_)) => Vec::new(),
+            };
+            for target in targets {
+                if catalog.contains(&target) {
+                    check_search_param(deidentifier, catalog, &target, rest, value)?;
+                }
+            }
+            return Ok(());
+        }
+        None => {}
     }
     // `name:exact`, or `subject:Patient`, whose "modifier" is a type and searches nothing more.
     let (param, modifier) = match name.split_once(':') {

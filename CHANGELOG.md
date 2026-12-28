@@ -341,6 +341,28 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   query (`user/Observation.rs?category=vital-signs`) or by a Binary's `securityContext`. Now such a
   message is refused with `forbidden`. A type that the token's scopes do not name was refused before
   too, and so was a history for a token bound to one patient.
+- **A chain or `_has` needs the scope for every type it reads, wherever the search runs.** With SMART
+  scopes, a search could depend on a type that the token may not search. Now every link of a chain
+  or a `_has` is checked, also in a conditional create, update or delete, in a conditional reference
+  and in a transaction entry, and is a `403` without the scope. A query in a Questionnaire finds
+  nothing without it. The de-identified view checks every link too. See
+  [Search](docs/fhir-api.md#search).
+- **A token limited to one patient stays limited through every link.** The limit now holds for all
+  that a chain, a `_has`, `_include` or `_revinclude` reaches, and in a query in a Questionnaire. See
+  [Search](docs/fhir-api.md#search).
+- **The scope check of a chain with no types stays short.** It follows each type once for each link of
+  the chain, however many links the name has.
+- **The whole name of a `_has` is read.** What came after the fourth part of the name was ignored, so
+  `_has:Encounter:subject:service-provider:Organization.name:exact` was not exact, and a `_has` that
+  leads to another `_has` was a `400`.
+- **A chain with no type works when the parameter and its element have different names.**
+  `Patient?general-practitioner.identifier=urn:x|abc` was a `400` that named AdverseEvent, because
+  the server looked for an element called `general-practitioner`. Now the server takes the types from
+  the `SearchParameter`. A type that does not have the chained parameter is left out, so
+  `Observation?subject.name=ann` works too: it was refused because a Group has no `name`. The search
+  is a `400` only when no type has the parameter, and the message names the types. A chain that leads
+  to more than 2,000 types is also a `400`. Chains that name their type, and `_has`, are unchanged.
+  See [Search](docs/fhir-api.md#search).
 - **A token search that names a system and no code finds every element of that system.**
   `Practitioner?identifier=http://example.org/licence|` found nothing. Now it finds each Practitioner
   with an identifier in that system, as R4 says. It works for an `Identifier`, a `Coding`, a
@@ -457,6 +479,10 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   (8 patients, 7,224 Observations), it decodes 476 of the 24,378.
 - **A chain compares the type of a reference, not only its id.** A chain that found `Patient/1` also
   matched a reference to `Group/1`. Now it matches `Patient/1` only.
+- **A Subscription's `$websocket` needs the scope for every type its criteria reach.** Opening one is
+  a `403` unless the token may search, without a query limit, the type of the criteria and the types
+  behind each `_has` and chain, as for a token that writes the Subscription. See
+  [Subscriptions](docs/fhir-api.md#subscriptions).
 
 ### Security
 

@@ -270,11 +270,19 @@ A history of a resource, of a type, or of the server comes in pages, newest firs
   packages, and `SearchParameter` resources you write, are added and backfilled in the
   background.
 - Chaining (`Observation?subject:Patient.name=ann`), reverse chaining (`_has`), `_include` and
-  `_revinclude`, and compartment search (`GET /Patient/123/Observation`) all work. Name the target
-  type in a chain when a reference parameter can point at more than one type.
+  `_revinclude`, and compartment search (`GET /Patient/123/Observation`) all work.
+- **A chain that names no type searches each type that its reference parameter can refer to.**
+  `Patient?general-practitioner.identifier=urn:x|abc` searches Practitioner, Organization and
+  PractitionerRole. A type that does not have the parameter after the point is left out:
+  `Observation?subject.name=ann` searches Patient and Location, because a Group and a Device have no
+  `name`. The search is a `400` when no type has it, and the message names the types. With SMART, the
+  token needs the scope to search each type that the chain searches. A type in the chain
+  (`subject:Patient.name`) makes the search smaller.
 - **One search has limits.** A search past a limit is a `400` that names the limit:
   - A chain or `_has` has at most 4 links. `Observation?subject:Patient.organization.name=x` has
-    2.
+    2. A `_has` can lead to a chain or to another `_has`, and each counts.
+  - A chain leads to at most 2,000 types, counted once for each way there. Several links that can
+    each refer to any type need a type in the chain (`Task?focus.focus.focus.focus.status=…`).
   - A chain or `_has` cannot end at a control such as `_count`, `_sort`, or `_include`.
   - The search behind a chain or `_has` finds at most 10,000 resources. To stay below it, narrow
     that search with another parameter.
@@ -409,9 +417,12 @@ A history of a resource, of a type, or of the server comes in pages, newest firs
   patients, as a search does. Resource types that are in no patient's compartment (a Practitioner,
   an Organization) are still included.
 - Under a patient-scoped token, the search behind a chain or `_has` finds only the resources in
-  that patient's compartment. Types that are in no patient's compartment are searched in full.
+  that patient's compartment. Types that are in no patient's compartment are searched in full, and
+  what they lead to in turn is again held to the patient.
 - A chain or `_has` that reaches a type the token may read only through a search
   (`patient/Patient.rs?active=true`) is a `403`. The search behind a chain cannot apply that scope.
+  The same holds for the search of a conditional create, update or delete, of a conditional
+  reference, and of a transaction entry. A query in a Questionnaire finds nothing there instead.
 - `_revinclude=*` is a `400`: name the parameter that points at the match. The escapes `\$` and
   `\|` in a search value are not interpreted.
 - An unknown search parameter is a `400`, not silently ignored.
@@ -1119,8 +1130,9 @@ which version it is; read the resource for its current state. As R4 defines it:
 
 **Who may write one.** A Subscription is sent everything its criteria match, so with SMART the
 token that writes one, or opens its `$websocket`, must be allowed to search all of that without a
-query limit: the criteria's type and every type its `_has` and chained parameters reach. A token
-limited to one patient may do neither.
+query limit: the criteria's type, the type of each `_has`, and every type that a chained parameter
+can refer to. A type that does not have the parameter now also counts, because a package installed
+later can add it. A token limited to one patient may do neither.
 
 **`rest-hook`.** Each notification is a `POST` to `channel.endpoint`. The body follows
 `channel.payload`, as R4 describes:
@@ -1268,14 +1280,15 @@ Notifications that wait to be sent, or to be tried again, are held **in memory**
 a restart drops them. The stored `status` and `error` are in the database and survive it. (Only
 [`$export`](operations.md#export-jobs) jobs are durable.)
 
-**`websocket`.** `GET /{type}/{id}/$websocket` upgrades to a WebSocket, where `{id}` is the id of
-a Subscription with a `websocket` channel. For each matching create or update the server sends the
+**`websocket`.** `GET /{type}/{id}/$websocket` upgrades to a WebSocket, where `{id}` is the id of a
+Subscription with a `websocket` channel. For each matching create or update the server sends the
 resource as a raw JSON text frame. There is no handshake (R4's `bind` and `bound` messages are not
-implemented) and frames from the client are ignored. The route does not check that `{id}` names a
-Subscription or that `{type}` is right, and keeps one socket per id: a second connection for the
-same id replaces the first, which is closed. A notification made while no socket is connected is
-lost. A client that is more than 1024 notifications behind when the server makes more is
-disconnected. Delivery does not wait for a slow client. `status` never changes for this channel, since there is no delivery to fail.
+implemented) and frames from the client are ignored. The route is a `404` unless `{type}` is
+`Subscription` and `{id}` names one. With SMART it is a `403` unless the token may search all that
+the criteria reach, as for a token that writes a Subscription. One Subscription can have several
+sockets. A notification made while no socket is connected is lost. A client that is more than 1024
+notifications behind when the server makes more is disconnected. Delivery does not wait for a slow
+client. `status` never changes for this channel, since there is no delivery to fail.
 
 R5 topic-based Subscriptions (`SubscriptionTopic`) are not supported.
 

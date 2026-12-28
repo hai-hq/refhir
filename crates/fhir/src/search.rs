@@ -8,7 +8,7 @@ use refhir_types::{
 use refhir_validate::{TermAnswer, Terminology};
 use serde_json::{json, Value};
 
-use crate::catalog::{Catalog, ReferencePolicy, ResourceModel};
+use crate::catalog::{Catalog, ReferencePolicy, ResourceModel, SearchParam};
 use crate::error::FhirError;
 use crate::extract::{
     date_sort_key, names_a_system, Bound, Probe, ReferenceId, SearchKind, Sorting,
@@ -189,6 +189,9 @@ struct Controls {
     /// Every one of these must contain a match: the caller's own `_compartment`, and the limit the
     /// server set on the caller (`_patientCompartment`).
     compartments: Vec<Within>,
+    /// The compartment the server limited the caller to (`_patientCompartment`). What the search
+    /// links to or includes has to respect it as well as a match.
+    limit: Option<Within>,
     /// Where the search's one `near` is, which each entry's distance and `_sort=near` are measured
     /// from. Not set by `controls_from`: it comes from the clauses.
     near: Option<Near>,
@@ -197,12 +200,10 @@ struct Controls {
 }
 
 /// A compartment a search is limited to.
+#[derive(Clone)]
 struct Within {
     type_name: String,
     id: String,
-    /// Set by the server (`_patientCompartment`), not asked for by the caller. A resource that
-    /// `_include` or `_revinclude` adds has to respect it as well as a match.
-    limit: bool,
 }
 
 /// Most documents a page may have for the index-only path to read them by id.
@@ -228,9 +229,14 @@ impl Controls {
         self.summary.as_deref() != Some("count") && !self.ids_only
     }
 
-    /// The compartment the server limited the caller to, if it did.
-    fn limit(&self) -> Option<&Within> {
-        self.compartments.iter().find(|within| within.limit)
+    /// Hold a search of `model` to the compartment the server limited its caller to. A type that
+    /// belongs to no such compartment (an Organization) is searched in full, and the limit is kept
+    /// for what the search links to and includes, however many links away.
+    fn hold_to(&mut self, catalog: &Catalog, model: &ResourceModel, limit: &Within) {
+        if belongs_to(catalog, model, &limit.type_name) {
+            self.compartments.push(limit.clone());
+        }
+        self.limit = Some(limit.clone());
     }
 }
 
@@ -257,7 +263,9 @@ enum Clause {
     },
     Chain {
         param: String,
-        target_type: Option<String>,
+        /// The types `target_param` is searched on: the one the chain names, or what
+        /// [`chained_types`] finds.
+        types: Vec<String>,
         target_param: String,
         modifier: Option<String>,
         value: String,
@@ -443,12 +451,40 @@ pub(crate) fn search_handling(
     search_counted(tx, catalog, model, params, handling).map(|(bundle, _)| bundle)
 }
 
+/// `search`, for a query the server runs for a caller limited to `patient`, where a type that is
+/// in no patient's compartment may be searched too (a form's Questionnaire, a ValueSet).
+pub(crate) fn search_for_patient(
+    tx: &mut Transaction,
+    catalog: &Catalog,
+    model: &ResourceModel,
+    params: &BTreeMap<String, String>,
+    patient: &str,
+) -> Result<Value, FhirError> {
+    let limit = Within {
+        type_name: "Patient".into(),
+        id: patient.into(),
+    };
+    search_held(tx, catalog, model, params, Handling::Strict, Some(&limit))
+        .map(|(bundle, _)| bundle)
+}
+
 pub(crate) fn search_counted(
     tx: &mut Transaction,
     catalog: &Catalog,
     model: &ResourceModel,
     params: &BTreeMap<String, String>,
     handling: Handling,
+) -> Result<(Value, Work), FhirError> {
+    search_held(tx, catalog, model, params, handling, None)
+}
+
+fn search_held(
+    tx: &mut Transaction,
+    catalog: &Catalog,
+    model: &ResourceModel,
+    params: &BTreeMap<String, String>,
+    handling: Handling,
+    limit: Option<&Within>,
 ) -> Result<(Value, Work), FhirError> {
     catalog.deny_response_read(&model.name)?;
     if let Some(query) = params.get("_query") {
@@ -467,6 +503,9 @@ pub(crate) fn search_counted(
     // aside is in neither, and a `_cursor` is checked against the same parameters it was made from.
     let ran = without_ignored(params, &ignored);
     let mut controls = controls_from(&ran)?;
+    if let Some(limit) = limit {
+        controls.hold_to(catalog, model, limit);
+    }
     controls.near = near;
     if let Some(route) = index::take_route() {
         if let Some((bundle, work)) = index::answer(
@@ -500,7 +539,7 @@ fn find_page(
     clauses: &[Clause],
     controls: &Controls,
 ) -> Result<Page, FhirError> {
-    let chain_ids = chain_sets(tx, catalog, model, clauses, controls.limit())?;
+    let chain_ids = chain_sets(tx, catalog, clauses, controls.limit.as_ref())?;
     let scan = if catalog.text_rows().ready {
         text_scan::choose_with_text(tx, model, clauses)?
     } else {
@@ -926,7 +965,7 @@ pub(crate) fn search_reference_reading(
     let (clauses, _) = clauses_from(catalog, model, params, Handling::Strict)?;
     let mut controls = controls_from(params)?;
     controls.near = near_of(model, &clauses);
-    let chain_ids = chain_sets(tx, catalog, model, &clauses, controls.limit())?;
+    let chain_ids = chain_sets(tx, catalog, &clauses, controls.limit.as_ref())?;
     let scan = choose_index(tx, model, &clauses, measured)?;
     let (scan, has_first) = if measured {
         narrow_by_reference(tx, catalog, model, &clauses, &controls, &chain_ids, scan)?
@@ -1052,20 +1091,21 @@ fn controls_from(params: &BTreeMap<String, String>) -> Result<Controls, FhirErro
         compartments.push(Within {
             type_name: type_name.to_string(),
             id: id.to_string(),
-            limit: false,
         });
     }
     // The server's limit has to hold or the search must not run: ignoring a malformed one would
     // search without it.
+    let mut limit = None;
     if let Some(text) = params.get(PATIENT_COMPARTMENT) {
         let (type_name, id) = text
             .split_once('/')
             .ok_or_else(|| FhirError::Invalid(format!("{PATIENT_COMPARTMENT} must be Type/id")))?;
-        compartments.push(Within {
+        let within = Within {
             type_name: type_name.to_string(),
             id: id.to_string(),
-            limit: true,
-        });
+        };
+        compartments.push(within.clone());
+        limit = Some(within);
     }
     let summary = params.get("_summary").cloned();
     // `_summary=count` returns how many match, not the matches (R4): its page is empty, whatever
@@ -1089,6 +1129,7 @@ fn controls_from(params: &BTreeMap<String, String>) -> Result<Controls, FhirErro
         include: include_specs(params, "_include")?,
         revinclude: include_specs(params, "_revinclude")?,
         compartments,
+        limit,
         near: None,
         ids_only: false,
     })
@@ -1229,7 +1270,7 @@ fn clauses_from(
         }
         // A parameter given more than once is AND: each occurrence is a clause of its own.
         for occurrence in value.split(AND) {
-            let clause = clause_from(model, name, occurrence)?;
+            let clause = clause_from(catalog, model, name, occurrence)?;
             if keeps(check_clause(catalog, model, &clause), name, occurrence)? {
                 clauses.push(clause);
             }
@@ -1280,21 +1321,18 @@ fn check_clause(
             Ok(())
         }
         Clause::Chain {
-            param,
-            target_type,
+            types,
             target_param,
             modifier,
             value,
-        } => {
-            let types = target_types(catalog, model, param, target_type.as_deref());
-            reads_on(
-                catalog,
-                types.iter().map(String::as_str),
-                target_param,
-                modifier.as_deref(),
-                value,
-            )
-        }
+            ..
+        } => reads_on(
+            catalog,
+            types.iter().map(String::as_str),
+            target_param,
+            modifier.as_deref(),
+            value,
+        ),
         Clause::Has {
             type_name,
             search_param,
@@ -1486,7 +1524,12 @@ fn include_problem(catalog: &Catalog, spec: &IncludeSpec) -> Option<String> {
     }
 }
 
-fn clause_from(model: &ResourceModel, name: &str, value: &str) -> Result<Clause, FhirError> {
+fn clause_from(
+    catalog: &Catalog,
+    model: &ResourceModel,
+    name: &str,
+    value: &str,
+) -> Result<Clause, FhirError> {
     if name == "_id" {
         return Ok(Clause::Id(or_values(value)?));
     }
@@ -1506,13 +1549,6 @@ fn clause_from(model: &ResourceModel, name: &str, value: &str) -> Result<Clause,
         check_filter_ids(model, &filter)?;
         return Ok(Clause::Filter(filter));
     }
-    let links = name.matches('.').count() + name.matches("_has:").count();
-    if links > MAX_CHAIN_LINKS {
-        return Err(FhirError::Invalid(format!(
-            "search parameter {} has more than {MAX_CHAIN_LINKS} chain or _has links",
-            shown(name)
-        )));
-    }
     let linked_control = |linked: &str| {
         let (base, _) = split_modifier(linked);
         (is_control(&base) || base == "_query").then(|| {
@@ -1522,32 +1558,52 @@ fn clause_from(model: &ResourceModel, name: &str, value: &str) -> Result<Clause,
             ))
         })
     };
-    if let Some(clause) = parse_has(name, value) {
-        if let Clause::Has { search_param, .. } = &clause {
-            if let Some(error) = linked_control(search_param) {
+    match step(name)? {
+        Some(Step::Has {
+            type_name,
+            ref_param,
+            rest,
+        }) => {
+            let (search_param, modifier) = split_modifier(rest);
+            if let Some(error) = linked_control(&search_param) {
                 return Err(error);
             }
+            return Ok(Clause::Has {
+                type_name: type_name.to_string(),
+                ref_param: ref_param.to_string(),
+                search_param,
+                modifier,
+                value: value.to_string(),
+            });
         }
-        return Ok(clause);
-    }
-    if let Some(clause) = parse_chain(name, value) {
-        if let Clause::Chain {
+        Some(Step::Chain {
             param,
-            target_param,
-            ..
-        } = &clause
-        {
-            if model.ready_param(param).is_none() {
+            target_type,
+            rest,
+        }) => {
+            let Some(reference) = model.ready_param(param) else {
                 return Err(FhirError::Invalid(format!(
                     "unsupported search parameter {param} on {}",
                     model.name
                 )));
-            }
-            if let Some(error) = linked_control(target_param) {
+            };
+            let (target_param, modifier) = split_modifier(rest);
+            if let Some(error) = linked_control(&target_param) {
                 return Err(error);
             }
+            let types = match target_type {
+                Some(type_name) => vec![type_name.to_string()],
+                None => chained_types(catalog, model, reference, rest)?,
+            };
+            return Ok(Clause::Chain {
+                param: param.to_string(),
+                types,
+                target_param,
+                modifier,
+                value: value.to_string(),
+            });
         }
-        return Ok(clause);
+        None => {}
     }
     let (base, modifier) = split_modifier(name);
     let Some(param) = model.ready_param(&base) else {
@@ -1646,43 +1702,62 @@ fn is_control(name: &str) -> bool {
     )
 }
 
-fn parse_has(name: &str, value: &str) -> Option<Clause> {
-    let rest = name.strip_prefix("_has:")?;
-    let mut parts = rest.split(':');
-    let type_name = parts.next()?.to_string();
-    let ref_param = parts.next()?.to_string();
-    let search_param = parts.next()?.to_string();
-    let modifier = parts.next().map(|item| item.to_string());
-    if type_name.is_empty() || ref_param.is_empty() || search_param.is_empty() {
-        return None;
-    }
-    Some(Clause::Has {
-        type_name,
-        ref_param,
-        search_param,
-        modifier,
-        value: value.to_string(),
-    })
+/// The first link from a resource type to another in the name of a search parameter. `rest` is a
+/// parameter of the type it leads to, with its modifier, and may be a link itself.
+pub(crate) enum Step<'a> {
+    /// `_has:Encounter:subject:status`: to what refers to the resource through `ref_param`.
+    Has {
+        type_name: &'a str,
+        ref_param: &'a str,
+        rest: &'a str,
+    },
+    /// `subject:Patient.name`: to what `param` of the resource refers to.
+    Chain {
+        param: &'a str,
+        target_type: Option<&'a str>,
+        rest: &'a str,
+    },
 }
 
-fn parse_chain(name: &str, value: &str) -> Option<Clause> {
-    let (head, tail) = name.split_once('.')?;
-    let (target_param, modifier) = split_modifier(tail);
-    let (param, target_type) = if let Some((param, type_name)) = head.split_once(':') {
-        if MODIFIERS.contains(&type_name) {
-            return None;
-        }
-        (param.to_string(), Some(type_name.to_string()))
-    } else {
-        (head.to_string(), None)
+/// The first link that `name` follows, or `None` when it is a parameter of the type itself. A name
+/// of more than [`MAX_CHAIN_LINKS`] is refused.
+///
+/// Everything that follows a chain or a `_has` reads its name here: the search, a Subscription's
+/// criteria, the scopes a caller needs, and what the de-identified view hides. One that read it in
+/// its own way could miss a type that the search reads.
+pub(crate) fn step(name: &str) -> Result<Option<Step<'_>>, FhirError> {
+    let links = name.matches('.').count() + name.matches("_has:").count();
+    if links > MAX_CHAIN_LINKS {
+        return Err(FhirError::Invalid(format!(
+            "search parameter {} has more than {MAX_CHAIN_LINKS} chain or _has links",
+            shown(name)
+        )));
+    }
+    if let Some(has) = name.strip_prefix("_has:") {
+        let mut parts = has.splitn(3, ':');
+        let mut part = || parts.next().filter(|part| !part.is_empty());
+        let (Some(type_name), Some(ref_param), Some(rest)) = (part(), part(), part()) else {
+            return Ok(None);
+        };
+        return Ok(Some(Step::Has {
+            type_name,
+            ref_param,
+            rest,
+        }));
+    }
+    let Some((head, rest)) = name.split_once('.') else {
+        return Ok(None);
     };
-    Some(Clause::Chain {
+    let (param, target_type) = match head.split_once(':') {
+        Some((_, modifier)) if MODIFIERS.contains(&modifier) => return Ok(None),
+        Some((param, type_name)) => (param, Some(type_name)),
+        None => (head, None),
+    };
+    Ok(Some(Step::Chain {
         param,
         target_type,
-        target_param,
-        modifier,
-        value: value.to_string(),
-    })
+        rest,
+    }))
 }
 
 fn split_modifier(name: &str) -> (String, Option<String>) {
@@ -2423,7 +2498,7 @@ fn narrow_by_reference(
             model,
             other,
             (ref_param, search_param, modifier.as_deref(), value),
-            controls.limit(),
+            controls.limit.as_ref(),
         )?;
         has_first[position] = Some(ids.clone());
         keep(ids, &mut known);
@@ -2591,35 +2666,32 @@ fn typed_tail(reference: &str) -> &str {
 fn chain_sets(
     tx: &mut Transaction,
     catalog: &Catalog,
-    model: &ResourceModel,
     clauses: &[Clause],
     limit: Option<&Within>,
 ) -> Result<Vec<BTreeSet<String>>, FhirError> {
     let mut sets = Vec::new();
     for clause in clauses {
         let Clause::Chain {
-            param,
-            target_type,
+            types,
             target_param,
             modifier,
             value,
+            ..
         } = clause
         else {
             sets.push(BTreeSet::new());
             continue;
         };
-        let types = target_types(catalog, model, param, target_type.as_deref());
         let mut ids = BTreeSet::new();
         for type_name in types {
-            let Ok(target) = catalog.get(&type_name) else {
+            let Ok(target) = catalog.get(type_name) else {
                 continue;
             };
             let key = match modifier {
                 Some(modifier) => format!("{target_param}:{modifier}"),
                 None => target_param.clone(),
             };
-            let params = linked_params(catalog, target, key, value, limit);
-            for (id, _) in linked_search(tx, catalog, target, &params, false)? {
+            for (id, _) in linked_search(tx, catalog, target, (key, value), limit, false)? {
                 ids.insert(format!("{type_name}/{id}"));
             }
         }
@@ -2629,7 +2701,7 @@ fn chain_sets(
 }
 
 /// Most links a chained parameter name may have: each `.` and each `_has:` is one.
-pub(crate) const MAX_CHAIN_LINKS: usize = 4;
+const MAX_CHAIN_LINKS: usize = 4;
 
 /// Most matches the search behind one chain or `_has` may find.
 const MAX_LINKED: usize = 10_000;
@@ -2642,39 +2714,28 @@ fn belongs_to(catalog: &Catalog, model: &ResourceModel, type_name: &str) -> bool
             .is_some_and(|compartment| compartment.params_for(&model.name).is_some())
 }
 
-/// The parameters of the search behind a chain or `_has` on `target`. The caller's compartment
-/// limit holds for it when `target` belongs to that compartment, as it does for `_include`.
-fn linked_params(
-    catalog: &Catalog,
-    target: &ResourceModel,
-    key: String,
-    value: &str,
-    limit: Option<&Within>,
-) -> BTreeMap<String, String> {
-    let mut params = BTreeMap::from([(key, value.to_string())]);
-    if let Some(within) = limit.filter(|within| belongs_to(catalog, target, &within.type_name)) {
-        params.insert(
-            PATIENT_COMPARTMENT.to_string(),
-            format!("{}/{}", within.type_name, within.id),
-        );
-    }
-    params.insert("_count".into(), (MAX_LINKED + 1).to_string());
-    params.insert("_total".into(), "none".into());
-    params
-}
-
-/// The matches of the search behind a chain or `_has`, with their documents when `documents` is
-/// set. More than `MAX_LINKED` is refused.
+/// The matches of the search of `model` for `key=value` behind a chain or `_has`, held to the
+/// compartment the caller is limited to, with their documents when `documents` is set. More than
+/// `MAX_LINKED` is refused.
 fn linked_search(
     tx: &mut Transaction,
     catalog: &Catalog,
     model: &ResourceModel,
-    params: &BTreeMap<String, String>,
+    (key, value): (String, &str),
+    limit: Option<&Within>,
     documents: bool,
 ) -> Result<Vec<(String, Value)>, FhirError> {
     catalog.deny_response_read(&model.name)?;
-    let (clauses, _) = clauses_from(catalog, model, params, Handling::Strict)?;
-    let mut controls = controls_from(params)?;
+    let params = BTreeMap::from([
+        (key, value.to_string()),
+        ("_count".into(), (MAX_LINKED + 1).to_string()),
+        ("_total".into(), "none".into()),
+    ]);
+    let (clauses, _) = clauses_from(catalog, model, &params, Handling::Strict)?;
+    let mut controls = controls_from(&params)?;
+    if let Some(limit) = limit {
+        controls.hold_to(catalog, model, limit);
+    }
     controls.near = near_of(model, &clauses);
     controls.ids_only = !documents;
     let (page, _, _) = find_page(tx, catalog, model, &clauses, &controls)?;
@@ -2722,7 +2783,7 @@ fn has_sets(
     // A probe does not hold the caller's compartment limit, so a limited search takes the first way.
     let exact = probing
         && catalog.reference_policy() == ReferencePolicy::Strict
-        && controls.limit().is_none();
+        && controls.limit.is_none();
     for (position, clause) in checks.clauses.iter().enumerate() {
         if let Some(Some(ids)) = found.get(position) {
             work.searched += 1;
@@ -2766,7 +2827,7 @@ fn has_sets(
             model,
             other,
             (ref_param, search_param, modifier.as_deref(), value),
-            controls.limit(),
+            controls.limit.as_ref(),
         )?);
     }
     // What was decoded to find the places is handed on, so the page does not decode it again.
@@ -2794,8 +2855,7 @@ fn has_set_by_search(
         Some(modifier) => format!("{search_param}:{modifier}"),
         None => search_param.to_string(),
     };
-    let params = linked_params(catalog, other, key, value, limit);
-    let found = linked_search(tx, catalog, other, &params, true)?;
+    let found = linked_search(tx, catalog, other, (key, value), limit, true)?;
     let mut ids = BTreeSet::new();
     let Some(param) = other.ready_param(ref_param) else {
         return Ok(ids);
@@ -2992,78 +3052,273 @@ impl<'a> HasProbe<'a> {
 }
 
 /// The types a search reads besides its own: the type of each `_has` and every type a chained
-/// parameter may lead to, at each step of a longer chain. A caller must be allowed to search
-/// each, since which resources match says what those types hold.
+/// parameter leads to, at each link of a longer chain. A caller must be allowed to search each,
+/// since which resources match says what those types hold. A chain the search refuses, for its
+/// length or because it leads nowhere, is refused here.
 pub(crate) fn reached_types(
     catalog: &Catalog,
     model: &ResourceModel,
     params: &BTreeMap<String, String>,
-) -> BTreeSet<String> {
-    let mut types = BTreeSet::new();
-    for (name, value) in params {
-        collect_reached(catalog, model, name, value, &mut types, 0);
-    }
-    types
+) -> Result<BTreeSet<String>, FhirError> {
+    collect_types(catalog, model, params, false)
 }
 
+/// The types the search may ever read besides its own: as [`reached_types`], with every type a
+/// chained parameter can refer to. A Subscription is asked long after it is written, and a package
+/// installed in between can give a type the parameter that it lacks today.
+pub(crate) fn reachable_types(
+    catalog: &Catalog,
+    model: &ResourceModel,
+    params: &BTreeMap<String, String>,
+) -> Result<BTreeSet<String>, FhirError> {
+    collect_types(catalog, model, params, true)
+}
+
+fn collect_types(
+    catalog: &Catalog,
+    model: &ResourceModel,
+    params: &BTreeMap<String, String>,
+    ever: bool,
+) -> Result<BTreeSet<String>, FhirError> {
+    let mut types = BTreeSet::new();
+    for name in params.keys() {
+        let mut followed = BTreeSet::new();
+        collect_reached(catalog, model, name, ever, &mut types, &mut followed)?;
+    }
+    Ok(types)
+}
+
+/// Adds what `name` reaches to `types`: with `ever`, every type a chain can refer to, and not only
+/// those the search reads now.
+///
+/// `followed` holds the types already followed, each with the length of what was left of the name.
+/// A link with no type can lead to every type, and so can the next, so the ways to the last type of
+/// a chain are many more than the types.
 fn collect_reached(
     catalog: &Catalog,
     model: &ResourceModel,
     name: &str,
-    value: &str,
+    ever: bool,
     types: &mut BTreeSet<String>,
-    depth: usize,
-) {
-    // A chain or `_has` longer than this is not followed by the search either, in practice; the
-    // limit only keeps a pathological name from recursing without end.
-    if depth > 16 {
-        return;
-    }
-    if let Some(rest) = name.strip_prefix("_has:") {
-        let mut parts = rest.splitn(3, ':');
-        let (Some(type_name), Some(_), Some(param)) = (parts.next(), parts.next(), parts.next())
-        else {
-            return;
-        };
-        types.insert(type_name.to_string());
-        if let Ok(target) = catalog.get(type_name) {
-            collect_reached(catalog, target, param, value, types, depth + 1);
+    followed: &mut BTreeSet<(String, usize)>,
+) -> Result<(), FhirError> {
+    let (targets, rest) = match step(name)? {
+        Some(Step::Has {
+            type_name, rest, ..
+        }) => (vec![type_name.to_string()], rest),
+        Some(Step::Chain {
+            param,
+            target_type,
+            rest,
+        }) => {
+            let types = match (target_type, model.ready_param(param)) {
+                (Some(type_name), _) => vec![type_name.to_string()],
+                (None, Some(param)) if ever => owned(referred_types(catalog, model, param)),
+                (None, Some(param)) => chained_types(catalog, model, param, rest)?,
+                (None, None) if ever => owned(every_type(catalog)),
+                // The search says that it has no such parameter, and reads nothing.
+                (None, None) => Vec::new(),
+            };
+            (types, rest)
         }
-        return;
+        None => return Ok(()),
+    };
+    for type_name in targets {
+        if !followed.insert((type_name.clone(), rest.len())) {
+            continue;
+        }
+        if let Ok(target) = catalog.get(&type_name) {
+            collect_reached(catalog, target, rest, ever, types, followed)?;
+        }
+        types.insert(type_name);
     }
-    if let Some(Clause::Chain {
-        param,
-        target_type,
-        target_param,
-        ..
-    }) = parse_chain(name, value)
-    {
-        for type_name in target_types(catalog, model, &param, target_type.as_deref()) {
-            if let Ok(target) = catalog.get(&type_name) {
-                collect_reached(catalog, target, &target_param, value, types, depth + 1);
+    Ok(())
+}
+
+/// Refuse unless `scopes` allow search of all of each type that a search of `model` reads besides
+/// its own. Whatever runs a caller's search asks this first. The search behind a chain or a `_has`
+/// does not apply a scope's own search, so a scope that has one is not enough.
+pub(crate) fn linked_within_scopes(
+    catalog: &Catalog,
+    model: &ResourceModel,
+    params: &BTreeMap<String, String>,
+    scopes: &[String],
+) -> Result<(), FhirError> {
+    for reached in reached_types(catalog, model, params)? {
+        if crate::scopes::reach(scopes, &reached, "search")? != crate::scopes::Reach::All {
+            return Err(FhirError::Forbidden(format!(
+                "scope allows only some {reached} resources, so a chain or _has cannot search them"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn owned(types: BTreeSet<&str>) -> Vec<String> {
+    types.into_iter().map(str::to_string).collect()
+}
+
+/// Most resource types one chained parameter may lead to, over all its steps, each counted once for
+/// every way there. A step that names no type is followed to every type its parameter can refer to,
+/// and `focus` of a Task can refer to any: `Task?focus.focus.focus.focus.status=` would search the
+/// same types again for each of the types before them.
+const MAX_CHAIN_TYPES: usize = 2_000;
+
+/// The types a chain through `param` of `model` is searched on when it names none: each type that
+/// `param` can refer to and that has `rest`, the parameter after the point.
+///
+/// Everything that asks what such a chain reads asks this: the search, a Subscription's criteria,
+/// the scopes a caller needs, and what the de-identified view hides.
+///
+/// A type without the parameter has nothing that matches, so it is left out, and the search is
+/// refused only when no type has it. A type whose parameter still waits for its index is not left
+/// out: that would answer with a part of the matches, so the search over it refuses the name.
+pub(crate) fn chained_types(
+    catalog: &Catalog,
+    model: &ResourceModel,
+    param: &SearchParam,
+    rest: &str,
+) -> Result<Vec<String>, FhirError> {
+    let (name, source, said) = (&param.name, &model.name, shown(rest));
+    if param.kind != SearchKind::Reference {
+        return Err(FhirError::Invalid(format!(
+            "unsupported search parameter {name}.{said} on {source}: {name} is a {} parameter, and \
+             only a reference can be followed",
+            param.kind.fhir_type()
+        )));
+    }
+    let mut followed = 0;
+    let types = leads_to(catalog, model, param, rest, &mut followed)?;
+    if followed > MAX_CHAIN_TYPES {
+        return Err(FhirError::Invalid(format!(
+            "search parameter {name}.{said} on {source} leads to too many resource types: name the \
+             type of each step, as in subject:Patient.name"
+        )));
+    }
+    if types.is_empty() {
+        let referred: Vec<&str> = referred_types(catalog, model, param).into_iter().collect();
+        let on = match referred.as_slice() {
+            [only] => format!("{only}, which"),
+            [first @ .., last] if first.len() < 10 => {
+                format!("{} or {last}, which", first.join(", "))
             }
-            types.insert(type_name);
+            many => format!("any of the {} resource types that", many.len()),
+        };
+        return Err(FhirError::Invalid(format!(
+            "unsupported search parameter {said} on {on} {name} of {source} can refer to"
+        )));
+    }
+    Ok(types.into_iter().map(str::to_string).collect())
+}
+
+/// The types that `param` can refer to and that have `rest`. `followed` counts the types looked at,
+/// here and at every later step, and none is looked at past [`MAX_CHAIN_TYPES`].
+fn leads_to<'a>(
+    catalog: &'a Catalog,
+    model: &'a ResourceModel,
+    param: &'a SearchParam,
+    rest: &str,
+    followed: &mut usize,
+) -> Result<Vec<&'a str>, FhirError> {
+    let mut types = Vec::new();
+    for type_name in referred_types(catalog, model, param) {
+        if has_param(catalog, type_name, rest, followed)? {
+            types.push(type_name);
+        }
+    }
+    Ok(types)
+}
+
+/// Whether a search of `type_name` has the parameter `name`, which may be a chain or a `_has`.
+fn has_param(
+    catalog: &Catalog,
+    type_name: &str,
+    name: &str,
+    followed: &mut usize,
+) -> Result<bool, FhirError> {
+    *followed += 1;
+    if *followed > MAX_CHAIN_TYPES {
+        return Ok(false);
+    }
+    let Ok(model) = catalog.get(type_name) else {
+        return Ok(false);
+    };
+    // What a chain or `_has` names itself is followed only to be counted: the search of that type
+    // refuses a parameter it does not have.
+    match step(name)? {
+        Some(Step::Has {
+            type_name, rest, ..
+        }) => {
+            has_param(catalog, type_name, rest, followed)?;
+            Ok(true)
+        }
+        Some(Step::Chain {
+            param,
+            target_type,
+            rest,
+        }) => {
+            let Some(param) = model.params.iter().find(|item| item.name == param) else {
+                return Ok(false);
+            };
+            if let Some(type_name) = target_type {
+                has_param(catalog, type_name, rest, followed)?;
+                return Ok(true);
+            }
+            Ok(!leads_to(catalog, model, param, rest, followed)?.is_empty())
+        }
+        None => {
+            let (base, _) = split_modifier(name);
+            // The names every search takes, which are no parameter of a type.
+            Ok(matches!(base.as_str(), "_id" | "_filter" | "_query")
+                || is_control(name)
+                || model.params.iter().any(|item| item.name == base))
         }
     }
 }
 
-fn target_types(
-    catalog: &Catalog,
-    model: &ResourceModel,
-    param: &str,
-    explicit: Option<&str>,
-) -> Vec<String> {
-    if let Some(type_name) = explicit {
-        return vec![type_name.to_string()];
+/// The resource types that the references `param` reads in a `model` can be to: the `target` of its
+/// definition, which the catalog limits to what the elements it reads there can hold. A definition
+/// may leave `target` out, and then they are what those elements can hold, or every type when that
+/// cannot be told either. A parameter that is not a reference has none.
+///
+/// Its name does not say: `general-practitioner` reads `Patient.generalPractitioner`, and `subject`
+/// reads `Task.for`.
+fn referred_types<'a>(
+    catalog: &'a Catalog,
+    model: &'a ResourceModel,
+    param: &'a SearchParam,
+) -> BTreeSet<&'a str> {
+    if param.kind != SearchKind::Reference {
+        return BTreeSet::new();
     }
-    if let Some(element) = model.references.iter().find(|item| item.path == param) {
-        if !element.targets.is_empty() {
-            return element.targets.clone();
+    let listed = param.extractor.targets();
+    let mut types: BTreeSet<&str> = listed.iter().map(String::as_str).collect();
+    if types.is_empty() {
+        for (path, _) in param.extractor.read_paths(&model.name).unwrap_or_default() {
+            // A Reference in a choice (`medication[x]`) is kept as `medicationReference`.
+            let in_choice = format!("{path}Reference");
+            let element = model
+                .references
+                .iter()
+                .find(|element| element.path == path || element.path == in_choice);
+            match element {
+                Some(element) if !element.targets.is_empty() => {
+                    types.extend(element.targets.iter().map(String::as_str));
+                }
+                _ => return every_type(catalog),
+            }
         }
     }
+    if types.is_empty() || types.contains("Resource") {
+        return every_type(catalog);
+    }
+    types
+}
+
+fn every_type(catalog: &Catalog) -> BTreeSet<&str> {
     catalog
         .resource_models()
-        .map(|item| item.name.clone())
+        .map(|model| model.name.as_str())
         .collect()
 }
 
@@ -3935,9 +4190,7 @@ fn outside_limit(
     model: &ResourceModel,
     resource: &Value,
 ) -> bool {
-    let Some(Within { type_name, id, .. }) =
-        controls.compartments.iter().find(|within| within.limit)
-    else {
+    let Some(Within { type_name, id }) = &controls.limit else {
         return false;
     };
     if !belongs_to(catalog, model, type_name) {

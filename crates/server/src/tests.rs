@@ -10495,8 +10495,8 @@ async fn a_rest_hook_is_not_sent_to_a_private_address_by_default() {
     assert!(bodies(&requests).is_empty());
 }
 
-/// A Subscription is sent all that matches its criteria, so the token that writes one must be
-/// allowed to search all of that.
+/// A Subscription is sent all that matches its criteria, so the token that writes one, or listens
+/// to its `$websocket`, must be allowed to search all of that.
 #[tokio::test]
 async fn a_subscription_needs_the_scope_to_search_what_it_sends() {
     let (db, catalog, store) = subscription_parts();
@@ -10545,6 +10545,55 @@ async fn a_subscription_needs_the_scope_to_search_what_it_sends() {
     let watcher = token(&app, "user/Subscription.c user/Observation.rs").await;
     let (status, body) = create(watcher).await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
+
+    // Which resources match says what the types behind a `_has` or a chain hold, so a socket needs
+    // the scope for those too.
+    let writer = format!("Bearer {}", token(&app, "user/*.cruds").await);
+    for (id, criteria) in [
+        ("own", "Observation"),
+        ("has", "Patient?_has:Observation:subject:code=x"),
+        ("chain", "Observation?subject:Patient.name=Ann"),
+    ] {
+        let body = json!({"resourceType": "Subscription", "id": id, "status": "active",
+            "criteria": criteria, "channel": {"type": "websocket"}});
+        let (status, body) = send_text(
+            &app,
+            "PUT",
+            &format!("/Subscription/{id}"),
+            &body.to_string(),
+            &[
+                ("authorization", &writer),
+                ("content-type", "application/fhir+json"),
+            ],
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+    }
+    let addr = sync_gaps::serve(app.clone()).await;
+    for (id, scopes, opens) in [
+        ("own", "user/Patient.rs", false),
+        ("own", "user/Observation.rs?code=x", false),
+        ("own", "user/Observation.rs", true),
+        ("has", "user/Patient.rs", false),
+        ("has", "user/Patient.rs user/Observation.rs?code=x", false),
+        ("has", "user/Patient.rs user/Observation.rs", true),
+        ("chain", "user/Observation.rs", false),
+        ("chain", "user/Observation.rs user/Patient.rs", true),
+    ] {
+        let token = token(&app, &format!("user/Subscription.rs {scopes}")).await;
+        let url = format!("ws://{addr}/Subscription/{id}/$websocket?access_token={token}");
+        let status = match tokio_tungstenite::connect_async(url).await {
+            Ok((_, response)) => response.status(),
+            Err(tokio_tungstenite::tungstenite::Error::Http(response)) => response.status(),
+            Err(err) => panic!("{id} with {scopes}: {err}"),
+        };
+        let expected = if opens {
+            StatusCode::SWITCHING_PROTOCOLS
+        } else {
+            StatusCode::FORBIDDEN
+        };
+        assert_eq!(status, expected, "{id} with {scopes}");
+    }
 }
 
 /// An export holds only what its caller's token may read, and only that caller polls it or

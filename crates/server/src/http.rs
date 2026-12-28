@@ -2708,21 +2708,14 @@ async fn subscription_socket(
                 "a token limited to one patient cannot listen to a Subscription",
             );
         }
-        let criteria_type = criteria
-            .split('?')
-            .next()
-            .unwrap_or("")
-            .trim_start_matches('/');
-        if !criteria_type.is_empty() {
-            let scopes = crate::auth::token_scopes(&app, &headers, query).unwrap_or_default();
-            let whole = scopes.iter().any(|scope| {
-                !scope.contains('?') && refhir_fhir::scope_allows(scope, criteria_type, "search")
-            });
-            if !whole {
-                return forbidden_response(&format!(
-                    "scope does not allow search of all {criteria_type}, which this Subscription sends"
-                ));
-            }
+        let scopes = crate::auth::token_scopes(&app, &headers, query).unwrap_or_default();
+        let allowed = refhir_fhir::criteria_within_scopes(
+            &app.catalog.read().expect("catalog"),
+            &scopes,
+            &criteria,
+        );
+        if let Err(err) = allowed {
+            return error_response(RunError::Fhir(err));
         }
         session = match crate::auth::open_sync_session(&app, &headers, query) {
             Ok(session) => Some(session),
