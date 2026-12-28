@@ -262,7 +262,7 @@ fn subscription_within_scopes(
             catalog,
             model,
             &crate::patch::parse_query(query),
-        ));
+        )?);
     }
     for type_name in types {
         if crate::scopes::reach(&scopes, &type_name, "search")? != crate::scopes::Reach::All {

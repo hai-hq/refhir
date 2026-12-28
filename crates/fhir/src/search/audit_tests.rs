@@ -249,3 +249,152 @@ fn the_deidentified_view_refuses_searches_on_what_it_now_hides() {
     assert!(refused(&[(long.as_str(), "female")]));
     assert!(!refused(&[("code", "8480-6")]));
 }
+
+/// Which resources match says what the types behind a chain or a `_has` hold. So whatever runs the
+/// search, the caller needs to search all of each of them, and the de-identified view hides there
+/// what it hides elsewhere.
+#[test]
+fn no_search_reads_a_linked_type_that_the_caller_may_not_search() {
+    let harness = harness(r4_dir());
+    for resource in [
+        json!({"resourceType": "Organization", "id": "org1", "name": "Secret"}),
+        json!({"resourceType": "Location", "id": "ward", "name": "Ward",
+            "managingOrganization": {"reference": "Organization/org1"}}),
+        json!({"resourceType": "Patient", "id": "p1", "name": [{"family": "Ann"}]}),
+        json!({"resourceType": "Encounter", "id": "e1", "status": "finished",
+            "class": {"code": "AMB"}, "identifier": [{"value": "Secret"}],
+            "subject": {"reference": "Patient/p1"},
+            "serviceProvider": {"reference": "Organization/org1"}}),
+        json!({"resourceType": "Observation", "id": "o1", "status": "final",
+            "code": {"text": "pulse"}, "subject": {"reference": "Patient/p1"}}),
+    ] {
+        seed(&harness, resource);
+    }
+    // Everything that was answered is told at once, not only the first.
+    let mut told = Vec::new();
+    let mut hold = |what: String, result: Result<Value, RunError>, expected: &str| match result {
+        Ok(value) => told.push(format!("{what} was answered: {value}")),
+        Err(err) if err.to_string().contains(expected) => {}
+        Err(err) => told.push(format!("{what} was refused for another reason: {err}")),
+    };
+    let run_as = |scopes: &str, path: &str, mut args: Value| {
+        args["_readScopes"] = json!(scopes.split(' ').collect::<Vec<_>>());
+        op(&harness, path, args)
+    };
+
+    // `identifier` is a modifier as well as a parameter, and what follows a `_has` can be a chain
+    // or another `_has`.
+    for (path, name, value, found, scopes, last) in [
+        (
+            "Observation/search",
+            "subject:Patient._has:Encounter:subject:identifier",
+            "Secret",
+            "o1",
+            "user/Observation.rs user/Patient.rs",
+            "Encounter",
+        ),
+        (
+            "Patient/search",
+            "_has:Encounter:subject:service-provider:Organization.name:exact",
+            "Secret",
+            "p1",
+            "user/Patient.rs user/Encounter.rs",
+            "Organization",
+        ),
+        (
+            "Organization/search",
+            "_has:Encounter:service-provider:subject:Patient._has:Observation:subject:status",
+            "final",
+            "org1",
+            "user/Organization.rs user/Encounter.rs user/Patient.rs",
+            "Observation",
+        ),
+    ] {
+        let args = json!({ name: value });
+        let all = format!("{scopes} user/{last}.rs");
+        match run_as(&all, path, args.clone()) {
+            Ok(bundle) if ids(&bundle) == [found] => {}
+            other => hold(format!("{name} with {all}"), other, "one match"),
+        }
+        let expected = format!("search of {last}");
+        hold(name.into(), run_as(scopes, path, args), &expected);
+    }
+
+    // A chain with no types can lead to every type at each link, and each is followed once for a
+    // link: to follow every way there would not end. A name that is too long is not followed.
+    for (name, expected) in [
+        ("a.b.c.d.e", "search of Account"),
+        ("a.b.c.d.e.f", "more than 4"),
+    ] {
+        let result = run_as("user/Patient.rs", "Patient/search", json!({ name: "x" }));
+        hold(name.into(), result, expected);
+    }
+
+    // A conditional write, a conditional reference and an entry of a transaction search too, and
+    // say whether they found something.
+    let query = "organization:Organization.name=Secret";
+    let url = format!("Location?{query}");
+    let body = json!({"resourceType": "Location", "name": "New"});
+    let mut inside = body.clone();
+    inside["partOf"] = json!({ "reference": url });
+    let entry = |entry: Value| {
+        let bundle = json!({"resourceType": "Bundle", "type": "transaction", "entry": [entry]});
+        ("Bundle/transaction", json!({ "resource": bundle }))
+    };
+    for (path, args) in [
+        entry(json!({"resource": inside, "request": {"method": "POST", "url": "Location"}})),
+        (
+            "Location/conditional-create",
+            json!({"resource": body, "ifNoneExist": query}),
+        ),
+        (
+            "Location/conditional-update",
+            json!({"resource": body, "query": query}),
+        ),
+        ("Location/conditional-delete", json!({ "query": query })),
+        entry(json!({"request": {"method": "GET", "url": url}})),
+        entry(json!({"resource": body, "request": {"method": "PUT", "url": url}})),
+        entry(json!({"resource": body,
+            "request": {"method": "POST", "url": "Location", "ifNoneExist": query}})),
+        entry(json!({"request": {"method": "DELETE", "url": url}})),
+    ] {
+        // A scope with a query reaches only part of the type.
+        for (scopes, expected) in [
+            ("user/Location.cruds", "search of Organization"),
+            (
+                "user/Location.cruds user/Organization.rs?name=Other",
+                "only some Organization",
+            ),
+        ] {
+            let result = run_as(scopes, path, args.clone());
+            hold(format!("{path} {args} with {scopes}"), result, expected);
+        }
+    }
+
+    // The de-identified view follows a `_has` to its end.
+    for (name, value) in [
+        ("_has:Encounter:subject:subject.family", "Ann"),
+        ("_has:Encounter:subject:subject:Patient.family", "Ann"),
+        ("_has:Encounter:subject:_filter", "identifier eq \"Secret\""),
+        (
+            "_has:Encounter:subject:subject:Patient._has:Encounter:subject:identifier",
+            "Secret",
+        ),
+    ] {
+        let args = json!({ name: value, "_deidentify": "true" });
+        hold(
+            name.into(),
+            op(&harness, "Patient/search", args),
+            "de-identified view",
+        );
+    }
+    assert!(told.is_empty(), "{}", told.join("\n"));
+
+    // With the scope for both types, the same write finds its match, and the view still answers.
+    let args = json!({"resource": body, "ifNoneExist": query});
+    let both = "user/Location.cruds user/Organization.rs";
+    let made = run_as(both, "Location/conditional-create", args).unwrap();
+    assert_eq!(made["id"], "ward");
+    let args = json!({"_has:Encounter:subject:status": "finished", "_deidentify": "true"});
+    assert_eq!(ids(&op(&harness, "Patient/search", args).unwrap()), ["p1"]);
+}

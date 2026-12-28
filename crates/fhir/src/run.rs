@@ -763,15 +763,7 @@ fn dispatch_inner(
             let Some(scopes) = &scopes else {
                 return search::search_handling(tx, catalog, model, &params, handling_arg(args));
             };
-            // A chain or `_has` sub-search does not apply a scope's own search.
-            for reached in search::reached_types(catalog, model, &params) {
-                if crate::scopes::reach(scopes, &reached, "search")? != crate::scopes::Reach::All {
-                    return Err(FhirError::Forbidden(format!(
-                        "scope allows only some {reached} resources, so a chain or _has cannot \
-                         search them"
-                    )));
-                }
-            }
+            search::linked_within_scopes(catalog, model, &params, scopes)?;
             // A scope limited by one search is that search added to the caller's; with several,
             // what is found is checked against them one by one.
             let filter_matches = match &reach {
@@ -1054,6 +1046,16 @@ fn authorize_operation(
             )));
         }
         reach = found;
+    }
+    // A conditional write runs a search too.
+    let query = match op {
+        "conditional-create" => args.get("ifNoneExist"),
+        "conditional-update" | "conditional-delete" => args.get("query"),
+        _ => None,
+    };
+    if let Some(query) = query.and_then(Value::as_str) {
+        let params = crate::patch::parse_query(query);
+        search::linked_within_scopes(catalog, catalog.get(type_name)?, &params, scopes)?;
     }
     Ok(reach)
 }

@@ -330,6 +330,16 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   query (`user/Observation.rs?category=vital-signs`) or by a Binary's `securityContext`. Now such a
   message is refused with `forbidden`. A type that the token's scopes do not name was refused before
   too, and so was a history for a token bound to one patient.
+- **A chain or `_has` needs the scope for every type it reads, wherever the search runs.** With SMART
+  scopes, a search could depend on a type that the token may not search. Now every link of a chain
+  or a `_has` is checked, also in a conditional create, update or delete, in a conditional reference
+  and in a transaction entry, and is a `403` without the scope. The de-identified view checks every
+  link too. See [Search](docs/fhir-api.md#search).
+- **The scope check of a chain with no types stays short.** It follows each type once for each link of
+  the chain, however many links the name has.
+- **The whole name of a `_has` is read.** What came after the fourth part of the name was ignored, so
+  `_has:Encounter:subject:service-provider:Organization.name:exact` was not exact, and a `_has` that
+  leads to another `_has` was a `400`.
 - **A full tenant refuses writes over `/sync` too.** A tenant over its `storage_bytes` limit refused
   REST writes with `507`, but took every write a `/sync` socket sent. Now such a mutation fails with
   a `too-costly` outcome, also on a socket that was open before. Reads and deletes go on. See

@@ -274,7 +274,7 @@ A history of a resource, of a type, or of the server comes in pages, newest firs
   type in a chain when a reference parameter can point at more than one type.
 - **One search has limits.** A search past a limit is a `400` that names the limit:
   - A chain or `_has` has at most 4 links. `Observation?subject:Patient.organization.name=x` has
-    2.
+    2. A `_has` can lead to a chain or to another `_has`, and each counts.
   - A chain or `_has` cannot end at a control such as `_count`, `_sort`, or `_include`.
   - The search behind a chain or `_has` finds at most 10,000 resources. To stay below it, narrow
     that search with another parameter.
@@ -391,6 +391,8 @@ A history of a resource, of a type, or of the server comes in pages, newest firs
   that patient's compartment. Types that are in no patient's compartment are searched in full.
 - A chain or `_has` that reaches a type the token may read only through a search
   (`patient/Patient.rs?active=true`) is a `403`. The search behind a chain cannot apply that scope.
+  The same holds for the search of a conditional create, update or delete, of a conditional
+  reference, and of a transaction entry.
 - `_revinclude=*` is a `400`: name the parameter that points at the match. The escapes `\$` and
   `\|` in a search value are not interpreted.
 - An unknown search parameter is a `400`, not silently ignored.
