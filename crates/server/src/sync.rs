@@ -314,7 +314,7 @@ const FIRST_CATCH_UP: Duration = Duration::from_millis(5);
 const LONGEST_CATCH_UP: Duration = Duration::from_millis(100);
 /// How long a client waits for the newest result before it is sent one that was overtaken.
 /// Within it, a burst is one result.
-const HOLD_BACK: Duration = Duration::from_millis(250);
+pub(crate) const HOLD_BACK: Duration = Duration::from_millis(250);
 
 impl Standing {
     /// After the first run of a query, which read `reads` at `ts`.

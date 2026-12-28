@@ -1553,7 +1553,8 @@ pub(crate) async fn next_json(
         tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
     >,
 ) -> Value {
-    let message = timeout(Duration::from_secs(5), socket.next())
+    // Long enough for a busy machine. A message that comes is not waited for.
+    let message = timeout(Duration::from_secs(60), socket.next())
         .await
         .expect("timed out waiting for websocket message")
         .unwrap()
@@ -4842,6 +4843,17 @@ pub(crate) fn subscription_app() -> axum::Router {
 /// [`subscription_app`], and what holds its delivery back or says when it is done. Waiting for that
 /// is how a test shows that something did *not* happen, with no fixed sleep.
 pub(crate) fn probed_subscription_app() -> (axum::Router, crate::jobs::DeliveryProbe) {
+    // Retries a moment apart, so a test that waits for a Subscription to fail is quick.
+    retrying_subscription_app(crate::jobs::HookRetry {
+        attempts: 8,
+        backoff: Duration::from_millis(100),
+        max_backoff: Duration::from_millis(400),
+    })
+}
+
+fn retrying_subscription_app(
+    subscription_retry: crate::jobs::HookRetry,
+) -> (axum::Router, crate::jobs::DeliveryProbe) {
     let (db, catalog, store) = subscription_parts();
     let delivery = crate::jobs::DeliveryProbe::default();
     let app = crate::app_with(
@@ -4851,12 +4863,7 @@ pub(crate) fn probed_subscription_app() -> (axum::Router, crate::jobs::DeliveryP
         crate::ServerConfig {
             // Its receivers listen on this machine.
             subscription_private_endpoints: true,
-            // Retries a moment apart, so a test that waits for a Subscription to fail is quick.
-            subscription_retry: crate::jobs::HookRetry {
-                attempts: 8,
-                backoff: Duration::from_millis(100),
-                max_backoff: Duration::from_millis(400),
-            },
+            subscription_retry,
             delivery: delivery.clone(),
             ..Default::default()
         },
@@ -5247,7 +5254,12 @@ async fn a_client_edit_wins_over_the_status_write_and_stops_the_retries() {
 #[tokio::test]
 async fn commits_do_not_use_up_the_retries() {
     let (port, requests) = hook_receiver("500 Internal Server Error");
-    let (app, delivery) = probed_subscription_app();
+    // None of the retries is due before the test is over, however slow the machine.
+    let (app, delivery) = retrying_subscription_app(crate::jobs::HookRetry {
+        attempts: 8,
+        backoff: Duration::from_secs(600),
+        max_backoff: Duration::from_secs(600),
+    });
     let created = put(
         &app,
         json!({
@@ -5274,8 +5286,7 @@ async fn commits_do_not_use_up_the_retries() {
     .await
     .unwrap();
     // Every commit runs the retry queue. A burst of them, which is a busy server, must not spend
-    // the attempts that are meant to be spread over about ten seconds. (One may be due on a slow
-    // machine; five would be the burst.)
+    // the attempts that are meant to be made later.
     for n in 0..10 {
         // Not active, so the Subscription is not told of it.
         let other = json!({"resourceType": "Patient", "id": format!("other-{n}"), "active": false});
@@ -5284,10 +5295,7 @@ async fn commits_do_not_use_up_the_retries() {
         delivery.matched().await;
     }
     let extra = bodies(&requests).len();
-    assert!(
-        extra <= 1,
-        "{extra} retries were made during a burst of commits"
-    );
+    assert_eq!(extra, 0, "retries were made during a burst of commits");
     let stored = send(&app, "GET", "/Subscription/sub-busy", None, None).await;
     assert_eq!(stored.body["status"], "active", "{}", stored.body);
 }
