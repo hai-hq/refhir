@@ -329,12 +329,13 @@ impl Extractor {
                 Some(intervals) => Probe::Pairs(intervals),
                 None => {
                     let first = query.split('$').next().unwrap_or(query);
-                    let kind = parts.first().map(|part| part.kind);
-                    // Only a parameter of its own is indexed by the system alone.
-                    if kind == Some(SearchKind::Token) && names_a_system(first) {
-                        return Probe::Scan;
+                    match parts.first().map(|part| part.kind) {
+                        // `keys` writes no row for a first component of these, so no range holds it.
+                        Some(SearchKind::Number | SearchKind::Quantity) => Probe::Scan,
+                        // Only a parameter of its own is indexed by the system alone.
+                        Some(SearchKind::Token) if names_a_system(first) => Probe::Scan,
+                        kind => probe_kind(kind, first),
                     }
-                    probe_kind(kind, first)
                 }
             },
             Source::Near => match Near::parse(query).and_then(|near| near.cells()) {
@@ -1039,7 +1040,22 @@ impl Extractor {
                 Source::Age => !age_years(resource, host).is_empty(),
                 Source::Narrative => !narrative_text(resource).is_empty(),
                 Source::Content => resource_strings(resource).next().is_some(),
-                _ => false,
+                // What `near` can find: a position without both coordinates is not a place.
+                Source::Near => spatial::position(resource).is_some(),
+                // `indexed_values` holds a first component that is text, and no other.
+                Source::Composite { focus, parts } => parts.first().is_some_and(|part| {
+                    focus_nodes(focus, resource, path_model, host)
+                        .iter()
+                        .any(|node| {
+                            let items = eval_items(&part.expr, node, path_model, host);
+                            match part.kind {
+                                SearchKind::Number => !numbers_of(&items).is_empty(),
+                                SearchKind::Quantity => !quantities_of(&items).is_empty(),
+                                _ => false,
+                            }
+                        })
+                }),
+                Source::MultipleBirth | Source::Filter | Source::Query => false,
             }
     }
 }
@@ -3378,6 +3394,48 @@ mod tests {
             })
             .collect();
         json!({"resourceType": "Observation", "component": component})
+    }
+
+    /// `:missing` and `pr` go by the first component, which can be a number or a quantity too.
+    #[test]
+    fn a_composite_has_a_value_when_its_first_component_has_one() {
+        let model = Model::new();
+        for (kind, amount) in [
+            ("number", json!(0.4)),
+            ("quantity", json!({"value": 72, "code": "/min"})),
+            ("date", json!("2026-12-28")),
+        ] {
+            let kinds = BTreeMap::from([
+                (
+                    "http://example.org/sp/code".to_string(),
+                    "token".to_string(),
+                ),
+                ("http://example.org/sp/amount".to_string(), kind.to_string()),
+            ]);
+            let extractor = compile_parameter(
+                &json!({
+                    "code": "amount-code",
+                    "type": "composite",
+                    "expression": "Observation.component",
+                    "component": [
+                        {"definition": "http://example.org/sp/amount", "expression": "amount"},
+                        {"definition": "http://example.org/sp/code", "expression": "code"}
+                    ]
+                }),
+                &kinds,
+            )
+            .unwrap();
+            let mut without = with_amounts(&[json!(null)]);
+            without["component"][0]
+                .as_object_mut()
+                .unwrap()
+                .remove("amount");
+            assert!(
+                extractor.has_value(&with_amounts(&[amount]), &model, &EmptyHost),
+                "{kind}"
+            );
+            assert!(!extractor.has_value(&without, &model, &EmptyHost), "{kind}");
+        }
     }
 
     /// Checks that every stored value a query matches has a key in the ranges its probe reads, and

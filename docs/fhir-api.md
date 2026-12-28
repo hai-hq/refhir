@@ -401,7 +401,9 @@ A history of a resource, of a type, or of the server comes in pages, newest firs
   whose value is above 5. It does not read every Observation with the code. This applies when the
   first component is a token and the second is a number, a quantity, or a date. The index holds a
   quantity by its value. When the search names a unit, the match checks the unit. Without `_sort`,
-  the matches come in the order of the value.
+  the matches come in the order of the value. A composite of your own whose first component is a
+  number or a quantity has no index: a search by it alone reads every resource of the type. Put the
+  token first.
 - **`near` finds places by distance** (`Location?near=6.45|3.40|10|km`: latitude, longitude, then
   the distance and its units). The units are kilometers when they are left out (`mi` is miles). A
   search that names no distance reaches 10. A place is found when it is no farther from the

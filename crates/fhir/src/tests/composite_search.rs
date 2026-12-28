@@ -242,3 +242,87 @@ fn a_composite_search_with_a_token_reads_the_narrower_of_the_two() {
         assert_eq!(bundle, reference(&harness, &query), "{query:?}");
     }
 }
+
+/// R4's `Observation` with its `code` and `value-quantity`, and `parameters` beside them. Adding a
+/// parameter to the whole of R4 compiles all of it again, which takes most of a minute.
+fn observations_with(parameters: &[Value]) -> Harness {
+    let dir = std::env::temp_dir().join(format!(
+        "refhir-composites-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    for name in [
+        "package.json",
+        "StructureDefinition-CodeableConcept.json",
+        "StructureDefinition-Coding.json",
+        "StructureDefinition-Observation.json",
+        "StructureDefinition-Quantity.json",
+        "SearchParameter-clinical-code.json",
+        "SearchParameter-Observation-value-quantity.json",
+    ] {
+        std::fs::copy(r4_dir().join(name), dir.join(name)).unwrap();
+    }
+    for (at, parameter) in parameters.iter().enumerate() {
+        std::fs::write(
+            dir.join(format!("SearchParameter-{at}.json")),
+            parameter.to_string(),
+        )
+        .unwrap();
+    }
+    let harness = empty();
+    install_package_dir(&harness.store, &harness.db, &harness.catalog, &dir).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    harness
+}
+
+/// A composite of your own can begin with the number or the quantity. No index row holds such a
+/// value, so the search checks each resource, and finds the ones that the token first would.
+#[test]
+fn a_composite_that_begins_with_a_value_finds_what_the_token_first_does() {
+    let parameter = |code: &str, kind: &str, expression: &str| {
+        json!({"resourceType": "SearchParameter", "name": code, "code": code, "type": kind,
+            "url": format!("http://example.org/SearchParameter/{code}"), "status": "active",
+            "description": code, "base": ["Observation"], "expression": expression})
+    };
+    let value_first = |code: &str, definition: &str, expression: &str| {
+        let mut composite = parameter(code, "composite", "Observation");
+        composite["component"] = json!([
+            {"definition": definition, "expression": expression},
+            {"definition": "http://hl7.org/fhir/SearchParameter/clinical-code",
+                "expression": "code"}
+        ]);
+        composite
+    };
+    let harness = observations_with(&[
+        parameter("score", "number", "Observation.value.as(Quantity).value"),
+        value_first(
+            "quantity-code",
+            "http://hl7.org/fhir/SearchParameter/Observation-value-quantity",
+            "value.as(Quantity)",
+        ),
+        value_first(
+            "number-code",
+            "http://example.org/SearchParameter/score",
+            "value.as(Quantity).value",
+        ),
+    ]);
+    add_scores(&harness, SCORES);
+    add_low_scores(&harness, 0, 20);
+    for (value, wanted) in PAIN_QUERIES {
+        let (token, amount) = value.split_once('$').unwrap();
+        let turned = format!("{amount}${token}");
+        for code in ["quantity-code", "number-code"] {
+            // A number has no unit.
+            if code == "number-code" && amount.contains('|') {
+                continue;
+            }
+            let query = [(code, turned.as_str())];
+            let (bundle, _) = search(&harness, &query);
+            assert_eq!(ids(&bundle), *wanted, "{query:?}");
+            assert_eq!(bundle, reference(&harness, &query), "{query:?}");
+        }
+    }
+}
