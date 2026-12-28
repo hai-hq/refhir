@@ -76,12 +76,7 @@ async fn execute_document(
 ) -> Result<Value, GqlErr> {
     let document = document.trim();
     let mutation = document.starts_with("mutation");
-    let body = document
-        .find('{')
-        .map(|index| &document[index + 1..])
-        .ok_or_else(|| "query needs a selection".to_string())?;
-    let body = body.rsplit_once('}').map(|(head, _)| head).unwrap_or(body);
-    let field = parse_field(body).ok_or_else(|| "empty selection".to_string())?;
+    let field = parse_field(document)?;
     let (type_name, list, action) = split_field(&field.name);
     if mutation || action.is_some() {
         return mutate(app, headers, &type_name, action.unwrap_or("Create"), &field).await;
@@ -204,78 +199,260 @@ struct Field {
     selection: Vec<String>,
 }
 
-fn parse_field(input: &str) -> Option<Field> {
-    let input = input.trim();
-    if input.is_empty() {
-        return None;
+/// Reads the first field of a document: `{ Name(key: value, …) { id active … } }`.
+///
+/// Read here and not by a GraphQL parser, because this surface takes more than GraphQL does, and
+/// clients send it: a value in single quotes (`resource: '{"resourceType": …}'`), a value with no
+/// quotes (`date: 2024-01-01`) and a resource as bare JSON.
+fn parse_field(document: &str) -> Result<Field, String> {
+    let mut words = words(document)?.into_iter().peekable();
+    if !words.any(|word| word.name == "{") {
+        return Err("query needs a selection".into());
     }
-    let name_end = input
-        .find(|ch: char| ch == '(' || ch == '{' || ch.is_whitespace())
-        .unwrap_or(input.len());
-    let name = input[..name_end].trim().to_string();
-    if name.is_empty() {
-        return None;
-    }
-    let mut rest = input[name_end..].trim();
-    let mut args = BTreeMap::new();
-    if let Some(stripped) = rest.strip_prefix('(') {
-        let end = stripped.find(')')?;
-        args = parse_args(&stripped[..end]);
-        rest = stripped[end + 1..].trim();
-    }
+    let field = words
+        .next()
+        .filter(|word| !matches!(word.name, "" | "{" | "}"))
+        .ok_or_else(|| "empty selection".to_string())?;
+    let args = match field.args {
+        Some(args) => args,
+        // `Name (key: value)`
+        None => words
+            .next_if(|word| word.name.is_empty())
+            .and_then(|word| word.args)
+            .unwrap_or_default(),
+    };
     let mut selection = Vec::new();
-    if let Some(stripped) = rest.strip_prefix('{') {
-        let end = stripped.rfind('}')?;
-        selection = stripped[..end]
-            .split(|ch: char| ch == '{' || ch == '}' || ch.is_whitespace() || ch == ',')
-            .filter(|item| !item.is_empty())
-            .map(|item| item.to_string())
+    if words.next_if(|word| word.name == "{").is_some() {
+        let rest: Vec<Word> = words.collect();
+        // The last brace is the document's. The one before it ends the selection.
+        let end = (0..rest.len())
+            .rev()
+            .filter(|index| rest[*index].name == "}")
+            .nth(1)
+            .ok_or_else(|| "a selection is not closed".to_string())?;
+        selection = rest[..end]
+            .iter()
+            // A field with arguments is left out, since nothing here applies them.
+            .filter(|word| word.args.is_none() && !matches!(word.name, "{" | "}"))
+            .map(|word| word.name.to_string())
             .collect();
     }
-    Some(Field {
-        name,
+    Ok(Field {
+        name: field.name.to_string(),
         args,
         selection,
     })
 }
 
-fn parse_args(text: &str) -> BTreeMap<String, String> {
-    let mut args = BTreeMap::new();
-    for part in split_args(text) {
-        let Some((key, value)) = part.split_once(':') else {
-            continue;
-        };
-        let value = value.trim().trim_matches('"').trim_matches('\'');
-        args.insert(key.trim().to_string(), value.to_string());
-    }
-    args
+/// A brace, or a name with the arguments written right after it.
+struct Word<'a> {
+    name: &'a str,
+    args: Option<BTreeMap<String, String>>,
 }
 
-fn split_args(text: &str) -> Vec<&str> {
-    let mut parts = Vec::new();
+/// The words of a document. Nothing else splits one, so a brace, a parenthesis or a comma inside a
+/// quoted value never ends anything.
+fn words(document: &str) -> Result<Vec<Word<'_>>, String> {
+    let mut words = Vec::new();
     let mut start = 0;
-    let mut depth = 0;
-    let mut quote = None;
-    for (index, ch) in text.char_indices() {
-        if let Some(mark) = quote {
-            if ch == mark {
-                quote = None;
+    let mut at = 0;
+    while let Some(ch) = document[at..].chars().next() {
+        let next = at + ch.len_utf8();
+        let name = &document[start..at];
+        match ch {
+            '(' => {
+                let (args, rest) = parse_args(&document[next..])?;
+                let args = Some(args);
+                words.push(Word { name, args });
+                at = document.len() - rest.len();
+                start = at;
             }
-            continue;
+            '"' => at += string_len(&document[at..])?,
+            _ if matches!(ch, '{' | '}' | ',' | '#') || ch.is_whitespace() => {
+                if !name.is_empty() {
+                    words.push(Word { name, args: None });
+                }
+                if matches!(ch, '{' | '}') {
+                    let name = &document[at..next];
+                    words.push(Word { name, args: None });
+                }
+                at = match ch {
+                    // A comment goes to the end of its line.
+                    '#' => document[at..]
+                        .find('\n')
+                        .map_or(document.len(), |len| at + len),
+                    _ => next,
+                };
+                start = at;
+            }
+            _ => at = next,
+        }
+    }
+    if start < document.len() {
+        let name = &document[start..];
+        words.push(Word { name, args: None });
+    }
+    Ok(words)
+}
+
+const NOT_CLOSED: &str = "a quoted value or a parenthesis is not closed";
+
+/// Reads arguments from after their `(`: the values by name, and the text after their `)`.
+fn parse_args(text: &str) -> Result<(BTreeMap<String, String>, &str), String> {
+    let mut args = BTreeMap::new();
+    let mut rest = text;
+    loop {
+        let at = find_outside(rest, |ch| matches!(ch, ':' | ',' | ')'))?;
+        let key = &rest[..at];
+        rest = &rest[at..];
+        if let Some(value) = rest.strip_prefix(':') {
+            let value = value.trim_start();
+            let len = if value.starts_with(['"', '\'']) {
+                quoted_len(value)?
+            } else {
+                find_outside(value, |ch| matches!(ch, ',' | ')'))?
+            };
+            args.insert(key.trim().to_string(), unquote(value[..len].trim_end()));
+            rest = value[len..].trim_start();
+        }
+        if let Some(rest) = rest.strip_prefix(')') {
+            return Ok((args, rest));
+        }
+        // GraphQL needs no comma after a string.
+        rest = rest.strip_prefix(',').unwrap_or(rest);
+    }
+}
+
+/// Where `text` first has a character that `stop` names, outside double quotes and brackets.
+fn find_outside(text: &str, stop: impl Fn(char) -> bool) -> Result<usize, String> {
+    let mut depth = 0usize;
+    let mut at = 0;
+    while let Some(ch) = text[at..].chars().next() {
+        if depth == 0 && stop(ch) {
+            return Ok(at);
         }
         match ch {
-            '"' | '\'' => quote = Some(ch),
-            '{' | '(' | '[' => depth += 1,
-            '}' | ')' | ']' => depth -= 1,
-            ',' if depth == 0 => {
-                parts.push(&text[start..index]);
-                start = index + 1;
-            }
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        at += match ch {
+            '"' => string_len(&text[at..])?,
+            _ => ch.len_utf8(),
+        };
+    }
+    Err(NOT_CLOSED.into())
+}
+
+/// The quotes of a GraphQL block string.
+const BLOCK: &str = "\"\"\"";
+
+/// How long the GraphQL string at the start of `text` is, with its quotes.
+fn string_len(text: &str) -> Result<usize, String> {
+    if let Some(block) = text.strip_prefix(BLOCK) {
+        return block
+            .match_indices(BLOCK)
+            .find(|(at, _)| !block[..*at].ends_with('\\'))
+            .map(|(at, _)| at + 2 * BLOCK.len())
+            .ok_or_else(|| NOT_CLOSED.into());
+    }
+    let mut chars = text.char_indices().skip(1);
+    while let Some((at, ch)) = chars.next() {
+        match ch {
+            '\\' => drop(chars.next()),
+            '"' => return Ok(at + 1),
             _ => {}
         }
     }
-    parts.push(&text[start..]);
-    parts
+    Err(NOT_CLOSED.into())
+}
+
+/// How long the quoted value at the start of `text` is, with its quotes. It is a GraphQL string, or
+/// text in single quotes, and the quotes inside it may not be escaped: clients put JSON between
+/// quotes as it is (`"{"active":true}"`, `'{"text":"O'Brien"}'`). So a quote ends the value where
+/// the argument can end, and any other must be one of a pair or, in single quotes, an apostrophe.
+fn quoted_len(text: &str) -> Result<usize, String> {
+    let ends = |after: &str| after.trim_start().starts_with([',', ')']);
+    if text.starts_with('"') {
+        let len = string_len(text)?;
+        if ends(&text[len..]) || starts_argument(&text[len..]) {
+            return Ok(len);
+        }
+        if text.starts_with(BLOCK) {
+            return Err(NOT_CLOSED.into());
+        }
+    }
+    let mut chars = text.char_indices();
+    let (_, mark) = chars.next().ok_or(NOT_CLOSED)?;
+    let mut in_pair = false;
+    let mut before = mark;
+    while let Some((at, ch)) = chars.next() {
+        let after = &text[at + ch.len_utf8()..];
+        let after_letter = mark == '\'' && before.is_alphanumeric();
+        if ch == '\\' {
+            chars.next();
+        } else if ch != mark || (after_letter && after.starts_with(char::is_alphanumeric)) {
+            // Text, `O'Brien` too.
+        } else if in_pair {
+            in_pair = false;
+        } else if ends(after) {
+            return Ok(at + 1);
+        } else {
+            // `the boys' home` opens no pair.
+            in_pair = !after_letter;
+        }
+        before = ch;
+    }
+    Err(NOT_CLOSED.into())
+}
+
+/// Whether white space and then a new argument (`key:`) come next.
+fn starts_argument(text: &str) -> bool {
+    let key = text.trim_start();
+    let after = key.trim_start_matches(|ch: char| ch.is_alphanumeric() || "_-.$".contains(ch));
+    key.len() < text.len() && after.len() < key.len() && after.trim_start().starts_with(':')
+}
+
+/// What an argument says: its text without the quotes around it, and with its escapes read.
+fn unquote(value: &str) -> String {
+    if value.starts_with('\'') {
+        // Not GraphQL, and most often JSON, which has escapes of its own.
+        return value[1..value.len() - 1].replace("\\'", "'");
+    }
+    if !value.starts_with('"') {
+        return value.to_string();
+    }
+    let text = &value[1..value.len() - 1];
+    if string_len(value) != Ok(value.len()) {
+        // JSON whose quotes are not escaped, so what it escapes is its own.
+        return text.to_string();
+    }
+    match value.strip_prefix(BLOCK) {
+        Some(block) => block[..block.len() - BLOCK.len()].replace("\\\"\"\"", BLOCK),
+        None => unescape(text),
+    }
+}
+
+/// Reads the escapes of a GraphQL string, which are JSON's. What is no escape stays as it is
+/// written: a search value has its own (`\,`).
+fn unescape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find('\\') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        // `\n`, `\u00e9`, or two `\u` for one character outside the first plane.
+        let escape = [2, 6, 12].into_iter().find_map(|len| {
+            let escape = rest.get(..len)?;
+            let ch: char = serde_json::from_str(&format!("\"{escape}\"")).ok()?;
+            Some((ch, len))
+        });
+        let (ch, len) = escape.unwrap_or(('\\', 1));
+        out.push(ch);
+        rest = &rest[len..];
+    }
+    out.push_str(rest);
+    out
 }
 
 fn project(resource: &Value, field: &Field) -> Value {

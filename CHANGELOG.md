@@ -377,6 +377,14 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   (8 patients, 7,224 Observations), it decodes 476 of the 24,378.
 - **A chain compares the type of a reference, not only its id.** A chain that found `Patient/1` also
   matched a reference to `Group/1`. Now it matches `Patient/1` only.
+- **A quoted value in a GraphQL query is read whole.** The arguments of a field ended at the first
+  `)`, also inside quotes. So `{ PatientList(name: "Ann (Bee)") { id } }` searched for `Ann (Bee` and
+  returned whole resources, and a mutation whose `resource` held a `)` was a `400`. Now a `)`, a
+  brace, a comma or an escaped quote inside a quoted value reaches the search or the write as it is.
+  The escapes of a GraphQL string are read (`\"`, `\\`, `\n`, `\u00e9`), so a resource can be sent as
+  one, and arguments need no comma between them. A query with a quoted value or a parenthesis that is
+  not closed was answered as something else, and is now a `400`. Values in single quotes and values
+  with no quotes are read as before.
 
 ### Security
 
