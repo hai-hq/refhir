@@ -1411,3 +1411,34 @@ async fn a_full_tenant_is_read_and_emptied_over_mcp_and_not_written() {
     assert_eq!(made["isError"], false, "{made}");
     assert_eq!(counted(), 8);
 }
+
+#[tokio::test]
+async fn a_page_that_rebinds_its_name_to_the_server_is_refused() {
+    let (app, _db) = seeded(Default::default()).await;
+    let initialize = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+        "protocolVersion": "2025-11-25", "capabilities": {},
+        "clientInfo": {"name": "test", "version": "1"}
+    }});
+    // The page can send the header a gateway sends, which must not stand in for a token.
+    let access = "system/*.cruds";
+    for (host, access, expected) in [
+        ("rebound.example", None, StatusCode::FORBIDDEN),
+        ("rebound.example", Some(access), StatusCode::FORBIDDEN),
+        ("localhost:8080", None, StatusCode::OK),
+        ("localhost:8080", Some(access), StatusCode::OK),
+        ("127.0.0.1:8080", None, StatusCode::OK),
+    ] {
+        let mut request = Request::builder().method("POST").uri("/mcp");
+        if let Some(access) = access {
+            request = request.header(crate::auth::ACCESS_HEADER, access);
+        }
+        let request = request
+            .header("host", host)
+            .header("accept", "application/json, text/event-stream")
+            .header("content-type", "application/json")
+            .body(Body::from(initialize.to_string()))
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), expected, "{host} {access:?}");
+    }
+}

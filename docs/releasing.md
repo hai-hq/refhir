@@ -13,6 +13,7 @@ npm version with two-factor authentication ([below](#approving-the-npm-release))
 |----------|-------|
 | `refhir-X.Y.Z-linux-amd64.tar.gz`, `-linux-arm64.tar.gz`, `-macos-arm64.tar.gz` (the binary, `LICENSE`, `NOTICE`, `README.md`, `CHANGELOG.md`) | the GitHub release |
 | `SHA256SUMS` | the GitHub release. Verify with `shasum -a 256 -c SHA256SUMS` |
+| build provenance attestations for the archives and the image | GitHub. Verify with `gh attestation verify <file> --repo hai-hq/refhir` |
 | `ghcr.io/hai-hq/refhir:X.Y.Z` and `:X.Y` (a multi-architecture image for amd64 and arm64), plus `:X` from 1.0 and `:latest` for stable releases | GitHub Container Registry |
 | the Go module `github.com/hai-hq/refhir/clients/go` at `vX.Y.Z` (the workflow creates the tag `clients/go/vX.Y.Z`) | the Go module proxy, on first `go get` |
 | `@haihq/refhir@X.Y.Z` (with npm provenance once the repository is public). The workflow stages it; it is public once you approve it | npm |
@@ -63,10 +64,13 @@ changelog says so. The clients are released at the same version:
    ```
 
    The workflow refuses a tag that does not match the version in `Cargo.toml`, a version with no
-   changelog section, or a TypeScript client at another version, before it builds anything.
-5. **Approve the npm release** ([details](#approving-the-npm-release)). The workflow's run summary
+   changelog section, a TypeScript client at another version, or a commit that is not on `main`,
+   before it builds anything. It also runs `cargo deny check` before it publishes.
+5. **Approve the deployment.** Each job that publishes runs in the `release` environment and waits
+   for a required reviewer. Open the workflow run and click **Review deployments**.
+6. **Approve the npm release** ([details](#approving-the-npm-release)). The workflow's run summary
    links the steps. Until you approve it, `@haihq/refhir@X.Y.Z` is not public.
-6. **Check the result.** The release page lists three archives and `SHA256SUMS`;
+7. **Check the result.** The release page lists three archives and `SHA256SUMS`;
    `docker run --rm ghcr.io/hai-hq/refhir:X.Y.Z --version` prints `refhir X.Y.Z`;
    `go list -m github.com/hai-hq/refhir/clients/go@vX.Y.Z` finds the Go client; and once the npm
    version is approved, `npm view @haihq/refhir@X.Y.Z version` finds the TypeScript one. The
@@ -115,10 +119,16 @@ To change it, reject the staged version and re-run the job.
    and you can re-run just that job after adding it. Staging needs npm 11.15 or later, which the
    workflow installs. npm has said it will stop accepting direct publishes from tokens that bypass
    two-factor authentication, so use the stage-only type rather than that one.
-2. **Go.** Nothing to set up, but the Go module proxy can only fetch a public repository. The
+2. **The `release` environment.** In *Settings → Environments*, create an environment named
+   `release`. Add required reviewers. Under *Deployment branches and tags*, allow only tags that
+   match `v*`. Every job that publishes runs in it, so no release goes out without a review.
+3. **Tag protection.** Add a ruleset that lets only maintainers create tags that match `v*`.
+4. **Code scanning.** In *Settings → Code security*, turn on code scanning, so that the results of
+   [`.github/workflows/codeql.yml`](../.github/workflows/codeql.yml) show on the **Security** tab.
+5. **Go.** Nothing to set up, but the Go module proxy can only fetch a public repository. The
    workflow asks the proxy for each new version so `go get` finds it at once, and warns if the
    proxy cannot.
-3. **The container package.** After the first release, open the new package on GitHub
+6. **The container package.** After the first release, open the new package on GitHub
    (*Packages → refhir → Package settings*) and make it public, and connect it to the repository
    so the README shows on its page. GitHub creates packages as private when the repository is
    private.

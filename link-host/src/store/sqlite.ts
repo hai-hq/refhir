@@ -5,7 +5,7 @@ import path from 'node:path';
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
 
 import type { AccessEntry, ClientSettings, FileEntry, Link, LinkListed, LinkTx, Store, StoredClient, SweepCounts } from '../types.js';
-import { NameTaken, StoreBusy } from '../types.js';
+import { NameTaken, QuotaExceeded, StoreBusy } from '../types.js';
 import { MIGRATIONS, migrationFiles } from './migrate.js';
 import { inTurns } from './shared.js';
 
@@ -186,6 +186,10 @@ export async function sqliteStore(options: SqliteOptions): Promise<SqliteStore> 
     link: db.prepare('SELECT * FROM links WHERE id = ?'),
     files: db.prepare('SELECT name, content_type, bytes FROM link_files WHERE link_id = ? ORDER BY seq'),
     file: db.prepare('SELECT body FROM link_files WHERE link_id = ? AND name = ?'),
+    liveFile: db.prepare(`
+      SELECT f.body FROM link_files f JOIN links l ON l.id = f.link_id
+      WHERE f.link_id = ? AND f.name = ? AND l.active = 1 AND l.expires_at > ?`),
+    clientBytes: db.prepare('SELECT bytes FROM link_client_bytes WHERE client_id = ?'),
     access: db.prepare('SELECT at, recipient, outcome, ip, user_agent FROM link_access WHERE link_id = ? ORDER BY id'),
     create: db.prepare(`
       INSERT INTO links (id, token_hash, active, created_at, created_by, expires_at, ended_at, attempts_left,
@@ -195,7 +199,7 @@ export async function sqliteStore(options: SqliteOptions): Promise<SqliteStore> 
     putFile: db.prepare('INSERT INTO link_files (link_id, seq, name, content_type, bytes, body) VALUES (?, ?, ?, ?, ?, ?)'),
     dropFiles: db.prepare('DELETE FROM link_files WHERE link_id = ?'),
     note: db.prepare('INSERT INTO link_access (link_id, at, recipient, outcome, ip, user_agent) VALUES (?, ?, ?, ?, ?, ?)'),
-    prune: db.prepare('DELETE FROM link_access WHERE link_id = ? AND id NOT IN (SELECT id FROM link_access WHERE link_id = ? ORDER BY id DESC LIMIT ?)'),
+    prune: db.prepare('DELETE FROM link_access WHERE link_id = ? AND id <= (SELECT id FROM link_access WHERE link_id = ? ORDER BY id DESC LIMIT 1 OFFSET ?)'),
     secret: db.prepare('SELECT value FROM host_secrets WHERE name = ?'),
     newSecret: db.prepare('INSERT OR IGNORE INTO host_secrets (name, value) VALUES (?, ?)'),
     links: db.prepare(`
@@ -206,9 +210,8 @@ export async function sqliteStore(options: SqliteOptions): Promise<SqliteStore> 
       ORDER BY created_at DESC, id DESC
       LIMIT ?`),
     usage: db.prepare(`
-      SELECT count(DISTINCT l.id) AS links, COALESCE(SUM(f.bytes), 0) AS bytes
-      FROM links l LEFT JOIN link_files f ON f.link_id = l.id
-      WHERE l.client_id = ? AND l.active = 1 AND l.expires_at > ?`),
+      SELECT (SELECT count(*) FROM links WHERE client_id = ? AND active = 1 AND expires_at > ?) AS links,
+             (SELECT bytes FROM link_client_bytes WHERE client_id = ?) AS bytes`),
     client: db.prepare('SELECT * FROM link_clients WHERE id = ?'),
     clientByToken: db.prepare('SELECT * FROM link_clients WHERE token_hash = ?'),
     clients: db.prepare('SELECT * FROM link_clients ORDER BY created_at, id'),
@@ -277,10 +280,12 @@ export async function sqliteStore(options: SqliteOptions): Promise<SqliteStore> 
           if (!seen) return change(null, absent);
           const { link, version } = seen;
           const puts: Array<{ file: FileEntry; seq: number; text: string }> = [];
+          let most = 0;
           const notes: Array<{ entry: AccessEntry; keep: number }> = [];
           let cleared = false;
           const tx: LinkTx = {
-            async putFile(file, text) {
+            async putFile(file, text, limit) {
+              if (limit) most = most ? Math.min(most, limit) : limit;
               puts.push({ file, seq: link.files.length, text });
               link.files.push(file);
             },
@@ -300,6 +305,10 @@ export async function sqliteStore(options: SqliteOptions): Promise<SqliteStore> 
               if (changed.changes === 0) return false; // the link is not as the change saw it
               if (cleared) sql.dropFiles.run(id);
               for (const { file, seq, text } of puts) sql.putFile.run(id, seq, file.id, file.contentType, file.bytes, text);
+              // The write lock is held, so the count is checked and kept in one step.
+              if (most && puts.length && Number(row<{ bytes: number }>(sql.clientBytes, link.clientId ?? link.createdBy)?.bytes ?? 0) > most) {
+                throw new QuotaExceeded();
+              }
               for (const { entry, keep } of notes) {
                 sql.note.run(id, entry.at, entry.recipient, entry.outcome, entry.ip ?? null, entry.userAgent ?? null);
                 sql.prune.run(id, id, keep);
@@ -320,6 +329,10 @@ export async function sqliteStore(options: SqliteOptions): Promise<SqliteStore> 
       return row<{ body: string }>(sql.file, id, name)?.body ?? null;
     },
 
+    async getLiveFile(id, name, now) {
+      return row<{ body: string }>(sql.liveFile, id, name, now)?.body ?? null;
+    },
+
     async listAccess(id) {
       return rows<AccessRow>(sql.access, id).map((found) => ({
         recipient: found.recipient,
@@ -338,7 +351,8 @@ export async function sqliteStore(options: SqliteOptions): Promise<SqliteStore> 
     },
 
     async sweep({ now, retainSeconds }) {
-      const ended = 'SELECT id FROM links WHERE active = 0 OR expires_at <= ?';
+      // A link that was switched off lost its files then: only links that expired since the last sweep have any.
+      const ended = 'SELECT id FROM links WHERE active = 1 AND ended_at IS NULL AND expires_at <= ?';
       return inTransaction((): SweepCounts => {
         const emptied = row<{ n: number }>(db.prepare(`SELECT count(DISTINCT link_id) AS n FROM link_files WHERE link_id IN (${ended})`), now)?.n ?? 0;
         // A change that read one of these links, in another process, is not kept: it is run again.
@@ -350,9 +364,8 @@ export async function sqliteStore(options: SqliteOptions): Promise<SqliteStore> 
         db.prepare('DELETE FROM links WHERE ended_at IS NOT NULL AND ended_at < ?').run(cutoff);
         const live = row<{ links: number; bytes: number }>(
           db.prepare(`
-            SELECT count(DISTINCT l.id) AS links, COALESCE(SUM(f.bytes), 0) AS bytes
-            FROM links l LEFT JOIN link_files f ON f.link_id = l.id
-            WHERE l.active = 1 AND l.expires_at > ?`),
+            SELECT (SELECT count(*) FROM links WHERE active = 1 AND expires_at > ?) AS links,
+                   (SELECT COALESCE(SUM(bytes), 0) FROM link_client_bytes) AS bytes`),
           now,
         );
         return { links: live?.links ?? 0, bytes: live?.bytes ?? 0, emptied, forgotten };
@@ -391,7 +404,7 @@ export async function sqliteStore(options: SqliteOptions): Promise<SqliteStore> 
     },
 
     async usage(clientId, now) {
-      const found = row<{ links: number; bytes: number }>(sql.usage, clientId, now);
+      const found = row<{ links: number; bytes: number | null }>(sql.usage, clientId, now, clientId);
       return { links: found?.links ?? 0, bytes: Number(found?.bytes ?? 0) };
     },
 

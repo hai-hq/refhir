@@ -176,7 +176,7 @@ describe('the settings of a host', () => {
   });
 
   it('tell a host behind a proxy that every caller looks the same until it says so', () => {
-    expect(loadConfig(BASE).notes.join()).toMatch(/set TRUST_PROXY=1/);
+    expect(loadConfig(BASE).notes.join()).toMatch(/^WARNING: .*set TRUST_PROXY=1/);
     expect(loadConfig({ ...BASE, TRUST_PROXY: '1', TRUSTED_PROXIES: '10.0.0.5' }).notes).toEqual([]);
   });
 
@@ -189,6 +189,14 @@ describe('the settings of a host', () => {
     expect(unsaid.notes.join()).toMatch(/TRUSTED_PROXIES is not, so X-Forwarded-For is believed from any loopback or private address \(127\.0\.0\.0\/8, /);
     expect(loadConfig({ ...BASE, TRUSTED_PROXIES: '10.0.0.5' }).notes.join()).toMatch(/TRUST_PROXY is 0, so X-Forwarded-For is not read/);
     expect(problemsOf({ ...BASE, TRUST_PROXY: '1', TRUSTED_PROXIES: '10.0.0.0/33' }).join()).toMatch(/TRUSTED_PROXIES: 10\.0\.0\.0\/33 is not an address or a range/);
+  });
+
+  it('cap what one manifest embeds', () => {
+    const { options } = loadConfig(BASE);
+    expect([options.maxEmbeddedBytes, options.maxEmbeddedTotalBytes]).toEqual([512 * 1024, 1024 * 1024]);
+    const set = loadConfig({ ...BASE, MAX_EMBEDDED_BYTES: '0', MAX_EMBEDDED_TOTAL_BYTES: '4096' }).options;
+    expect([set.maxEmbeddedBytes, set.maxEmbeddedTotalBytes]).toEqual([0, 4096]);
+    expect(problemsOf({ ...BASE, MAX_EMBEDDED_BYTES: 'lots' }).join()).toMatch(/MAX_EMBEDDED_BYTES is a whole number/);
   });
 
   it('limit what one client may keep, and 0 is no limit', () => {

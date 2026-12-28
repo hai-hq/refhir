@@ -157,7 +157,7 @@ pub(super) struct Kept {
 }
 
 /// The matches of a search bundle, when it is a page that holds all of them and nothing else.
-fn all_matches(plan: &Plan, value: &Value) -> Option<Vec<Value>> {
+fn all_matches<'v>(plan: &Plan, value: &'v Value) -> Option<&'v [Value]> {
     if value.get("resourceType")? != "Bundle" || value.get("type")? != "searchset" {
         return None;
     }
@@ -168,7 +168,7 @@ fn all_matches(plan: &Plan, value: &Value) -> Option<Vec<Value>> {
     });
     let total = value.get("total")?.as_u64()?;
     (matches && total == entries.len() as u64 && plan.holds_all(entries.len()))
-        .then(|| entries.clone())
+        .then_some(entries.as_slice())
 }
 
 impl Kept {
@@ -193,11 +193,17 @@ impl Kept {
             stamp,
         })
     }
+
+    /// The kept result as JSON text.
+    pub(super) fn text(&self) -> String {
+        self.value.to_string()
+    }
 }
 
 /// A step that gave the result a full run would give, at `ts`.
 pub(super) struct Step {
-    pub value: Value,
+    /// The kept result changed. It is false when nothing it depends on changed.
+    pub changed: bool,
     pub ts: Timestamp,
     pub reads: ReadSet,
 }
@@ -258,7 +264,7 @@ pub(super) async fn step(
         }
         if kept.ranked.is_none() {
             let entries = all_matches(plan, &kept.value)?;
-            let ranked = ranked_of(plan, &catalog, &entries)?;
+            let ranked = ranked_of(plan, &catalog, entries)?;
             // Keys worked out here that disagree with the order the search gave are not trusted.
             if !in_order(plan, &ranked) {
                 return None;
@@ -273,7 +279,7 @@ pub(super) async fn step(
         #[cfg(test)]
         APPLIED.set(APPLIED.get() + 1);
         return Some(Step {
-            value: kept.value.clone(),
+            changed: false,
             ts: latest,
             reads: kept.reads.clone(),
         });
@@ -294,16 +300,20 @@ pub(super) async fn step(
             ids.extend(since);
             continue;
         }
-        let found = all_matches(plan, &result.value)?;
         let found_ranked = {
+            let found = all_matches(plan, &result.value)?;
             let catalog = source.catalog.read().expect("catalog");
-            ranked_of(plan, &catalog, &found)?
+            ranked_of(plan, &catalog, found)?
         };
         if found_ranked.iter().any(|(_, id)| !ids.contains(id)) {
             return None;
         }
         // From here on `kept` is taken apart: a step that fails leaves it to the full run to
         // replace.
+        let mut value = result.value;
+        let Value::Array(found) = value["entry"].take() else {
+            return None;
+        };
         let old_ranked = kept.ranked.take()?;
         let Value::Array(old_entries) = kept.value["entry"].take() else {
             return None;
@@ -326,13 +336,12 @@ pub(super) async fn step(
         kept.value["entry"] = Value::Array(entries);
         kept.ranked = Some(ranked);
         kept.at = result.ts;
-        let value = kept.value.clone();
         let mut reads = kept.reads.clone();
         reads.extend(result.reads);
         #[cfg(test)]
         APPLIED.set(APPLIED.get() + 1);
         return Some(Step {
-            value,
+            changed: true,
             ts: result.ts,
             reads,
         });

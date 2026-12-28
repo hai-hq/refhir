@@ -11,7 +11,7 @@ use refhir_persistence::{
 const CHAIN_LOCK: i64 = 7428312;
 
 use crate::scope::Scope;
-use crate::{definite, PostgresPersistence};
+use crate::{definite, with_tenant, PostgresPersistence};
 
 /// Takes the lock that serializes extending (or pruning) an audit chain, for the rest of the
 /// transaction. A tenant has a chain of its own, so it takes a lock of its own: the two-part key
@@ -124,50 +124,67 @@ fn audit_from_row(row: &Row) -> AuditRow {
 }
 
 impl GovernanceStore for PostgresPersistence {
+    /// One statement for every row. Rows with the same key are added together first, since one
+    /// statement may not change a row twice.
     fn usage_add(&self, rows: &[UsageRow]) -> Result<(), PersistError> {
         if rows.is_empty() {
             return Ok(());
         }
-        crate::off_runtime(|| {
-            let mut guard = self.inner.lock()?;
-            let mut tx = guard.client.transaction().map_err(definite)?;
-            let stmt = tx
-                .prepare(&format!(
-                    "INSERT INTO usage_daily ({}period_day, principal, request_class, requests, \
-                     client_errors, server_errors, throttled, bytes_in, bytes_out, duration_ms) \
-                     VALUES ({}$1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
-                     ON CONFLICT {} DO UPDATE SET \
-                     requests = usage_daily.requests + EXCLUDED.requests, \
-                     client_errors = usage_daily.client_errors + EXCLUDED.client_errors, \
-                     server_errors = usage_daily.server_errors + EXCLUDED.server_errors, \
-                     throttled = usage_daily.throttled + EXCLUDED.throttled, \
-                     bytes_in = usage_daily.bytes_in + EXCLUDED.bytes_in, \
-                     bytes_out = usage_daily.bytes_out + EXCLUDED.bytes_out, \
-                     duration_ms = usage_daily.duration_ms + EXCLUDED.duration_ms",
-                    self.scope.cols(),
-                    self.scope.vals(),
-                    self.scope.conflict("period_day, principal, request_class")
-                ))
-                .map_err(definite)?;
-            for row in rows {
-                tx.execute(
-                    &stmt,
-                    &[
-                        &i64::from(row.key.day),
-                        &row.key.principal,
-                        &row.key.class,
-                        &sql_int(row.counters.requests),
-                        &sql_int(row.counters.client_errors),
-                        &sql_int(row.counters.server_errors),
-                        &sql_int(row.counters.throttled),
-                        &sql_int(row.counters.bytes_in),
-                        &sql_int(row.counters.bytes_out),
-                        &sql_int(row.counters.duration_ms),
-                    ],
-                )
-                .map_err(definite)?;
+        let mut summed: std::collections::BTreeMap<(u32, &str, &str), UsageCounters> =
+            std::collections::BTreeMap::new();
+        for row in rows {
+            summed
+                .entry((row.key.day, &row.key.principal, &row.key.class))
+                .or_default()
+                .add(&row.counters);
+        }
+        let mut days = Vec::with_capacity(summed.len());
+        let mut principals = Vec::with_capacity(summed.len());
+        let mut classes = Vec::with_capacity(summed.len());
+        let mut counters: [Vec<i64>; 7] = Default::default();
+        for ((day, principal, class), sum) in &summed {
+            days.push(i64::from(*day));
+            principals.push(*principal);
+            classes.push(*class);
+            for (column, value) in counters.iter_mut().zip([
+                sum.requests,
+                sum.client_errors,
+                sum.server_errors,
+                sum.throttled,
+                sum.bytes_in,
+                sum.bytes_out,
+                sum.duration_ms,
+            ]) {
+                column.push(sql_int(value));
             }
-            tx.commit().map_err(definite)
+        }
+        let sql = format!(
+            "INSERT INTO usage_daily ({}period_day, principal, request_class, requests, \
+             client_errors, server_errors, throttled, bytes_in, bytes_out, duration_ms) \
+             SELECT {}r.* FROM UNNEST($1::int8[], $2::text[], $3::text[], $4::int8[], $5::int8[], \
+             $6::int8[], $7::int8[], $8::int8[], $9::int8[], $10::int8[]) AS r \
+             ON CONFLICT {} DO UPDATE SET \
+             requests = usage_daily.requests + EXCLUDED.requests, \
+             client_errors = usage_daily.client_errors + EXCLUDED.client_errors, \
+             server_errors = usage_daily.server_errors + EXCLUDED.server_errors, \
+             throttled = usage_daily.throttled + EXCLUDED.throttled, \
+             bytes_in = usage_daily.bytes_in + EXCLUDED.bytes_in, \
+             bytes_out = usage_daily.bytes_out + EXCLUDED.bytes_out, \
+             duration_ms = usage_daily.duration_ms + EXCLUDED.duration_ms",
+            self.scope.cols(),
+            self.scope.vals_at(11),
+            self.scope.conflict("period_day, principal, request_class")
+        );
+        crate::off_runtime(|| {
+            let mut params: Vec<&(dyn ToSql + Sync)> = vec![&days, &principals, &classes];
+            params.extend(counters.iter().map(|column| column as &(dyn ToSql + Sync)));
+            let mut guard = self.inner.lock()?;
+            let statement = guard.prepared(&sql)?;
+            guard
+                .client
+                .execute(&statement, &with_tenant(params, &self.scope))
+                .map(drop)
+                .map_err(definite)
         })
     }
 
@@ -187,43 +204,59 @@ impl GovernanceStore for PostgresPersistence {
         })
     }
 
+    /// One statement for every row, which takes ids in the rows' order.
     fn request_log_append(&self, rows: &[RequestLogRow]) -> Result<(), PersistError> {
         if rows.is_empty() {
             return Ok(());
         }
+        let ts: Vec<i64> = rows.iter().map(|row| sql_int(row.ts_ms)).collect();
+        let request_ids: Vec<&str> = rows.iter().map(|row| row.request_id.as_str()).collect();
+        let principals: Vec<&str> = rows.iter().map(|row| row.principal.as_str()).collect();
+        let remote_ips: Vec<Option<&str>> =
+            rows.iter().map(|row| row.remote_ip.as_deref()).collect();
+        let methods: Vec<&str> = rows.iter().map(|row| row.method.as_str()).collect();
+        let paths: Vec<&str> = rows.iter().map(|row| row.path.as_str()).collect();
+        let params_text: Vec<&str> = rows.iter().map(|row| row.params.as_str()).collect();
+        let classes: Vec<&str> = rows.iter().map(|row| row.class.as_str()).collect();
+        let statuses: Vec<i64> = rows.iter().map(|row| i64::from(row.status)).collect();
+        let durations: Vec<i64> = rows.iter().map(|row| sql_int(row.duration_ms)).collect();
+        let bytes_in: Vec<i64> = rows.iter().map(|row| sql_int(row.bytes_in)).collect();
+        let bytes_out: Vec<i64> = rows.iter().map(|row| sql_int(row.bytes_out)).collect();
+        let sql = format!(
+            "INSERT INTO request_log ({}ts, request_id, principal, remote_ip, method, path, \
+             params, request_class, status, duration_ms, bytes_in, bytes_out) \
+             SELECT {}r.ts, r.request_id, r.principal, r.remote_ip, r.method, r.path, r.params, \
+             r.request_class, r.status, r.duration_ms, r.bytes_in, r.bytes_out \
+             FROM UNNEST($1::int8[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[], \
+             $7::text[], $8::text[], $9::int8[], $10::int8[], $11::int8[], $12::int8[]) \
+             WITH ORDINALITY AS r(ts, request_id, principal, remote_ip, method, path, params, \
+             request_class, status, duration_ms, bytes_in, bytes_out, place) \
+             ORDER BY r.place",
+            self.scope.cols(),
+            self.scope.vals_at(13)
+        );
         crate::off_runtime(|| {
+            let params: Vec<&(dyn ToSql + Sync)> = vec![
+                &ts,
+                &request_ids,
+                &principals,
+                &remote_ips,
+                &methods,
+                &paths,
+                &params_text,
+                &classes,
+                &statuses,
+                &durations,
+                &bytes_in,
+                &bytes_out,
+            ];
             let mut guard = self.inner.lock()?;
-            let mut tx = guard.client.transaction().map_err(definite)?;
-            let stmt = tx
-                .prepare(&format!(
-                    "INSERT INTO request_log ({}ts, request_id, principal, remote_ip, method, \
-                     path, params, request_class, status, duration_ms, bytes_in, bytes_out) \
-                     VALUES ({}$1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
-                    self.scope.cols(),
-                    self.scope.vals()
-                ))
-                .map_err(definite)?;
-            for row in rows {
-                tx.execute(
-                    &stmt,
-                    &[
-                        &sql_int(row.ts_ms),
-                        &row.request_id,
-                        &row.principal,
-                        &row.remote_ip,
-                        &row.method,
-                        &row.path,
-                        &row.params,
-                        &row.class,
-                        &i64::from(row.status),
-                        &sql_int(row.duration_ms),
-                        &sql_int(row.bytes_in),
-                        &sql_int(row.bytes_out),
-                    ],
-                )
-                .map_err(definite)?;
-            }
-            tx.commit().map_err(definite)
+            let statement = guard.prepared(&sql)?;
+            guard
+                .client
+                .execute(&statement, &with_tenant(params, &self.scope))
+                .map(drop)
+                .map_err(definite)
         })
     }
 
@@ -249,63 +282,82 @@ impl GovernanceStore for PostgresPersistence {
         if rows.is_empty() {
             return Ok(());
         }
+        let sql = format!(
+            "INSERT INTO audit_log ({}ts, request_id, source, action, subtype, outcome, status, \
+             principal, client_id, user_id, fhir_user, remote_ip, resource_type, resource_id, \
+             patient, query, detail, prev_hash, hash) \
+             SELECT {}r.ts, r.request_id, r.source, r.action, r.subtype, r.outcome, r.status, \
+             r.principal, r.client_id, r.user_id, r.fhir_user, r.remote_ip, r.resource_type, \
+             r.resource_id, r.patient, r.query, r.detail, r.prev_hash, r.hash \
+             FROM UNNEST($1::int8[], $2::text[], $3::text[], $4::text[], $5::text[], $6::int8[], \
+             $7::int8[], $8::text[], $9::text[], $10::text[], $11::text[], $12::text[], \
+             $13::text[], $14::text[], $15::text[], $16::text[], $17::text[], $18::bytea[], \
+             $19::bytea[]) \
+             WITH ORDINALITY AS r(ts, request_id, source, action, subtype, outcome, status, \
+             principal, client_id, user_id, fhir_user, remote_ip, resource_type, resource_id, \
+             patient, query, detail, prev_hash, hash, place) \
+             ORDER BY r.place",
+            self.scope.cols(),
+            self.scope.vals_at(20)
+        );
         crate::off_runtime(|| {
             let mut guard = self.inner.lock()?;
+            let statement = guard.prepared(&sql)?;
+            let last = guard.prepared(&format!(
+                "SELECT hash FROM audit_log{} ORDER BY id DESC LIMIT 1",
+                self.scope.where_at(1)
+            ))?;
             let mut tx = guard.client.transaction().map_err(definite)?;
             // Every server that extends the chain takes this first, so the hash read below is
             // still the last one when the rows that follow it are inserted.
             lock_chain(&mut tx, self.scope)?;
             let mut previous: Vec<u8> = tx
-                .query_opt(
-                    &format!(
-                        "SELECT hash FROM audit_log{} ORDER BY id DESC LIMIT 1",
-                        self.scope.where_only()
-                    ),
-                    &[],
-                )
+                .query_opt(&last, &with_tenant(Vec::new(), &self.scope))
                 .map_err(definite)?
                 .and_then(|row| row.get::<_, Option<Vec<u8>>>(0))
                 .unwrap_or_else(|| CHAIN_GENESIS.to_vec());
-            let stmt = tx
-                .prepare(&format!(
-                    "INSERT INTO audit_log ({}ts, request_id, source, action, subtype, outcome, \
-                     status, principal, client_id, user_id, fhir_user, remote_ip, resource_type, \
-                     resource_id, patient, query, detail, prev_hash, hash) \
-                     VALUES ({}$1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, \
-                     $16, $17, $18, $19)",
-                    self.scope.cols(),
-                    self.scope.vals()
-                ))
-                .map_err(definite)?;
+            let mut prev_hashes = Vec::with_capacity(rows.len());
+            let mut hashes = Vec::with_capacity(rows.len());
             for row in rows {
                 let hash = audit_digest(key, &previous, row).to_vec();
-                tx.execute(
-                    &stmt,
-                    &[
-                        &sql_int(row.ts_ms),
-                        &row.request_id,
-                        &row.source,
-                        &row.action,
-                        &row.subtype,
-                        &i64::from(row.outcome),
-                        &i64::from(row.status),
-                        &row.principal,
-                        &row.client_id,
-                        &row.user,
-                        &row.fhir_user,
-                        &row.remote_ip,
-                        &row.resource_type,
-                        &row.resource_id,
-                        &row.patient,
-                        &row.query,
-                        &row.detail,
-                        &previous,
-                        &hash,
-                    ],
-                )
-                .map_err(definite)?;
-                previous = hash;
+                prev_hashes.push(std::mem::replace(&mut previous, hash.clone()));
+                hashes.push(hash);
             }
+            let text =
+                |field: fn(&AuditRow) -> &str| -> Vec<&str> { rows.iter().map(field).collect() };
+            let optional = |field: fn(&AuditRow) -> Option<&str>| -> Vec<Option<&str>> {
+                rows.iter().map(field).collect()
+            };
+            let ts: Vec<i64> = rows.iter().map(|row| sql_int(row.ts_ms)).collect();
+            let outcomes: Vec<i64> = rows.iter().map(|row| i64::from(row.outcome)).collect();
+            let statuses: Vec<i64> = rows.iter().map(|row| i64::from(row.status)).collect();
+            let columns = (
+                text(|row| &row.request_id),
+                text(|row| &row.source),
+                text(|row| &row.action),
+                text(|row| &row.subtype),
+                text(|row| &row.principal),
+            );
+            let optionals = [
+                optional(|row| row.client_id.as_deref()),
+                optional(|row| row.user.as_deref()),
+                optional(|row| row.fhir_user.as_deref()),
+                optional(|row| row.remote_ip.as_deref()),
+                optional(|row| row.resource_type.as_deref()),
+                optional(|row| row.resource_id.as_deref()),
+                optional(|row| row.patient.as_deref()),
+                optional(|row| row.query.as_deref()),
+                optional(|row| row.detail.as_deref()),
+            ];
+            let mut params: Vec<&(dyn ToSql + Sync)> = vec![
+                &ts, &columns.0, &columns.1, &columns.2, &columns.3, &outcomes, &statuses,
+                &columns.4,
+            ];
+            params.extend(optionals.iter().map(|column| column as &(dyn ToSql + Sync)));
+            params.push(&prev_hashes);
+            params.push(&hashes);
+            tx.execute(&statement, &with_tenant(params, &self.scope))
+                .map_err(definite)?;
             tx.commit().map_err(definite)
         })
     }
@@ -322,6 +374,22 @@ impl GovernanceStore for PostgresPersistence {
             let mut guard = self.inner.lock()?;
             let rows = guard.client.query(&sql, &refs(&values)).map_err(definite)?;
             Ok(rows.iter().map(audit_from_row).collect())
+        })
+    }
+
+    fn id_key(&self) -> Result<Option<[u8; 32]>, PersistError> {
+        let Scope::Tenant(id) = self.scope else {
+            return Ok(None);
+        };
+        crate::off_runtime(|| {
+            let mut guard = self.inner.lock()?;
+            let row = guard
+                .client
+                .query_opt("SELECT id_key FROM refhir_tenants WHERE id = $1", &[&id])
+                .map_err(definite)?;
+            Ok(row
+                .and_then(|row| row.get::<_, Option<Vec<u8>>>(0))
+                .and_then(|key| <[u8; 32]>::try_from(key.as_slice()).ok()))
         })
     }
 

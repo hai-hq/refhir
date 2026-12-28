@@ -290,6 +290,9 @@ pub fn require_references(
     Ok(())
 }
 
+/// Most resources one resource may contain.
+const MAX_CONTAINED: usize = 1000;
+
 /// The resources in `resource`'s `contained`, by id. Each names its type, and no two have the
 /// same id, so a `#id` names one of them and only one.
 fn contained_items<'a>(
@@ -297,7 +300,14 @@ fn contained_items<'a>(
     resource: &'a Value,
 ) -> Result<Vec<(&'a str, &'a Value)>, FhirError> {
     let mut items = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     let list = resource.get("contained").and_then(Value::as_array);
+    if list.is_some_and(|list| list.len() > MAX_CONTAINED) {
+        return Err(FhirError::Invalid(format!(
+            "{}.contained holds more than {MAX_CONTAINED} resources",
+            model.name
+        )));
+    }
     for (index, item) in list.into_iter().flatten().enumerate() {
         let id = item.get("id").and_then(Value::as_str);
         let named = id.map_or_else(|| format!("[{index}]"), |id| format!(" #{id}"));
@@ -316,7 +326,7 @@ fn contained_items<'a>(
         let Some(id) = id else {
             continue;
         };
-        if items.iter().any(|(seen, _)| *seen == id) {
+        if !seen.insert(id) {
             return Err(FhirError::Invalid(format!(
                 "{}.contained has more than one resource with the id {id}",
                 model.name
@@ -576,23 +586,6 @@ fn update_as_create(model: &ResourceModel, id: &str) -> FhirError {
     ))
 }
 
-pub fn conditional_create(
-    tx: &mut Transaction,
-    catalog: &Catalog,
-    model: &ResourceModel,
-    resource: Value,
-    if_none_exist: &str,
-) -> Result<(Value, u16), FhirError> {
-    conditional_create_with(
-        tx,
-        catalog,
-        model,
-        resource,
-        if_none_exist,
-        IdPolicy::Assign,
-    )
-}
-
 pub(crate) fn conditional_create_with(
     tx: &mut Transaction,
     catalog: &Catalog,
@@ -601,7 +594,55 @@ pub(crate) fn conditional_create_with(
     if_none_exist: &str,
     policy: IdPolicy,
 ) -> Result<(Value, u16), FhirError> {
-    let found = search_ids(tx, catalog, model, if_none_exist)?;
+    conditional_create_in(
+        tx,
+        catalog,
+        model,
+        resource,
+        if_none_exist,
+        policy,
+        &Limits::default(),
+    )
+}
+
+/// What a conditional operation's search may find: what the caller's own search would.
+#[derive(Default)]
+pub(crate) struct Limits {
+    /// The compartment the server limited the caller to (`Patient/id`).
+    pub compartment: Option<String>,
+    /// The searches a scope limited by a query reaches; empty where it reaches the whole type.
+    pub queries: Vec<String>,
+}
+
+pub(crate) fn conditional_create_limited(
+    tx: &mut Transaction,
+    catalog: &Catalog,
+    model: &ResourceModel,
+    resource: Value,
+    if_none_exist: &str,
+    limits: &Limits,
+) -> Result<(Value, u16), FhirError> {
+    conditional_create_in(
+        tx,
+        catalog,
+        model,
+        resource,
+        if_none_exist,
+        IdPolicy::Assign,
+        limits,
+    )
+}
+
+fn conditional_create_in(
+    tx: &mut Transaction,
+    catalog: &Catalog,
+    model: &ResourceModel,
+    resource: Value,
+    if_none_exist: &str,
+    policy: IdPolicy,
+    limits: &Limits,
+) -> Result<(Value, u16), FhirError> {
+    let found = search_ids_limited(tx, catalog, model, if_none_exist, limits)?;
     match found.len() {
         0 => Ok((create_with(tx, catalog, model, resource, policy)?, 201)),
         1 => {
@@ -616,16 +657,6 @@ pub(crate) fn conditional_create_with(
     }
 }
 
-pub fn conditional_update(
-    tx: &mut Transaction,
-    catalog: &Catalog,
-    model: &ResourceModel,
-    resource: Value,
-    query: &str,
-) -> Result<(Value, u16), FhirError> {
-    conditional_update_with(tx, catalog, model, resource, query, None)
-}
-
 /// With no match this creates the resource, as the create interaction does. A body that names an
 /// id is asking for update-as-create instead, which is not supported. `assigned` is the id a
 /// transaction already gave the entry, so that other entries can refer to it.
@@ -633,11 +664,42 @@ pub(crate) fn conditional_update_with(
     tx: &mut Transaction,
     catalog: &Catalog,
     model: &ResourceModel,
-    mut resource: Value,
+    resource: Value,
     query: &str,
     assigned: Option<&str>,
 ) -> Result<(Value, u16), FhirError> {
-    let found = search_ids(tx, catalog, model, query)?;
+    conditional_update_in(
+        tx,
+        catalog,
+        model,
+        resource,
+        query,
+        assigned,
+        &Limits::default(),
+    )
+}
+
+pub(crate) fn conditional_update_limited(
+    tx: &mut Transaction,
+    catalog: &Catalog,
+    model: &ResourceModel,
+    resource: Value,
+    query: &str,
+    limits: &Limits,
+) -> Result<(Value, u16), FhirError> {
+    conditional_update_in(tx, catalog, model, resource, query, None, limits)
+}
+
+fn conditional_update_in(
+    tx: &mut Transaction,
+    catalog: &Catalog,
+    model: &ResourceModel,
+    mut resource: Value,
+    query: &str,
+    assigned: Option<&str>,
+    limits: &Limits,
+) -> Result<(Value, u16), FhirError> {
+    let found = search_ids_limited(tx, catalog, model, query, limits)?;
     match found.len() {
         0 => {
             if let Some(id) = resource.get("id").and_then(|value| value.as_str()) {
@@ -681,7 +743,17 @@ pub fn conditional_delete(
     model: &ResourceModel,
     query: &str,
 ) -> Result<Value, FhirError> {
-    let found = search_ids(tx, catalog, model, query)?;
+    conditional_delete_limited(tx, catalog, model, query, &Limits::default())
+}
+
+pub(crate) fn conditional_delete_limited(
+    tx: &mut Transaction,
+    catalog: &Catalog,
+    model: &ResourceModel,
+    query: &str,
+    limits: &Limits,
+) -> Result<Value, FhirError> {
+    let found = search_ids_limited(tx, catalog, model, query, limits)?;
     match found.len() {
         0 => Err(FhirError::NotFound(format!(
             "{} conditional delete matched nothing",
@@ -702,8 +774,39 @@ pub(crate) fn search_ids(
     model: &ResourceModel,
     query: &str,
 ) -> Result<Vec<String>, FhirError> {
-    let params = crate::patch::parse_query(query);
-    let bundle = crate::search::search(tx, catalog, model, &params)?;
+    search_ids_limited(tx, catalog, model, query, &Limits::default())
+}
+
+/// The ids `query` matches among what `limits` let the caller find.
+pub(crate) fn search_ids_limited(
+    tx: &mut Transaction,
+    catalog: &Catalog,
+    model: &ResourceModel,
+    query: &str,
+    limits: &Limits,
+) -> Result<Vec<String>, FhirError> {
+    let mut params = crate::patch::parse_query(query);
+    params.remove(crate::search::PATIENT_COMPARTMENT);
+    if let Some(compartment) = &limits.compartment {
+        params.insert(
+            crate::search::PATIENT_COMPARTMENT.into(),
+            compartment.clone(),
+        );
+    }
+    let mut ids = matched_ids(&crate::search::search(tx, catalog, model, &params)?);
+    if !limits.queries.is_empty() {
+        let mut kept = Vec::with_capacity(ids.len());
+        for id in ids {
+            if crate::run::matches_any(tx, catalog, model, &id, &limits.queries)? {
+                kept.push(id);
+            }
+        }
+        ids = kept;
+    }
+    Ok(ids)
+}
+
+fn matched_ids(bundle: &Value) -> Vec<String> {
     let mut ids = Vec::new();
     for entry in bundle
         .get("entry")
@@ -725,7 +828,7 @@ pub(crate) fn search_ids(
             ids.push(id.to_string());
         }
     }
-    Ok(ids)
+    ids
 }
 
 fn parse_if_match(tag: &str) -> Result<Timestamp, FhirError> {

@@ -23,15 +23,31 @@ impl Measured {
         if self.unit.dim != other.unit.dim || self.unit.indefinite || other.unit.indefinite {
             return None;
         }
-        Some(self.value * self.unit.factor == other.value * other.unit.factor)
+        let left = self.value.checked_mul(self.unit.factor)?;
+        let right = other.value.checked_mul(other.unit.factor)?;
+        Some(left == right)
     }
 
     pub fn equivalent(&self, other: &Self, scale: u32) -> bool {
         if self.unit.dim != other.unit.dim || self.unit.factor.is_zero() {
             return false;
         }
-        let converted = other.value * other.unit.factor / self.unit.factor;
+        let Some(converted) = other
+            .value
+            .checked_mul(other.unit.factor)
+            .and_then(|value| value.checked_div(self.unit.factor))
+        else {
+            return false;
+        };
         converted.round_dp(scale) == self.value.round_dp(scale)
+    }
+
+    /// `other`'s value in this one's unit, or `None` when it does not fit.
+    pub fn converted(&self, other: &Self) -> Option<Decimal> {
+        other
+            .value
+            .checked_mul(other.unit.factor)?
+            .checked_div(self.unit.factor)
     }
 }
 
@@ -141,7 +157,7 @@ fn apply_side(
         let (exp, next) = take_exp(next);
         rest = next;
         let canonical = canonical_base(base)?;
-        *factor *= power(prefix * canonical.1, sign * exp);
+        *factor = factor.checked_mul(power(prefix.checked_mul(canonical.1)?, sign * exp)?)?;
         if canonical.0 != "1" {
             *dim.entry(canonical.0.into()).or_insert(0) += sign * exp;
         }
@@ -149,15 +165,24 @@ fn apply_side(
     Some(())
 }
 
-fn power(base: Decimal, exp: i32) -> Decimal {
+/// Largest exponent of a unit atom (`m3`, `s-2`).
+const MAX_EXPONENT: i32 = 12;
+
+fn power(base: Decimal, exp: i32) -> Option<Decimal> {
+    if exp.abs() > MAX_EXPONENT {
+        return None;
+    }
     let mut out = Decimal::ONE;
     for _ in 0..exp.unsigned_abs() {
-        out *= base;
+        out = out.checked_mul(base)?;
+    }
+    if out.is_zero() {
+        return None;
     }
     if exp < 0 {
-        Decimal::ONE / out
+        Decimal::ONE.checked_div(out)
     } else {
-        out
+        Some(out)
     }
 }
 
@@ -255,7 +280,8 @@ fn take_exp(text: &str) -> (i32, &str) {
     if index == start {
         return (1, text);
     }
-    let exp: i32 = text[start..index].parse().unwrap_or(1);
+    // Too large for `power`, which then refuses the unit.
+    let exp: i32 = text[start..index].parse().unwrap_or(i32::MAX);
     (sign * exp, &text[index..])
 }
 
@@ -320,6 +346,26 @@ mod tests {
             (factor("mm/h") * Decimal::from(3600)).round_dp(12),
             Decimal::new(1, 3)
         );
+    }
+
+    #[test]
+    fn an_exponent_out_of_range_has_no_canonical_unit() {
+        for code in [
+            "g2147483647",
+            "kg10",
+            "mg-10",
+            "g99999999999",
+            "m13",
+            "ym12",
+        ] {
+            assert_eq!(canonical(code), None, "{code}");
+        }
+        assert_eq!(canonical("m12").expect("m12").0, "m12");
+        assert_eq!(
+            canonical("ms-4").expect("ms-4").1,
+            Decimal::from(10i64.pow(12))
+        );
+        assert_eq!(canonical("ym2"), None);
     }
 
     #[test]

@@ -248,9 +248,12 @@ impl Measure<'_, '_> {
                 .sum()
         };
         let by_id = "documents_by_table_and_id";
+        // The same columns as `by_id` in another order, so entries of the same size.
+        let by_ts = "documents_by_table_and_ts";
         Ok(self.disk("documents", &HEAP, rows, total(1) / rows)
             + self.disk("documents_pkey", &BTREE, rows, total(2) / rows)
             + self.disk(by_id, &BTREE, rows, total(3) / rows)
+            + self.disk(by_ts, &BTREE, rows, total(3) / rows)
             + total(4))
     }
 
@@ -377,9 +380,8 @@ impl PostgresPersistence {
     /// other tenant's rows and no table from end to end. It gives up after 30 seconds. For a
     /// database with no tenants it is the size Postgres gives.
     pub fn disk_usage(&self) -> Result<DiskUsage, PersistError> {
-        crate::off_runtime(|| {
-            let mut guard = self.inner.lock()?;
-            let mut tx = guard.client.transaction().map_err(definite)?;
+        self.measuring(|client| {
+            let mut tx = client.transaction().map_err(definite)?;
             let usage = measure(&mut tx, self.scope)?;
             tx.rollback().map_err(definite)?;
             Ok(usage)

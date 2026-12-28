@@ -33,9 +33,10 @@ The URL is the server origin with the path `/sync`: `ws://host:port/sync`, or `w
 The server reads a bearer token from the HTTP upgrade request, in this order:
 
 1. The header `Authorization: Bearer <token>`. The prefix is case-sensitive.
-2. The query parameter `access_token=<token>`, percent-decoded.
+2. The header `Sec-WebSocket-Protocol`, as an entry `refhir.bearer.<token>`.
+3. The query parameter `access_token=<token>`, percent-decoded.
 
-The Go client and the TypeScript client on Node send the header. The TypeScript client in a browser sends the query parameter, because the browser WebSocket API cannot set headers. A token in a URL can end up in proxy logs; the server redacts `access_token` in its own request logs.
+The Go client and the TypeScript client on Node send the header. A browser WebSocket cannot set headers. In a browser, send the subprotocols `refhir.sync` and `refhir.bearer.<token>`, and the server selects `refhir.sync`. A token in a URL can end up in proxy logs, so use the query parameter only when you cannot send a subprotocol. The server redacts `access_token` in its own request logs, and it never logs `Sec-WebSocket-Protocol`.
 
 The token is checked when the socket opens, and only when the server runs with `--smart`. It is checked again while the socket is open (see [Token lifetime](#token-lifetime)).
 
@@ -49,7 +50,7 @@ The token is checked when the socket opens, and only when the server runs with `
 | SMART on, valid token, with `X-Refhir-Access` | The upgrade succeeds. The connection has the part of the token's scopes that the header allows too. |
 | `X-Refhir-Access` that is not understood | HTTP 400, with SMART on or off. |
 
-A 401 carries a `WWW-Authenticate` header and an `OperationOutcome` body, and a 400 an `OperationOutcome` body. No WebSocket exists after a refused upgrade, so none of the messages below apply. Rate limits can refuse an upgrade with HTTP 429; see [Limits](#limits-and-rate-limiting). The server does not check the `Origin` header.
+A 401 carries a `WWW-Authenticate` header and an `OperationOutcome` body, and a 400 an `OperationOutcome` body. No WebSocket exists after a refused upgrade, so none of the messages below apply. Rate limits can refuse an upgrade with HTTP 429; see [Limits](#limits-and-rate-limiting). The server refuses an upgrade with HTTP 403 when the `Origin` header is from a site that is not this server or a registered client. A loopback origin and the origin of `public_url` are this server. An origin equal to the `Host` header is this server only when that host is the host of `public_url`, a loopback name, or an IP address. This stops DNS rebinding. A request with no `Origin`, such as one from a native client, is accepted. The same check applies to `Subscription/[id]/$websocket` and to `/mcp`.
 
 With SMART on, or with `X-Refhir-Access`, scopes are checked per message, not at the upgrade. A token that may open the socket can still be refused every operation.
 
@@ -83,11 +84,11 @@ The value is a list of SMART scopes with spaces between them, each `system/` or 
 - **It only takes away.** With SMART on, the connection has what both the token and the header allow. The header is not a token: it opens nothing where one is needed, and a token bound to one patient stays bound. With SMART off, `ImplementationGuide/$install` stays refused.
 - **What is not understood is refused.** An empty value, a word that is not such a scope, a scope with a query (`?category=…`), a `patient/` scope (the header names no patient), and a header sent twice each refuse the upgrade with HTTP 400. ReFHIR never opens the connection as if the header were not there.
 - **`user/` is a little less than `system/`.** As in a token, the audit trail (`/_audit`, `/_usage`, `/_requests`) and the change feed need `system/`.
-- A replica holds the connection to the header, and sends it on with each mutation, so the primary holds the mutation to it too.
+- A replica holds the connection to the header, and sends the same header when it connects to the primary, so the primary holds its mutations to it too.
 
 **Who may be trusted to send it.** The header takes access away, so a caller gains nothing by sending one. What a caller could do is leave it out, or send a wider one. So it holds only on a host that nothing but the gateway can reach, and the gateway must set it on every connection it opens for a caller it limits, in place of any the caller sent. A gateway that adds its own beside the caller's is refused (400), not trusted. A browser cannot set headers on a WebSocket. Without the header, nothing changes.
 
-**The same header on other requests.** REST, `POST /graphql`, [MCP](mcp.md) and `/{type}/{id}/$websocket` are held to it in the same way, as if the request came with a token of those scopes: a refusal is HTTP 403 with the code `forbidden`, and a value that is not understood HTTP 400. As with a token, `POST /graphql` and a Bundle sent to `POST /` need the scope to create every type, even when all they hold is reads. With SMART off, an export started without the header, or with other scopes, is not found by a request that has it. The header does not apply to `/healthz`, `/metadata`, `/.well-known/…`, `/oauth/…` or the admin API of a host with [many tenants](clustering.md), which has its own token.
+**The same header on other requests.** REST, `POST /graphql`, [MCP](mcp.md) and `/{type}/{id}/$websocket` are held to it in the same way, as if the request came with a token of those scopes: a refusal is HTTP 403 with the code `forbidden`, and a value that is not understood HTTP 400. As with a token, `POST /graphql` and a Bundle sent to `POST /` need the scope to create every type, even when all they hold is reads. With SMART off, an export started without the header, or with a scope the request does not have, is not found by a request that has it. The header does not apply to `/healthz`, `/metadata`, `/.well-known/…`, `/oauth/…` or the admin API of a host with [many tenants](clustering.md), which has its own token.
 
 ### Token lifetime
 
@@ -541,7 +542,7 @@ The server sends no pings and sets no idle timeout, and neither shipped client s
 A replica serves `/sync` like a primary, using the process roles described in [Several processes on one database](clustering.md).
 
 - **Queries** run against the replica's own snapshot. They are invalidated when the replica applies a commit that the primary made, so a live query on a replica trails the primary by the replica's refresh lag.
-- **Mutations** are tried locally. When the commit fails because the process is read-only and `--primary-url` is set, the replica opens a new WebSocket to the primary's `/sync` for that one mutation, sends it with the caller's bearer token as an `Authorization` header (taken from the header or the query parameter), and relays the primary's `MutationResponse` unchanged. The primary applies the same scopes and limits and audits the message as its own. The replica connects with a 10 s timeout and waits up to 120 s for the answer.
+- **Mutations** are tried locally. When the commit fails because the process is read-only and `--primary-url` is set, the replica sends the mutation to the primary's `/sync` and relays the primary's `MutationResponse` unchanged. Each client socket has one WebSocket to the primary. The replica opens it for the first mutation that goes there, uses it for the mutations after that, and closes it after 30 s with no mutation or when the client socket ends. The replica sends the caller's bearer token as an `Authorization` header (taken from the header or the query parameter). The primary applies the same scopes and limits and audits each message as its own. The replica connects with a 10 s timeout and waits up to 120 s for each answer.
 - **Before it relays the answer,** the replica waits up to 500 ms for its own snapshot to reach the commit's `ts`. A live query on the replica then reflects the write by the time the caller hears of it. If the wait times out the response is sent anyway.
 - **Failures:** with no `--primary-url`, the mutation fails with code `transient` and `this server is a read-only replica; send writes to the primary`. If the primary cannot be reached, it fails with code `transient` and `could not reach the primary: ...`. Both have `ts: null`.
 - **`Bundle/batch`** is sent to the primary when it has an entry that is not a read, like any other write. A batch of reads is answered by the replica. (Each entry of a batch commits on its own, so a replica that ran one itself would refuse its writes entry by entry inside a successful response.)

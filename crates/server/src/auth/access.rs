@@ -52,18 +52,17 @@ pub(super) fn limits(headers: &HeaderMap) -> Result<Option<Vec<String>>, String>
 /// written out. A `patient/` scope needs a patient, which the header does not name, and a scope
 /// with a query would limit a search and not a write.
 fn is_limit(scope: &str) -> bool {
-    scope.contains('.')
-        && ResourceScope::parse(scope).is_some_and(|scope| {
-            scope.context != "patient"
-                && scope.query.is_none()
-                && !scope.letters.is_empty()
-                && (scope.resource_type == "*"
-                    || (!scope.resource_type.is_empty()
-                        && scope
-                            .resource_type
-                            .bytes()
-                            .all(|byte| byte.is_ascii_alphanumeric())))
-        })
+    ResourceScope::parse(scope).is_some_and(|scope| {
+        scope.context != "patient"
+            && scope.query.is_none()
+            && !scope.letters.is_empty()
+            && (scope.resource_type == "*"
+                || (!scope.resource_type.is_empty()
+                    && scope
+                        .resource_type
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric())))
+    })
 }
 
 #[cfg(test)]

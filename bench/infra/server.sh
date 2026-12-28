@@ -62,7 +62,8 @@ case "$1" in
       flags+=(--smart --smart-demo-login)
       export REFHIR_ALLOW_REMOTE_DEMO_LOGIN=1
     fi
-    export REFHIR_ALLOW_UNAUTHENTICATED=1 REFHIR_PUBLIC_URL="$BENCH_PRIMARY_URL"
+    # Synthetic data on a private network: no signing key passphrase.
+    export REFHIR_ALLOW_UNAUTHENTICATED=1 REFHIR_ALLOW_UNENCRYPTED_SIGNING_KEY=1 REFHIR_PUBLIC_URL="$BENCH_PRIMARY_URL"
     unset BENCH_CONFIG_B64
     sync # what the copy wrote is not the run's work
     ulimit -n 1048576 2> /dev/null || ulimit -n "$(ulimit -Hn)"

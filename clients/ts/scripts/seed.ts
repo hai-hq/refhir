@@ -72,7 +72,7 @@ async function main(): Promise<void> {
     throw new Error(`no FHIR resources found under ${dir}`);
   }
 
-  const client = await dial(base, token ? { token } : {});
+  const client = await dial(base, { token, allowInsecure: args.insecure === "true" });
   const timer = setTimeout(() => {
     void client.close();
   }, timeoutMs);

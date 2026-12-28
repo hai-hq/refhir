@@ -881,9 +881,12 @@ fn the_hot_queries_read_an_index_range_not_the_table_with_many_tenants() {
     )
     .unwrap();
 
-    let scope = Scope::Tenant(tenant_id(&url, "t07"));
-    let plan = |c: &mut Client, sql: &str, types: &str, args: &str| -> String {
-        c.batch_execute("SET plan_cache_mode = force_custom_plan; DEALLOCATE ALL")
+    let tenant = tenant_id(&url, "t07");
+    let scope = Scope::Tenant(tenant);
+    // A generic plan too: the tenant is a bound parameter, and a prepared statement is planned
+    // without its value after its first few runs.
+    let plan = |c: &mut Client, mode: &str, sql: &str, types: &str, args: &str| -> String {
+        c.batch_execute(&format!("SET plan_cache_mode = {mode}; DEALLOCATE ALL"))
             .unwrap();
         c.batch_execute(&format!("PREPARE q({types}) AS {sql}"))
             .unwrap();
@@ -899,42 +902,52 @@ fn the_hot_queries_read_an_index_range_not_the_table_with_many_tenants() {
         (
             "latest_document",
             crate::sql_latest_document(scope),
-            plan_args("bytea, bytea, bigint", &format!("{tbl}, {doc1}, 100")),
+            plan_args(
+                "bytea, bytea, bigint, integer",
+                &format!("{tbl}, {doc1}, 100, {tenant}"),
+            ),
         ),
         (
             "index_scan_ids",
-            crate::sql_index_scan_ids(scope, "", "ASC", " LIMIT 50", false),
-            plan_args("bytea, bigint, bytea", &format!("{index_id}, 100, '\\x'")),
+            crate::sql_index_scan_ids(scope, false, "ASC", true, false),
+            plan_args(
+                "bytea, bigint, bytea, bigint, integer",
+                &format!("{index_id}, 100, '\\x', 50, {tenant}"),
+            ),
         ),
         (
             "index_scan_ids_counted",
-            crate::sql_index_scan_ids(scope, "", "ASC", " LIMIT 50", true),
-            plan_args("bytea, bigint, bytea", &format!("{index_id}, 100, '\\x'")),
+            crate::sql_index_scan_ids(scope, false, "ASC", true, true),
+            plan_args(
+                "bytea, bigint, bytea, bigint, integer",
+                &format!("{index_id}, 100, '\\x', 50, {tenant}"),
+            ),
         ),
         (
             "index_sizes",
             crate::sql_index_sizes(scope),
             plan_args(
-                "bytea[], bytea[], bytea[], bigint, bigint",
+                "bytea[], bytea[], bytea[], bigint, bigint, integer",
                 &format!(
-                    "ARRAY[{index_id}::bytea], ARRAY['\\x'::bytea], ARRAY['\\xff'::bytea], 100, 64"
+                    "ARRAY[{index_id}::bytea], ARRAY['\\x'::bytea], ARRAY['\\xff'::bytea], 100, 64, \
+                     {tenant}"
                 ),
             ),
         ),
         (
             "load_index_writes",
             crate::sql_load_index_writes(scope),
-            plan_args("bigint, bigint", "10, 50"),
+            plan_args("bigint, bigint, integer", &format!("10, 50, {tenant}")),
         ),
         (
             "load_documents",
             crate::sql_load_documents(scope, refhir_types::Order::Asc),
-            plan_args("bigint, bigint", "10, 50"),
+            plan_args("bigint, bigint, integer", &format!("10, 50, {tenant}")),
         ),
         (
             "max_ts",
             crate::sql_max_ts(scope),
-            plan_args("text", "'max_repeatable_ts'"),
+            plan_args("text, integer", &format!("'max_repeatable_ts', {tenant}")),
         ),
     ];
     // As the administrator, and as the application's role with row-level security applying, whose
@@ -948,15 +961,18 @@ fn the_hot_queries_read_an_index_range_not_the_table_with_many_tenants() {
         .unwrap();
     for (name, sql, (types, args)) in cases {
         for (who, conn) in [("administrator", &mut c), ("application", &mut restricted)] {
-            let text = plan(conn, &sql, types, &args);
-            assert!(
-                !text.contains("Seq Scan on documents") && !text.contains("Seq Scan on indexes"),
-                "{name} scans a whole table for the {who}:\n{text}"
-            );
-            assert!(
-                text.contains("Index"),
-                "{name} uses no index for the {who}:\n{text}"
-            );
+            for mode in ["force_custom_plan", "force_generic_plan"] {
+                let text = plan(conn, mode, &sql, types, &args);
+                assert!(
+                    !text.contains("Seq Scan on documents")
+                        && !text.contains("Seq Scan on indexes"),
+                    "{name} scans a whole table for the {who} ({mode}):\n{text}"
+                );
+                assert!(
+                    text.contains("Index"),
+                    "{name} uses no index for the {who} ({mode}):\n{text}"
+                );
+            }
         }
     }
 }

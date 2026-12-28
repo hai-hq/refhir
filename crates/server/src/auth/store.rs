@@ -1,7 +1,7 @@
 //! SMART clients, codes, launches, login sessions, and tokens, kept in the database.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use refhir_persistence::{AuthStore, MemoryAuthStore, PersistError};
@@ -81,9 +81,9 @@ pub struct SmartStore {
     key_creation: bool,
     /// Loaded from `backend` on first use; see [`SmartStore::signing_keys`].
     keys: std::sync::OnceLock<super::signing::ServerKeys>,
-    /// Token lookups happen several times per request; keep them off the database.
-    token_cache: Mutex<HashMap<String, (Instant, Token)>>,
-    origin_cache: Mutex<Option<(Instant, HashSet<String>)>>,
+    /// Token lookups keep off the database, keyed by the token's SHA-256.
+    token_cache: RwLock<TokenCache>,
+    origin_cache: Mutex<Option<(Instant, Arc<Vec<Origin>>)>>,
 }
 
 impl std::fmt::Debug for SmartStore {
@@ -100,15 +100,30 @@ const PENDING: &str = "pending";
 const TOKEN: &str = "token";
 const REFRESH: &str = "refresh";
 const JTI: &str = "jti";
+/// The tokens issued from one authorization, by their hashes, so all of them can be revoked.
+const FAMILY: &str = "family";
+/// A refresh token that was exchanged, and the family it belonged to.
+const USED_REFRESH: &str = "used_refresh";
 pub(crate) const SIGNING_KEY: &str = "signing_key";
 
 /// Bearer values (codes, tokens, session ids) are stored only as their SHA-256, so a copy
 /// of the database does not hand out working credentials.
 fn hashed(secret: &str) -> String {
-    Sha256::digest(secret.as_bytes())
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    hex(&digest(secret))
+}
+
+fn digest(secret: &str) -> [u8; 32] {
+    Sha256::digest(secret.as_bytes()).into()
+}
+
+fn hex(bytes: &[u8; 32]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(64);
+    for byte in bytes {
+        out.push(DIGITS[usize::from(byte >> 4)] as char);
+        out.push(DIGITS[usize::from(byte & 0x0f)] as char);
+    }
+    out
 }
 
 const SECRET_PREFIX: &str = "sha256:";
@@ -172,7 +187,7 @@ impl SmartStore {
             backend,
             key_creation,
             keys: std::sync::OnceLock::new(),
-            token_cache: Mutex::new(HashMap::new()),
+            token_cache: RwLock::new(HashMap::new()),
             origin_cache: Mutex::new(None),
         }
     }
@@ -329,19 +344,19 @@ impl SmartStore {
         self.get(PENDING, &hashed(id))
     }
 
-    pub(crate) fn token(&self, id: &str) -> Option<Token> {
-        let key = hashed(id);
-        if let Some((at, token)) = self.token_cache.lock().expect("tokens").get(&key) {
+    pub(crate) fn token(&self, id: &str) -> Option<Arc<Token>> {
+        let key = digest(id);
+        if let Some((at, token)) = self.token_cache.read().expect("tokens").get(&key) {
             if at.elapsed() < CACHE_TTL {
                 return Some(token.clone());
             }
         }
-        let token: Token = self.get(TOKEN, &key)?;
-        let mut cache = self.token_cache.lock().expect("tokens");
-        if cache.len() >= TOKEN_CACHE_MAX {
+        let token = Arc::new(self.get::<Token>(TOKEN, &hex(&key))?);
+        let mut cache = self.token_cache.write().expect("tokens");
+        if cache.len() >= TOKEN_CACHE_MAX && !cache.contains_key(&key) {
             cache.retain(|_, (at, _)| at.elapsed() < CACHE_TTL);
             if cache.len() >= TOKEN_CACHE_MAX {
-                cache.clear();
+                evict_oldest(&mut cache, TOKEN_CACHE_MAX / 4);
             }
         }
         cache.insert(key, (Instant::now(), token.clone()));
@@ -351,9 +366,9 @@ impl SmartStore {
     /// Whether `token()` would answer from memory, without touching the database.
     pub(crate) fn token_is_cached(&self, id: &str) -> bool {
         self.token_cache
-            .lock()
+            .read()
             .expect("tokens")
-            .get(&hashed(id))
+            .get(&digest(id))
             .is_some_and(|(at, _)| at.elapsed() < CACHE_TTL)
     }
 
@@ -362,21 +377,81 @@ impl SmartStore {
     }
 
     pub(crate) fn remove_token(&self, id: &str) -> Option<Token> {
-        let key = hashed(id);
-        self.token_cache.lock().expect("tokens").remove(&key);
-        self.take(TOKEN, &key)
+        let key = digest(id);
+        self.token_cache.write().expect("tokens").remove(&key);
+        self.take(TOKEN, &hex(&key))
     }
 
-    pub(crate) fn refresh(&self, id: &str) -> Option<Token> {
-        self.get(REFRESH, &hashed(id))
+    /// A refresh token, and the family of tokens it belongs to.
+    pub(crate) fn refresh(&self, id: &str) -> Option<(Token, Option<String>)> {
+        self.get::<RefreshRow>(REFRESH, &hashed(id))
+            .map(|row| (row.token, row.family))
     }
 
-    pub(crate) fn take_refresh(&self, id: &str) -> Option<Token> {
-        self.take(REFRESH, &hashed(id))
+    pub(crate) fn take_refresh(&self, id: &str) -> Option<(Token, Option<String>)> {
+        self.take::<RefreshRow>(REFRESH, &hashed(id))
+            .map(|row| (row.token, row.family))
     }
 
-    pub(crate) fn put_refresh(&self, id: String, token: Token) -> Result<(), PersistError> {
-        self.put(REFRESH, &hashed(&id), &token, token.exp)
+    pub(crate) fn put_refresh(
+        &self,
+        id: String,
+        token: Token,
+        family: Option<String>,
+    ) -> Result<(), PersistError> {
+        let exp = token.exp;
+        self.put(REFRESH, &hashed(&id), &RefreshRow { token, family }, exp)
+    }
+
+    /// Record that `id` (an access token, or a refresh token when `refresh`) is of `family`.
+    pub(crate) fn join_family(
+        &self,
+        family: &str,
+        id: &str,
+        refresh: bool,
+        exp: u64,
+    ) -> Result<(), PersistError> {
+        let mut row: FamilyRow = self.get(FAMILY, family).unwrap_or_default();
+        let list = if refresh {
+            &mut row.refreshes
+        } else {
+            &mut row.tokens
+        };
+        list.push(hashed(id));
+        row.exp = row.exp.max(exp);
+        let exp = row.exp;
+        self.put(FAMILY, family, &row, exp)
+    }
+
+    /// Revoke every token of `family`.
+    pub(crate) fn revoke_family(&self, family: &str) {
+        let Some(row) = self.take::<FamilyRow>(FAMILY, family) else {
+            return;
+        };
+        {
+            let mut cache = self.token_cache.write().expect("tokens");
+            for key in &row.tokens {
+                if let Some(bytes) = unhex(key) {
+                    cache.remove(&bytes);
+                }
+            }
+        }
+        for key in &row.tokens {
+            let _ = self.backend.auth_take(TOKEN, key, now());
+        }
+        for key in &row.refreshes {
+            let _ = self.backend.auth_take(REFRESH, key, now());
+        }
+    }
+
+    /// Remember that the refresh token `id` of `family` was exchanged, until it would have expired.
+    pub(crate) fn mark_refresh_used(&self, id: &str, family: &str, exp: u64) {
+        let _ = self.put(USED_REFRESH, &hashed(id), &family, exp);
+    }
+
+    /// The family of a refresh token that was already exchanged.
+    pub(crate) fn used_refresh_family(&self, id: &str) -> Option<String> {
+        self.get(USED_REFRESH, &hashed(id))
     }
 
     /// Record a client assertion id. False if it was already used and has not expired.
@@ -399,7 +474,8 @@ impl SmartStore {
             .is_some_and(|(at, _)| at.elapsed() < CACHE_TTL)
     }
 
-    pub(crate) fn origins(&self) -> HashSet<String> {
+    /// The origins of every registered redirect URI, parsed once per cache period.
+    pub(crate) fn origins(&self) -> Arc<Vec<Origin>> {
         if let Some((at, origins)) = &*self.origin_cache.lock().expect("origins") {
             if at.elapsed() < CACHE_TTL {
                 return origins.clone();
@@ -409,15 +485,26 @@ impl SmartStore {
             Ok(rows) => rows,
             Err(err) => {
                 tracing::error!("smart clients not listed: {err}");
-                return HashSet::new();
+                return Arc::default();
             }
         };
-        let origins: HashSet<String> = rows
+        let unique: HashSet<String> = rows
             .iter()
             .filter_map(|json| serde_json::from_str::<Client>(json).ok())
             .flat_map(|client| client.redirect_uris)
             .filter_map(|uri| origin_of(&uri))
             .collect();
+        let origins: Arc<Vec<Origin>> = Arc::new(
+            unique
+                .iter()
+                .filter_map(|origin| parse_http_uri(origin))
+                .map(|parsed| Origin {
+                    scheme: parsed.scheme,
+                    host: parsed.host,
+                    port: parsed.port,
+                })
+                .collect(),
+        );
         *self.origin_cache.lock().expect("origins") = Some((Instant::now(), origins.clone()));
         origins
     }
@@ -467,14 +554,62 @@ pub(crate) fn redirect_allowed(client: &Client, redirect_uri: &str) -> bool {
         .any(|registered| uri_matches(registered, redirect_uri))
 }
 
+/// Access tokens by the SHA-256 of their value: when each was cached, and the record.
+type TokenCache = HashMap<[u8; 32], (Instant, Arc<Token>)>;
+
+/// A stored refresh token: the token, and the family it belongs to. Rows from before families
+/// have none.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct RefreshRow {
+    #[serde(flatten)]
+    token: Token,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    family: Option<String>,
+}
+
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct FamilyRow {
+    #[serde(default)]
+    tokens: Vec<String>,
+    #[serde(default)]
+    refreshes: Vec<String>,
+    #[serde(default)]
+    exp: u64,
+}
+
+fn unhex(text: &str) -> Option<[u8; 32]> {
+    let mut out = [0u8; 32];
+    if text.len() != 64 {
+        return None;
+    }
+    for (index, byte) in out.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(text.get(index * 2..index * 2 + 2)?, 16).ok()?;
+    }
+    Some(out)
+}
+
+/// The scheme, host, and port of a registered redirect URI.
+pub(crate) struct Origin {
+    scheme: String,
+    host: String,
+    port: Option<u16>,
+}
+
+/// Remove the `count` entries that were cached first.
+fn evict_oldest<V>(cache: &mut HashMap<[u8; 32], (Instant, V)>, count: usize) {
+    let mut ages: Vec<([u8; 32], Instant)> =
+        cache.iter().map(|(key, (at, _))| (*key, *at)).collect();
+    ages.sort_unstable_by_key(|(_, at)| *at);
+    for (key, _) in ages.into_iter().take(count.max(1)) {
+        cache.remove(&key);
+    }
+}
+
 pub(crate) fn origin_allowed(store: &SmartStore, origin: &str) -> bool {
     let Some(got) = parse_http_uri(origin) else {
         return false;
     };
-    store.origins().iter().any(|allowed| {
-        let Some(registered) = parse_http_uri(allowed) else {
-            return false;
-        };
+    store.origins().iter().any(|registered| {
         if registered.scheme != got.scheme || registered.host != got.host {
             return false;
         }

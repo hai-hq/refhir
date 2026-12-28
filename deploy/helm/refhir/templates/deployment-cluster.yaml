@@ -20,6 +20,8 @@ spec:
       labels:
         {{- include "refhir.labels" . | nindent 8 }}
         refhir.io/component: writer
+      annotations:
+        {{- include "refhir.podAnnotations" . | nindent 8 }}
     spec:
       {{- include "refhir.pod" (dict "root" . "role" "writer" "data" "empty") | nindent 6 }}
 ---
@@ -42,6 +44,8 @@ spec:
       labels:
         {{- include "refhir.labels" . | nindent 8 }}
         refhir.io/component: replica
+      annotations:
+        {{- include "refhir.podAnnotations" . | nindent 8 }}
     spec:
       {{- include "refhir.pod" (dict "root" . "role" "replica" "data" "empty") | nindent 6 }}
 {{- end }}

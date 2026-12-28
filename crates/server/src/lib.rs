@@ -179,6 +179,12 @@ mod access_tests;
 #[cfg(test)]
 mod assume_tests;
 #[cfg(test)]
+mod audit_a_tests;
+#[cfg(test)]
+mod audit_c_tests;
+#[cfg(test)]
+mod audit_d_tests;
+#[cfg(test)]
 mod billing_tests;
 #[cfg(test)]
 mod binary_tests;

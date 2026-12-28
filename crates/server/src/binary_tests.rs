@@ -465,7 +465,7 @@ async fn a_ten_megabyte_file_goes_through_a_tenant_host_over_sync() {
     let create = json!({"type": "Mutation", "requestId": 1, "udfPath": "Binary/create",
         "args": {"resource": binary_json(&content)}});
     socket
-        .send(Message::Text(create.to_string()))
+        .send(Message::Text(create.to_string().into()))
         .await
         .unwrap();
     let made = next_json(&mut socket).await;
@@ -474,7 +474,10 @@ async fn a_ten_megabyte_file_goes_through_a_tenant_host_over_sync() {
 
     let read = json!({"type": "Mutation", "requestId": 2, "udfPath": "Binary/read",
         "args": {"id": id}});
-    socket.send(Message::Text(read.to_string())).await.unwrap();
+    socket
+        .send(Message::Text(read.to_string().into()))
+        .await
+        .unwrap();
     let read = next_json(&mut socket).await;
     assert_eq!(read["success"], true, "{}", read["result"]);
     assert!(
@@ -489,7 +492,7 @@ async fn a_ten_megabyte_file_goes_through_a_tenant_host_over_sync() {
         binary_json_of_size(DEFAULT_MAX_REQUEST_BYTES)
     );
     assert!(over.len() > DEFAULT_MAX_REQUEST_BYTES);
-    socket.send(Message::Text(over)).await.unwrap();
+    socket.send(Message::Text(over.into())).await.unwrap();
     let refused = next_json(&mut socket).await;
     assert_eq!(refused["requestId"], 3);
     assert_eq!(refused["success"], false);
@@ -499,7 +502,10 @@ async fn a_ten_megabyte_file_goes_through_a_tenant_host_over_sync() {
     // The socket goes on.
     let again = json!({"type": "Mutation", "requestId": 4, "udfPath": "Binary/read",
         "args": {"id": id}});
-    socket.send(Message::Text(again.to_string())).await.unwrap();
+    socket
+        .send(Message::Text(again.to_string().into()))
+        .await
+        .unwrap();
     assert_eq!(next_json(&mut socket).await["success"], true);
 }
 
@@ -1055,7 +1061,7 @@ async fn exchange(
     message: Value,
 ) -> Value {
     socket
-        .send(Message::Text(message.to_string()))
+        .send(Message::Text(message.to_string().into()))
         .await
         .unwrap();
     next_json(socket).await

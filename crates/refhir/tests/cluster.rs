@@ -621,7 +621,7 @@ impl Sync {
 
     fn send(&mut self, message: Value) {
         self.socket
-            .send(tungstenite::Message::Text(message.to_string()))
+            .send(tungstenite::Message::Text(message.to_string().into()))
             .expect("send on /sync");
     }
 

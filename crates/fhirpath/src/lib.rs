@@ -12,7 +12,7 @@ mod ucum;
 mod value;
 mod xhtml;
 
-pub use ast::Expr;
+pub use ast::{Expr, Func};
 pub use error::{Error, ErrorKind};
 pub use eval::{days_in_month, member_values};
 pub use host::{civil_from_days, days_from_civil, EmptyHost, Host};
@@ -129,6 +129,101 @@ mod context_tests {
             render(&format!("{}1{}", "(".repeat(30), ")".repeat(30)), &root),
             ["1"]
         );
+    }
+
+    /// Runs `check` on a thread with the stack an operation gets in the server.
+    fn on_a_small_stack(check: impl FnOnce() + Send + 'static) {
+        std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(check)
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn long_chains_are_refused_not_a_stack_overflow() {
+        on_a_small_stack(|| {
+            let root = json!({});
+            for long in [
+                format!("a{}", ".b".repeat(100_000)),
+                format!("1{}", " + 1".repeat(100_000)),
+                format!("1{}", " | 1".repeat(100_000)),
+                format!("1{}", " and true".repeat(100_000)),
+                format!("a{}", "[0]".repeat(100_000)),
+                format!("a{}", " is B".repeat(100_000)),
+                format!("a{}", ".f()".repeat(100_000)),
+            ] {
+                let error = evaluate_owned(&long[..long.len().min(60_000)], &root)
+                    .unwrap_err()
+                    .to_string();
+                assert!(error.contains("chains more than"), "{error}");
+            }
+            let error = evaluate_owned(&format!("1{}", " + 1".repeat(20_000)), &root)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("longer than"), "{error}");
+            // The longest chain allowed, inside the deepest nesting allowed, still evaluates.
+            // The longest chains allowed, inside the deepest nesting allowed, still evaluate.
+            let chain = format!("1{}", " + 1".repeat(127));
+            assert_eq!(render(&chain, &root), ["128"]);
+            let nested = format!(
+                "{}1{}{}",
+                "(1 + ".repeat(60),
+                " + 1".repeat(67),
+                ")".repeat(60)
+            );
+            assert_eq!(render(&nested, &root), ["128"]);
+            let selects = format!("1{}{}", ".select($this + 1".repeat(60), ")".repeat(60));
+            assert_eq!(render(&selects, &root), ["61"]);
+        });
+    }
+
+    #[test]
+    fn an_expression_that_does_too_much_work_is_refused() {
+        let root = json!({});
+        for expression in [
+            format!("(1|2){}", ".select(1|2|3)".repeat(40)),
+            format!("(1|2){}", ".select($this.combine($this))".repeat(30)),
+            format!("(1|2){}.distinct()", ".select(1|2|3)".repeat(9)),
+        ] {
+            let error = evaluate_owned(&expression, &root).unwrap_err().to_string();
+            assert!(error.contains("units of work"), "{error}");
+        }
+        assert_eq!(
+            render("(1|2).select(1|2).select(1|2).count()", &root),
+            ["8"]
+        );
+    }
+
+    #[test]
+    fn arithmetic_that_does_not_fit_is_empty_not_a_panic() {
+        let root = json!({});
+        let big = "79228162514264337593543950335.0";
+        for expression in [
+            format!("{big} + {big}"),
+            format!("{big} * 10"),
+            format!("-{big} - {big}"),
+            format!("{big} / 0.0000000000000000000000000001"),
+            format!("{big} div 0.0000000000000000000000000001"),
+            format!("{big} mod 0"),
+            format!("{big} 'g' * 10 'g'"),
+            format!("{big} 'kg' + {big} 'kg'"),
+            format!("{big} 'kg' > 1 'g'"),
+        ] {
+            let found = evaluate_owned(&expression, &root);
+            assert!(
+                found.as_ref().map_or(true, Vec::is_empty),
+                "{expression}: {found:?}"
+            );
+        }
+        for expression in [
+            "1 'g2147483647' = 1 'g2147483647'",
+            "1 'kg10' > 1 'g'",
+            "1 'mg-10' ~ 1 'g'",
+        ] {
+            let _ = evaluate_owned(expression, &root);
+        }
     }
 
     #[test]
@@ -446,5 +541,24 @@ mod context_tests {
         let empty_left = parse("{} in ('#1')").unwrap();
         let items = evaluate(&empty_left, &root, &Model::new(), &EmptyHost).unwrap();
         assert!(items.is_empty());
+    }
+
+    #[test]
+    fn an_unknown_function_parses_and_fails_when_evaluated_after_its_arguments() {
+        let root = json!({"resourceType": "Patient"});
+        let run = |text: &str| {
+            let expr = parse(text).unwrap();
+            evaluate(&expr, &root, &Model::new(), &EmptyHost).map_err(|error| error.message)
+        };
+        assert_eq!(
+            run("Patient.join(',')").unwrap_err(),
+            "unsupported function join"
+        );
+        assert_eq!(run("bogus()").unwrap_err(), "unsupported function bogus");
+        assert_eq!(
+            run("bogus((1 | 2).single())").unwrap_err(),
+            "single() expected one item"
+        );
+        assert!(run("{}.where(bogus())").unwrap().is_empty());
     }
 }

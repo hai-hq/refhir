@@ -35,7 +35,7 @@ async fn open(url: &str, access: &[&str], token: Option<&str>) -> Result<Socket,
 
 /// Sends `text` as it is and reads the answer.
 async fn say(socket: &mut Socket, text: String) -> Value {
-    socket.send(Message::Text(text)).await.unwrap();
+    socket.send(Message::Text(text.into())).await.unwrap();
     next_json(socket).await
 }
 
@@ -331,6 +331,8 @@ async fn with_smart_on_an_access_takes_away_from_the_token_and_adds_nothing() {
             &["patient/Patient.cud", "user/Patient.rs"],
             Some("p2"),
         ),
+        // One for a patient that it does not name is refused everything, with the header too.
+        ("nobody", &["patient/Patient.cud", "user/Patient.rs"], None),
     ]))
     .await;
     let url = format!("ws://{}/sync", serve(app.clone()).await);
@@ -376,6 +378,16 @@ async fn with_smart_on_an_access_takes_away_from_the_token_and_adds_nothing() {
     )
     .await;
     assert_eq!(over_rest.0, StatusCode::FORBIDDEN, "{}", over_rest.1);
+
+    for access in [&[][..], &[READ]] {
+        let mut unbound = open(&url, access, Some("nobody")).await.unwrap();
+        let read = mutate(&mut unbound, "Patient/read", json!({"id": "p1"})).await;
+        assert_forbidden(&read, "a patient scope with no patient");
+        let mut headers = vec![("authorization", "Bearer nobody")];
+        headers.extend(access.iter().map(|access| (ACCESS_HEADER, *access)));
+        let over_rest = send_text(&app, "GET", "/Patient/p1", "", &headers).await;
+        assert_eq!(over_rest.0, StatusCode::FORBIDDEN, "{}", over_rest.1);
+    }
 
     // Nothing left is a refusal of each operation, and not of the token.
     let mut nothing = open(&url, &["system/Observation.rs"], Some("reader"))

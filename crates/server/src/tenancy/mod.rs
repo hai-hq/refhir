@@ -33,11 +33,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
-use crate::governance::limiter::Limiter;
+use crate::governance::limiter::{Limiter, Single};
 use crate::http::TenantApp;
 pub use admin::{
-    AdminError, CreateTenant, DeleteTenant, HealthCardsChange, HealthCardsSettings, LimitsChange,
-    TenantAdmin, TenantSettings, UpdateTenant,
+    admin_peer, AdminError, CreateTenant, DeleteTenant, HealthCardsChange, HealthCardsSettings,
+    LimitsChange, TenantAdmin, TenantSettings, UpdateTenant,
 };
 pub use metrics::TenantCounters;
 
@@ -132,8 +132,13 @@ impl Routing {
     /// saw. Otherwise a client whose proxy passes headers on could add the header and reach a
     /// tenant the proxy would not send it to; as it is, a header that names another tenant than
     /// the route reaches the route's tenant, which refuses it (`cluster::tenant_mismatch`).
-    fn select(&self, headers: &HeaderMap, uri: &Uri) -> Option<(String, Option<Uri>)> {
-        if let Some(found) = self.select_by_route(headers, uri) {
+    fn select(
+        &self,
+        suffix: Option<&str>,
+        headers: &HeaderMap,
+        uri: &Uri,
+    ) -> Option<(String, Option<Uri>)> {
+        if let Some(found) = self.select_by_route(suffix, headers, uri) {
             return Some(found);
         }
         if headers.contains_key(crate::cluster::FORWARDED) {
@@ -147,9 +152,14 @@ impl Routing {
         None
     }
 
-    /// The tenant the host name or the path names.
-    fn select_by_route(&self, headers: &HeaderMap, uri: &Uri) -> Option<(String, Option<Uri>)> {
-        if let Some(domain) = &self.domain {
+    /// The tenant the host name or the path names. `suffix` is `.{domain}` in lower case.
+    fn select_by_route(
+        &self,
+        suffix: Option<&str>,
+        headers: &HeaderMap,
+        uri: &Uri,
+    ) -> Option<(String, Option<Uri>)> {
+        if let Some(suffix) = suffix {
             let host = headers
                 .get(header::HOST)
                 .and_then(|value| value.to_str().ok())
@@ -162,12 +172,11 @@ impl Routing {
                     host
                 }
             });
-            if let Some(name) = host
-                .to_ascii_lowercase()
-                .strip_suffix(&format!(".{}", domain.to_ascii_lowercase()))
-            {
-                if !name.is_empty() && !name.contains('.') {
-                    return Some((name.to_string(), None));
+            let split = host.len().checked_sub(suffix.len());
+            if let Some(split) = split.filter(|split| host.is_char_boundary(*split)) {
+                let (name, tail) = host.split_at(split);
+                if tail.eq_ignore_ascii_case(suffix) && !name.is_empty() && !name.contains('.') {
+                    return Some((name.to_ascii_lowercase(), None));
                 }
             }
         }
@@ -177,12 +186,15 @@ impl Routing {
         if name.is_empty() {
             return None;
         }
-        let path = format!("/{tail}");
-        let rewritten = match uri.query() {
-            Some(query) => format!("{path}?{query}"),
-            None => path,
-        };
-        Some((name.to_string(), rewritten.parse().ok()))
+        let mut rewritten =
+            String::with_capacity(tail.len() + uri.query().map_or(0, |query| query.len() + 2) + 1);
+        rewritten.push('/');
+        rewritten.push_str(tail);
+        if let Some(query) = uri.query() {
+            rewritten.push('?');
+            rewritten.push_str(query);
+        }
+        Some((name.to_string(), Uri::try_from(rewritten).ok()))
     }
 }
 
@@ -314,7 +326,29 @@ struct Slot {
     state: TenantState,
     limits: TenantLimits,
     counters: Arc<TenantCounters>,
+    /// The tenant's request rate.
+    bucket: Arc<Single>,
+    /// The rate of each address that sends no credential, or one that fails.
+    unauthenticated: Arc<Limiter>,
+    /// Bytes written since storage was last measured.
+    written: Arc<std::sync::atomic::AtomicU64>,
 }
+
+impl Slot {
+    fn new() -> Self {
+        Self {
+            state: TenantState::Starting,
+            limits: TenantLimits::default(),
+            counters: Arc::default(),
+            bucket: Arc::default(),
+            unauthenticated: Arc::new(Limiter::new(UNAUTHENTICATED_ADDRESSES)),
+            written: Arc::default(),
+        }
+    }
+}
+
+/// Addresses each tenant keeps a rate for; past it, new ones share one.
+const UNAUTHENTICATED_ADDRESSES: usize = 10_000;
 
 /// How a process that serves many tenants is set up.
 #[derive(Clone, Debug, Default)]
@@ -368,7 +402,8 @@ pub struct DiskBytes {
 pub struct TenantHost {
     config: HostConfig,
     slots: RwLock<HashMap<String, Slot>>,
-    limiter: Limiter,
+    /// `.{domain}`, in lower case, for routing by host name.
+    suffix: Option<String>,
     /// What the process measured each tenant to store, and when.
     storage: RwLock<HashMap<String, (StoredBytes, Instant)>>,
     /// What the process measured each tenant to take on disk, and when.
@@ -376,8 +411,9 @@ pub struct TenantHost {
     /// Whether the process has loaded the registry and opened what it serves.
     ready: std::sync::atomic::AtomicBool,
     admin: RwLock<Option<Arc<dyn TenantAdmin>>>,
-    /// When the admin API was last sent a wrong token (see `admin::refuse_unauthenticated`).
-    admin_failures: std::sync::Mutex<Vec<Instant>>,
+    /// When the admin API was last sent a wrong token, by address (see
+    /// `admin::refuse_unauthenticated`).
+    admin_failures: std::sync::Mutex<HashMap<String, Vec<Instant>>>,
     /// Per tenant connection counters, from the process's shared pool.
     pool_stats: RwLock<Option<PoolStatsFn>>,
     /// The rate limiter's clock starts here.
@@ -396,14 +432,18 @@ impl TenantHost {
     pub fn new(config: HostConfig) -> Arc<Self> {
         Arc::new(Self {
             role: RwLock::new(config.role.clone()),
+            suffix: config
+                .routing
+                .domain
+                .as_ref()
+                .map(|domain| format!(".{}", domain.to_ascii_lowercase())),
             config,
             slots: RwLock::new(HashMap::new()),
-            limiter: Limiter::new(100_000),
             storage: RwLock::new(HashMap::new()),
             disk: RwLock::new(HashMap::new()),
             ready: std::sync::atomic::AtomicBool::new(false),
             admin: RwLock::new(None),
-            admin_failures: std::sync::Mutex::new(Vec::new()),
+            admin_failures: std::sync::Mutex::new(HashMap::new()),
             pool_stats: RwLock::new(None),
             epoch: Instant::now(),
             commit_stream: RwLock::new(None),
@@ -453,11 +493,7 @@ impl TenantHost {
     /// Sets tenant `name`'s state and limits, adding it if it is new.
     pub fn set(&self, name: &str, state: TenantState, limits: TenantLimits) {
         let mut slots = self.slots.write().expect("slots");
-        let slot = slots.entry(name.to_string()).or_insert_with(|| Slot {
-            state: TenantState::Starting,
-            limits: TenantLimits::default(),
-            counters: Arc::default(),
-        });
+        let slot = slots.entry(name.to_string()).or_insert_with(Slot::new);
         slot.state = state;
         slot.limits = limits;
     }
@@ -531,6 +567,9 @@ impl TenantHost {
             .write()
             .expect("storage")
             .insert(name.to_string(), (bytes.into(), Instant::now()));
+        if let Some(slot) = self.slots.read().expect("slots").get(name) {
+            slot.written.store(0, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 
     /// What tenant `name` was last measured to store, and how long ago.
@@ -549,8 +588,12 @@ impl TenantHost {
         let slots = self.slots.read().expect("slots");
         let slot = slots.get(name)?;
         let limit = slot.limits.storage_bytes?;
-        let (bytes, _) = self.storage(name)?;
-        if bytes.total <= limit || *self.role.read().expect("role") == "replica" {
+        // What was written since the last measurement counts until the next one; a tenant not
+        // measured yet is held to that alone.
+        let measured = self.storage(name).map_or(0, |(bytes, _)| bytes.total);
+        let total =
+            measured.saturating_add(slot.written.load(std::sync::atomic::Ordering::Relaxed));
+        if total <= limit || *self.role.read().expect("role") == "replica" {
             return None;
         }
         slot.counters.refused_storage();
@@ -580,7 +623,13 @@ impl TenantHost {
     /// The router of the whole process: the probes, the admin API (unless it has a listener of
     /// its own), and every tenant's server.
     pub fn router(self: &Arc<Self>) -> Router {
-        Router::new().fallback(dispatch).with_state(self.clone())
+        let own = own_routes(false).with_state(self.clone());
+        Router::new()
+            .fallback(dispatch)
+            .with_state(Arc::new(Dispatch {
+                host: self.clone(),
+                own,
+            }))
     }
 
     /// Only the admin API and the probes, for a listener of their own.
@@ -619,6 +668,32 @@ impl StorageLimit {
             None
         }
     }
+
+    /// Count `bytes` that operation `path` was sent and stored, until storage is measured again.
+    pub(crate) fn note(&self, path: &str, bytes: usize) {
+        if operation_stores_more(path) {
+            self.host.note_written(&self.tenant, bytes as u64);
+        }
+    }
+}
+
+impl TenantHost {
+    fn note_written(&self, name: &str, bytes: u64) {
+        if let Some(slot) = self.slots.read().expect("slots").get(name) {
+            slot.written
+                .fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    fn now_nanos(&self) -> u64 {
+        u64::try_from(self.epoch.elapsed().as_nanos()).unwrap_or(u64::MAX)
+    }
+}
+
+/// The state of the process's router: the host, and its own routes, built once.
+struct Dispatch {
+    host: Arc<TenantHost>,
+    own: Router,
 }
 
 /// What the process itself answers, outside every tenant. `admin` is whether this is the admin
@@ -627,7 +702,7 @@ fn own_routes(admin: bool) -> Router<Arc<TenantHost>> {
     let routes = Router::new()
         .route("/livez", get(crate::health::livez))
         .route("/readyz", get(host_readyz));
-    if admin {
+    let routes = if admin {
         routes
             .route("/healthz", get(host_healthz_full))
             .nest("/admin", admin::routes())
@@ -635,59 +710,123 @@ fn own_routes(admin: bool) -> Router<Arc<TenantHost>> {
         routes
             .route("/healthz", get(host_healthz))
             .nest("/admin", admin::routes())
-    }
+    };
+    routes.layer(axum::middleware::from_fn(admin::remember_peer))
 }
 
-async fn dispatch(State(host): State<Arc<TenantHost>>, request: Request<Body>) -> Response {
-    let Some((name, path)) = host.config.routing.select(request.headers(), request.uri()) else {
+/// On a request whose `Host` named its tenant, or that a peer of the cluster sent.
+#[derive(Clone, Copy)]
+pub(crate) struct KnownHost;
+
+async fn dispatch(State(dispatch): State<Arc<Dispatch>>, request: Request<Body>) -> Response {
+    let host = &dispatch.host;
+    let Some((name, path)) =
+        host.config
+            .routing
+            .select(host.suffix.as_deref(), request.headers(), request.uri())
+    else {
         if host.config.admin_separate
             && (request.uri().path() == "/admin" || request.uri().path().starts_with("/admin/"))
         {
             return StatusCode::NOT_FOUND.into_response();
         }
-        return match own_routes(false)
-            .with_state(host.clone())
-            .oneshot(request)
-            .await
-        {
+        return match dispatch.own.clone().oneshot(request).await {
             Ok(response) => response,
             Err(never) => match never {},
         };
     };
-    let (app, counters, started) = match admit(&host, &name, &request, path.as_ref()) {
+    let admitted = match admit(host, &name, &request, path.as_ref()) {
         Ok(admitted) => admitted,
         Err(refused) => {
             crate::http::discard_body(request, host.config.max_request_bytes).await;
             return refused;
         }
     };
+    let stores = admitted.stores.then(|| declared_length(request.headers()));
     let mut request = request;
-    if let Some(path) = path {
-        *request.uri_mut() = path;
+    match path {
+        Some(path) => *request.uri_mut() = path,
+        None => {
+            request.extensions_mut().insert(KnownHost);
+        }
     }
-    let _in_flight = counters.begin();
+    let _in_flight = admitted.counters.begin();
     let limit = StorageLimit {
         host: host.clone(),
-        tenant: name.clone(),
+        tenant: name,
     };
-    let served = STORAGE_LIMIT.scope(limit, app.router.clone().oneshot(request));
+    let served = STORAGE_LIMIT.scope(limit, admitted.app.router.clone().oneshot(request));
     let response = match served.await {
         Ok(response) => response,
         Err(never) => match never {},
     };
-    counters.finish(response.status(), started.elapsed());
+    let status = response.status();
+    if let Some(charge) = admitted.charge {
+        charge.settle(host, status);
+    }
+    if let (Some(bytes), true) = (stores, status.is_success()) {
+        admitted
+            .written
+            .fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+    }
+    admitted.counters.finish(status, admitted.started.elapsed());
     response
+}
+
+fn declared_length(headers: &HeaderMap) -> u64 {
+    headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(0)
+}
+
+/// A request let in to a tenant.
+struct Admitted {
+    app: Arc<TenantApp>,
+    counters: Arc<TenantCounters>,
+    started: Instant,
+    /// What the request still owes the tenant's rate, settled by how it was answered.
+    charge: Option<Charge>,
+    /// Whether it can store more.
+    stores: bool,
+    written: Arc<std::sync::atomic::AtomicU64>,
+}
+
+/// A request with a credential took a token from the tenant's rate before it was checked. A
+/// credential that fails gives it back and is charged to its address instead.
+struct Charge {
+    bucket: Arc<Single>,
+    unauthenticated: Arc<Limiter>,
+    address: String,
+    rate: f64,
+    burst: u32,
+}
+
+impl Charge {
+    fn settle(self, host: &TenantHost, status: StatusCode) {
+        if status == StatusCode::UNAUTHORIZED {
+            let now = host.now_nanos();
+            self.bucket.refund(self.rate, self.burst, now);
+            self.unauthenticated
+                .charge(&self.address, self.rate, self.burst, 1, now);
+        }
+    }
 }
 
 /// The tenant that serves the request, with its counters and when it was let in; or why it is not
 /// served: there is no such tenant here, it is not open, it is over its rate, or it is full.
+///
+/// A request with no credential, to a tenant that takes them, is held to a rate of its address in
+/// the tenant and never spends the tenant's own: anyone can send one. So is a credential that
+/// failed, once it has.
 fn admit(
     host: &TenantHost,
     name: &str,
     request: &Request<Body>,
     path: Option<&Uri>,
-) -> Result<(Arc<TenantApp>, Arc<TenantCounters>, Instant), Response> {
-    let (app, limits, counters) = {
+) -> Result<Admitted, Response> {
+    let (app, rate, counters, bucket, unauthenticated, written) = {
         let slots = host.slots.read().expect("slots");
         let Some(slot) = slots.get(name) else {
             return Err(refusal(
@@ -724,26 +863,71 @@ fn admit(
                 ))
             }
         };
-        (app, slot.limits.clone(), slot.counters.clone())
+        let rate = slot.limits.requests_per_second.map(|rate| {
+            let burst = slot
+                .limits
+                .burst
+                .unwrap_or_else(|| rate.ceil().max(1.0) as u32);
+            (rate, burst)
+        });
+        (
+            app,
+            rate,
+            slot.counters.clone(),
+            slot.bucket.clone(),
+            slot.unauthenticated.clone(),
+            slot.written.clone(),
+        )
     };
     let started = Instant::now();
-    if let Some(rate) = limits.requests_per_second {
-        let burst = limits.burst.unwrap_or_else(|| rate.ceil().max(1.0) as u32);
-        let decision =
-            host.limiter
-                .take(name, rate, burst, 1, host.epoch.elapsed().as_nanos() as u64);
-        if !decision.allowed {
+    let mut charge = None;
+    if let Some((rate, burst)) = rate {
+        let now = host.now_nanos();
+        let over = |retry: u64| {
             counters.throttled();
-            return Err(refusal(
+            Err(refusal(
                 StatusCode::TOO_MANY_REQUESTS,
                 "throttled",
                 &format!("tenant `{name}` is over its request rate"),
-                Some(decision.retry_after_secs()),
-            ));
+                Some(retry),
+            ))
+        };
+        let checked = app.governance.checks_credentials();
+        let credential =
+            crate::governance::carries_credentials(request.headers(), request.uri().query());
+        if checked {
+            let address = crate::governance::ip_key(app.governance.client_ip(request));
+            if !credential {
+                let decision = unauthenticated.take(&address, rate, burst, 1, now);
+                if !decision.allowed {
+                    return over(decision.retry_after_secs());
+                }
+            } else {
+                if !unauthenticated.has_token(&address, rate, burst, now) {
+                    return over(1);
+                }
+                let decision = bucket.take(rate, burst, 1, now);
+                if !decision.allowed {
+                    return over(decision.retry_after_secs());
+                }
+                charge = Some(Charge {
+                    bucket,
+                    unauthenticated,
+                    address,
+                    rate,
+                    burst,
+                });
+            }
+        } else {
+            let decision = bucket.take(rate, burst, 1, now);
+            if !decision.allowed {
+                return over(decision.retry_after_secs());
+            }
         }
     }
     let seen_path = path.map_or_else(|| request.uri().path(), |uri| uri.path());
-    if stores_more(request.method(), seen_path) {
+    let stores = stores_more(request.method(), seen_path);
+    if stores {
         if let Some(why) = host.refuse_if_full(name) {
             return Err(refusal(
                 StatusCode::INSUFFICIENT_STORAGE,
@@ -753,7 +937,14 @@ fn admit(
             ));
         }
     }
-    Ok((app, counters, started))
+    Ok(Admitted {
+        app,
+        counters,
+        started,
+        charge,
+        stores,
+        written,
+    })
 }
 
 /// Requests that can make a tenant store more resources: updates and patches, and the `POST`s that
@@ -772,7 +963,16 @@ fn stores_more(method: &Method, path: &str) -> bool {
                 [first] => {
                     !first.starts_with('$') && !matches!(*first, "oauth" | "graphql" | "mcp")
                 }
-                [.., last] => matches!(*last, "$install" | "$extract" | "$apply" | "$submit"),
+                [.., last] => matches!(
+                    *last,
+                    "$install"
+                        | "$extract"
+                        | "$apply"
+                        | "$submit"
+                        | "$meta"
+                        | "$meta-add"
+                        | "$meta-delete"
+                ),
             }
         }
         _ => false,
@@ -797,6 +997,8 @@ fn operation_stores_more(path: &str) -> bool {
             | "$extract"
             | "$apply"
             | "$submit"
+            | "$meta-add"
+            | "$meta-delete"
     )
 }
 

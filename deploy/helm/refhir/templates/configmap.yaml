@@ -28,7 +28,7 @@ data:
     sqlite_path = "{{ .Values.database.sqlitePath }}"
     {{- end }}
     {{- if eq .Values.database.kind "postgres" }}
-    postgres_url = "{{ .Values.database.postgresUrl }}"
+    {{- /* The URL comes from the Secret, as REFHIR_POSTGRES_URL. */}}
     {{- if .Values.database.tenant }}
     tenant = "{{ .Values.database.tenant }}"
     {{- end }}
@@ -60,6 +60,9 @@ data:
     enabled = {{ .Values.smart.enabled }}
     {{- if .Values.smart.demoLogin }}
     demo_login = true
+    {{- end }}
+    {{- if .Values.smart.allowUnencryptedSigningKey }}
+    allow_unencrypted_signing_key = true
     {{- end }}
     {{- if .Values.smart.oidc.issuer }}
 

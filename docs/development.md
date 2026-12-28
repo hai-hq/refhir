@@ -68,6 +68,40 @@ Check that the Markdown links still resolve:
 python3 scripts/check-doc-links.py
 ```
 
+## Release builds
+
+`[profile.release]` in `Cargo.toml` uses thin LTO and one codegen unit, so the compiler can inline
+code across crates. A release build takes longer than with the defaults. To compare the two builds,
+run:
+
+```bash
+cargo build --release -p refhir
+CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 cargo build --release -p refhir
+```
+
+Keep `panic = "unwind"`. Request handling recovers from a panic in blocking work, which an abort
+would turn into a crash of the process.
+
+To build with the mimalloc allocator instead of the system allocator, turn on the `mimalloc`
+feature. It is off by default, and its license (MIT) is in the list that `deny.toml` allows.
+
+```bash
+cargo build --release -p refhir --features mimalloc
+```
+
+Measure before you ship it: run the same load test on both builds and compare latency and memory.
+
+## Image builds
+
+The `Dockerfile` keeps the cargo registry, `target/`, and the FHIR package cache in BuildKit cache
+mounts, so a second build compiles only the crates that changed. The build checks each FHIR package
+it downloads against `deploy/fhir-packages.sha256`. To change a release package, put the new
+SHA-256 in that file. To check a bundle yourself, run:
+
+```bash
+scripts/verify-package-bundle.sh refhir-packages.bundle deploy/fhir-packages.sha256
+```
+
 ## Tests that need a database
 
 The Postgres tests skip themselves when no database is configured. CI runs them with a Postgres

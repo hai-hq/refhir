@@ -155,7 +155,7 @@ pub struct ResourceScope<'a> {
 
 impl<'a> ResourceScope<'a> {
     /// `None` for what is not a resource scope, such as `openid`, `launch/patient` or
-    /// `deidentified`.
+    /// `deidentified`, and for one with no permission (`user/Patient`), which grants nothing.
     pub fn parse(scope: &'a str) -> Option<Self> {
         let (head, query) = match scope.split_once('?') {
             Some((head, query)) => (head, Some(query)),
@@ -165,7 +165,7 @@ impl<'a> ResourceScope<'a> {
         if !matches!(context, "patient" | "user" | "system") || rest.contains('/') {
             return None;
         }
-        let (resource_type, permission) = rest.split_once('.').unwrap_or((rest, "*"));
+        let (resource_type, permission) = rest.split_once('.')?;
         Some(Self {
             context,
             resource_type,
@@ -355,6 +355,20 @@ mod tests {
         ] {
             assert_eq!(narrow(held, limits), scopes(left), "{held:?} to {limits:?}");
         }
+    }
+
+    #[test]
+    fn a_scope_with_no_permission_grants_nothing() {
+        for interaction in ["create", "read", "update", "delete", "search"] {
+            assert!(!scope_allows("user/Patient", "Patient", interaction));
+            assert!(!scope_allows("patient/*", "Observation", interaction));
+        }
+        assert!(!scope_allows(
+            "system/ImplementationGuide",
+            "ImplementationGuide",
+            "install"
+        ));
+        assert!(scope_allows("user/Patient.rs", "Patient", "read"));
     }
 
     #[test]

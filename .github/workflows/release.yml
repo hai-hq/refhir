@@ -7,6 +7,10 @@ name: Release
 #
 # "Run workflow" on a branch does a dry run: everything is built and checked, the npm package is
 # checked with `npm stage publish --dry-run`, and nothing is published or staged.
+#
+# A tag publishes only from a commit on main. Every job that publishes runs in the `release`
+# environment. Create it in Settings -> Environments with required reviewers and a tag rule for v*,
+# and keep NPM_TOKEN there (docs/releasing.md).
 on:
   push:
     tags:
@@ -22,8 +26,8 @@ env:
   IMAGE: ghcr.io/${{ github.repository }}
 
 jobs:
-  # Stops a bad tag before anything is built: the tag must match the version in Cargo.toml, and
-  # CHANGELOG.md must have a section for it.
+  # Stops a bad tag before anything is built: the tag must point at a commit on main, match the
+  # version in Cargo.toml, and CHANGELOG.md must have a section for it.
   verify:
     name: Check the tag
     runs-on: ubuntu-latest
@@ -33,10 +37,24 @@ jobs:
       prerelease: ${{ steps.version.outputs.prerelease }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check the tag is on main
+        if: github.ref_type == 'tag'
+        run: |
+          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+          if ! git merge-base --is-ancestor "${GITHUB_SHA}" origin/main; then
+            echo "::error::tag ${GITHUB_REF_NAME} points at ${GITHUB_SHA}, which is not on main"
+            exit 1
+          fi
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@1.89.0
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: 1.89.0
 
       - name: Read the version
         id: version
@@ -75,10 +93,24 @@ jobs:
         run: scripts/release-notes.sh "${{ steps.version.outputs.version }}" > release-notes.md
 
       - name: Keep the release notes
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-notes
           path: release-notes.md
+
+  # Dependency advisories and licenses (deny.toml), checked again when a release is made.
+  deny:
+    name: Dependencies (cargo deny)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check advisories, licenses and sources
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
 
   binaries:
     name: Binary (${{ matrix.name }})
@@ -98,16 +130,14 @@ jobs:
             os: macos-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@1.89.0
-
-      - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
-          key: release-${{ matrix.name }}
+          toolchain: 1.89.0
 
+      # No build cache: a release is built from the source alone.
       - name: Build
         run: cargo build --release --locked -p refhir
 
@@ -120,10 +150,12 @@ jobs:
       # The release's FHIR packages, read and expanded once here, so that a first start stores
       # them instead of downloading and reading them. The server finds the file beside itself.
       # This downloads from packages.fhir.org (set REFHIR_PACKAGE_REGISTRY to use a mirror), so the
-      # release needs it reachable. The log records the SHA-256 of every tarball downloaded, and
-      # the file's header keeps them, so what a release shipped can be checked afterwards.
+      # release needs it reachable. The file's header keeps the SHA-256 of every tarball, and the
+      # step fails unless each is the one in deploy/fhir-packages.sha256.
       - name: Prepare the FHIR packages
-        run: target/release/refhir package-bundle --out refhir-packages.bundle
+        run: |
+          target/release/refhir package-bundle --out refhir-packages.bundle --cache "${RUNNER_TEMP}/fhir-packages"
+          sh scripts/verify-package-bundle.sh refhir-packages.bundle deploy/fhir-packages.sha256
 
       - name: Package
         run: |
@@ -134,7 +166,7 @@ jobs:
           (cd dist && shasum -a 256 "${name}.tar.gz" > "${name}.tar.gz.sha256")
 
       - name: Keep the archive
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist-${{ matrix.name }}
           path: |
@@ -148,6 +180,8 @@ jobs:
     needs: verify
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
+    # Only a tag pushes, so only a tag needs the environment.
+    environment: ${{ github.ref_type == 'tag' && 'release' || '' }}
     permissions:
       contents: read
       packages: write
@@ -165,14 +199,14 @@ jobs:
             os: ubuntu-24.04-arm
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Buildx
-        uses: docker/setup-buildx-action@v4
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Log in to the registry
         if: github.ref_type == 'tag'
-        uses: docker/login-action@v4
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -180,7 +214,7 @@ jobs:
 
       - name: Image metadata
         id: meta
-        uses: docker/metadata-action@v6
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ${{ env.IMAGE }}
           labels: |
@@ -190,7 +224,7 @@ jobs:
 
       - name: Build and push by digest
         id: build
-        uses: docker/build-push-action@v7
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           platforms: ${{ matrix.platform }}
@@ -206,7 +240,7 @@ jobs:
 
       - name: Keep the digest
         if: github.ref_type == 'tag'
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: digest-${{ strategy.job-index }}
           path: ${{ runner.temp }}/digests/*
@@ -214,27 +248,30 @@ jobs:
 
   image-manifest:
     name: Image (multi-arch tag)
-    needs: [verify, image]
+    needs: [verify, deny, image]
     if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    environment: release
     permissions:
       contents: read
       packages: write
+    outputs:
+      digest: ${{ steps.digest.outputs.digest }}
     steps:
       - name: Collect the digests
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: ${{ runner.temp }}/digests
           pattern: digest-*
           merge-multiple: true
 
       - name: Set up Buildx
-        uses: docker/setup-buildx-action@v4
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Image metadata
         id: meta
-        uses: docker/metadata-action@v6
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ${{ env.IMAGE }}
           # 1.2.3, 1.2 and (from 1.0 on) 1. A pre-release such as 1.2.3-rc.1 gets its own tag
@@ -245,7 +282,7 @@ jobs:
             type=semver,pattern={{major}},enable=${{ !startsWith(github.ref_name, 'v0.') }}
 
       - name: Log in to the registry
-        uses: docker/login-action@v4
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -261,25 +298,72 @@ jobs:
       - name: Inspect the result
         run: docker buildx imagetools inspect "${{ env.IMAGE }}:${{ needs.verify.outputs.version }}"
 
-  publish:
-    name: Publish the GitHub release
+      - name: Read the digest of the tag
+        id: digest
+        env:
+          REF: ${{ env.IMAGE }}:${{ needs.verify.outputs.version }}
+        run: echo "digest=$(docker buildx imagetools inspect "${REF}" --format '{{json .Manifest}}' | jq -r .digest)" >> "$GITHUB_OUTPUT"
+
+  # Signed build provenance for the archives and the image, which `gh attestation verify` checks.
+  attest:
+    name: Attest the build provenance
     needs: [verify, binaries, image-manifest]
     if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    environment: release
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download the archives
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: artifacts
+          pattern: dist-*
+
+      - name: Attest the archives
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: artifacts/dist-*/*.tar.gz
+
+      - name: Log in to the registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Attest the image
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ needs.image-manifest.outputs.digest }}
+          push-to-registry: true
+          create-storage-record: false
+
+  publish:
+    name: Publish the GitHub release
+    needs: [verify, deny, binaries, image-manifest, attest]
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: release
     permissions:
       contents: write
     steps:
       # Ask for these by name. A bare download fetches every artifact of the run, including the
       # Docker build records, which cannot be downloaded and fail the step.
       - name: Download the archives
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: artifacts
           pattern: dist-*
 
       - name: Download the release notes
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-notes
           path: artifacts/release-notes
@@ -308,11 +392,14 @@ jobs:
     if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    environment: release
     permissions:
       contents: write
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Create the module tag
         env:
@@ -355,15 +442,17 @@ jobs:
     if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    # NPM_TOKEN is a secret of this environment.
+    environment: release
     permissions:
       contents: read
       id-token: write # npm provenance
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Node
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
           registry-url: https://registry.npmjs.org
@@ -465,10 +554,10 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Node
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
 

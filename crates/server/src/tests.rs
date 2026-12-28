@@ -482,7 +482,7 @@ async fn a_bare_id_searches_like_type_slash_id_over_http_and_over_sync() {
             json!({"type": "ModifyQuerySet", "baseVersion": 0, "newVersion": 1, "modifications": [
                 {"type": "Add", "queryId": 1, "udfPath": "Observation/search", "args": {"subject": "p1"}}
             ]})
-            .to_string(),
+            .to_string().into(),
         ))
         .await
         .unwrap();
@@ -1068,7 +1068,8 @@ async fn sync_subscription_transitions_after_mutation() {
                     "args": {"active": "true"}
                 }]
             })
-            .to_string(),
+            .to_string()
+            .into(),
         ))
         .await
         .unwrap();
@@ -1099,7 +1100,8 @@ async fn sync_subscription_transitions_after_mutation() {
                     }
                 }
             })
-            .to_string(),
+            .to_string()
+            .into(),
         ))
         .await
         .unwrap();
@@ -2282,7 +2284,7 @@ async fn a_live_search_under_smart_returns_results_and_follows_writes() {
             json!({"type": "ModifyQuerySet", "baseVersion": 0, "newVersion": 1, "modifications": [
                 {"type": "Add", "queryId": 1, "udfPath": "Patient/search", "args": {"active": "true"}}
             ]})
-            .to_string(),
+            .to_string().into(),
         ))
         .await
         .unwrap();
@@ -2504,7 +2506,8 @@ async fn smart_scopes_gate_http_and_sync() {
                     "args": {"active": "true"}
                 }]
             })
-            .to_string(),
+            .to_string()
+            .into(),
         ))
         .await
         .unwrap();
@@ -2531,7 +2534,8 @@ async fn smart_scopes_gate_http_and_sync() {
                     "args": {}
                 }]
             })
-            .to_string(),
+            .to_string()
+            .into(),
         ))
         .await
         .unwrap();
@@ -2552,7 +2556,8 @@ async fn smart_scopes_gate_http_and_sync() {
                 "udfPath": "Patient/update",
                 "args": {"id": "p1", "resource": {"resourceType": "Patient", "id": "p1"}}
             })
-            .to_string(),
+            .to_string()
+            .into(),
         ))
         .await
         .unwrap();
@@ -3604,14 +3609,7 @@ async fn patient_scope_cannot_leave_its_compartment() {
             )
             .unwrap();
         }
-        assert!(crate::auth::guard_patient_operation(
-            &db,
-            &loaded,
-            "Patient/p1",
-            "Observation/read",
-            &json!({"id": "o2"}),
-        )
-        .is_err());
+        // A read is held to the compartment by the engine; the HTTP checks below cover it.
         assert!(crate::auth::guard_patient_operation(
             &db,
             &loaded,
@@ -4060,7 +4058,7 @@ async fn a_patient_token_cannot_point_a_live_search_at_another_compartment() {
     socket
         .send(Message::Text(
             json!({"type": "ModifyQuerySet", "baseVersion": 0, "newVersion": 1, "modifications": mods})
-                .to_string(),
+                .to_string().into(),
         ))
         .await
         .unwrap();
@@ -4104,7 +4102,7 @@ async fn a_patient_token_cannot_point_a_live_search_at_another_compartment() {
         socket
             .send(Message::Text(
                 json!({"type": "Mutation", "requestId": id, "udfPath": format!("Bundle/{}", bundle["type"].as_str().unwrap()), "args": {"resource": bundle}})
-                    .to_string(),
+                    .to_string().into(),
             ))
             .await
             .unwrap();
@@ -4162,7 +4160,8 @@ async fn include_search_invalidates_when_the_included_patient_changes() {
                     "args": {"_id": "o1", "_include": "Observation:subject"}
                 }]
             })
-            .to_string(),
+            .to_string()
+            .into(),
         ))
         .await
         .unwrap();
@@ -4185,7 +4184,8 @@ async fn include_search_invalidates_when_the_included_patient_changes() {
                     }
                 }
             })
-            .to_string(),
+            .to_string()
+            .into(),
         ))
         .await
         .unwrap();
@@ -5870,7 +5870,7 @@ mod oidc {
         assert!(location(&headers).starts_with("/oauth/interact"));
         assert!(idp.mock.lock().unwrap().used_basic_auth);
 
-        let page = raw(&app, "GET", &location(&headers), &[], "").await;
+        let page = raw(&app, "GET", &location(&headers), &[("cookie", &cookie)], "").await;
         assert_eq!(page.0, StatusCode::OK);
         assert!(
             page.2.contains("Signed in as <strong>Dr One</strong>"),
@@ -6100,9 +6100,9 @@ mod oidc {
         (session, cookie)
     }
 
-    async fn consent_page(app: &axum::Router, session: &str) -> String {
+    async fn consent_page(app: &axum::Router, session: &str, cookie: &str) -> String {
         let uri = format!("/oauth/interact?session={}", encode_query(session));
-        let (status, _, body) = raw(app, "GET", &uri, &[], "").await;
+        let (status, _, body) = raw(app, "GET", &uri, &[("cookie", cookie)], "").await;
         assert_eq!(status, StatusCode::OK, "{body}");
         body
     }
@@ -6157,6 +6157,8 @@ mod oidc {
     }
 
     const OPEN_SCOPE: &str = "openid fhirUser user/Patient.read";
+    /// For a person a lookup binds to a Patient, who cannot get `user/` scopes.
+    const PERSON_SCOPE: &str = "openid fhirUser";
 
     #[tokio::test]
     async fn anyone_the_provider_signs_in_is_accepted_unless_an_allowlist_is_set() {
@@ -6283,7 +6285,7 @@ mod oidc {
             ],
             |cfg| cfg.fhir_user_lookup = Some(patient_lookup(Some("urn:idp"))),
         );
-        let (session, cookie) = to_consent(&app, &idp, OPEN_SCOPE).await;
+        let (session, cookie) = to_consent(&app, &idp, PERSON_SCOPE).await;
         let (status, headers, body) = approve(&app, &session, &cookie, "").await;
         assert_eq!(status, StatusCode::FOUND, "{body}");
         let tokens = redeem(&app, &location(&headers)).await;
@@ -6318,7 +6320,7 @@ mod oidc {
                 })
             },
         );
-        let (session, cookie) = to_consent(&app, &idp, OPEN_SCOPE).await;
+        let (session, cookie) = to_consent(&app, &idp, PERSON_SCOPE).await;
         let (_, headers, _) = approve(&app, &session, &cookie, "").await;
         let tokens = redeem(&app, &location(&headers)).await;
         assert_eq!(tokens["fhirUser"], "http://127.0.0.1/Patient/pr1");
@@ -6326,7 +6328,7 @@ mod oidc {
         // An address the provider has not verified binds nobody.
         idp.mock.lock().unwrap().claims =
             json!({"email": "ada@example.com", "email_verified": false});
-        let (session, cookie) = to_consent(&app, &idp, OPEN_SCOPE).await;
+        let (session, cookie) = to_consent(&app, &idp, PERSON_SCOPE).await;
         let (_, headers, _) = approve(&app, &session, &cookie, "").await;
         assert_eq!(
             query_value(&location(&headers), "error").as_deref(),
@@ -6391,7 +6393,7 @@ mod oidc {
             &[identified_patient("pr1", "urn:idp", "idp-user-1")],
             |cfg| cfg.fhir_user_lookup = Some(patient_lookup(Some("urn:idp"))),
         );
-        let (session, cookie) = to_consent(&app, &idp, OPEN_SCOPE).await;
+        let (session, cookie) = to_consent(&app, &idp, PERSON_SCOPE).await;
         let (_, headers, _) = approve(&app, &session, &cookie, "").await;
         let tokens = redeem(&app, &location(&headers)).await;
         assert_eq!(tokens["fhirUser"], "http://127.0.0.1/Patient/pr1");
@@ -6407,7 +6409,7 @@ mod oidc {
         idp.mock.lock().unwrap().claims = json!({"fhirUser": "Patient/p1"});
         let app = app_with_oidc(&idp, &[patient("p1"), patient("p2")], |_| {});
         let (session, cookie) = to_consent(&app, &idp, PATIENT_SCOPE).await;
-        let page = consent_page(&app, &session).await;
+        let page = consent_page(&app, &session, &cookie).await;
         assert!(!page.contains("name=\"patient_id\""), "{page}");
         let (_, headers, _) = approve(&app, &session, &cookie, "&patient_id=p2").await;
         let tokens = redeem(&app, &location(&headers)).await;
@@ -6418,8 +6420,8 @@ mod oidc {
     async fn the_picker_lists_the_patients_on_the_server() {
         let idp = start_idp().await;
         let app = app_with_oidc(&idp, &[patient("p1"), patient("p2")], |_| {});
-        let (session, _) = to_consent(&app, &idp, PATIENT_SCOPE).await;
-        let page = consent_page(&app, &session).await;
+        let (session, cookie) = to_consent(&app, &idp, PATIENT_SCOPE).await;
+        let page = consent_page(&app, &session, &cookie).await;
         for id in ["p1", "p2"] {
             assert!(page.contains(&format!("<option value=\"{id}\">")), "{page}");
         }
@@ -6433,7 +6435,7 @@ mod oidc {
             cfg.patient_from_fhir_user = true;
         });
         let (session, cookie) = to_consent(&app, &idp, PATIENT_SCOPE).await;
-        let page = consent_page(&app, &session).await;
+        let page = consent_page(&app, &session, &cookie).await;
         assert!(!page.contains("name=\"patient_id\""), "{page}");
         assert!(!page.contains("p2"), "{page}");
         assert!(page.contains("patient p1"), "{page}");
@@ -6462,7 +6464,7 @@ mod oidc {
         );
         // No fhirUser scope is requested: the binding is still found for the patient context.
         let (session, cookie) = to_consent(&app, &idp, "openid patient/Patient.rs").await;
-        assert!(!consent_page(&app, &session)
+        assert!(!consent_page(&app, &session, &cookie)
             .await
             .contains("name=\"patient_id\""));
         let (_, headers, _) = approve(&app, &session, &cookie, "").await;
@@ -6477,18 +6479,17 @@ mod oidc {
         let app = app_with_oidc(&idp, &[patient("p1")], |cfg| {
             cfg.patient_from_fhir_user = true
         });
-        let (session, _) = to_consent(&app, &idp, PATIENT_SCOPE).await;
-        assert!(consent_page(&app, &session)
+        let (session, cookie) = to_consent(&app, &idp, PATIENT_SCOPE).await;
+        assert!(consent_page(&app, &session, &cookie)
             .await
             .contains("name=\"patient_id\""));
 
-        // A Patient on some other server is not a patient here.
+        // A Patient on some other server is not a patient here, and is not shown the picker.
         idp.mock.lock().unwrap().claims =
             json!({"fhirUser": "https://other.example/fhir/Patient/p1"});
-        let (session, _) = to_consent(&app, &idp, PATIENT_SCOPE).await;
-        assert!(consent_page(&app, &session)
-            .await
-            .contains("name=\"patient_id\""));
+        let (_, _, back) = after_callback(&app, &idp, PATIENT_SCOPE).await;
+        let reason = denied(&back);
+        assert!(reason.contains("no patient"), "{reason}");
     }
 
     #[tokio::test]
@@ -7076,7 +7077,7 @@ mod cluster {
                                   "args": {"id": "a1", "resource": changed}});
             let before = cluster.primary_db.latest_ts();
             socket
-                .send(Message::Text(mutation.to_string()))
+                .send(Message::Text(mutation.to_string().into()))
                 .await
                 .unwrap();
             let reply = next_json(&mut socket).await;
@@ -7348,7 +7349,8 @@ mod cluster {
                             "resource": {"resourceType": "Patient", "id": "p1", "active": true}
                         }
                     })
-                    .to_string(),
+                    .to_string()
+                    .into(),
                 ))
                 .await
                 .unwrap();
@@ -7742,7 +7744,8 @@ mod cluster {
                         "args": {"active": "true"}
                     }]
                 })
-                .to_string(),
+                .to_string()
+                .into(),
             ))
             .await
             .unwrap();
@@ -7767,7 +7770,8 @@ mod cluster {
                         }
                     }
                 })
-                .to_string(),
+                .to_string()
+                .into(),
             ))
             .await
             .unwrap();
@@ -7866,11 +7870,9 @@ mod cluster {
         };
         // A plain write is sent on, which is what a batch has to be too.
         socket
-            .send(Message::Text(ask(
-                1,
-                "Patient/create",
-                json!({"resource": patient("single")}),
-            )))
+            .send(Message::Text(
+                ask(1, "Patient/create", json!({"resource": patient("single")})).into(),
+            ))
             .await
             .unwrap();
         let created = next_json(&mut socket).await;
@@ -7884,7 +7886,7 @@ mod cluster {
                     {"request": {"method": "POST", "url": "Patient"}, "resource": patient("batched")},
                     {"request": {"method": "GET", "url": "Patient?_count=1"}}
                 ]}}),
-            )))
+            ).into()))
             .await
             .unwrap();
         let batch = next_json(&mut socket).await;
@@ -7900,6 +7902,66 @@ mod cluster {
         let found =
             refhir_fhir::run(&cluster.primary_db, &loaded, "Patient/search", &json!({})).unwrap();
         assert_eq!(found.value["total"], 2, "{}", found.value);
+    }
+
+    #[tokio::test]
+    async fn a_replica_socket_sends_its_mutations_over_one_connection_to_the_primary() {
+        let target = Arc::new(std::sync::OnceLock::<std::net::SocketAddr>::new());
+        let opened = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy.local_addr().unwrap();
+        {
+            let (target, opened) = (target.clone(), opened.clone());
+            tokio::spawn(async move {
+                while let Ok((mut client, _)) = proxy.accept().await {
+                    opened.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let to = *target.get().unwrap();
+                    tokio::spawn(async move {
+                        let mut server = tokio::net::TcpStream::connect(to).await.unwrap();
+                        let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+                    });
+                }
+            });
+        }
+        let cluster = pair(|settings| {
+            settings.primary_url = Some(format!("http://{proxy_addr}"));
+        })
+        .await;
+        target.set(cluster.primary_addr).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let served = cluster.replica_app.clone();
+        tokio::spawn(async move {
+            axum::serve(listener, served).await.unwrap();
+        });
+        let (mut socket, _) = connect(&format!("ws://{addr}/sync")).await;
+        for request_id in 1..=3_u64 {
+            socket
+                .send(Message::Text(
+                    json!({
+                        "type": "Mutation",
+                        "requestId": request_id,
+                        "udfPath": "Patient/create",
+                        "args": {"resource": patient(&format!("p{request_id}"))}
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+            let reply = next_json(&mut socket).await;
+            assert_eq!(reply["requestId"], request_id);
+            assert_eq!(reply["success"], true, "{reply}");
+        }
+        assert_eq!(
+            opened.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "one connection to the primary for the client socket"
+        );
+        let loaded = cluster.primary_catalog.read().unwrap();
+        let found =
+            refhir_fhir::run(&cluster.primary_db, &loaded, "Patient/search", &json!({})).unwrap();
+        assert_eq!(found.value["total"], 3, "{}", found.value);
     }
 }
 
@@ -8196,7 +8258,7 @@ pub(crate) mod sync_gaps {
 
     async fn say(socket: &mut Socket, message: Value) {
         socket
-            .send(Message::Text(message.to_string()))
+            .send(Message::Text(message.to_string().into()))
             .await
             .unwrap();
     }
@@ -8720,7 +8782,9 @@ pub(crate) async fn sync_mutation(url: &str, path: &str, args: Value) -> Value {
     let (mut socket, _) = connect(url).await;
     socket
         .send(Message::Text(
-            json!({"type": "Mutation", "requestId": 1, "udfPath": path, "args": args}).to_string(),
+            json!({"type": "Mutation", "requestId": 1, "udfPath": path, "args": args})
+                .to_string()
+                .into(),
         ))
         .await
         .unwrap();

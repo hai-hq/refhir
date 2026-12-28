@@ -203,6 +203,17 @@ pub(crate) fn operation(
         let matched = matched_by_condition(&plan.entries[*index], &stored, *index);
         if matched {
             if let Some(answer) = answer_to(tx, catalog, kind, response_model, request) {
+                // The response to a request that was sent before is the caller's only if they may
+                // read it.
+                let scopes = crate::scopes::caller_scopes(args);
+                let answer = crate::run::keep_readable(tx, catalog, scopes.as_deref(), vec![answer])?
+                    .pop()
+                    .ok_or_else(|| {
+                        FhirError::Forbidden(format!(
+                            "this {} was submitted before, and its response is not readable with this token",
+                            kind.request
+                        ))
+                    })?;
                 responses.push(answer);
                 continue;
             }

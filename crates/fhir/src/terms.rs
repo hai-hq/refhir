@@ -230,7 +230,10 @@ pub fn resolve_instance(
 /// the same for the same value set, status, codes, flags and parameters, another when any differs.
 fn expansion_identifier(expanded: &Value) -> String {
     use sha2::{Digest, Sha256};
-    let digest = Sha256::digest(expanded.to_string().as_bytes());
+    let mut hasher = Sha256::new();
+    // The bytes `to_string` gives, without building the string. A hasher never fails a write.
+    let _ = serde_json::to_writer(&mut hasher, expanded);
+    let digest = hasher.finalize();
     let mut bytes = [0u8; 16];
     bytes.copy_from_slice(&digest[..16]);
     bytes[6] = (bytes[6] & 0x0f) | 0x50;
