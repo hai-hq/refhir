@@ -235,6 +235,17 @@ resource gets its time the next time it is written.
   `Slot?status=free,busy`, `HealthcareService?_id=a,b`. Write `\,` for a comma that is part of a
   value. A value lists at most 1000 alternatives. With `:not` and `:not-in`, a list leaves out
   every value in it, and `:missing` takes one value.
+- **A token that names a system and no code finds every element of that system.**
+  `Practitioner?identifier=http://example.org/licence|` finds each Practitioner with an identifier in
+  that system, whatever its value. It works for an `Identifier`, a `Coding`, a `CodeableConcept`
+  (any of its codings) and a `ContactPoint` (`Patient?telecom=phone|`). An element that has the
+  system and no code matches too. `:identifier` on a reference parameter takes the same form:
+  `Task?owner:identifier=http://example.org/staff|` finds the Tasks whose owner has an identifier in
+  that system. It mixes with other values in a comma list (`identifier=a|1,b|`), and
+  `identifier:not=b|` leaves out every resource that has an element of that system. The search reads
+  the index rows of the system, not every resource of the type, and so does any `:identifier` search.
+  Only the first part of a composite (`code-value-quantity=http://loinc.org|$gt5`) is checked against
+  each resource that the other parameters leave.
 - Giving a parameter twice is AND (`date=ge2026-01-01&date=lt2026-02-01`) in a query string, in the
   URL of a Bundle entry and in Subscription criteria. Each occurrence is judged against the
   resource on its own, so a resource that repeats an element can satisfy both with different

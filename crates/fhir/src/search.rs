@@ -10,7 +10,9 @@ use serde_json::{json, Value};
 
 use crate::catalog::{Catalog, ReferencePolicy, ResourceModel};
 use crate::error::FhirError;
-use crate::extract::{date_sort_key, Bound, Probe, ReferenceId, SearchKind, Sorting};
+use crate::extract::{
+    date_sort_key, names_a_system, Bound, Probe, ReferenceId, SearchKind, Sorting,
+};
 use crate::ops::decorate;
 use crate::resolve::TxHost;
 use crate::spatial::Near;
@@ -44,16 +46,7 @@ const MODIFIERS: &[&str] = &[
 ];
 
 const WIDE: &[&str] = &[
-    "contains",
-    "missing",
-    "not",
-    "text",
-    "above",
-    "below",
-    "in",
-    "not-in",
-    "of-type",
-    "identifier",
+    "contains", "missing", "not", "text", "above", "below", "in", "not-in", "of-type",
 ];
 
 /// A search is limited to this compartment (`Patient/p1`), whatever else the caller asks for. Only
@@ -1903,6 +1896,10 @@ fn candidates(model: &ResourceModel, clauses: &[Clause]) -> Vec<Candidate> {
         else {
             continue;
         };
+        if modifier.as_deref() == Some("identifier") {
+            found.extend(identifier_candidate(model, name, values, position));
+            continue;
+        }
         if modifier.as_deref().is_some_and(|item| WIDE.contains(&item)) {
             continue;
         }
@@ -1925,8 +1922,12 @@ fn candidates(model: &ResourceModel, clauses: &[Clause]) -> Vec<Candidate> {
         };
         let widest = ranges.iter().map(|(rank, _)| *rank).max().unwrap_or(0);
         // What identifies a resource is narrower than a circle round a point, and a token that most
-        // resources share (a status) is not: the two are told apart by the parameter.
-        let rank = if modifier.is_none() && SELECTIVE_TOKENS.contains(&name.as_str()) {
+        // resources share (a status, the system of an identifier) is not: the two are told apart by
+        // the parameter, and by whether the value names more than a system.
+        let rank = if modifier.is_none()
+            && SELECTIVE_TOKENS.contains(&name.as_str())
+            && !values.iter().any(|value| names_a_system(value))
+        {
             0
         } else {
             widest
@@ -1951,6 +1952,36 @@ fn candidates(model: &ResourceModel, clauses: &[Clause]) -> Vec<Candidate> {
         });
     }
     found
+}
+
+/// The index ranges of `owner:identifier=system|value`: the keys of the references by the identifier
+/// they hold. `None` when no index holds every match, and the search reads as if the clause were not
+/// there.
+fn identifier_candidate(
+    model: &ResourceModel,
+    name: &str,
+    values: &[String],
+    position: usize,
+) -> Option<Candidate> {
+    let param = model.ready_param(name)?;
+    let intervals: Vec<Interval> = values
+        .iter()
+        .map(|value| param.extractor.identifier_range(value))
+        .collect::<Option<_>>()?;
+    let source = complete_index(model, param, values)?;
+    Some(Candidate {
+        rank: TOKEN_RANK,
+        position,
+        proven: source == param.name
+            && values
+                .iter()
+                .all(|value| param.extractor.index_proves(value)),
+        complete: Some(source.clone()),
+        name: source,
+        reference: true,
+        one_token: intervals.len() == 1,
+        intervals,
+    })
 }
 
 /// The clauses at `positions` bound one date parameter from below and above, and `intervals` hold

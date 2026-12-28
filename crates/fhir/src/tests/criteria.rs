@@ -34,6 +34,7 @@ const PATIENTS: &[&str] = &[
     "name:contains=n",
     "name=Nobody",
     "identifier=http://example.org/mrn|1",
+    "identifier=http://example.org/mrn|&active=true",
     "_id=p1",
     "_id=p1,p3&active=true",
     "_filter=name eq Ann or active eq false",
@@ -43,6 +44,7 @@ const PATIENTS: &[&str] = &[
     "_has:Observation:subject:code=8480-6,other&active=true",
     "_has:Observation:subject:code:not=8480-6",
     "_has:Observation:subject:code=8480-6&_has:Observation:subject:code=other",
+    "_has:Observation:subject:code=http://loinc.org|",
     "_has:Observation:subject:code=nothing",
 ];
 
@@ -50,6 +52,8 @@ const OBSERVATIONS: &[&str] = &[
     "",
     "code=8480-6",
     "code=http://loinc.org|8480-6",
+    "code=http://loinc.org|",
+    "code:not=urn:local|",
     "code:not=8480-6",
     "date=ge2026-01-02",
     "date=ge2026-01-01&date=lt2026-01-03",

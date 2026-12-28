@@ -224,6 +224,10 @@ fn answered_cases() -> Vec<(&'static str, Value)> {
         ("Patient", json!({"identifier": "urn:mrn|mrn-7"})),
         (
             "Patient",
+            json!({"identifier": "urn:mrn|", "gender": "male", "_count": "20"}),
+        ),
+        (
+            "Patient",
             json!({"active": "true", "general-practitioner": "Practitioner/g3"}),
         ),
         (

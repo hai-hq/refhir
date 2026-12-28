@@ -158,6 +158,20 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
 
 ### Fixed
 
+- **A token search that names a system and no code finds every element of that system.**
+  `Practitioner?identifier=http://example.org/licence|` found nothing. Now it finds each Practitioner
+  with an identifier in that system, as R4 says. It works for an `Identifier`, a `Coding`, a
+  `CodeableConcept` and a `ContactPoint`, with `:not`, in a comma list with other values, through a
+  chain and `_has`, and in a live query, a Subscription's criteria and the query of a SMART scope.
+  `Task?owner:identifier=http://example.org/staff|` finds the Tasks whose owner has an identifier in
+  that system. Every `:identifier` search now reads index rows. Before, it read every resource of the
+  type. A write makes one more index row for each system in a token parameter, and up to three for
+  each reference that holds an identifier. **Schema migration 9 (10 on Postgres, 14 in the shared
+  tenant layout) makes the first start after an upgrade add these rows for the resources that are
+  stored.** The server does this as it starts, before it answers requests. The migration is
+  forward-only. Back up the database first
+  ([Schema migrations](docs/migrations.md)). A Tantivy search index is built again
+  ([Search](docs/fhir-api.md#search)).
 - **A full tenant refuses writes over `/sync` too.** A tenant over its `storage_bytes` limit refused
   REST writes with `507`, but took every write a `/sync` socket sent. Now such a mutation fails with
   a `too-costly` outcome, also on a socket that was open before. Reads and deletes go on. See

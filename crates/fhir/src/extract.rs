@@ -5,13 +5,14 @@
 //! index expression. Number and quantity prefixes narrow to a sortable range.
 //! The matcher still applies implicit precision.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use refhir_fhirpath::{days_in_month, Expr, Host, Model};
 use refhir_types::{
-    number_key, number_range, pair_key, pair_range, quantity_key, quantity_range, string_at_most,
-    string_exact, string_interval, string_key, string_span, token_key, valid_id,
-    wide_pair_interval, wide_pair_key, IndexId, Interval,
+    identifier_interval, identifier_key, number_key, number_range, pair_key, pair_range,
+    quantity_key, quantity_range, string_at_most, string_exact, string_interval, string_key,
+    string_span, token_key, valid_id, wide_pair_interval, wide_pair_key, IndexId, Interval,
 };
 use serde_json::Value;
 
@@ -57,6 +58,12 @@ pub enum Sorting {
     /// are not values of the resource (full text, a filter).
     No,
 }
+
+/// The version of what `Extractor::keys` makes of a resource. Bump it when the keys change: a search
+/// index on disk that an older release wrote is then built again. (The database's own index rows
+/// are written again by a schema migration.)
+/// 1: 0.2.1 and before. 2: a token by its system alone, and a reference by its identifier.
+pub(crate) const KEYS: u32 = 2;
 
 /// A bare id stands for at most this many resource types. A reference parameter that can point at
 /// more (`Task?subject` points at any resource) would read an index range for each of them, and an
@@ -320,7 +327,12 @@ impl Extractor {
                 Some(intervals) => Probe::Pairs(intervals),
                 None => {
                     let first = query.split('$').next().unwrap_or(query);
-                    probe_kind(parts.first().map(|part| part.kind), first)
+                    let kind = parts.first().map(|part| part.kind);
+                    // Only a parameter of its own is indexed by the system alone.
+                    if kind == Some(SearchKind::Token) && names_a_system(first) {
+                        return Probe::Scan;
+                    }
+                    probe_kind(kind, first)
                 }
             },
             Source::Near => match Near::parse(query).and_then(|near| near.cells()) {
@@ -378,9 +390,11 @@ impl Extractor {
     /// written from `path_strings`, which is the list of values `path_match` compares; a token key
     /// holds the whole token behind its length, and a string key the lowercased value followed by
     /// a NUL; so the range holds exactly the resources with a value equal to the token, or starting
-    /// with the lowercased prefix. (A bare id for a reference parameter selects several token
-    /// ranges, one for each type it can point at. That holds only because `matches_op` reads the id
-    /// as the same set of `Type/id` references: the probe and the matcher must expand it alike.)
+    /// with the lowercased prefix. A system alone (`[system]|`) and the identifier of a reference
+    /// (`identifier_range`) are texts of their own (`path_tokens`), keyed and compared the same way.
+    /// (A bare id for a reference parameter selects several token ranges, one for each type it can
+    /// point at. That holds only because `matches_op` reads the id as the same set of `Type/id`
+    /// references: the probe and the matcher must expand it alike.)
     /// Two things break that and are refused. An expression that asks the world something when it
     /// is read (a referenced resource, the clock, a profile, a value set) can disagree with keys
     /// saved earlier. And a NUL in a string query would match the NUL that ends every string key.
@@ -461,7 +475,8 @@ impl Extractor {
     /// it `OPEN_END_KEY` has only the key of its start until it is written again.
     ///
     /// A composite is complete for a query that its pair keys narrow (`pair_probe`). Schema
-    /// migration 5 (6 on Postgres) rebuilt each composite index when pair keys were added.
+    /// migration 5 (6 on Postgres) rebuilt each composite index when pair keys were added, and
+    /// migration 9 (10 on Postgres) each token and reference index when `KEYS` became 2.
     pub fn index_is_complete(&self, base: &str, query: &str) -> bool {
         if let Source::Composite { focus, parts } = &self.source {
             return pair_probe(parts, query).is_some()
@@ -550,6 +565,22 @@ impl Extractor {
                 .map(|key| (index.clone(), key))
                 .into_iter()
                 .collect();
+        }
+        if let (Source::Path(expr), SearchKind::Token | SearchKind::Reference) =
+            (&self.source, self.kind)
+        {
+            let (values, others) = path_tokens(self.kind, expr, resource, path_model, host);
+            let mut rows = token_rows(index, id, &values);
+            if self.keys_identifiers() {
+                rows.extend(
+                    others
+                        .iter()
+                        .map(|token| (index.clone(), identifier_key(token, id))),
+                );
+            } else {
+                rows.extend(token_rows(index, id, &others));
+            }
+            return rows;
         }
         let values = self.indexed_values(resource, path_model, host);
         let mut rows = match self.probe("") {
@@ -864,13 +895,25 @@ impl Extractor {
         path_model: &Model,
         host: &dyn Host,
     ) -> bool {
-        let Source::Path(expr) = &self.source else {
+        let (Source::Path(expr), SearchKind::Reference) = (&self.source, self.kind) else {
             return false;
         };
-        let (system, value) = expected.split_once('|').unwrap_or(("", expected));
-        focus_nodes(expr, resource, path_model, host)
-            .iter()
-            .any(|node| reference_identifier(node, system, value))
+        let expected = identifier_query(expected);
+        let (_, identifiers) = path_tokens(self.kind, expr, resource, path_model, host);
+        identifiers.iter().any(|token| *token == expected)
+    }
+
+    /// The range of this parameter's index that holds the resources whose reference has the
+    /// identifier `query` asks for (`owner:identifier=system|value`). `None` for a parameter that
+    /// is not a reference.
+    pub fn identifier_range(&self, query: &str) -> Option<Interval> {
+        self.keys_identifiers()
+            .then(|| identifier_interval(&identifier_query(query)))
+    }
+
+    /// Whether `keys` gives a resource a key for the identifier of each reference.
+    fn keys_identifiers(&self) -> bool {
+        self.kind == SearchKind::Reference && matches!(self.source, Source::Path(_))
     }
 
     pub fn matches(
@@ -1151,7 +1194,10 @@ fn pair_parts(parts: &[Part]) -> Option<(&Part, &Part)> {
 fn pair_probe(parts: &[Part], query: &str) -> Option<Vec<Interval>> {
     let (first, second) = pair_parts(parts)?;
     let (token, value) = query.split_once('$')?;
-    if value.contains('$') || probe_kind(Some(first.kind), token) != Probe::Token(token) {
+    if value.contains('$')
+        || names_a_system(token)
+        || probe_kind(Some(first.kind), token) != Probe::Token(token)
+    {
         return None;
     }
     let values = match second.kind {
@@ -1554,18 +1600,102 @@ fn identifier_of_type(node: &Value, system: &str, code: &str, value: &str) -> bo
     })
 }
 
-fn reference_identifier(node: &Value, system: &str, value: &str) -> bool {
-    let Some(identifier) = node.get("identifier") else {
-        return false;
+/// The value that asks a token parameter for every element of `system`, whatever its code
+/// (`[system]|`). An element is also indexed under it.
+fn system_token(system: &str) -> String {
+    format!("{system}|")
+}
+
+/// Whether `query` is a system with no code after it (`[system]|`).
+pub(crate) fn names_a_system(query: &str) -> bool {
+    query.len() > 1 && query.ends_with('|')
+}
+
+/// Adds the `system_token` of each element that `json` holds: each coding of a `CodeableConcept`,
+/// or the `Identifier`, `Coding` or `ContactPoint` itself. An element needs no code for it, and a
+/// system is added once however many elements have it.
+fn push_systems(systems: &mut Vec<String>, json: &Value) {
+    let nodes = match json.get("coding").and_then(|item| item.as_array()) {
+        Some(codings) => codings.as_slice(),
+        None => std::slice::from_ref(json),
     };
-    let actual = identifier.get("value").and_then(|item| item.as_str());
-    if actual != Some(value) {
-        return false;
+    for node in nodes {
+        let Some(system) = node.get("system").and_then(|item| item.as_str()) else {
+            continue;
+        };
+        let token = system_token(system);
+        if !system.is_empty() && !systems.contains(&token) {
+            systems.push(token);
+        }
     }
-    if system.is_empty() {
-        return true;
+}
+
+/// Adds what a search with `:identifier` can ask of a reference: the value of its identifier in any
+/// system (`|value`), the value in its own (`system|value`), and the system alone (`system|`).
+fn push_identifier(tokens: &mut Vec<String>, node: &Value) {
+    let Some(identifier) = node.get("identifier") else {
+        return;
+    };
+    let text = |name: &str| {
+        identifier
+            .get(name)
+            .and_then(|item| item.as_str())
+            .filter(|text| !text.is_empty())
+    };
+    let (system, value) = (text("system"), text("value"));
+    if let Some(value) = value {
+        tokens.push(format!("|{value}"));
     }
-    identifier.get("system").and_then(|item| item.as_str()) == Some(system)
+    if let Some(system) = system {
+        tokens.push(system_token(system));
+        if let Some(value) = value {
+            tokens.push(format!("{system}|{value}"));
+        }
+    }
+}
+
+/// The value of an `:identifier` search as `push_identifier` writes it. One that names no system is
+/// for the value in any.
+fn identifier_query(query: &str) -> Cow<'_, str> {
+    if query.contains('|') {
+        Cow::Borrowed(query)
+    } else {
+        Cow::Owned(format!("|{query}"))
+    }
+}
+
+/// What a token or a reference parameter reads, from one read of the resource: its values, as
+/// `path_strings` gives them, and what else a search can ask of the same elements. That is the
+/// system alone for a token (`push_systems`), and the identifier for a reference
+/// (`push_identifier`).
+fn path_tokens(
+    kind: SearchKind,
+    expr: &Expr,
+    resource: &Value,
+    path_model: &Model,
+    host: &dyn Host,
+) -> (Vec<String>, Vec<String>) {
+    let mut values = Vec::new();
+    let mut others = Vec::new();
+    let mut read = |json: &Value| match kind {
+        SearchKind::Token => push_systems(&mut others, json),
+        SearchKind::Reference => push_identifier(&mut others, json),
+        _ => {}
+    };
+    if let Some(found) = refhir_fhirpath::member_values(expr, resource, path_model) {
+        for json in found {
+            values.extend(encode_json(kind, json));
+            read(json);
+        }
+        return (values, others);
+    }
+    for item in &eval_items(expr, resource, path_model, host) {
+        values.extend(encode_value(kind, item));
+        if let refhir_fhirpath::Value::Node { json, .. } = item {
+            read(json);
+        }
+    }
+    (values, others)
 }
 
 fn path_strings(
@@ -1624,7 +1754,17 @@ fn path_match<S: AsRef<str>>(
 ) -> bool {
     match kind {
         SearchKind::Token | SearchKind::Reference => {
-            let values = path_strings(kind, expr, resource, path_model, host);
+            let systems = kind == SearchKind::Token
+                && expected
+                    .iter()
+                    .any(|wanted| names_a_system(wanted.as_ref()));
+            let values = if systems {
+                let (mut values, systems) = path_tokens(kind, expr, resource, path_model, host);
+                values.extend(systems);
+                values
+            } else {
+                path_strings(kind, expr, resource, path_model, host)
+            };
             expected
                 .iter()
                 .any(|wanted| token_match(op, &values, wanted.as_ref()))
