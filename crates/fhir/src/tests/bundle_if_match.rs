@@ -2,7 +2,7 @@
 //!
 //! A version that no longer matches fails the entry with 412 Precondition Failed. In a
 //! transaction that fails the whole bundle and nothing is written; in a batch only that entry
-//! fails.
+//! fails. An entry that finds its resource by a search is held to the version of the one it finds.
 
 use serde_json::{json, Value};
 
@@ -11,83 +11,47 @@ use crate::error::FhirError;
 use crate::run::RunError;
 
 struct Case {
-    name: &'static str,
     bundle_type: &'static str,
     method: &'static str,
+    url: &'static str,
     stale: bool,
-    /// The status of the entry that carries `ifMatch`.
-    status: &'static str,
-    /// Whether the bundle's other entry, a POST, is written.
-    others_written: bool,
+    /// Whether the entry's `ifMatch` lets it be applied.
+    applied: bool,
 }
+
+const BY_ID: &str = "Patient/p1";
+const FOUND: &str = "Patient?identifier=http://hospital.example|mrn-p1";
+const NOT_FOUND: &str = "Patient?identifier=http://hospital.example|mrn-none";
 
 #[test]
 fn an_entry_if_match_is_checked_against_the_current_version() {
-    let cases = [
-        Case {
-            name: "transaction PUT, current version",
-            bundle_type: "transaction",
-            method: "PUT",
-            stale: false,
-            status: "200 OK",
-            others_written: true,
-        },
-        Case {
-            name: "transaction PUT, stale version",
-            bundle_type: "transaction",
-            method: "PUT",
-            stale: true,
-            status: "412 Precondition Failed",
-            others_written: false,
-        },
-        Case {
-            name: "transaction DELETE, current version",
-            bundle_type: "transaction",
-            method: "DELETE",
-            stale: false,
-            status: "204 No Content",
-            others_written: true,
-        },
-        Case {
-            name: "transaction DELETE, stale version",
-            bundle_type: "transaction",
-            method: "DELETE",
-            stale: true,
-            status: "412 Precondition Failed",
-            others_written: false,
-        },
-        Case {
-            name: "batch PUT, current version",
-            bundle_type: "batch",
-            method: "PUT",
-            stale: false,
-            status: "200 OK",
-            others_written: true,
-        },
-        Case {
-            name: "batch PUT, stale version",
-            bundle_type: "batch",
-            method: "PUT",
-            stale: true,
-            status: "412 Precondition Failed",
-            others_written: true,
-        },
-        Case {
-            name: "batch DELETE, stale version",
-            bundle_type: "batch",
-            method: "DELETE",
-            stale: true,
-            status: "412 Precondition Failed",
-            others_written: true,
-        },
-    ];
-    for case in cases {
-        check(&case);
+    for bundle_type in ["transaction", "batch"] {
+        for method in ["PUT", "DELETE"] {
+            for (url, stale, applied) in [
+                (BY_ID, false, true),
+                (BY_ID, true, false),
+                (FOUND, false, true),
+                (FOUND, true, false),
+                // Nothing is there to be at the version, so a PUT does not create it.
+                (NOT_FOUND, false, false),
+            ] {
+                check(&Case {
+                    bundle_type,
+                    method,
+                    url,
+                    stale,
+                    applied,
+                });
+            }
+        }
     }
 }
 
 fn check(case: &Case) {
-    let name = case.name;
+    let name = format!(
+        "{} {} {}, stale: {}",
+        case.bundle_type, case.method, case.url, case.stale
+    );
     let harness = ready();
     apply(
         &harness,
@@ -104,11 +68,19 @@ fn check(case: &Case) {
         format!("W/\"{version}\"")
     };
     let mut target = json!({
-        "request": {"method": case.method, "url": "Patient/p1", "ifMatch": tag}
+        "request": {"method": case.method, "url": case.url, "ifMatch": tag}
     });
     if case.method == "PUT" {
         target["resource"] = patient("p1", true, "Changed");
+        if case.url != BY_ID {
+            target["resource"].as_object_mut().unwrap().remove("id");
+        }
     }
+    let expected = match (case.applied, case.method) {
+        (false, _) => "412 Precondition Failed",
+        (true, "PUT") => "200 OK",
+        (true, _) => "204 No Content",
+    };
     let bundle = json!({
         "resourceType": "Bundle",
         "type": case.bundle_type,
@@ -121,7 +93,7 @@ fn check(case: &Case) {
     let status = match run_op(&harness, &path, &json!({"resource": bundle})) {
         Ok(result) => {
             let entry = &result.value["entry"][0]["response"];
-            if case.status.starts_with("412") {
+            if !case.applied {
                 assert_eq!(
                     entry["outcome"]["resourceType"], "OperationOutcome",
                     "{name}: {entry}"
@@ -135,11 +107,10 @@ fn check(case: &Case) {
         }
         Err(err) => panic!("{name}: {err}"),
     };
-    assert_eq!(status, case.status, "{name}");
+    assert_eq!(status, expected, "{name}");
 
-    let written = !case.stale;
     let current = run_op(&harness, "Patient/read", &json!({"id": "p1"}));
-    match (case.method, written) {
+    match (case.method, case.applied) {
         ("PUT", true) => assert_eq!(
             current.unwrap().value["name"][0]["family"],
             "Changed",
@@ -152,11 +123,11 @@ fn check(case: &Case) {
             assert_eq!(current["meta"]["versionId"], version, "{name}");
         }
     }
-    assert_eq!(
-        family_count(&harness, "Other") == 1,
-        case.others_written,
-        "{name}"
-    );
+    let changed = u64::from(case.applied && case.method == "PUT");
+    assert_eq!(family_count(&harness, "Changed"), changed, "{name}");
+    // The bundle's other entry, a POST, goes with it in a transaction and by itself in a batch.
+    let other = u64::from(case.applied || case.bundle_type == "batch");
+    assert_eq!(family_count(&harness, "Other"), other, "{name}");
 }
 
 fn family_count(harness: &Harness, family: &str) -> u64 {

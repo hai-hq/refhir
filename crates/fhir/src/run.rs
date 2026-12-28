@@ -627,7 +627,7 @@ fn dispatch_inner(
             Ok(value)
         }
         "conditional-update" => {
-            ops::Preconditions::none_by_search(args)?;
+            let when = ops::Preconditions::by_search(args)?;
             let resource = crate::sdc::prepare_store(tx, catalog, args, resource_arg(args)?)?;
             let (value, status) = ops::conditional_update(
                 tx,
@@ -637,12 +637,13 @@ fn dispatch_inner(
                 args.get("query")
                     .and_then(|value| value.as_str())
                     .unwrap_or(""),
+                &when,
             )?;
             set_status(status);
             Ok(value)
         }
         "conditional-delete" => {
-            ops::Preconditions::none_by_search(args)?;
+            let when = ops::Preconditions::by_search(args)?;
             ops::conditional_delete(
                 tx,
                 catalog,
@@ -650,6 +651,7 @@ fn dispatch_inner(
                 args.get("query")
                     .and_then(|value| value.as_str())
                     .unwrap_or(""),
+                &when,
             )
         }
         "vread" => {

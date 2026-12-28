@@ -178,6 +178,12 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
 - **An `If-Match` that cannot be read refuses the write.** One that is not ASCII, and an `ifMatch`
   that is not a string in a Bundle or over `/sync`, were ignored, so the write went ahead at any
   version. Now it is a `400`, and nothing is written.
+- **A conditional update or delete with `If-Match` changes only the version it names.** On
+  `PUT [type]?...` and `DELETE [type]?...`, the header, a Bundle entry's `request.ifMatch`, and the
+  `ifMatch` of a `/sync` mutation were ignored, so the write changed what the search found at any
+  version. Now it answers `412` and writes nothing when that resource is at another version. A search
+  that finds none is a `412` as well: an update with `If-Match` creates nothing, and a delete with it
+  is no longer a `404`. See [Interactions](docs/fhir-api.md#interactions).
 - **A replica refuses an `X-Refhir-Assumptions` header that is not ASCII.** It sent the write to the
   primary without the header, and the primary wrote it with nothing checked. Now the replica answers
   `400`, as the primary does.

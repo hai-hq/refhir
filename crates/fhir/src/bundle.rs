@@ -560,11 +560,11 @@ fn conditional_entry(
     let resource = entry.get("resource").cloned().unwrap_or(Value::Null);
     match method {
         "POST" | "PUT" => {
-            ops::Preconditions::none_by_search(&entry["request"])?;
+            let when = ops::Preconditions::by_search(&entry["request"])?;
             let assigned = entry.get(ASSIGNED).and_then(|value| value.as_str());
             let resource = crate::sdc::prepare_store(tx, catalog, args, resource)?;
             let (updated, status) =
-                ops::conditional_update_with(tx, catalog, model, resource, query, assigned)?;
+                ops::conditional_update_with(tx, catalog, model, resource, query, &when, assigned)?;
             let code = if status == 201 {
                 "201 Created"
             } else {
@@ -581,8 +581,8 @@ fn conditional_entry(
             }))
         }
         "DELETE" => {
-            ops::Preconditions::none_by_search(&entry["request"])?;
-            ops::conditional_delete(tx, catalog, model, query)?;
+            let when = ops::Preconditions::by_search(&entry["request"])?;
+            ops::conditional_delete(tx, catalog, model, query, &when)?;
             Ok(json!({"response": {"status": "204 No Content"}}))
         }
         "GET" => {
@@ -910,6 +910,7 @@ fn batch_call(method: &str, url: &str, entry: &Value) -> Result<(String, Value),
             json!({
                 "resource": resource.unwrap_or(Value::Null),
                 "query": query,
+                "ifMatch": given("ifMatch"),
                 "ifNoneMatch": given("ifNoneMatch")
             }),
         )),
@@ -924,7 +925,11 @@ fn batch_call(method: &str, url: &str, entry: &Value) -> Result<(String, Value),
         )),
         "DELETE" if !query.is_empty() => Ok((
             format!("{type_name}/conditional-delete"),
-            json!({"query": query, "ifNoneMatch": given("ifNoneMatch")}),
+            json!({
+                "query": query,
+                "ifMatch": given("ifMatch"),
+                "ifNoneMatch": given("ifNoneMatch")
+            }),
         )),
         "DELETE" => Ok((
             format!("{type_name}/delete"),
