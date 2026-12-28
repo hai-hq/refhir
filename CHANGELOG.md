@@ -315,6 +315,12 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   matched, although the same `GET` found the Patients. The same was true of `/Patient?active=true`.
   The scopes of the token that writes a Subscription were checked for the decoded criteria, and are
   now checked for exactly what is matched.
+- **A search in a new tenant on Postgres no longer takes minutes.** Until Postgres next counts the rows
+  of a table (`ANALYZE`), a tenant made since the last count is not in its statistics. Postgres then
+  expected it to have no rows, and could read everything the tenant had for each key a search wanted, or
+  a type's whole log for each record that was read. The statements that requests run most now plan for a
+  tenant of the average size, and the one behind a search reads each index once and looks each record up
+  by its id. Tenants that are counted get faster answers too. No setting or stored data changes.
 - **A write with `If-None-Match: *` does not replace a resource that is there.** The header, and a
   Bundle entry's `request.ifNoneMatch`, were ignored, so a client that asked to create a resource
   only if nothing had its id wrote over the one that did. Now such a `PUT` answers `412` and writes
