@@ -9,7 +9,7 @@ use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use futures_util::{SinkExt, StreamExt};
@@ -29,6 +29,7 @@ use tower::ServiceExt;
 
 use crate::app;
 use crate::mcp_tests::{Client, Events, Modern};
+use crate::sync::HOLD_BACK;
 use crate::tests::{connect, next_json, patient, send as send_http};
 
 type Socket =
@@ -331,6 +332,14 @@ async fn follow(socket: &mut Socket, mut seen: usize, all: usize) -> usize {
     updates
 }
 
+/// A client is told at once, then no more often than `HOLD_BACK` while its query is overtaken, and
+/// of the last commit. How many of a burst that is depends on how fast the machine runs the query.
+fn assert_held_back(told: usize, began: Instant) {
+    let took = began.elapsed();
+    let most = 2 + took.as_millis() / HOLD_BACK.as_millis();
+    assert!(told as u128 <= most, "told {told} times in {took:?}");
+}
+
 /// Has every run of a query on `served` overtaken by a commit on `primary`, as often as the
 /// counter it gives back says. The commits add the patients of [`after`] in order.
 fn overtake_every_run(
@@ -375,13 +384,15 @@ async fn survives_a_burst(
     let mut socket = serve(&store, &served, &catalog).await;
     let (left, made) = overtake_every_run(&store, &served, &primary, &catalog);
 
+    let began = Instant::now();
     left.store(COMMITS, Ordering::SeqCst);
     open(&mut socket).await;
     let updates = follow(&mut socket, 0, COMMITS).await;
-    assert!(updates < COMMITS, "{updates} results for {COMMITS} commits");
+    assert_held_back(updates, began);
     store.quiet().await;
 
     // One commit wakes the open query, and the rest overtake its runs.
+    let began = Instant::now();
     let n = made.fetch_add(1, Ordering::SeqCst);
     left.store(COMMITS, Ordering::SeqCst);
     OVERTAKING.set(true);
@@ -391,7 +402,7 @@ async fn survives_a_burst(
         served.refresh().unwrap();
     }
     let updates = follow(&mut socket, COMMITS, 2 * COMMITS + 1).await;
-    assert!(updates < COMMITS, "{updates} results for {COMMITS} commits");
+    assert_held_back(updates, began);
     store.quiet().await;
 
     // It is a live query like any other again.
@@ -525,19 +536,21 @@ async fn a_watched_resource_survives_commits_that_overtake_every_run_of_it() {
     let mut client = Modern::new(&app, None);
     let (left, made) = overtake_every_run(&store, &db, &db, &catalog);
 
+    let began = Instant::now();
     left.store(COMMITS, Ordering::SeqCst);
     let mut events = events(&mut client).await;
     let told = follow_events(&mut events, 0, COMMITS).await;
-    assert!(told < COMMITS, "{told} events for {COMMITS} commits");
+    assert_held_back(told, began);
     store.quiet().await;
 
+    let began = Instant::now();
     let n = made.fetch_add(1, Ordering::SeqCst);
     left.store(COMMITS, Ordering::SeqCst);
     OVERTAKING.set(true);
     admit(&db, &catalog, &format!("p{n:02}"));
     OVERTAKING.set(false);
     let told = follow_events(&mut events, COMMITS, 2 * COMMITS + 1).await;
-    assert!(told < COMMITS, "{told} events for {COMMITS} commits");
+    assert_held_back(told, began);
     store.quiet().await;
 }
 

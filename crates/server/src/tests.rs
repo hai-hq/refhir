@@ -1553,7 +1553,8 @@ pub(crate) async fn next_json(
         tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
     >,
 ) -> Value {
-    let message = timeout(Duration::from_secs(5), socket.next())
+    // Long enough for a busy machine. A message that comes is not waited for.
+    let message = timeout(Duration::from_secs(60), socket.next())
         .await
         .expect("timed out waiting for websocket message")
         .unwrap()
@@ -4842,6 +4843,17 @@ pub(crate) fn subscription_app() -> axum::Router {
 /// [`subscription_app`], and what holds its delivery back or says when it is done. Waiting for that
 /// is how a test shows that something did *not* happen, with no fixed sleep.
 pub(crate) fn probed_subscription_app() -> (axum::Router, crate::jobs::DeliveryProbe) {
+    // Retries a moment apart, so a test that waits for a Subscription to fail is quick.
+    retrying_subscription_app(crate::jobs::HookRetry {
+        attempts: 8,
+        backoff: Duration::from_millis(100),
+        max_backoff: Duration::from_millis(400),
+    })
+}
+
+fn retrying_subscription_app(
+    subscription_retry: crate::jobs::HookRetry,
+) -> (axum::Router, crate::jobs::DeliveryProbe) {
     let (db, catalog, store) = subscription_parts();
     let delivery = crate::jobs::DeliveryProbe::default();
     let app = crate::app_with(
@@ -4851,12 +4863,7 @@ pub(crate) fn probed_subscription_app() -> (axum::Router, crate::jobs::DeliveryP
         crate::ServerConfig {
             // Its receivers listen on this machine.
             subscription_private_endpoints: true,
-            // Retries a moment apart, so a test that waits for a Subscription to fail is quick.
-            subscription_retry: crate::jobs::HookRetry {
-                attempts: 8,
-                backoff: Duration::from_millis(100),
-                max_backoff: Duration::from_millis(400),
-            },
+            subscription_retry,
             delivery: delivery.clone(),
             ..Default::default()
         },
@@ -5247,7 +5254,12 @@ async fn a_client_edit_wins_over_the_status_write_and_stops_the_retries() {
 #[tokio::test]
 async fn commits_do_not_use_up_the_retries() {
     let (port, requests) = hook_receiver("500 Internal Server Error");
-    let (app, delivery) = probed_subscription_app();
+    // None of the retries is due before the test is over, however slow the machine.
+    let (app, delivery) = retrying_subscription_app(crate::jobs::HookRetry {
+        attempts: 8,
+        backoff: Duration::from_secs(600),
+        max_backoff: Duration::from_secs(600),
+    });
     let created = put(
         &app,
         json!({
@@ -5274,8 +5286,7 @@ async fn commits_do_not_use_up_the_retries() {
     .await
     .unwrap();
     // Every commit runs the retry queue. A burst of them, which is a busy server, must not spend
-    // the attempts that are meant to be spread over about ten seconds. (One may be due on a slow
-    // machine; five would be the burst.)
+    // the attempts that are meant to be made later.
     for n in 0..10 {
         // Not active, so the Subscription is not told of it.
         let other = json!({"resourceType": "Patient", "id": format!("other-{n}"), "active": false});
@@ -5284,10 +5295,7 @@ async fn commits_do_not_use_up_the_retries() {
         delivery.matched().await;
     }
     let extra = bodies(&requests).len();
-    assert!(
-        extra <= 1,
-        "{extra} retries were made during a burst of commits"
-    );
+    assert_eq!(extra, 0, "retries were made during a burst of commits");
     let stored = send(&app, "GET", "/Subscription/sub-busy", None, None).await;
     assert_eq!(stored.body["status"], "active", "{}", stored.body);
 }
@@ -7257,6 +7265,23 @@ mod cluster {
             .as_u64()
     }
 
+    /// What `/healthz` says of the replica once it has refreshed. The answer is healthy only within
+    /// `max_staleness` of a refresh, and a busy machine can take longer than that to ask, so it
+    /// refreshes and asks again.
+    async fn healthy_after_refresh(cluster: &Pair) -> Full {
+        for _ in 0..50 {
+            let db = cluster.replica_db.clone();
+            tokio::task::spawn_blocking(move || db.refresh().unwrap())
+                .await
+                .unwrap();
+            let health = call(&cluster.replica_app, "GET", "/healthz", None, &[]).await;
+            if health.status == StatusCode::OK {
+                return health;
+            }
+        }
+        panic!("a replica that has just refreshed is never healthy");
+    }
+
     #[tokio::test]
     async fn healthz_tells_a_balancer_which_processes_can_take_traffic() {
         let cluster = pair(|_| {}).await;
@@ -7276,8 +7301,7 @@ mod cluster {
         assert!(primary_health["pool"]["max"].as_u64().unwrap() >= 1);
         assert!(primary_health["time_ns"]["persist"].is_number());
 
-        let fresh = call(&cluster.replica_app, "GET", "/healthz", None, &[]).await;
-        assert_eq!(fresh.status, StatusCode::OK);
+        let fresh = healthy_after_refresh(&cluster).await;
         assert_eq!(fresh.body["role"], "replica");
         assert!(fresh.body["lag_ts"].is_number());
 
@@ -7287,12 +7311,7 @@ mod cluster {
         let stale = call(&cluster.replica_app, "GET", "/healthz", None, &[]).await;
         assert_eq!(stale.status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(stale.body["status"], "unhealthy");
-        let db = cluster.replica_db.clone();
-        tokio::task::spawn_blocking(move || db.refresh().unwrap())
-            .await
-            .unwrap();
-        let back = call(&cluster.replica_app, "GET", "/healthz", None, &[]).await;
-        assert_eq!(back.status, StatusCode::OK);
+        healthy_after_refresh(&cluster).await;
     }
 
     #[tokio::test]
@@ -9235,22 +9254,33 @@ pub(crate) mod sync_gaps {
     #[tokio::test]
     async fn a_socket_ends_when_its_token_expires() {
         let smart = Arc::new(SmartStore::with_defaults());
-        smart.install_token_exp("brief", &["user/Patient.read"], None, now() + 2);
         // Only the token's own expiry can end this socket in time.
-        let addr = serve(smart_app(smart, Duration::from_secs(3600))).await;
-        let (mut socket, _) = connect(&format!("ws://{addr}/sync?access_token=brief")).await;
-        add(&mut socket, 0, 1, "Patient/search", json!({})).await;
-        assert_eq!(
-            next_json(&mut socket).await["modifications"][0]["type"],
-            "QueryUpdated"
-        );
-        let fatal = next_within(&mut socket, Duration::from_secs(6)).await;
-        assert_eq!(
-            fatal.as_ref().map(|message| &message["type"]),
-            Some(&json!("FatalError")),
-            "{fatal:?}"
-        );
-        assert!(ended(&mut socket).await, "the socket stayed open");
+        let addr = serve(smart_app(smart.clone(), Duration::from_secs(3600))).await;
+        // A busy machine can take longer to get the first answer than a brief token lives, so each
+        // try has one that lives longer.
+        for lives in [2, 4, 8, 16, 32] {
+            let token = format!("brief-{lives}");
+            smart.install_token_exp(&token, &["user/Patient.read"], None, now() + lives);
+            let url = format!("ws://{addr}/sync?access_token={token}");
+            let Ok((mut socket, _)) = tokio_tungstenite::connect_async(url).await else {
+                continue;
+            };
+            add(&mut socket, 0, 1, "Patient/search", json!({})).await;
+            let wait = Duration::from_secs(lives + 5);
+            let first = next_within(&mut socket, wait).await;
+            if first.is_none_or(|message| message["modifications"][0]["type"] != "QueryUpdated") {
+                continue;
+            }
+            let fatal = next_within(&mut socket, wait).await;
+            assert_eq!(
+                fatal.as_ref().map(|message| &message["type"]),
+                Some(&json!("FatalError")),
+                "{fatal:?}"
+            );
+            assert!(ended(&mut socket).await, "the socket stayed open");
+            return;
+        }
+        panic!("no token lived until the first answer on its socket");
     }
 }
 

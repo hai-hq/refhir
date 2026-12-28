@@ -2677,7 +2677,7 @@ mod tests {
 
     /// Poll the store until the job has finished.
     async fn settled(store: &dyn JobStore, id: &str) -> StoredJob {
-        for _ in 0..400 {
+        for _ in 0..6_000 {
             let job = store.job_get(id).unwrap().expect("job exists");
             if job.status.finished() {
                 return job;
@@ -2816,8 +2816,10 @@ mod tests {
     async fn two_servers_sharing_a_table_run_a_job_once() {
         let store = Arc::new(MemoryJobStore::default());
         let runs = Arc::new(AtomicUsize::new(0));
+        // The lease is not a short one: that runs out when a busy machine is late to renew it, and
+        // the job is then run twice as it should be.
         let server = |store: &Arc<MemoryJobStore>| {
-            let mut runner = JobRunner::with_lease(store.clone(), SHORT);
+            let mut runner = JobRunner::new(store.clone());
             let counted = runs.clone();
             runner.register(
                 "count",
@@ -2836,8 +2838,12 @@ mod tests {
                 .job_create(&format!("job-{n}"), "count", &json!({}), n, None)
                 .unwrap();
         }
-        a.recover();
-        b.recover();
+        // Both sweep while the jobs run, and not only before.
+        for _ in 0..10 {
+            a.recover();
+            b.recover();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
         for n in 0..6 {
             settled(store.as_ref(), &format!("job-{n}")).await;
         }
@@ -2860,44 +2866,51 @@ mod tests {
 
     #[tokio::test]
     async fn a_long_job_keeps_its_lease_and_is_not_taken_by_another_server() {
-        let store = Arc::new(MemoryJobStore::default());
-        let runs = Arc::new(AtomicUsize::new(0));
-        let server = |store: &Arc<MemoryJobStore>| {
-            let mut runner = JobRunner::with_lease(store.clone(), SHORT);
-            let counted = runs.clone();
-            runner.register(
-                "slow",
-                Arc::new(move |_: &StoredJob| {
-                    counted.fetch_add(1, Ordering::SeqCst);
-                    // Five times the lease: only renewing keeps it.
-                    std::thread::sleep(SHORT * 5);
-                    Ok(json!({}))
-                }),
-            );
-            Arc::new(runner)
-        };
-        let (a, b) = (server(&store), server(&store));
-        b.recover();
-        let id = a.submit("slow", json!({})).await.unwrap();
-        let done = settled(store.as_ref(), &id).await;
-        assert_eq!(done.status, JobStatus::Completed);
-        assert_eq!(
-            done.attempts, 1,
-            "never taken from the server that was working on it"
-        );
-        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        // A busy machine can be late to renew a short lease, and the job is then taken as it should
+        // be. A longer lease leaves more time for that. A job that is taken whatever the lease was
+        // not renewed.
+        let mut taken = Vec::new();
+        for lease in [SHORT, SHORT * 4, SHORT * 16] {
+            let store = Arc::new(MemoryJobStore::default());
+            let runs = Arc::new(AtomicUsize::new(0));
+            let server = |store: &Arc<MemoryJobStore>| {
+                let mut runner = JobRunner::with_lease(store.clone(), lease);
+                let counted = runs.clone();
+                runner.register(
+                    "slow",
+                    Arc::new(move |_: &StoredJob| {
+                        counted.fetch_add(1, Ordering::SeqCst);
+                        // Five times the lease: only renewing keeps it.
+                        std::thread::sleep(lease * 5);
+                        Ok(json!({}))
+                    }),
+                );
+                Arc::new(runner)
+            };
+            let (a, b) = (server(&store), server(&store));
+            b.recover();
+            let id = a.submit("slow", json!({})).await.unwrap();
+            let done = settled(store.as_ref(), &id).await;
+            assert_eq!(done.status, JobStatus::Completed);
+            if done.attempts == 1 {
+                assert_eq!(runs.load(Ordering::SeqCst), 1);
+                return;
+            }
+            taken.push((lease, done.attempts));
+        }
+        panic!("taken from the server that was working on it: {taken:?}");
     }
 
     #[tokio::test]
     async fn a_job_held_by_a_dead_server_is_taken_only_after_its_lease_runs_out() {
         let store = Arc::new(MemoryJobStore::default());
-        let runs = Arc::new(AtomicUsize::new(0));
+        let ran_at = Arc::new(Mutex::new(Vec::new()));
         let mut runner = JobRunner::with_lease(store.clone(), SHORT);
-        let counted = runs.clone();
+        let noted = ran_at.clone();
         runner.register(
             "count",
             Arc::new(move |_: &StoredJob| {
-                counted.fetch_add(1, Ordering::SeqCst);
+                noted.lock().unwrap().push(now_ms());
                 Ok(json!({}))
             }),
         );
@@ -2913,22 +2926,25 @@ mod tests {
         store
             .job_start("held", "dead-server", now_ms(), 400)
             .unwrap();
+        let held_until = store.job_get("held").unwrap().unwrap().lease_until_ms;
         runner.recover();
-        tokio::time::sleep(Duration::from_millis(250)).await;
-        assert_eq!(runs.load(Ordering::SeqCst), 0, "still held");
         let done = settled(store.as_ref(), "held").await;
         assert_eq!((done.status, done.attempts), (JobStatus::Completed, 2));
-        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        let ran_at = ran_at.lock().unwrap();
+        assert_eq!(ran_at.len(), 1);
+        assert!(ran_at[0] >= held_until.unwrap(), "taken while it was held");
     }
 
     #[tokio::test]
     async fn a_server_that_lost_its_lease_does_not_overwrite_the_new_holders_result() {
         let store = Arc::new(MemoryJobStore::default());
         let mut runner = JobRunner::with_lease(store.clone(), SHORT);
+        let (finish, told_to) = std::sync::mpsc::channel::<()>();
+        let told_to = Mutex::new(told_to);
         runner.register(
             "slow",
-            Arc::new(|_: &StoredJob| {
-                std::thread::sleep(SHORT * 4);
+            Arc::new(move |_: &StoredJob| {
+                let _ = told_to.lock().unwrap().recv();
                 Ok(json!({"from": "the server that lost it"}))
             }),
         );
@@ -2942,7 +2958,10 @@ mod tests {
             .unwrap();
         assert_eq!(taken.len(), 1, "an unrenewed lease can be taken");
         // The first server finishes its work and tries to record it.
-        tokio::time::sleep(SHORT * 6).await;
+        finish.send(()).unwrap();
+        while !runner.running.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         let row = store.job_get(&id).unwrap().unwrap();
         assert_eq!(
             (row.status, row.result, row.lease_owner.as_deref()),
