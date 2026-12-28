@@ -1,6 +1,7 @@
 //! `pr` in a `_filter` finds the resources that have a value (`pr true`) or have none (`pr false`),
 //! on SQLite and on Postgres, alone and inside `and`, `or` and `not`. `:missing` asks the opposite
-//! question with the same two words, so each is held to its own answer here.
+//! question with the same two words, so each is held to its own answer here. So is the order in
+//! which `and` and `or` are read.
 //!
 //! The Postgres test runs against the server named by `REFHIR_TEST_POSTGRES_URL`. It is skipped
 //! when that is not set, and fails when `REFHIR_REQUIRE_POSTGRES` is.
@@ -16,7 +17,8 @@ use refhir_sqlite::SqlitePersistence;
 use serde_json::{json, Value};
 
 /// Two people with a phone and two without: `email` has a `telecom` that is not a phone, so
-/// `phone` has no value there though the element does.
+/// `phone` has no value there though the element does. One is active, one is not, and the other two
+/// do not say.
 fn people() -> Vec<Value> {
     let person = |id: &str, gender: &str, telecom: Value| {
         let mut person = json!({
@@ -34,14 +36,17 @@ fn people() -> Vec<Value> {
         json!([{"system": "phone", "value": "+2348030000001"}]),
     );
     born["birthDate"] = json!("1990-04-02");
+    born["active"] = json!(true);
+    let mut inactive = person(
+        "phone-m",
+        "male",
+        json!([{"system": "phone", "value": "+2348030000002"}]),
+    );
+    inactive["active"] = json!(false);
     vec![
         json!({"resourceType": "Patient", "id": "p1"}),
         born,
-        person(
-            "phone-m",
-            "male",
-            json!([{"system": "phone", "value": "+2348030000002"}]),
-        ),
+        inactive,
         person(
             "email-f",
             "female",
@@ -90,6 +95,24 @@ const CASES: &[(&str, &str, &[&str])] = &[
         "_filter",
         "gender eq male and not(phone pr true)",
         &["none-m"],
+    ),
+    // `and` and `or` are read left to right, neither before the other (R4): this is
+    // `(true or false) and no value`, which nobody is.
+    (
+        "_filter",
+        "active eq true or active eq false and active pr false",
+        &[],
+    ),
+    (
+        "_filter",
+        "active eq true or (active eq false and active pr false)",
+        &["phone-f"],
+    ),
+    // Left to right, not right to left, which would find `phone-f` alone.
+    (
+        "_filter",
+        "active eq true and phone pr true or gender eq male",
+        &["none-m", "phone-f", "phone-m"],
     ),
     ("phone:missing", "true", &["email-f", "none-m"]),
     ("phone:missing", "false", &["phone-f", "phone-m"]),

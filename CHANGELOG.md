@@ -452,6 +452,12 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   comparisons of such quantities gave wrong answers. With canonical quantity search (above), a
   search in `mg/dL` also found values in `g/L` that are smaller. A database indexed by an earlier
   build of this release holds wrong quantity keys: build it again.
+- **`and` and `or` in a `_filter` are read left to right.** `and` was read before `or`, and R4 gives
+  neither precedence. So `active eq true or active eq false and active pr false` is
+  `(active eq true or active eq false) and active pr false`, which matches nothing, and no longer
+  finds the active Patients. **The answer of a filter that mixes `and` and `or` without parentheses
+  changes** when an `and` comes after an `or`. That holds for a search, a Subscription's criteria
+  and a live query: add parentheses to keep the old answer. Parentheses group as before.
 - **`pr` in a `_filter` answers the right way round.** `RelatedPerson?_filter=phone pr true` found the
   people without a phone, and `phone pr false` those with one. Now `pr true` finds the resources that
   have a value and `pr false` those that have none, as R4 says. **The answer to every `pr` changes**, so

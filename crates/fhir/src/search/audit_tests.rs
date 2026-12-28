@@ -64,9 +64,11 @@ fn a_search_that_asks_too_much_of_one_request_is_refused() {
     let harness = harness(minir4_dir());
     let long = format!("name eq {}", "a".repeat(5000));
     let deep = format!("{}name eq a{}", "(".repeat(40), ")".repeat(40));
+    let deep_not = deep.replace('(', "not(");
     for (args, expected) in [
         (json!({"_filter": long}), "longer than"),
         (json!({"_filter": deep}), "deeper than"),
+        (json!({"_filter": deep_not}), "deeper than"),
         (json!({"_offset": "100001"}), "past match"),
         (
             json!({"_has:Observation:subject:_has:Observation:subject:_has:Observation:subject:_has:Observation:subject:_has:Observation:subject:code": "x"}),

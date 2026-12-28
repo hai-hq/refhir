@@ -439,6 +439,8 @@ A history of a resource, of a type, or of the server comes in pages, newest firs
 - `_revinclude=*` is a `400`: name the parameter that points at the match. The escapes `\$` and
   `\|` in a search value are not interpreted.
 - An unknown search parameter is a `400`, not silently ignored.
+- `and` and `or` in a `_filter` are read left to right, with no precedence between them, as R4 says:
+  `a or b and c` is `(a or b) and c`. Use parentheses to group another way.
 - **A control the server cannot apply is refused too, and never shown as if it had been.** The
   `self` link of a search holds what the server used. So `_sort=bogus` (no such parameter) is a
   `400` that names the term. So is `_sort` by a number, quantity, or age parameter (the server

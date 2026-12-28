@@ -1662,9 +1662,11 @@ fn open_reference(name: &str, id: &str, types: usize) -> FhirError {
 /// A `_filter` comparison reads an id as a plain parameter does, so it is refused the same way.
 fn check_filter_ids(model: &ResourceModel, filter: &Filter) -> Result<(), FhirError> {
     match filter {
-        Filter::And(parts) | Filter::Or(parts) => parts
-            .iter()
-            .try_for_each(|part| check_filter_ids(model, part)),
+        Filter::Joined(first, rest) => {
+            check_filter_ids(model, first)?;
+            rest.iter()
+                .try_for_each(|(_, part)| check_filter_ids(model, part))
+        }
         Filter::Not(part) => check_filter_ids(model, part),
         Filter::Cmp { name, op, value } => {
             if let Some(param) = model
@@ -4594,8 +4596,10 @@ fn query_url(
 
 #[derive(Debug)]
 pub(crate) enum Filter {
-    And(Vec<Filter>),
-    Or(Vec<Filter>),
+    /// Filters joined by `and` and `or`, with no precedence between the two: R4 reads them left to
+    /// right, so each one joins the answer of all that come before it. They are a list and not a
+    /// tree of pairs, so that only parentheses add depth, which `MAX_FILTER_DEPTH` limits.
+    Joined(Box<Filter>, Vec<(Join, Filter)>),
     Not(Box<Filter>),
     Cmp {
         name: String,
@@ -4610,6 +4614,12 @@ const MAX_FILTER_LEN: usize = 4096;
 /// Deepest nesting of parentheses in a `_filter` expression.
 const MAX_FILTER_DEPTH: usize = 32;
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Join {
+    And,
+    Or,
+}
+
 pub(crate) fn parse_filter(input: &str) -> Result<Filter, String> {
     if input.len() > MAX_FILTER_LEN {
         return Err(format!("_filter is longer than {MAX_FILTER_LEN} bytes"));
@@ -4620,7 +4630,7 @@ pub(crate) fn parse_filter(input: &str) -> Result<Filter, String> {
         pos: 0,
         depth: 0,
     };
-    let filter = parser.parse_or()?;
+    let filter = parser.parse_joined()?;
     if parser.pos != parser.tokens.len() {
         return Err("invalid _filter".into());
     }
@@ -4634,27 +4644,23 @@ struct FilterParser {
 }
 
 impl FilterParser {
-    fn parse_or(&mut self) -> Result<Filter, String> {
-        let mut parts = vec![self.parse_and()?];
-        while self.eat("or") {
-            parts.push(self.parse_and()?);
+    fn parse_joined(&mut self) -> Result<Filter, String> {
+        let first = self.parse_primary()?;
+        let mut rest = Vec::new();
+        loop {
+            let join = if self.eat("and") {
+                Join::And
+            } else if self.eat("or") {
+                Join::Or
+            } else {
+                break;
+            };
+            rest.push((join, self.parse_primary()?));
         }
-        if parts.len() == 1 {
-            Ok(parts.pop().expect("part"))
+        if rest.is_empty() {
+            Ok(first)
         } else {
-            Ok(Filter::Or(parts))
-        }
-    }
-
-    fn parse_and(&mut self) -> Result<Filter, String> {
-        let mut parts = vec![self.parse_primary()?];
-        while self.eat("and") {
-            parts.push(self.parse_primary()?);
-        }
-        if parts.len() == 1 {
-            Ok(parts.pop().expect("part"))
-        } else {
-            Ok(Filter::And(parts))
+            Ok(Filter::Joined(Box::new(first), rest))
         }
     }
 
@@ -4670,7 +4676,7 @@ impl FilterParser {
                     "_filter nests parentheses deeper than {MAX_FILTER_DEPTH}"
                 ));
             }
-            let inner = self.parse_or()?;
+            let inner = self.parse_joined()?;
             if !self.eat(")") {
                 return Err("invalid _filter".into());
             }
@@ -4710,8 +4716,9 @@ pub(crate) fn filter_comparisons<'a>(
     found: &mut Vec<(&'a str, &'a str, &'a str)>,
 ) {
     match filter {
-        Filter::And(parts) | Filter::Or(parts) => {
-            for part in parts {
+        Filter::Joined(first, rest) => {
+            filter_comparisons(first, found);
+            for (_, part) in rest {
                 filter_comparisons(part, found);
             }
         }
@@ -4774,12 +4781,14 @@ fn eval_filter_expr(
     host: &TxHost<'_>,
 ) -> bool {
     match filter {
-        Filter::And(parts) => parts
-            .iter()
-            .all(|part| eval_filter_expr(part, catalog, model, resource, host)),
-        Filter::Or(parts) => parts
-            .iter()
-            .any(|part| eval_filter_expr(part, catalog, model, resource, host)),
+        Filter::Joined(first, rest) => {
+            let matches = |part| eval_filter_expr(part, catalog, model, resource, host);
+            rest.iter()
+                .fold(matches(first), |so_far, (join, part)| match join {
+                    Join::And => so_far && matches(part),
+                    Join::Or => so_far || matches(part),
+                })
+        }
         Filter::Not(part) => !eval_filter_expr(part, catalog, model, resource, host),
         Filter::Cmp { name, op, value } => model
             .ready_param(name)
