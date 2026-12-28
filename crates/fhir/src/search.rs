@@ -10,7 +10,9 @@ use serde_json::{json, Value};
 
 use crate::catalog::{Catalog, ReferencePolicy, ResourceModel};
 use crate::error::FhirError;
-use crate::extract::{date_sort_key, Bound, Probe, ReferenceId, SearchKind, Sorting};
+use crate::extract::{
+    date_sort_key, present_operand, Bound, Probe, ReferenceId, SearchKind, Sorting,
+};
 use crate::ops::decorate;
 use crate::resolve::TxHost;
 use crate::spatial::Near;
@@ -1205,11 +1207,12 @@ fn check_clause(
                 let Some(found) = model.ready_param(param) else {
                     continue;
                 };
-                let modifier = (op == "pr").then_some("missing");
-                found
-                    .extractor
-                    .check_value(modifier, text)
-                    .map_err(|reason| (text.to_string(), format!("in {param}: {reason}")))?;
+                let read = if op == "pr" {
+                    present_operand(text).map(|_| ())
+                } else {
+                    found.extractor.check_value(None, text)
+                };
+                read.map_err(|reason| (text.to_string(), format!("in {param}: {reason}")))?;
             }
             Ok(())
         }
@@ -1529,6 +1532,7 @@ fn check_filter_ids(model: &ResourceModel, filter: &Filter) -> Result<(), FhirEr
         Filter::And(parts) | Filter::Or(parts) => parts
             .iter()
             .try_for_each(|part| check_filter_ids(model, part)),
+        Filter::Not(part) => check_filter_ids(model, part),
         Filter::Cmp { name, op, value } => {
             if let Some(param) = model
                 .ready_param(name)
@@ -4130,6 +4134,7 @@ fn query_url(
 pub(crate) enum Filter {
     And(Vec<Filter>),
     Or(Vec<Filter>),
+    Not(Box<Filter>),
     Cmp {
         name: String,
         op: String,
@@ -4178,6 +4183,10 @@ impl FilterParser {
     }
 
     fn parse_primary(&mut self) -> Result<Filter, String> {
+        // R4 writes it `not(filter)`. Without the parenthesis, `not` is the name of a parameter.
+        if self.tokens.get(self.pos + 1).map(String::as_str) == Some("(") && self.eat("not") {
+            return Ok(Filter::Not(Box::new(self.parse_primary()?)));
+        }
         if self.eat("(") {
             let inner = self.parse_or()?;
             if !self.eat(")") {
@@ -4223,6 +4232,7 @@ pub(crate) fn filter_comparisons<'a>(
                 filter_comparisons(part, found);
             }
         }
+        Filter::Not(part) => filter_comparisons(part, found),
         Filter::Cmp { name, op, value } => found.push((name, op, value)),
     }
 }
@@ -4300,6 +4310,7 @@ fn eval_filter_expr(
         Filter::Or(parts) => parts
             .iter()
             .any(|part| eval_filter_expr(part, catalog, model, resource, host)),
+        Filter::Not(part) => !eval_filter_expr(part, catalog, model, resource, host),
         Filter::Cmp { name, op, value } => model
             .ready_param(name)
             .map(|param| {

@@ -240,6 +240,7 @@ async fn a_search_by_what_the_view_hides_is_refused() {
         "/Observation?code:text=son&_deidentify=true",
         "/Patient?_has:Observation:subject:code:text=son&_deidentify=true",
         "/Patient?_content=Quixote&_deidentify=true",
+        "/Patient?_filter=not(name%20co%20Quixote)&_deidentify=true",
     ] {
         let refused = send(&app, "GET", uri, None, None).await;
         assert_eq!(

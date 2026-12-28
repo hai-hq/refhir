@@ -745,7 +745,11 @@ impl Extractor {
         host: &dyn Host,
     ) -> bool {
         match modifier {
-            "missing" => self.matches_op(resource, "pr", expected, path_model, host),
+            "missing" => match expected {
+                "true" => !self.has_value(resource, path_model, host),
+                "false" => self.has_value(resource, path_model, host),
+                _ => false,
+            },
             "exact" => self.exact_match(resource, expected, path_model, host),
             "contains" => self.contains_match(resource, expected, path_model, host),
             "not" => !self.matches(resource, expected, path_model, host),
@@ -931,8 +935,9 @@ impl Extractor {
         host: &dyn Host,
     ) -> bool {
         if op == "pr" {
-            let present = self.has_value(resource, path_model, host);
-            return (expected == "true" && !present) || (expected == "false" && present);
+            // Whether there is a value, so the opposite of `:missing` with the same operand.
+            return present_operand(expected)
+                .is_ok_and(|wanted| self.has_value(resource, path_model, host) == wanted);
         }
         match &self.source {
             Source::Filter | Source::Query => false,
@@ -2309,6 +2314,18 @@ fn check_missing(value: &str) -> Result<(), String> {
     match value {
         "true" | "false" => Ok(()),
         _ => Err("expected true or false after :missing".into()),
+    }
+}
+
+/// What `pr` in a `_filter` asks for: `true` for a resource that has a value, `false` for one that
+/// has none. R4 says the values of a filter are never case sensitive.
+pub(crate) fn present_operand(value: &str) -> Result<bool, String> {
+    if value.eq_ignore_ascii_case("true") {
+        Ok(true)
+    } else if value.eq_ignore_ascii_case("false") {
+        Ok(false)
+    } else {
+        Err("expected true or false after pr".into())
     }
 }
 

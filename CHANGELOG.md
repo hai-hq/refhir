@@ -101,6 +101,9 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   switch is off by default, and with it off nothing changes. When it is turned on, the server
   builds the rows at start
   ([Searching text](docs/fhir-api.md#searching-text)).
+- **A `_filter` can say `not`.** `Patient?_filter=active eq true and not(phone pr true)` finds the
+  active Patients without a phone. The parentheses are part of the R4 grammar. Before, a filter with
+  `not(…)` was a `400`.
 
 ### Changed
 
@@ -202,6 +205,12 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   comparisons of such quantities gave wrong answers. With canonical quantity search (above), a
   search in `mg/dL` also found values in `g/L` that are smaller. A database indexed by an earlier
   build of this release holds wrong quantity keys: build it again.
+- **`pr` in a `_filter` answers the right way round.** `RelatedPerson?_filter=phone pr true` found the
+  people without a phone, and `phone pr false` those with one. Now `pr true` finds the resources that
+  have a value and `pr false` those that have none, as R4 says. **The answer to every `pr` changes**, so
+  a search, a Subscription's criteria or a live query that was written the wrong way round to get the
+  right answer must swap `true` and `false`. `pr TRUE` is read too, since R4 says that case does not
+  matter in a filter's values. `:missing` was right and is as before.
 - **`component-value-quantity` finds a blood pressure.** On an `Observation` with two or more
   components, the search found nothing. The expression `Observation.component.value as Quantity`
   failed on more than one value. A search expression now applies `as` to each value. This also
