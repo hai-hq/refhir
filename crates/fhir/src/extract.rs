@@ -318,10 +318,11 @@ impl Extractor {
         match &self.source {
             Source::Composite { parts, .. } => match pair_probe(parts, query) {
                 Some(intervals) => Probe::Pairs(intervals),
-                None => {
-                    let first = query.split('$').next().unwrap_or(query);
-                    probe_kind(parts.first().map(|part| part.kind), first)
-                }
+                None => match parts.first().map(|part| part.kind) {
+                    // `keys` writes no row for a first component of these, so no range holds it.
+                    Some(SearchKind::Number | SearchKind::Quantity) => Probe::Scan,
+                    kind => probe_kind(kind, query.split('$').next().unwrap_or(query)),
+                },
             },
             Source::Near => match Near::parse(query).and_then(|near| near.cells()) {
                 Some(cells) => Probe::Cells {
