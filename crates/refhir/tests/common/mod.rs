@@ -214,3 +214,20 @@ pub fn database_of_an_ordinary_role(admin: &str, tag: &str) -> (TestDatabase, St
     let url = refhir_postgres::test_support::as_ordinary_role(&database.url);
     (database, url)
 }
+
+const SUBSCRIPTION_SD: &str = r#"{"resourceType":"StructureDefinition","url":"http://example.org/StructureDefinition/Subscription","name":"Subscription","status":"active","kind":"resource","abstract":false,"type":"Subscription","fhirVersion":"4.0.1","derivation":"specialization","snapshot":{"element":[{"path":"Subscription","min":0,"max":"*"},{"path":"Subscription.status","min":0,"max":"1","type":[{"code":"code"}]},{"path":"Subscription.criteria","min":0,"max":"1","type":[{"code":"string"}]},{"path":"Subscription.error","min":0,"max":"1","type":[{"code":"string"}]},{"path":"Subscription.channel","min":0,"max":"1","type":[{"code":"BackboneElement"}]},{"path":"Subscription.channel.type","min":0,"max":"1","type":[{"code":"code"}]},{"path":"Subscription.channel.endpoint","min":0,"max":"1","type":[{"code":"url"}]},{"path":"Subscription.channel.payload","min":0,"max":"1","type":[{"code":"code"}]},{"path":"Subscription.channel.header","min":0,"max":"*","type":[{"code":"string"}]}]}}"#;
+
+/// Writes a FHIR package with the Subscription type into `dir`.
+pub fn subscription_types(dir: &Path) {
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::write(
+        dir.join("package.json"),
+        r#"{"name":"example.subscriptions","version":"1.0.0","fhirVersion":"4.0.1"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("StructureDefinition-Subscription.json"),
+        SUBSCRIPTION_SD,
+    )
+    .unwrap();
+}

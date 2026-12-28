@@ -22,6 +22,7 @@ func main() {
 	base := flag.String("url", "http://127.0.0.1:8080", "ReFHIR HTTP origin")
 	dir := flag.String("dir", defaultDataDir(), "directory of .json files (recursive)")
 	token := flag.String("token", "", "optional bearer token (SMART)")
+	insecure := flag.Bool("insecure", false, "allow http:// to a host that is not loopback")
 	batch := flag.Int("batch", 40, "resources per transaction bundle")
 	timeout := flag.Duration("timeout", 10*time.Minute, "overall timeout")
 	flag.Parse()
@@ -44,6 +45,9 @@ func main() {
 	var opts []refhir.Option
 	if *token != "" {
 		opts = append(opts, refhir.Bearer(*token))
+	}
+	if *insecure {
+		opts = append(opts, refhir.WithInsecureTransport())
 	}
 	client, err := refhir.Dial(ctx, *base, opts...)
 	if err != nil {

@@ -1,6 +1,6 @@
--- Version 14: a token index holds each resource by the system of its codes too, and a reference
--- index by the identifier of its reference. The same change as version 9 of the SQLite schema (see
--- `crates/sqlite/migrations/0009_token_systems.sql`), made for each tenant in turn: each `token` and
+-- Version 16: a token index holds each resource by the system of its codes too, and a reference
+-- index by the identifier of its reference. The same change as version 11 of the SQLite schema (see
+-- `crates/sqlite/migrations/0011_token_systems.sql`), made for each tenant in turn: each `token` and
 -- `reference` parameter that the tenant has indexed, of a type it has a document of, goes back to
 -- `pending`, and a backfill is queued for the type.
 --

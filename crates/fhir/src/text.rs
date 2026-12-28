@@ -228,9 +228,26 @@ pub(crate) fn text_keys<'a>(
     keys
 }
 
+thread_local! {
+    /// The last query `words_match` folded, and its words: a search asks the same of every row.
+    static LAST_QUERY: std::cell::RefCell<(String, std::rc::Rc<Vec<String>>)> =
+        std::cell::RefCell::new((String::new(), std::rc::Rc::new(Vec::new())));
+}
+
+/// `query_words(query)`, folded once for all the rows a search checks.
+fn cached_query_words(query: &str) -> std::rc::Rc<Vec<String>> {
+    LAST_QUERY.with(|last| {
+        let mut last = last.borrow_mut();
+        if last.0 != query {
+            *last = (query.to_string(), std::rc::Rc::new(query_words(query)));
+        }
+        last.1.clone()
+    })
+}
+
 /// Whether every word of `query` starts a word of `words`. A query with no word matches nothing.
 fn words_match(words: &BTreeSet<String>, query: &str) -> bool {
-    let wanted = query_words(query);
+    let wanted = cached_query_words(query);
     !wanted.is_empty()
         && wanted.iter().all(|word| {
             words
@@ -272,6 +289,19 @@ pub(crate) struct TextProbe {
     pub alternatives: Vec<Vec<Interval>>,
 }
 
+/// Most term ranges one alternative of a text clause reads. Every row is checked, so a subset of
+/// the terms still finds every match.
+const MAX_PROBE_TERMS: usize = 16;
+
+/// Most term ranges a text clause reads over all its alternatives.
+const MAX_PROBE_RANGES: usize = 256;
+
+/// At most [`MAX_PROBE_TERMS`] of `terms`, spread over them.
+fn some_terms(terms: Vec<Interval>) -> Vec<Interval> {
+    let step = terms.len().div_ceil(MAX_PROBE_TERMS).max(1);
+    terms.into_iter().step_by(step).collect()
+}
+
 /// The text probe of a clause, when its rows can find every match.
 pub(crate) fn probe(
     model: &ResourceModel,
@@ -308,6 +338,10 @@ pub(crate) fn probe(
         }
         _ => return None,
     };
+    let alternatives: Vec<Vec<Interval>> = alternatives.into_iter().map(some_terms).collect();
+    if alternatives.iter().map(Vec::len).sum::<usize>() > MAX_PROBE_RANGES {
+        return None;
+    }
     Some(TextProbe {
         index: text_index(model, param)?,
         alternatives,
@@ -545,6 +579,23 @@ mod tests {
         let long = "a".repeat(MAX_WORD_CHARS + 10);
         assert_eq!(truncated(&long).chars().count(), MAX_WORD_CHARS);
         assert!(word_interval(&long).contains(&term_key(truncated(&long), "id")));
+    }
+
+    #[test]
+    fn a_long_contains_value_reads_a_spread_of_its_trigrams() {
+        let folded = fold(&"abcdefghij".repeat(200));
+        let terms: Vec<Interval> = trigrams(&folded)
+            .iter()
+            .map(|trigram| trigram_interval(trigram))
+            .collect();
+        assert_eq!(terms.len(), 10);
+        let all = (0..2000)
+            .map(|at| trigram_interval(&format!("{at:03}")))
+            .collect();
+        let some = some_terms(all);
+        assert!(some.len() <= MAX_PROBE_TERMS, "{}", some.len());
+        assert_eq!(some[0], trigram_interval("000"));
+        assert_eq!(some_terms(terms.clone()), terms);
     }
 
     #[test]

@@ -23,9 +23,21 @@ Every resource type gets the same set:
 Every resource is versioned, and the server sets `meta.versionId` to the commit timestamp of the
 write, and `meta.lastUpdated` to the time it received it (see [When a resource was
 written](#when-a-resource-was-written)). An `If-Match` that no longer matches, on a `PUT`, `PATCH`
-or `DELETE` or as a Bundle entry's `request.ifMatch`, is a `412`. A stale `meta.versionId` in the
-body is a `409`. A `transaction` Bundle is one atomic commit, which is what lets
-[live queries](sync-protocol.md) move from one consistent snapshot to the next.
+or `DELETE` or as a Bundle entry's `request.ifMatch`, is a `412`. One that cannot be read (not
+ASCII, not the ETag of a version, or not a string in a Bundle) is a `400`, and nothing is written. A
+stale `meta.versionId` in the body is a `409`. A `transaction` Bundle is one atomic commit, which is
+what lets [live queries](sync-protocol.md) move from one consistent snapshot to the next.
+
+On a conditional update or delete (`PUT [type]?...`, `DELETE [type]?...`), `If-Match` is about the one
+resource the search finds, and is checked when the write commits: a `412` when that resource is at
+another version. When the search finds none, a write with `If-Match` is a `412` too, so an update
+creates nothing. Without the header, that update creates the resource and that delete is a `404`. A
+search that finds several is a `412` either way.
+
+A conditional create (`POST [type]` with `If-None-Exist`, or a Bundle entry with
+`request.ifNoneExist`), update or delete needs a search it can read. One with no parameter in it, not
+UTF-8, or not a string in a Bundle is a `400`, and nothing is written. Send `If-None-Exist` once, with
+characters that are not ASCII percent-encoded as UTF-8: `name=Zo%C3%AB`.
 
 A write that conflicts with writes from other clients runs again, up to 4 times. When it loses
 each time, the server sheds it with `503 Service Unavailable`, `Retry-After: 1`, and an
@@ -36,6 +48,51 @@ written. A `409` or `412` is always about the versions that the client sent.
 
 `PUT` does not create a resource under an id the client chooses unless you opt in; see
 [Resource ids](#resource-ids).
+
+### Create only where nothing is: `If-None-Match`
+
+With update-as-create, a `PUT` to an id that is in use replaces the resource that is there. To
+create a resource under an id and never write over one, send `If-None-Match: *`:
+
+```bash
+curl -X PUT http://127.0.0.1:8080/Patient/p1 \
+  -H 'Content-Type: application/fhir+json' \
+  -H 'If-None-Match: *' \
+  -d @patient.json
+```
+
+In a Bundle, the entry's `request.ifNoneMatch` is the same header:
+`{"method": "PUT", "url": "Patient/p1", "ifNoneMatch": "*"}`. Over [`/sync`](sync-protocol.md) it is
+the argument `ifNoneMatch`.
+
+| What is at the id | Answer |
+|-------------------|--------|
+| A resource | `412` with an `OperationOutcome` whose code is `conflict`, as for a stale `If-Match`. Nothing is written |
+| Nothing | `201`: the resource is created. Without update-as-create, `405`, as for any `PUT` to a new id |
+| A resource that was deleted | `201`: a deleted resource has no current version, so there is nothing to write over. Its history goes on |
+
+- In a `transaction`, one such entry fails the whole Bundle with `412`, and no entry is written. In a
+  `batch`, only that entry fails, with `response.status` `412 Precondition Failed`.
+- The check and the write are one step. Of two requests at the same moment for one new id, one
+  creates it and the other gets `412`.
+- An ETag instead of `*` refuses the write with `412` when the resource is at that version, and lets
+  it go ahead at any other. The header can list several: `W/"3", W/"5"`. A value that is not `*` or
+  the ETags of versions is a `400`.
+- `PATCH` and `DELETE` take it as `PUT` does.
+- `If-Match` and `If-None-Match` on one write are a `400`.
+- On a conditional update or delete (`PUT [type]?...`, `DELETE [type]?...`), which names no id,
+  `If-None-Match` is a `400`. To create a resource only when a search finds none, send a create
+  with `If-None-Exist`. A create takes a new id, so there it changes nothing.
+- A replica sends a write that carries `If-Match` or `If-None-Match` to the primary, which judges it
+  on what is there when it commits.
+
+This follows HTTP (RFC 9110, section 13.1.2), which FHIR is built on. FHIR R4 itself describes
+`If-None-Match`, and a Bundle's `ifNoneMatch`, only for the conditional read below.
+
+**Conditional read.** `GET [type]/[id]` and `GET [type]/[id]/_history/[vid]` with an
+`If-None-Match` that names the version found, or `*`, answer `304 Not Modified` with the `ETag` and
+no body. The read is authorized and audited as any other. `If-Modified-Since` is not read, and a
+`GET` entry of a Bundle is answered in full. `/metadata` says so (`conditionalRead: not-match`).
 
 ### Writes that rest on what a query returned: assumptions
 
@@ -77,7 +134,7 @@ The header works on a create (with or without `If-None-Exist`), an update, a con
 `POST` (`$meta-add` and `$meta-delete`). Any other request that carries it is refused with `400`,
 a `batch` Bundle included (each of its entries commits on its own), rather than run unchecked.
 Send the header once, in ASCII: write other characters as JSON escapes (`\u00e9`). A header that
-is not ASCII is refused with `400`.
+is not ASCII is refused with `400`, by a replica too.
 
 When the write commits:
 
@@ -148,10 +205,15 @@ reference. Clients see no change:
   `data`. ReFHIR may write the base64 in its standard form, with padding and no line breaks.
 - A read of the file (`Accept: application/pdf`) is a `307 Temporary Redirect` to a signed URL of
   the store, which works for 5 minutes. ReFHIR checks the scopes and the `securityContext` first,
-  as for any read. With `redirect = false`, or a store that cannot sign URLs, ReFHIR sends the
-  bytes itself.
+  as for any read. The signed URL makes the store send the file as a download
+  (`Content-Disposition: attachment`) with the `contentType` of the `Binary`. With
+  `redirect = false`, or a store that cannot sign URLs, ReFHIR sends the bytes itself.
 - If the store does not answer, a write of large content fails with `503` (`transient`), and
-  nothing is written. A read of such content also fails with `503`.
+  nothing is written. A read of such content also fails with `503`. A scan of the log, such as
+  Subscription delivery or the change feed, carries such a `Binary` without `data`, and the server
+  logs a warning.
+- The object store reference is the server's own. ReFHIR removes it from any `Binary` that a client
+  sends.
 
 **`securityContext` decides who reaches a `Binary`** (R4 binary.html#security). With SMART, a
 `Binary` whose `securityContext` names a resource here is read (`read`, `vread`, history) only by a
@@ -191,6 +253,17 @@ Versions written before the server kept times have none. A search by time does n
 history by time lists them only when the time is earlier than the first version that has one. A
 resource gets its time the next time it is written.
 
+### Pages of a history
+
+A history of a resource, of a type, or of the server comes in pages, newest first.
+
+- A page holds `_count` versions, at most 1000. A request with no `_count` gets 1000.
+- `_offset` skips that many versions.
+- While more versions remain, the bundle has a `next` link. Follow it to get the next page.
+- `total` is in the bundle only when the page reaches the end of the history. To count every
+  version, the server would have to read every version, and FHIR does not require a total for a
+  history.
+
 ## Search
 
 - The full R4 `SearchParameter` set is compiled into indexes. Parameters from other installed
@@ -199,6 +272,16 @@ resource gets its time the next time it is written.
 - Chaining (`Observation?subject:Patient.name=ann`), reverse chaining (`_has`), `_include` and
   `_revinclude`, and compartment search (`GET /Patient/123/Observation`) all work. Name the target
   type in a chain when a reference parameter can point at more than one type.
+- **One search has limits.** A search past a limit is a `400` that names the limit:
+  - A chain or `_has` has at most 4 links. `Observation?subject:Patient.organization.name=x` has
+    2.
+  - A chain or `_has` cannot end at a control such as `_count`, `_sort`, or `_include`.
+  - The search behind a chain or `_has` finds at most 10,000 resources. To stay below it, narrow
+    that search with another parameter.
+  - A `_filter` is at most 4,096 bytes, and it nests parentheses at most 32 deep.
+  - A page cannot start past match 100,000. This applies to `_offset` and to a `next` link. To
+    read further, narrow the search.
+  - `_include` and `_revinclude` add at most 5,000 resources to one page.
 - **`_has` is answered for the resources the rest of the search leaves**, not for the whole type.
   `Location?near=6.6|3.35|5|km&_has:OrganizationAffiliation:location:network=Organization/n1`
   looks up what refers to each place `near` finds, in the index of `OrganizationAffiliation.location`,
@@ -219,6 +302,9 @@ resource gets its time the next time it is written.
   patients that the chain finds. When another parameter of the search holds few rows, the search
   reads only the rows that are in both. A server that takes references as URLs
   (`--references fhir`) reads these searches as before, and the answer is the same either way.
+- **Only a relative reference puts a resource in a compartment.** `Patient/123` does.
+  `https://example.org/fhir/Patient/123` does not, even when the URL is this server's own. This
+  applies to a compartment search and to a token limited to one patient.
 - A reference parameter takes `Type/id` or just the id: `Observation?patient=Patient/123` and
   `Observation?patient=123` return the same resources. A bare id is looked up as a reference to
   each type the parameter can point at in that resource: the types its `SearchParameter` lists as
@@ -265,8 +351,8 @@ resource gets its time the next time it is written.
   change the page, or to `0` to leave a search that names no `_count` unpaged. The server's page
   also applies to a GraphQL list (ask for more with `_count` and `_offset`) and to `$everything`,
   which comes a page at a time, the patient first, with a `next` link. A conditional update or
-  delete, the searches behind a chain, `_has` or `_include`, a live query, `$export` and the
-  entries of a Bundle read every match. Without `_sort`, a page is in
+  delete, a live query, `$export` and the entries of a Bundle read every match. The searches
+  behind a chain, `_has`, or `_include` read every match up to their limits. Without `_sort`, a page is in
   index order, which is not an order a client can rely on: send `_sort` for a stable one.
 - **All the pages of a search read the same snapshot.** The `next` link holds the time of the
   first page. Each later page reads the resources as they were at that time. A write between two
@@ -312,6 +398,10 @@ resource gets its time the next time it is written.
 - Under a patient-scoped token, `_include` and `_revinclude` leave out the resources of other
   patients, as a search does. Resource types that are in no patient's compartment (a Practitioner,
   an Organization) are still included.
+- Under a patient-scoped token, the search behind a chain or `_has` finds only the resources in
+  that patient's compartment. Types that are in no patient's compartment are searched in full.
+- A chain or `_has` that reaches a type the token may read only through a search
+  (`patient/Patient.rs?active=true`) is a `403`. The search behind a chain cannot apply that scope.
 - `_revinclude=*` is a `400`: name the parameter that points at the match. The escapes `\$` and
   `\|` in a search value are not interpreted.
 - An unknown search parameter is a `400`, not silently ignored.
@@ -531,6 +621,26 @@ Index rows:
 | `$populate`, `$extract`, `$assemble`, `$next-question`, `$behavior` | `Questionnaire`, `QuestionnaireResponse` | Structured Data Capture 4.0.0 |
 | `$apply` | `ChargeItemDefinition/[id]` | Prices a ChargeItem under a definition. See [Pricing a charge item](#pricing-a-charge-item-chargeitemdefinitionapply) |
 | `$submit` | `Claim`, `CoverageEligibilityRequest` | Stores a claim, pre-authorisation or eligibility request and answers with a response that says it is queued. See [Submitting a claim](#submitting-a-claim-or-an-eligibility-request) |
+
+### Limits on expressions
+
+The server runs FHIRPath, CQL, and the FHIR mapping language from profiles, search parameters,
+Questionnaires, Libraries, and StructureMaps. Each has limits. An expression past a limit is an
+error, and the request that runs it fails:
+
+- An expression is at most 64 KB.
+- A FHIRPath expression chains at most 128 operators and steps, and nests at most 64 deep. A CQL
+  expression chains at most 256.
+- One FHIRPath evaluation does at most 5,000,000 units of work. Each step, each item it makes, and
+  each pair that a set operation such as `union` or `distinct` compares counts as work.
+- Arithmetic that does not fit in a decimal gives an empty result.
+- A UCUM unit with an exponent above 12 does not convert.
+- A CQL statement cannot refer to itself, directly or through other statements. A CQL query makes
+  at most 100,000 rows.
+- An inline CQL expression in a Questionnaire is CQL text. ELM comes only from a Library.
+- One StructureMap transform makes at most 100,000 rows.
+- `htmlChecks()` decodes character references and drops white space before it checks a link, so
+  `&#106;avascript:` is refused as `javascript:` is.
 
 ### Checking a completed QuestionnaireResponse
 
@@ -1021,10 +1131,28 @@ The endpoint must be a public address. The addresses its name resolves to are ch
 server connects, and a loopback, private, link-local or other internal one (a cloud metadata
 service, an admin port, the database) fails the delivery with `the endpoint is not a public
 address`, so whoever may write a Subscription cannot make the server call what only it can reach.
-This failure has no retry, and the Subscription goes to `error` at once.
-Set `[features] subscription_private_endpoints = true` where every receiver is on your own
-network. A failed delivery records only `the endpoint could not be reached`, that, or the HTTP
-status, never what the connection said.
+This failure has no retry, and the Subscription goes to `error` at once. A failed delivery records
+only `the endpoint could not be reached`, that, or the HTTP status, never what the connection said.
+
+**A receiver on your own network** is one to name:
+
+```toml
+[features]
+subscription_allowed_endpoints = ["http://ops.internal:3301"]
+```
+
+Each entry is an origin: a scheme, a host and a port. A notification goes to a listed origin whatever
+address its host has, and every other endpoint must still be public. All three parts must be the same
+as the entry's, after the endpoint is parsed as the server dials it: another port, `https` for
+`http`, another name for the same machine, or a dot after the name is another origin, and
+`http://ops.internal:3301@10.0.0.5/` is `10.0.0.5`. A port left out is the scheme's own (80 or 443).
+An entry with a path, a user name or a wildcard stops the start. The list says where, not who: on a
+server with many tenants it holds for each of them, so a receiver in it should check a credential
+that the Subscription sends in `channel.header`.
+
+`[features] subscription_private_endpoints = true` allows every address, for whoever may write a
+Subscription. Use the list instead; that setting is for a network where the server can reach nothing
+that such a person may not.
 
 Notifications for different Subscriptions go out side by side, so a receiver that is slow or does
 not answer holds up only its own. A tenant's server sends to at most 16 Subscriptions at once, and
@@ -1087,8 +1215,8 @@ Subscription goes to `error` as described below. Header values are stored in the
 like any other element, so anyone who can read the Subscription (or its history) can read them:
 use a credential that is good only for that receiver. Whoever may write a Subscription also
 chooses the URL the server posts to and the headers it sends. The endpoint can be any public
-address, and any address at all with `subscription_private_endpoints`, so grant that write as
-carefully as you would `$install`.
+address, any origin in `subscription_allowed_endpoints`, and any address at all with
+`subscription_private_endpoints`, so grant that write as carefully as you would `$install`.
 
 `end` is **ignored**: a Subscription does not expire.
 
@@ -1101,7 +1229,11 @@ the failed one wait for it, so the order stays the same.
 
 Before each retry, the server reads the Subscription again. If the Subscription is deleted, is
 `off`, or has another endpoint, the server drops the notification. A changed header is the one that
-the server sends. After the last attempt, the server drops the notification and goes to the next
+the server sends.
+
+A change to `channel.type`, `channel.endpoint`, or `criteria` also drops every notification that
+waits for the Subscription. The server sends only the notifications that it matches after the
+change. With `--sdc-archiver`, no notification carries a `QuestionnaireResponse`. After the last attempt, the server drops the notification and goes to the next
 one. It updates the Subscription as R4 describes:
 
 - `status` becomes `error` and `error` holds the time and what went wrong, at most 500
@@ -1132,8 +1264,8 @@ resource as a raw JSON text frame. There is no handshake (R4's `bind` and `bound
 implemented) and frames from the client are ignored. The route does not check that `{id}` names a
 Subscription or that `{type}` is right, and keeps one socket per id: a second connection for the
 same id replaces the first, which is closed. A notification made while no socket is connected is
-lost, and a client that falls more than 1024 notifications behind and does not catch up is
-disconnected. `status` never changes for this channel, since there is no delivery to fail.
+lost. A client that is more than 1024 notifications behind when the server makes more is
+disconnected. Delivery does not wait for a slow client. `status` never changes for this channel, since there is no delivery to fail.
 
 R5 topic-based Subscriptions (`SubscriptionTopic`) are not supported.
 
@@ -1268,11 +1400,21 @@ its data type, and otherwise kept. The built-in policy:
 | `Patient.birthDate`, `RelatedPerson.birthDate`, `Practitioner.birthDate`, `Patient.deceased[x]` | generalised to the year; a birth date more than 90 years ago is removed |
 | `Patient.photo`, `Patient.contact`, `RelatedPerson.photo`, `Practitioner.photo` | removed |
 | `Binary.data` | removed |
-| Free text (`string` and `markdown` elements the policy does not name) | removed, except `Coding.display`, `Quantity.unit`, `Reference.reference` and `linkId` |
+| Free text (`string` and `markdown` elements the policy does not name) and bytes (`base64Binary`) | removed, except `Coding.display`, `Quantity.unit`, `Reference.reference` and `linkId` |
 | `MedicationRequest.dosageInstruction.text`, `QuestionnaireResponse.item.text` | kept |
 | `QuestionnaireResponse.item.answer.value[x]` | dates to the year; free-text answers removed |
 | Extensions | removed, unless the configuration keeps them by url |
-| Element ids, `modifierExtension` | kept |
+| `modifierExtension` | the url is kept, unless the configuration keeps the whole extension by url. Its value and nested extensions are judged as any element |
+| Element ids | masked |
+| `meta.source` | removed |
+| A Bundle's `identifier` and `signature` | masked and removed, as for any `Identifier` and `Signature` |
+| A Bundle entry's `request.url` | the query after `?` is removed |
+| A Bundle entry's `request.ifNoneExist` | removed |
+| A `Parameters` value of a complex type (`valueIdentifier`, `valueHumanName`, `valueMeta`) | judged as any element of that type |
+| Other dates, times, codes, URIs, numbers, and flags | kept |
+
+A primitive value of `Parameters` (`valueString`, `valueBoolean`) is kept. It is an answer of the
+operation, such as the display of a code.
 
 Resource ids and references are kept, so a de-identified `Observation` still points at its
 `Patient/p1`, and the two can be read and searched together. Definitions that describe no one
@@ -1310,8 +1452,7 @@ and it is not de-identification under HIPAA's Safe Harbor method or an anonymisa
   records from request to request, whatever their pseudonyms. Where ids carry meaning (a medical
   record number used as a `Patient` id, or ids loaded from another system with update-as-create),
   they say who the patient is.
-- **`meta` is returned as stored**, apart from the labels the view adds: a `meta.source` or a tag
-  that names a person is not removed.
+- **Tags and security labels are kept.** A tag whose code names a person is not removed.
 
 Treat what the view returns as you would a limited data set: share it under an agreement that says
 what may be done with it, and with whom. Where the data has to be anonymous, export it and
@@ -1335,7 +1476,7 @@ Some requests would find or return what the view hides. They are refused with `4
 - **A search by a hidden element**: `Patient?name=`, `Patient?birthdate=`, `Patient?identifier=`,
   `Patient?address-postalcode=`, a chain through one (`Observation?subject.name=`,
   `Observation?subject:Patient.family=`), `_has` or `_filter` that reaches one, `_sort` on one,
-  `:text`, `_text`, `_content` and `_query`. A search by what the view keeps (`gender`, `code`,
+  `:text`, `_text`, `_content`, `_query`, and `_source`. A search by what the view keeps (`gender`, `code`,
   `date`, `value-quantity`, `subject=Patient/p1`, `_id`, `_lastUpdated`) is answered.
 - **Operations that would match or export people**: `Patient/$match`, `RelatedPerson/$match`,
   `$export` and any other operation not listed below.
@@ -1419,7 +1560,7 @@ The server assigns the id of every resource it creates. `POST [type]` ignores an
 - **`PUT [type]/[id]`** updates a resource that exists. For an id that does not, it answers `405` with an `OperationOutcome`, because update-as-create is off. `GET /metadata` says so (`updateCreate: false` on every resource), and also reports the conditional interactions that are implemented (`conditionalCreate`, `conditionalUpdate`, `conditionalDelete: single`).
 - **Transactions** give entries that create resources their ids up front. Entries that refer to one another name each other by `fullUrl`, as FHIR defines: give the creating entry `"fullUrl": "urn:uuid:..."` and use that string in the references. A `Patient/p1` written in the bundle by hand does not name the resource the server creates.
 - **Conditional references.** In a transaction, a reference can be a search instead of an address: `"subject": {"reference": "Patient?identifier=http://hospital.example|123"}`. The server runs the search and stores the reference to the resource it finds. The search must find exactly one resource that was stored before the transaction. If not, the server stores nothing and answers `412`. With SMART, the token needs a scope that can search all resources of that type, and a token limited to one patient cannot send one.
-- **Update-as-create** is a deployment choice in FHIR. Start with `--update-as-create` (or `update_as_create = true` under `[conformance]`) to let `PUT [type]/[id]` create the resource under that id (`201`); `/metadata` then reports `updateCreate: true`. Data that has ids of its own, such as the demo data, is loaded this way. The environment variable `REFHIR_UPDATE_AS_CREATE=true` turns it on too. With SMART enabled, a `PUT` then needs the `create` permission as well as `update`, since it may create. An SDC `$extract` whose templates name a `resourceId` (or an `id`) returns those entries as `PUT [type]/[id]`, so the bundle it returns needs this setting to be accepted by a server that has not got it, which answers each such entry with `405`.
+- **Update-as-create** is a deployment choice in FHIR. Start with `--update-as-create` (or `update_as_create = true` under `[conformance]`) to let `PUT [type]/[id]` create the resource under that id (`201`); `/metadata` then reports `updateCreate: true`. A `PUT` to an id that is in use still replaces what is there, unless it carries [`If-None-Match: *`](#create-only-where-nothing-is-if-none-match). Data that has ids of its own, such as the demo data, is loaded this way. The environment variable `REFHIR_UPDATE_AS_CREATE=true` turns it on too. With SMART enabled, a `PUT` then needs the `create` permission as well as `update`, since it may create. An SDC `$extract` whose templates name a `resourceId` (or an `id`) returns those entries as `PUT [type]/[id]`, so the bundle it returns needs this setting to be accepted by a server that has not got it, which answers each such entry with `405`.
 
 ## Terminology
 

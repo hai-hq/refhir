@@ -601,7 +601,7 @@ async fn over_sync_a_server_without_smart_matches_related_persons_as_rest_does()
     socket
         .send(Message::Text(
             json!({"type": "Mutation", "requestId": 1, "udfPath": "RelatedPerson/$match", "args": request})
-                .to_string(),
+                .to_string().into(),
         ))
         .await
         .unwrap();

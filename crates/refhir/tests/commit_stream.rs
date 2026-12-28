@@ -186,7 +186,8 @@ impl Live {
                         "args": {"active": "true", "_count": "1000"}
                     }]
                 })
-                .to_string(),
+                .to_string()
+                .into(),
             ))
             .unwrap();
         if let tungstenite::stream::MaybeTlsStream::Plain(stream) = socket.get_mut() {

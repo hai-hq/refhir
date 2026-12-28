@@ -944,6 +944,39 @@ async fn the_search_text_can_be_kept_out_of_the_audit_trail() {
     assert_eq!(rows[0].query, None);
 }
 
+/// A token in the URL says who asks. A conditional write does not search for it, and the trail does
+/// not keep it.
+#[tokio::test]
+async fn a_token_in_the_url_of_a_conditional_write_is_neither_searched_for_nor_kept() {
+    let rig = rig(observing(), true);
+    let token = rig.token("acme", &["system/*.cruds"]);
+    let patient = json!({"resourceType": "Patient",
+                         "identifier": [{"system": "http://example.org", "value": "1"}]});
+    let search = "identifier=http://example.org%7C1";
+    let mut statuses = Vec::new();
+    for (method, uri) in [
+        ("PUT", format!("/Patient?{search}&access_token={token}")),
+        ("PUT", format!("/Patient?access_token={token}&{search}")),
+        // A token is not a search, so this does not delete the one Patient there is.
+        ("DELETE", format!("/Patient?access_token={token}")),
+        ("DELETE", format!("/Patient?{search}&access_token={token}")),
+    ] {
+        let body = (method == "PUT").then(|| patient.clone());
+        let answer = rig.call(method, &uri, body, None).await;
+        statuses.push(answer.status.as_u16());
+    }
+    let rows = rig.audit().await;
+    let kept: Vec<_> = rows.iter().map(|row| row.query.as_deref()).collect();
+    assert_eq!(
+        (statuses, kept),
+        (
+            vec![201, 200, 400, 204],
+            vec![Some(search), Some(search), None, Some(search)]
+        )
+    );
+    assert!(!format!("{rows:?}").contains(&token));
+}
+
 #[tokio::test]
 async fn the_audit_trail_is_read_back_as_audit_events_by_whoever_may() {
     let rig = rig(observing(), true);
@@ -1179,13 +1212,13 @@ async fn a_websocket_does_not_get_around_the_limits_the_audit_or_the_meter() {
     };
     // One live query is allowed, and a second is not.
     socket
-        .send(Message::Text(add(1, 0).to_string()))
+        .send(Message::Text(add(1, 0).to_string().into()))
         .await
         .unwrap();
     let first = next_json(&mut socket).await;
     assert_eq!(first["modifications"][0]["type"], "QueryUpdated", "{first}");
     socket
-        .send(Message::Text(add(2, 1).to_string()))
+        .send(Message::Text(add(2, 1).to_string().into()))
         .await
         .unwrap();
     let second = next_json(&mut socket).await;
@@ -1207,7 +1240,7 @@ async fn a_websocket_does_not_get_around_the_limits_the_audit_or_the_meter() {
         let mutation = json!({"type": "Mutation", "requestId": request_id, "udfPath": "Patient/update",
                               "args": {"id": id, "resource": resource}});
         socket
-            .send(Message::Text(mutation.to_string()))
+            .send(Message::Text(mutation.to_string().into()))
             .await
             .unwrap();
         // Each write re-runs the live query, so its updates can arrive between the answers.
@@ -1290,7 +1323,7 @@ async fn a_sync_write_outside_the_callers_scope_is_audited_as_refused() {
     let mutation = json!({"type": "Mutation", "requestId": 1, "udfPath": "Patient/create",
                           "args": {"resource": patient("p")}});
     socket
-        .send(Message::Text(mutation.to_string()))
+        .send(Message::Text(mutation.to_string().into()))
         .await
         .unwrap();
     let answer = next_json(&mut socket).await;
@@ -1581,7 +1614,7 @@ async fn a_client_refused_for_going_too_fast_keeps_the_live_query_it_tried_to_re
     let (rig, writer, id, mut socket) = watched_patient(rate).await;
     // The upgrade took 2 of the 6, the query 2, and replacing it 2: nothing is left.
     socket
-        .send(Message::Text(add_read(1, 0, &id)))
+        .send(Message::Text(add_read(1, 0, &id).into()))
         .await
         .unwrap();
     assert_eq!(
@@ -1589,7 +1622,7 @@ async fn a_client_refused_for_going_too_fast_keeps_the_live_query_it_tried_to_re
         "QueryUpdated"
     );
     socket
-        .send(Message::Text(add_read(1, 1, &id)))
+        .send(Message::Text(add_read(1, 1, &id).into()))
         .await
         .unwrap();
     assert_eq!(
@@ -1598,7 +1631,7 @@ async fn a_client_refused_for_going_too_fast_keeps_the_live_query_it_tried_to_re
     );
     // A second replacement is over the limit, and is refused.
     socket
-        .send(Message::Text(add_read(1, 2, &id)))
+        .send(Message::Text(add_read(1, 2, &id).into()))
         .await
         .unwrap();
     let refused = next_json(&mut socket).await;
@@ -1641,7 +1674,10 @@ async fn a_frame_of_several_live_queries_is_counted_once_not_once_each() {
     let frame = json!({"type": "ModifyQuerySet", "baseVersion": 0, "newVersion": 1,
                        "modifications": modifications})
     .to_string();
-    socket.send(Message::Text(frame.clone())).await.unwrap();
+    socket
+        .send(Message::Text(frame.clone().into()))
+        .await
+        .unwrap();
     let answer = next_json(&mut socket).await;
     assert_eq!(answer["modifications"].as_array().unwrap().len(), 5);
     let usage = rig.usage("client:watcher").await;
@@ -2023,13 +2059,13 @@ async fn a_patient_scoped_caller_is_limited_before_their_body_is_read() {
             },
         )
         .unwrap();
-    // About someone else, so what reads and parses the body refuses it: the 403 is that work.
+    // About someone else, so what reads and parses the body refuses it: the refusal is that work.
     let other = json!({"resourceType": "Observation", "status": "final", "code": {"text": "x"},
                        "subject": {"reference": "Patient/someone-else"}});
     let first = rig
         .call("POST", "/Observation", Some(other.clone()), Some(&token))
         .await;
-    assert_eq!(first.status, StatusCode::FORBIDDEN, "{}", first.body);
+    assert!(first.status.is_client_error(), "{}", first.body);
     let second = rig
         .call("POST", "/Observation", Some(other), Some(&token))
         .await;

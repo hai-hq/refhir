@@ -33,27 +33,62 @@ The URL is the server origin with the path `/sync`: `ws://host:port/sync`, or `w
 The server reads a bearer token from the HTTP upgrade request, in this order:
 
 1. The header `Authorization: Bearer <token>`. The prefix is case-sensitive.
-2. The query parameter `access_token=<token>`, percent-decoded.
+2. The header `Sec-WebSocket-Protocol`, as an entry `refhir.bearer.<token>`.
+3. The query parameter `access_token=<token>`, percent-decoded.
 
-The Go client and the TypeScript client on Node send the header. The TypeScript client in a browser sends the query parameter, because the browser WebSocket API cannot set headers. A token in a URL can end up in proxy logs; the server redacts `access_token` in its own request logs.
+The Go client and the TypeScript client on Node send the header. A browser WebSocket cannot set headers. In a browser, send the subprotocols `refhir.sync` and `refhir.bearer.<token>`, and the server selects `refhir.sync`. A token in a URL can end up in proxy logs, so use the query parameter only when you cannot send a subprotocol. The server redacts `access_token` in its own request logs, and it never logs `Sec-WebSocket-Protocol`.
 
 The token is checked when the socket opens, and only when the server runs with `--smart`. It is checked again while the socket is open (see [Token lifetime](#token-lifetime)).
 
 | Server mode | What happens |
 |-------------|--------------|
 | SMART off | No token is needed, and any token sent is ignored, not validated. The connection has no scopes and every operation is allowed, except `ImplementationGuide/$install`, which `/sync` refuses unless the connection is SMART-authenticated (so always, with SMART off). A client's `_readScopes`, `_sdcArchiver`, `_patientCompartment`, `_handling`, `_defaultCount`, `_pseudonymKey` and `_provenance` arguments are stripped. |
+| SMART off, with `X-Refhir-Access` | No token is needed. The connection has the scopes the header names, for as long as it is open, and every message is checked against them. See [Held to what a gateway says](#held-to-what-a-gateway-says). |
 | SMART on, no token | The upgrade is refused with HTTP 401 (`a bearer token is required`). |
 | SMART on, unknown, expired, or scopeless token | HTTP 401 (`unknown token`, `token expired`, `token has no scopes`). |
 | SMART on, valid token | The upgrade succeeds. The token's scopes are copied into the connection. |
+| SMART on, valid token, with `X-Refhir-Access` | The upgrade succeeds. The connection has the part of the token's scopes that the header allows too. |
+| `X-Refhir-Access` that is not understood | HTTP 400, with SMART on or off. |
 
-A 401 carries a `WWW-Authenticate` header and an `OperationOutcome` body. No WebSocket exists after a refused upgrade, so none of the messages below apply. Rate limits can refuse an upgrade with HTTP 429; see [Limits](#limits-and-rate-limiting). The server does not check the `Origin` header.
+A 401 carries a `WWW-Authenticate` header and an `OperationOutcome` body, and a 400 an `OperationOutcome` body. No WebSocket exists after a refused upgrade, so none of the messages below apply. Rate limits can refuse an upgrade with HTTP 429; see [Limits](#limits-and-rate-limiting). The server refuses an upgrade with HTTP 403 when the `Origin` header is from a site that is not this server or a registered client. A loopback origin and the origin of `public_url` are this server. An origin equal to the `Host` header is this server only when that host is the host of `public_url`, a loopback name, or an IP address. This stops DNS rebinding. A request with no `Origin`, such as one from a native client, is accepted. The same check applies to `Subscription/[id]/$websocket` and to `/mcp`.
 
-With SMART on, scopes are checked per message, not at the upgrade. A token that may open the socket can still be refused every operation.
+With SMART on, or with `X-Refhir-Access`, scopes are checked per message, not at the upgrade. A token that may open the socket can still be refused every operation.
 
 - Each `udfPath` is mapped to an interaction (`search`, `read`, `create`, `update`, `delete`, `install`) and checked against the token's scopes. `search` needs `search`. The read-type operations (`read`, `vread`, `history` and the `$` operations such as `$everything`) need `read`. `create` and `conditional-create` need `create`. `update`, `patch`, `conditional-update`, `$meta-add` and `$meta-delete` need `update`.
 - `Bundle/transaction` and `Bundle/batch` are checked entry by entry, from each entry's resource type and `request.method`.
 - A patient-scoped token is limited to its patient's compartment: operations on another patient's data are refused, and a pushed result that falls outside the compartment removes the query (see [Errors](#errors)).
 - The server never trusts the arguments it sets itself from a client: `_readScopes`, `_sdcArchiver`, `_patientCompartment` (the compartment of a patient-scoped token), `_handling` (the `Prefer: handling=lenient` of a REST search), `_defaultCount` (the page size of a REST search), `_pseudonymKey` (the key de-identified answers make pseudonyms with) and `_provenance` (the Provenance an MCP write records). It removes them from every message and, with SMART on, sets `_readScopes` (and `_patientCompartment`, for a patient-scoped token) itself. A live query is not paged unless its own arguments say `_count`.
+
+### Held to what a gateway says
+
+A gateway that knows its own callers often runs ReFHIR with SMART off behind it. It then has no token to pass on, and a `/sync` connection may do everything. To let a caller only read, the gateway would have to read every message and decide, exactly as ReFHIR does, whether it writes. Where the two differ, a caller that may only read can write.
+
+`X-Refhir-Access` on the upgrade request ends that. The gateway says what the caller may do when it opens the connection, and ReFHIR holds the connection to it until it closes:
+
+```http
+GET /sync HTTP/1.1
+Upgrade: websocket
+X-Refhir-Access: system/*.rs
+```
+
+The value is a list of SMART scopes with spaces between them, each `system/` or `user/`, then a resource type or `*`, then a permission: v2 letters (`rs`, `cruds`) or v1's `read`, `write` or `*`.
+
+| Value | The connection may |
+|-------|--------------------|
+| `system/*.rs` | Read and search everything, and write nothing |
+| `system/*.cruds` | Do everything a token with every scope may |
+| `system/Patient.rs system/Observation.cruds` | Read Patients, read and write Observations, and reach no other type |
+
+- **It is a scope check like a token's.** Everything on this page that is said of a token's scopes is true of these: a refused `Mutation` is a `MutationResponse` with the code `forbidden`, and a refused `Add` a `QueryFailed` with the same code. Every entry of a `Bundle/batch` or `Bundle/transaction` must be allowed, or none of it runs. The scopes also hold for what a search reaches: `_has` or a chain through another type is refused, and what `_include` or `_revinclude` would add of one is left out.
+- **An operation the scope table does not know is refused**, whatever the scopes, `system/*.cruds` included. `$match`, `$apply` and `$submit` are such operations: send them over REST, or leave the header out for a caller that may do everything.
+- **It only takes away.** With SMART on, the connection has what both the token and the header allow. The header is not a token: it opens nothing where one is needed, and a token bound to one patient stays bound. With SMART off, `ImplementationGuide/$install` stays refused.
+- **What is not understood is refused.** An empty value, a word that is not such a scope, a scope with a query (`?category=…`), a `patient/` scope (the header names no patient), and a header sent twice each refuse the upgrade with HTTP 400. ReFHIR never opens the connection as if the header were not there.
+- **`user/` is a little less than `system/`.** As in a token, the audit trail (`/_audit`, `/_usage`, `/_requests`) and the change feed need `system/`.
+- A replica holds the connection to the header, and sends the same header when it connects to the primary, so the primary holds its mutations to it too.
+
+**Who may be trusted to send it.** The header takes access away, so a caller gains nothing by sending one. What a caller could do is leave it out, or send a wider one. So it holds only where nothing gets through but the gateway: give the server a [gateway token](configuration.md#gateway-tokens), or a network that only the gateway can reach. The gateway must set it on every connection it opens for a caller it limits, in place of any the caller sent. A gateway that adds its own beside the caller's is refused (400), not trusted. A browser cannot set headers on a WebSocket. Without the header, nothing changes.
+
+**The same header on other requests.** REST, `POST /graphql`, [MCP](mcp.md) and `/{type}/{id}/$websocket` are held to it in the same way, as if the request came with a token of those scopes: a refusal is HTTP 403 with the code `forbidden`, and a value that is not understood HTTP 400. As with a token, `POST /graphql` and a Bundle sent to `POST /` need the scope to create every type, even when all they hold is reads. With SMART off, an export started without the header, or with a scope the request does not have, is not found by a request that has it. The header does not apply to `/healthz`, `/metadata`, `/.well-known/…`, `/oauth/…` or the admin API of a host with [many tenants](clustering.md), which has its own token.
 
 ### Token lifetime
 
@@ -87,7 +122,7 @@ Adds and removes live queries in one batch.
 | `modifications` | array | Zero or more `Add` or `Remove` items, all fields required. |
 | `resumable` | boolean | Optional, `false` by default. When `true`, the answer carries a `session` id that a later connection can resume. See [Resume](#resume). |
 
-An `Add` item has `type: "Add"`, `queryId` (unsigned integer chosen by the client), `udfPath` (string) and `args` (any JSON value; the field is required, and the shipped clients send `{}` when there are no arguments). A `Remove` item has `type: "Remove"` and `queryId`.
+An `Add` item has `type: "Add"`, `queryId` (unsigned integer chosen by the client), `udfPath` (string) and `args` (any JSON value, or an object where a token or `X-Refhir-Access` limits the connection; the field is required, and the shipped clients send `{}` when there are no arguments). A `Remove` item has `type: "Remove"` and `queryId`.
 
 ```json
 {
@@ -122,7 +157,7 @@ Runs one operation and returns one `MutationResponse`.
 | `type` | string | `"Mutation"` |
 | `requestId` | unsigned integer | Chosen by the client. Echoed in the response. The server does not require it to be unique. |
 | `udfPath` | string | An operation name, for example `Patient/update`. |
-| `args` | any JSON value | Required. The operation's arguments. |
+| `args` | any JSON value | Required. The operation's arguments. Where a token or [`X-Refhir-Access`](#held-to-what-a-gateway-says) limits the connection, they must be an object, and anything else is refused with `forbidden`. |
 | `assumptions` | array | Optional. The queries the mutation rests on, each with the fingerprint of the result the client relied on. |
 
 ```json
@@ -186,10 +221,10 @@ Names you may send as a `Mutation`:
 | Operation | Arguments |
 |-----------|-----------|
 | `{Type}/create` | `resource`. The server assigns the id and ignores one in the body. |
-| `{Type}/update` | `id`, `resource`, optional `ifMatch` |
-| `{Type}/delete` | `id`, optional `ifMatch` |
-| `{Type}/patch` | `id`, `patch`, optional `ifMatch` |
-| `{Type}/conditional-create`, `conditional-update`, `conditional-delete` | Respectively: `resource` with `ifNoneExist`; `resource` with `query`; `query` |
+| `{Type}/update` | `id`, `resource`, optional `ifMatch` or `ifNoneMatch` (`"*"` to [create only where nothing is](fhir-api.md#create-only-where-nothing-is-if-none-match)) |
+| `{Type}/delete` | `id`, optional `ifMatch` or `ifNoneMatch` |
+| `{Type}/patch` | `id`, `patch`, optional `ifMatch` or `ifNoneMatch` |
+| `{Type}/conditional-create`, `conditional-update`, `conditional-delete` | Respectively: `resource` with `ifNoneExist`; `resource` with `query`; `query`. The last two take an optional `ifMatch`, for the [one resource the search finds](fhir-api.md#interactions) |
 | `{Type}/$meta-add`, `$meta-delete` | `id`, `resource` |
 | `Bundle/transaction`, `Bundle/batch` | `resource` (the Bundle), or the Bundle itself as `args` |
 | `ImplementationGuide/$install` | Needs authentication, and runs on the primary. |
@@ -207,7 +242,7 @@ An operation that REST sends to one instance (`POST ChargeItemDefinition/[id]/$a
 ]}}
 ```
 
-**With SMART on**, `$match` and `$apply` are not available here. The scope table that `/sync` checks every operation against has no entry for them, so a `Mutation` answers `forbidden` with the text `unsupported operation $match` (or `$apply`), whatever the token's scopes. Use REST for them. They need on REST what the pages above say: a scope that may search Patients for `$match`, and a scope that may read the definition, the ChargeItem and any Account for `$apply`. With SMART off they run as they do on REST, with no scopes to check.
+**With SMART on, or with `X-Refhir-Access`**, `$match` and `$apply` are not available here. The scope table that `/sync` checks every operation against has no entry for them, so a `Mutation` answers `forbidden` with the text `unsupported operation $match` (or `$apply`), whatever the token's scopes. Use REST for them. They need on REST what the pages above say: a scope that may search Patients for `$match`, and a scope that may read the definition, the ChargeItem and any Account for `$apply`. With SMART off and no `X-Refhir-Access` they run as they do on REST, with no scopes to check.
 
 #### Health Cards over /sync
 
@@ -223,7 +258,7 @@ A refusal is the `OperationOutcome` REST answers, as the `result` of a `Mutation
 
 It cannot be subscribed. Each run signs a new card, so a live query would issue one on every write the patient's record sees, each pushed to the client unasked. A card is issued when it is asked for, so an `Add` of it is answered `QueryFailed` with `code` `not-supported` before anything runs (`Patient/$health-cards-issue signs a new card each time it runs and cannot be subscribed: send it as a Mutation`). Send it as a `Mutation`, and subscribe to the records it reads if the client needs to know when to ask again.
 
-A `Mutation` is not limited to writes: any name above is accepted and returns its result with a `ts`. An unknown operation fails with a message such as `unsupported operation Patient/frobnicate`. With SMART on, a name the scope table does not know is refused as `unsupported operation {op}`, and a name with no `/` as `bad operation {path}`.
+A `Mutation` is not limited to writes: any name above is accepted and returns its result with a `ts`. An unknown operation fails with a message such as `unsupported operation Patient/frobnicate`. With SMART on, or with `X-Refhir-Access`, a name the scope table does not know is refused as `unsupported operation {op}`, and a name with no `/` as `bad operation {path}`.
 
 Only read-only names can be subscribed. A write name, or a Bundle, is refused before it runs, with SMART on or off (`{op} writes and cannot be subscribed`, `bundle cannot be subscribed`), and nothing is written. An operation that is read-only by name but writes anyway is answered `QueryFailed` (`{path} writes and cannot be subscribed`) after it ran, and its write is not undone. One read-only name is never subscribed: `Patient/$health-cards-issue`, which signs a new card each time it runs, is refused before it runs with `code` `not-supported` (see [Health Cards over /sync](#health-cards-over-sync)), and a query the client held under the same `queryId` is kept.
 
@@ -270,7 +305,7 @@ Rules:
 - To get a `session` id, send `"resumable": true` on a `ModifyQuerySet`. The answer carries the id. Each `Resume` answer carries a new id, and the old id stops working.
 - `Resume` must be the first message on the connection. Otherwise the server sends a `FatalError` and closes the connection.
 - The server keeps the state of a closed resumable connection for 120 seconds. It keeps at most 10,000 such states, and drops the oldest first. A state can be resumed once.
-- The caller must be the same. Without SMART, every caller is the same. With SMART, the token must have the same scopes and the same patient.
+- The caller must be the same. Without SMART, every caller with the same `X-Refhir-Access`, or none, is the same. With SMART, the connection must have the same scopes and the same patient.
 - The server remembers the last 32 results of each query. A `version` older than that gets `ResumeFailed` with `too-old`.
 - The state is in the memory of one server process. A client that dials another process, or a server that restarted, gets `ResumeFailed` with `unknown`.
 
@@ -507,7 +542,7 @@ The server sends no pings and sets no idle timeout, and neither shipped client s
 A replica serves `/sync` like a primary, using the process roles described in [Several processes on one database](clustering.md).
 
 - **Queries** run against the replica's own snapshot. They are invalidated when the replica applies a commit that the primary made, so a live query on a replica trails the primary by the replica's refresh lag.
-- **Mutations** are tried locally. When the commit fails because the process is read-only and `--primary-url` is set, the replica opens a new WebSocket to the primary's `/sync` for that one mutation, sends it with the caller's bearer token as an `Authorization` header (taken from the header or the query parameter), and relays the primary's `MutationResponse` unchanged. The primary applies the same scopes and limits and audits the message as its own. The replica connects with a 10 s timeout and waits up to 120 s for the answer.
+- **Mutations** are tried locally. When the commit fails because the process is read-only and `--primary-url` is set, the replica sends the mutation to the primary's `/sync` and relays the primary's `MutationResponse` unchanged. Each client socket has one WebSocket to the primary. The replica opens it for the first mutation that goes there, uses it for the mutations after that, and closes it after 30 s with no mutation or when the client socket ends. The replica sends the caller's bearer token as an `Authorization` header (taken from the header or the query parameter). The primary applies the same scopes and limits and audits each message as its own. The replica connects with a 10 s timeout and waits up to 120 s for each answer.
 - **Before it relays the answer,** the replica waits up to 500 ms for its own snapshot to reach the commit's `ts`. A live query on the replica then reflects the write by the time the caller hears of it. If the wait times out the response is sent anyway.
 - **Failures:** with no `--primary-url`, the mutation fails with code `transient` and `this server is a read-only replica; send writes to the primary`. If the primary cannot be reached, it fails with code `transient` and `could not reach the primary: ...`. Both have `ts: null`.
 - **`Bundle/batch`** is sent to the primary when it has an entry that is not a read, like any other write. A batch of reads is answered by the replica. (Each entry of a batch commits on its own, so a replica that ran one itself would refuse its writes entry by entry inside a successful response.)

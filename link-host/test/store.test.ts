@@ -7,7 +7,7 @@ import postgres from 'postgres';
 
 import { MIGRATIONS, migrate } from '../src/store/migrate.js';
 import { migrateSqlite } from '../src/store/sqlite.js';
-import { NameTaken, StoreBusy, type Store, type StoredClient } from '../src/types.js';
+import { NameTaken, QuotaExceeded, StoreBusy, type Store, type StoredClient } from '../src/types.js';
 import { ID, aLink, databaseUrl, memory, schemaStore, scratchDatabase, sqliteFile } from './support.js';
 
 const MIGRATION_COUNT = fs.readdirSync(path.join(MIGRATIONS, 'sqlite')).filter((name) => name.endsWith('.sql')).length;
@@ -161,11 +161,17 @@ describe.each(stores)('%s store', (_name, make) => {
       await make('a', { expiresAt: now + day, files: file });
       await make('b', { expiresAt: now - 10, files: file });
       await make('c', { active: false, endedAt: now - 40 * day, expiresAt: now + day });
-      await make('d', { active: false, endedAt: now - 5, files: file });
+      // Switched off, which deleted its files then.
+      await make('d', { expiresAt: now + day, files: file });
+      await store.update(ID('d'), async (link, tx) => {
+        link!.active = false;
+        link!.endedAt = now - 5;
+        await tx.removeFiles();
+      });
       await store.update(ID('b'), async (_link, tx) => tx.recordAccess({ recipient: 'r', at: now - 20, outcome: 'opened' }, 10));
 
       const counts = await store.sweep({ now, retainSeconds: 30 * day });
-      expect(counts).toEqual({ links: 1, bytes: 10, emptied: 2, forgotten: 1 });
+      expect(counts).toEqual({ links: 1, bytes: 10, emptied: 1, forgotten: 1 });
       expect(await store.getFile(ID('a'), 'f0')).toBe('ciphertext');
       expect(await store.getFile(ID('b'), 'f0')).toBeNull();
       expect(await store.getFile(ID('d'), 'f0')).toBeNull();
@@ -288,10 +294,56 @@ describe.each(stores)('%s store', (_name, make) => {
       await put(ID('b'), 'f0', 5);
       await put(ID('c'), 'f0', 1000);
       await put(ID('e'), 'f0', 7);
-      expect(await store.usage('cl_one', now)).toEqual({ links: 2, bytes: 35 });
+      // The files of a link that has expired count until they are deleted.
+      expect(await store.usage('cl_one', now)).toEqual({ links: 2, bytes: 1035 });
       expect(await store.usage('cl_two', now)).toEqual({ links: 1, bytes: 7 });
       expect(await store.usage('nobody', now)).toEqual({ links: 0, bytes: 0 });
-      expect(await store.usage('cl_one', now + 100)).toEqual({ links: 0, bytes: 0 }); // all ended by then
+      expect(await store.usage('cl_one', now + 100)).toEqual({ links: 0, bytes: 1035 }); // all ended by then, and not yet swept
+      await store.update(ID('a'), async (link, tx) => {
+        link!.active = false;
+        await tx.removeFiles();
+      });
+      await store.sweep({ now: now + 100, retainSeconds: 3600 });
+      expect(await store.usage('cl_one', now + 100)).toEqual({ links: 0, bytes: 0 });
+    }));
+
+  it('refuses a file, and keeps nothing, when it would take its client over the bytes it may keep', () =>
+    using(async (store) => {
+      const now = Math.floor(Date.now() / 1000);
+      await store.create(aLink(ID('a'), { clientId: 'cl_one', expiresAt: now - 1 })); // expired, not yet swept
+      await store.create(aLink(ID('b'), { clientId: 'cl_one' }));
+      await store.create(aLink(ID('c'), { clientId: 'cl_two' }));
+      await store.update(ID('a'), async (_link, tx) => tx.putFile({ id: 'f0', contentType: 'x/y', bytes: 60 }, 'x'.repeat(60)));
+      const put = (id: string, bytes: number) =>
+        store.update(id, async (_link, tx) => tx.putFile({ id: 'f9', contentType: 'x/y', bytes }, 'x'.repeat(bytes), 100));
+      await expect(put(ID('b'), 50)).rejects.toBeInstanceOf(QuotaExceeded);
+      expect(await store.getFile(ID('b'), 'f9')).toBeNull();
+      expect((await store.usage('cl_one', now)).bytes).toBe(60);
+      await put(ID('b'), 40);
+      expect((await store.usage('cl_one', now)).bytes).toBe(100);
+      await put(ID('c'), 100); // another client counts its own
+    }));
+
+  it('keeps a client within the bytes it may keep, with files put on its links at the same moment', () =>
+    using(async (store) => {
+      const ids = 'abcdefgh'.split('').map(ID);
+      for (const id of ids) await store.create(aLink(id, { clientId: 'cl_one' }));
+      const outcomes = await Promise.allSettled(
+        ids.map((id) => store.update(id, async (_link, tx) => tx.putFile({ id: 'f0', contentType: 'x/y', bytes: 30 }, 'x'.repeat(30), 100))),
+      );
+      expect(outcomes.filter((outcome) => outcome.status === 'fulfilled')).toHaveLength(3);
+      expect(outcomes.every((outcome) => outcome.status === 'fulfilled' || outcome.reason instanceof QuotaExceeded)).toBe(true);
+      expect((await store.usage('cl_one', Math.floor(Date.now() / 1000))).bytes).toBe(90);
+    }));
+
+  it('keeps the latest entries of who asked, and only those', () =>
+    using(async (store) => {
+      const now = Math.floor(Date.now() / 1000);
+      await store.create(aLink(ID('a')));
+      for (let index = 0; index < 7; index += 1) {
+        await store.update(ID('a'), async (_link, tx) => tx.recordAccess({ recipient: `r${index}`, at: now + index, outcome: 'opened' }, 3));
+      }
+      expect((await store.listAccess(ID('a'))).map((entry) => entry.recipient)).toEqual(['r4', 'r5', 'r6']);
     }));
 });
 
@@ -349,7 +401,7 @@ describe('sqlite store, as several processes would use it', () => {
   // what that change read is not what is there, and what it writes back must not undo the sweep.
   it.each([
     ['ends a link that has expired, which was not yet marked ended', { expiresAt: -10 }, false],
-    ['empties the files of a link that was ended some time ago', { active: false, endedAt: -5 }, true],
+    ['empties the files of a link that expired some time ago', { expiresAt: -5 }, true],
   ] as const)('runs a change again when a sweep, in another connection, %s', (_what, extra, withFile) =>
     onOneFile(async (open) => {
       const a = await open();

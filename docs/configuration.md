@@ -2,15 +2,31 @@
 
 ## Configuration file
 
-Set `[fhir].version = "r4"` (default) to install that release’s defaults (**hl7.fhir.r4.core@4.0.1**, **hl7.fhir.uv.sdc@4.0.0**) from [packages.fhir.org](https://packages.fhir.org) on first startup (skipped when already in the database). Release archives and container images install them from a prepared file beside the binary and reach no registry; a binary you built yourself has none, and the server downloads nothing unless `[conformance].package_download = true`. `[conformance].package_bundle` names another prepared file, or `"off"` to ignore any file. A file that is there but unusable stops the start (once a package of it has to be read: the packages a database already holds are not read again). Add other IGs with `[conformance].packages` (`name@version`, a `.tgz`, or a local folder). See [refhir.toml.example](../refhir.toml.example).
+Set `[fhir].version = "r4"` (default) to install that release’s defaults (**hl7.fhir.r4.core@4.0.1**, **hl7.fhir.uv.sdc@4.0.0**) from [packages.fhir.org](https://packages.fhir.org) on first startup (skipped when already in the database). Release archives and container images install them from a prepared file beside the binary and reach no registry; a binary you built yourself has none, and the server downloads nothing unless `[conformance].package_download = true`. `[conformance].package_bundle` names another prepared file, or `"off"` to ignore any file. A file that is there but unusable stops the start (once a package of it has to be read: the packages a database already holds are not read again). Add other IGs with `[conformance].packages` (`name@version`, a `.tgz`, or a local folder). A downloaded package must have the name and version you asked for. When the registry publishes a digest for that version, the package must also match it. See [refhir.toml.example](../refhir.toml.example).
 
 **Production:** [deploy/refhir.production.toml](../deploy/refhir.production.toml) and [deploy/production.md](../deploy/production.md) (Postgres, SMART secrets via env, Helm, `cargo install --git …`).
 
 Configuration file search order: `./refhir.toml`, `/etc/refhir/refhir.toml`, or `REFHIR_CONFIG`. CLI flags override the file. In containers, set `REFHIR_CONFIG=/etc/refhir/refhir.toml` and mount the file there.
 
+The server refuses to start when a section of the file has a key it does not know, and the error names the key. A section it does not know is a warning at start-up.
+
+When the file holds a secret (a Postgres URL with a password, `dcr_token`, `confidential_secret`, the OIDC `client_secret`, or `admin_token`) and other users can read it, the server warns at start-up. To clear the warning, run `chmod 600` on the file, or move the secrets to environment variables.
+
+Other users of the same machine can see command-line flags in the process list. To keep a secret out of it, use `--postgres-file`, `--smart-dcr-token-file`, or `--smart-confidential-secret-file`, or set the secret's environment variable. Each secret variable also has a `_FILE` form, such as `REFHIR_POSTGRES_URL_FILE`, that names a file that holds the secret. See [Environment variables](../deploy/production.md#environment-variables-secrets-and-overrides).
+
 `[server].default_page_size` (or `REFHIR_DEFAULT_PAGE_SIZE`, and it has no CLI flag) is how many matches a search `GET` returns on a page when it names no `_count`: 100 by default, and `0` returns every match in one response. See [FHIR API](fhir-api.md#search).
 
-`[server].allow_unauthenticated` (or `REFHIR_ALLOW_UNAUTHENTICATED=1`, and it has no CLI flag) lets the server start without SMART on a bind other than loopback. Without SMART every request may read, change and delete every resource, so the server refuses to start that way unless this says a gateway in front decides who gets through; it then warns at start-up. Off by default. The container image listens on `0.0.0.0`, so running it without SMART needs this too: publish the port on `127.0.0.1` (`-p 127.0.0.1:8080:8080`) unless something in front authenticates. A host that serves every tenant keeps SMART per tenant and is not checked.
+`[server].allow_unauthenticated` (or `REFHIR_ALLOW_UNAUTHENTICATED=1`, and it has no CLI flag) lets the server start without SMART on a bind other than loopback. Without SMART every request may read, change and delete every resource, so the server refuses to start that way unless this says a gateway in front decides who gets through; it then warns at start-up. Off by default. The container image listens on `0.0.0.0`, so running it without SMART needs this too: publish the port on `127.0.0.1` (`-p 127.0.0.1:8080:8080`) unless something in front authenticates. Where a gateway is what lets this be safe, give the server a gateway token (below) instead: it then starts without this setting. A host that serves every tenant (`--all-tenants`) without `--smart` needs one of the two as well, because a tenant created without `"smart"` has SMART off. A host started with `--smart` and neither of them refuses to create a tenant with `"smart": false`, and does not serve an existing tenant that has SMART off: that tenant answers `503` until you set one.
+
+`[server].gateway_tokens` (or `REFHIR_GATEWAY_TOKENS`, a comma-separated list, and it has no CLI flag) are the secrets of a gateway in front of the server. With any set, every request to the FHIR listener must carry one of them in the `X-Refhir-Gateway-Token` header. See [Gateway tokens](#gateway-tokens). The gateway can hold a caller to less than everything with the [`X-Refhir-Access`](sync-protocol.md#held-to-what-a-gateway-says) header.
+
+`[smart].allow_unencrypted_signing_key` (or `REFHIR_ALLOW_UNENCRYPTED_SIGNING_KEY=1`, and it has no CLI flag) lets the server store its signing keys in the database without `REFHIR_SIGNING_KEY_PASSPHRASE`. With SMART on, or on a host that serves every tenant, a server on a bind other than loopback refuses to start without the passphrase unless this is set. Off by default.
+
+`[smart.oidc]` with SMART off is refused, because nobody signs in and the provider protects nothing. A host that serves every tenant may set it with SMART off: it signs in the users of its tenants that have SMART.
+
+`[server].trusted_proxy_hops` above 0 needs `[server].trusted_proxy_peers` on a bind other than loopback, and the server refuses to start without it. To believe `X-Forwarded-For` on every connection, list `["0.0.0.0/0", "::/0"]`. See [Tell it how many proxies are in front](../deploy/production.md#tell-it-how-many-proxies-are-in-front).
+
+`[server].max_blocking_threads` (or `REFHIR_MAX_BLOCKING_THREADS`) is the most threads that run database and engine work at once: 512 by default, the Tokio default. `[server].blocking_keep_alive_seconds` (or `REFHIR_BLOCKING_KEEP_ALIVE_SECONDS`) is how long an idle thread of that pool waits for work before it stops: 60 by default. Neither has a CLI flag. Before you lower the cap, run a load test: a request waits for a free thread when all of them are busy.
 
 `[server].max_assumptions` (or `REFHIR_MAX_ASSUMPTIONS`, and it has no CLI flag) is the most [assumptions](fhir-api.md#writes-that-rest-on-what-a-query-returned-assumptions) one write may carry, over REST or `/sync`. Each is a search the write runs when it commits. It is 16 by default; a write with more is refused with `400` before any runs, and `0` refuses every write that carries one.
 
@@ -42,6 +58,53 @@ To keep the pseudonyms of the de-identified feed the same after a restart, set `
 feed_endpoint = true
 view = "full"
 ```
+
+## Gateway tokens
+
+A server without SMART trusts the gateway in front of it to decide who may do what. By itself it knows
+that gateway only by where it is on the network, so one wrong firewall rule opens every record. A
+gateway token is a secret that the gateway adds to each request and nobody else has:
+
+```bash
+export REFHIR_GATEWAY_TOKENS=$(openssl rand -hex 32)
+```
+
+or, in the file, `[server] gateway_tokens = ["…"]`. The variable replaces the file's list, and
+`REFHIR_GATEWAY_TOKENS_FILE` names a file that holds what the variable would. Treat the token as a
+database password and prefer either of the two.
+
+- **What needs it.** Everything the listener answers: REST, `/metadata` and discovery, GraphQL, MCP,
+  `/sync` and Subscription WebSocket upgrades, a replica's commit stream, and the admin API when it
+  has no listener of its own. A request without a right token gets `401` and an `OperationOutcome`
+  that is the same whatever it asked for, so it does not say which tenants, types or records there are.
+- **What does not.** The process's own `/livez`, `/readyz` and `/healthz`, for probes and load
+  balancers. On a host that serves every tenant, a tenant's own probes (`/t/{tenant}/healthz`) need
+  the token, since their answer says whether there is such a tenant. A separate admin listener
+  (`[tenants] admin_bind`) is not the FHIR listener and asks only for the admin token.
+- **What it is not.** It says that a request came through the gateway, not who is calling. SMART, the
+  admin token and the cluster secret are checked as before, and a client's `Authorization` header is
+  left alone. The gateway must remove any `X-Refhir-Gateway-Token` its own callers send. The token
+  crosses the network with each request, so use TLS, or a network you trust, between the two.
+- **Its form.** 16 characters or more, ASCII, with no space or comma. The server does not start with
+  one that is not, or with a `REFHIR_GATEWAY_TOKENS` that is set and empty. It compares tokens in
+  constant time and never logs one. Refused requests are counted in the log, at most once a minute.
+
+**To replace a token with no stop,** have both accepted for a while: add the new one after the old
+one and restart each process, change the gateway to send the new one, then take the old one out.
+
+**With replicas,** give every process the tokens. A replica sends the first of its own list to its
+primary, with the writes it forwards, `/sync` mutations, tenant changes and the commit stream. So when
+you take the old token out, restart the replicas before the primary.
+
+## Subscription endpoints (`[features]`)
+
+A Subscription's `rest-hook` sends only to public addresses. These settings, in the file only, say
+what else it may reach. See [Subscriptions](fhir-api.md#subscriptions).
+
+| Key | Default | Meaning |
+|---|---|---|
+| `subscription_allowed_endpoints` | `[]` | Origins (`"http://ops.internal:3301"`: scheme, host and port, compared exactly) that are sent to though they are at a private address. This is the one to use for receivers on your own network. An entry that is not an origin stops the start |
+| `subscription_private_endpoints` | `false` | Send to any address at all, so whoever may write a Subscription can have the server call whatever the server can reach |
 
 ## Subscription retries (`[subscriptions]`)
 
@@ -122,6 +185,7 @@ Installing the same version again, or a version older than the one the server ho
 | `--sqlite path` | SQLite file (default `refhir.sqlite`) |
 | `--memory` | SQLite in RAM; no file (not with `--sqlite` or `--postgres`) |
 | `--postgres url` | Postgres (not with `--sqlite` or `--memory`; or `REFHIR_POSTGRES_URL`). TLS is set in the URL: see [Postgres and TLS](operations.md#postgres-and-tls) |
+| `--postgres-file path` | The same, with the URL read from a file (or `REFHIR_POSTGRES_URL_FILE`) |
 | `--bind host:port` | Default `127.0.0.1:8080` |
 | `--package spec` | FHIR IG. Repeatable. Installed after `[fhir].version` defaults. Directory, `.tgz`, or `name@version`. |
 | `--smart` | SMART App Launch 2.2 (`/.well-known/smart-configuration`, `/oauth/*`) |
@@ -133,15 +197,18 @@ Installing the same version again, or a version older than the one the server ho
 | `--smart-demo-login` | Testing only: accept any username, verify nothing |
 | `--references strict\|fhir` | How references are checked on write (default `strict`; `reference_policy` under `[conformance]`). See [FHIR API](fhir-api.md#reference-checking) |
 | `--export-dir path` | Where `$export` writes its NDJSON files (`[export].dir`) |
-| `--terminology url` | Pull terminology from this URL into the internal index (`[terminology].urls`). Not consulted per request |
+| `--terminology url` | Pull terminology from this URL into the internal index (`[terminology].urls`), after a commit and at most once a minute. Not consulted per request |
 | `--sdc-archiver` | Store completed `QuestionnaireResponse` resources unchanged instead of validating them first (the SDC form archiver role; `[features].sdc_archiver`) |
 | `--smart-dcr-token token`, `--smart-confidential-secret secret` | Dynamic client registration token and the `confidential` client's secret. Prefer `REFHIR_SMART_DCR_TOKEN` and `REFHIR_SMART_CONFIDENTIAL_SECRET` in production |
+| `--smart-dcr-token-file path`, `--smart-confidential-secret-file path` | The same two secrets, read from files, so they are not in the process list |
 | `--version`, `-V` | Print the version and exit |
 | `--update-as-create` | Let `PUT [type]/[id]` create a resource under an id the client names (also `[conformance].update_as_create`). Off by default: the server assigns ids. |
 | `--role primary\|standby\|replica` | What this process does next to others on one database (default `primary`; or `REFHIR_ROLE`). See [Several processes](clustering.md#several-processes-on-one-database) |
 | `--standby` | Same as `--role standby` |
 | `--primary-url url` | Where a replica sends writes (or `REFHIR_PRIMARY_URL`) |
-| `--db-pool n` | Most Postgres connections (default 8), or on SQLite the read connections next to its one writer (default 4); or `REFHIR_DB_POOL` |
+| `--db-pool n` | Most Postgres connections (default 8), or on SQLite the read connections next to its one writer (default: the CPU count, at least 4 and at most 16); or `REFHIR_DB_POOL` |
+| `REFHIR_DB_CHECKOUT_TIMEOUT` | The most seconds a request waits for a free database connection (default 30, `0` for no limit). After that, the request gets `503`. The SQLite writer always waits |
+| `REFHIR_DB_STATEMENT_TIMEOUT` | The most seconds one statement runs on a Postgres pool connection (default 300, `0` for no limit). A package install and a migration have no limit |
 | `--tenant name` | The tenant this process serves, in a Postgres database that many tenants share (`tenant` under `[database]`, or `REFHIR_TENANT`). See [Tenants](clustering.md#tenants-on-one-database) |
 | `--all-tenants` | Serve every tenant of a shared Postgres database from this process (`serve_all` under `[tenants]`, or `REFHIR_ALL_TENANTS=1`). Not with `--tenant`. See [Many tenants in one process](clustering.md#many-tenants-in-one-process) |
 | `--tenant-path-prefix path` | With `--all-tenants`, tenants are at `{path}/{tenant}/…` (default `/t`; empty turns path routing off; `path_prefix` under `[tenants]`) |
@@ -251,7 +318,7 @@ Read when the process is started with `--all-tenants`. See
 | `path_prefix` | `"/t"` | Tenants are at `{path_prefix}/{tenant}/…`. `""` turns it off |
 | `domain` | none | Tenants are at `{tenant}.{domain}` |
 | `public_url` | `--public-url` | Each tenant's address: `https://{tenant}.fhir.example.com`, or `https://fhir.example.com/t/{tenant}`, or a base the path prefix is added to. Required unless the bind is loopback. A tenant given an address of its own over the admin API is reached at that instead ([a tenant's own address](clustering.md#a-tenants-own-address)); Health Cards a tenant issued before its address changed still name the old one as `iss` |
-| `admin_token` | none | Bearer token of the admin API, 16 characters or more; prefer `REFHIR_ADMIN_TOKEN`. Without one the admin API refuses everything |
+| `admin_token` | none | Bearer token of the admin API, 16 characters or more; prefer `REFHIR_ADMIN_TOKEN`. Without one the admin API refuses everything. On the public listener a [gateway token](#gateway-tokens), if set, is needed as well |
 | `admin_bind` | none | A listener of its own for `/admin` and the probes; `/admin` is then not served on the public listener |
 | `allow_row_security_bypass` | `false` | Let an all-tenants host run as a superuser or `BYPASSRLS` role, which row-level security does not bind (`REFHIR_ALLOW_ROW_SECURITY_BYPASS`) |
 | `connections_per_tenant` | half of `--db-pool` | Pool connections one tenant may hold at once |
@@ -308,6 +375,11 @@ line does not go unseen.
 **Keys come only from the environment.** Set `REFHIR_S3_ACCESS_KEY_ID` and
 `REFHIR_S3_SECRET_ACCESS_KEY`, and `REFHIR_S3_SESSION_TOKEN` for temporary keys. The `AWS_*` names
 also work. Do not put keys in the configuration file.
+
+**A page reads at most about 32 MiB of `Binary` content from the store.** This applies to a
+search, a history, and any other answer with more than one resource. After that limit, each `Binary`
+on the page comes back without `data`, with the `SUBSETTED` tag in `meta.tag`. To get the content
+of such a `Binary`, read it by its id. A read of one `Binary` always includes its content.
 
 `REFHIR_S3_ENDPOINT` and `REFHIR_S3_REGION` override `endpoint` and `region`. The file overrides
 `AWS_ENDPOINT_URL_S3`, `AWS_ENDPOINT_URL`, `AWS_REGION`, and `AWS_DEFAULT_REGION`. The same

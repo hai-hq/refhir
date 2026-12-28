@@ -20,10 +20,22 @@ Mount it as `/etc/refhir/refhir.toml` or set `REFHIR_CONFIG`.
 | `REFHIR_OIDC_CLIENT_SECRET` | OpenID Connect client secret (keep out of the config file) |
 | `REFHIR_PACKAGE_REGISTRY` | Package source: a registry or mirror URL, or `s3://bucket/prefix` (default `https://packages.fhir.org`); see Package source |
 | `REFHIR_PACKAGE_CACHE` | On-disk cache for downloaded `.tgz` packages |
-| `REFHIR_SIGNING_KEY_PASSPHRASE` | Encrypts the SMART signing key stored in the database. Without it the key is stored in clear and a warning is logged. Losing or changing it makes the stored key unreadable; the server refuses to start rather than replace it |
+| `REFHIR_SIGNING_KEY_PASSPHRASE` | Encrypts the SMART signing key, and a tenant's Health Cards keys, stored in the database. With SMART on, or on a tenant host, a server on a non-loopback bind refuses to start without it. Losing or changing it makes the stored keys unreadable; the server refuses to start rather than replace them |
+| `REFHIR_ALLOW_UNENCRYPTED_SIGNING_KEY` | `1` stores the signing keys unencrypted on a non-loopback bind (`[smart] allow_unencrypted_signing_key`). Use it only when the database is protected in another way |
 | `REFHIR_ALLOW_REMOTE_DEMO_LOGIN` | Lets `demo_login` run on a non-loopback bind (throwaway test servers only; refused otherwise) |
 
 CLI flags still override the file when passed explicitly.
+
+Other users of the same machine can see command-line flags, such as `--postgres` and
+`--smart-confidential-secret`, in the process list. Pass secrets in environment variables, or in
+files. To read a secret from a file, add `_FILE` to its variable name and set it to the file's path,
+for example `REFHIR_POSTGRES_URL_FILE=/run/secrets/postgres-url`. The flags `--postgres-file`,
+`--smart-dcr-token-file`, and `--smart-confidential-secret-file` do the same. Set the variable or its
+`_FILE` form, not both.
+
+Make a passphrase with `openssl rand -hex 32`, and keep it in your secret store. A config file that
+holds a secret must be readable by the server's user only: run `chmod 600` on it. The server warns
+at start-up when other users can read such a file, or the Health Cards key file.
 
 ### Kubernetes example
 
@@ -41,6 +53,7 @@ stringData:
   REFHIR_SMART_DCR_TOKEN: "..."
   REFHIR_SMART_CONFIDENTIAL_SECRET: "..."
   REFHIR_OIDC_CLIENT_SECRET: "..."
+  REFHIR_SIGNING_KEY_PASSPHRASE: "..."
 ```
 
 Deployment `envFrom`:
@@ -74,7 +87,7 @@ What each setting does is in the [governance guide](../docs/governance.md#rate-l
 
 Per-address limits, the failed-sign-in limit and the audit trail all need the client's address. Behind a load balancer or ingress the connection's address is the proxy's, so **every client shares one bucket** until `[server] trusted_proxy_hops` says how many proxies to believe. Count the hops that append to `X-Forwarded-For`: a Kubernetes ingress is 1; a cloud load balancer in front of an ingress is 2.
 
-Also say where the proxies connect from, with `[server] trusted_proxy_peers = ["10.0.0.0/8"]` (the Helm value is `server.trustedProxyPeers`). `X-Forwarded-For` is then believed only on a connection from one of those networks. Without it a client that reaches the server directly, such as through a node port or a pod address, can write the header itself: it gets a fresh bucket for every address it invents, and can burn another address's failed-sign-in allowance by naming it. ReFHIR warns at start-up when hops are set and peers are not.
+Also say where the proxies connect from, with `[server] trusted_proxy_peers = ["10.0.0.0/8"]` (the Helm value is `server.trustedProxyPeers`). `X-Forwarded-For` is then believed only on a connection from one of those networks. Without it a client that reaches the server directly, such as through a node port or a pod address, can write the header itself: it gets a fresh bucket for every address it invents, and can burn another address's failed-sign-in allowance by naming it. On a non-loopback bind, ReFHIR refuses to start when hops are set and peers are not. On a loopback bind it warns. If only your proxies can reach the server, and you want to believe every connection, list `["0.0.0.0/0", "::/0"]`.
 
 Check it rather than trusting your count. Call the server from an address you know, then read back what it recorded:
 
@@ -87,6 +100,8 @@ If `remoteIp` is a proxy's address, the number is too low. If it is whatever you
 ### Sizing a limit
 
 Start by observing: leave `[rate_limit]` and `[quota]` off, run for a week, and read `GET /_usage?client=...` for what each client actually uses (`requests`, `bytesOut`, and by class). Set a client's rate at a few times its busiest period, and the burst for the largest batch it sends at once. A cost is in the same units as the rate: with `requests_per_second = 50` and `export = 20`, a caller can start two exports a second at most, and one in a burst of 100 leaves room for 80 reads.
+
+A transaction or batch is charged for each of its entries, at the cost of each entry's class. A large Bundle can take a caller's bucket below zero, and the caller then waits until the bucket refills. To bound that, lower `[server] max_bundle_entries` (10,000 by default) to the largest Bundle you accept. `max_sync_connections` and `max_live_queries` hold even with `[rate_limit]` off.
 
 `burst` must be at least the cost of the dearest request a caller can make, or that request could never be served; ReFHIR refuses to start otherwise. It also refuses a `[quota]` without `--smart` (a quota is per client, and without SMART there is none) and a `[rate_limit.clients.*]` for the same reason.
 
@@ -201,6 +216,15 @@ patient_from_fhir_user = true
 ```
 
 `patient_from_fhir_user` is off by default, so existing deployments keep the picker. Turn it on when patients sign in as themselves. It applies to a Patient binding from the claim as well as from the lookup, to apps that ask for `patient/` or `launch` scopes. It does not apply to a practitioner (the picker stays), and an EHR launch for a different patient than the one who signed in ends the login with `access_denied`.
+
+With `patient_from_fhir_user` on, a person that no resource binds is not taken for staff. That person cannot get `user/` scopes, and an app that needs a patient gets no patient picker. A person whose `fhirUser` is a `Patient` cannot get `user/` scopes, whatever the setting.
+
+To limit the built-in `public` client, set `public_client_scopes` under `[smart]`. To turn it off, set `public_client_scopes = []`. Register your own clients for production.
+
+```toml
+[smart]
+public_client_scopes = []
+```
 
 ### Token introspection for a resource gateway
 
@@ -353,7 +377,8 @@ Things to know before relying on it:
 
 - **Same secrets everywhere.** With SMART on, every process needs the same
   `REFHIR_SMART_DCR_TOKEN` and `REFHIR_SMART_CONFIDENTIAL_SECRET`; standbys and replicas refuse to
-  start without them. Set `REFHIR_SIGNING_KEY_PASSPHRASE` the same on every process too.
+  start without them. Set `REFHIR_SIGNING_KEY_PASSPHRASE` the same on every process too; on a
+  non-loopback bind each process refuses to start without it.
 - **A sign-in can be lost to a crash.** While a user is at the identity provider, the pending
   login is held by the process that started it, and the callback takes it, asks the provider,
   and puts it back. If that process dies in those moments the user simply signs in again.

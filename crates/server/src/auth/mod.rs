@@ -1,5 +1,6 @@
 //! SMART scope checks in front of dispatch. Handlers do not see tokens.
 
+mod access;
 mod interact;
 mod oauth;
 mod oidc;
@@ -8,6 +9,7 @@ mod signing;
 mod store;
 mod trust;
 
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::http::{header, HeaderMap, StatusCode};
@@ -16,13 +18,14 @@ use axum::Json;
 use serde_json::{json, Value};
 
 use refhir_database::Database;
-use refhir_fhir::{resource_in_compartment, Catalog, FhirError};
+use refhir_fhir::{narrow_scopes, resource_in_compartment, Catalog, FhirError};
 
 use crate::http::AppState;
 
 use scopes::{interaction_for, scope_allows};
 use store::normalize_patient_id;
 
+pub use access::ACCESS_HEADER;
 pub use oidc::{FhirUserLookup, Oidc, OidcConfig};
 pub use store::SmartStore;
 pub use trust::SmartTrust;
@@ -43,6 +46,51 @@ tokio::task_local! {
     /// what each one does against them: the entries of a Bundle, the fields of a GraphQL query,
     /// the type a compartment search reads, what a search includes.
     pub(crate) static CALLER_SCOPES: std::sync::Arc<Vec<String>>;
+    /// The caller of the request being handled, as the guard resolved it once.
+    pub(crate) static REQUEST_CALLER: Arc<RequestCaller>;
+}
+
+/// The caller of one request, resolved once by the guard and read by everything after it.
+pub(crate) struct RequestCaller {
+    pub(crate) caller: Caller,
+    /// `Patient/{id}` when the token is patient-scoped.
+    pub(crate) patient: Option<String>,
+}
+
+impl RequestCaller {
+    pub(crate) fn new(caller: Caller) -> Self {
+        let patient = match &caller {
+            Caller::Known { patient, .. } => patient.clone(),
+            _ => None,
+        };
+        Self { caller, patient }
+    }
+}
+
+/// The request caller's compartment, when the guard resolved one for this request.
+pub(crate) fn request_patient() -> Option<Option<String>> {
+    REQUEST_CALLER
+        .try_with(|resolved| resolved.patient.clone())
+        .ok()
+}
+
+/// Whether `record` has a scope that is for one patient.
+fn is_patient_scoped(record: &Token) -> bool {
+    record
+        .scopes
+        .iter()
+        .any(|scope| scope.starts_with("patient/"))
+}
+
+/// `Patient/{id}` when `record` is patient-scoped and names a patient.
+fn patient_of(record: &Token) -> Option<String> {
+    if !is_patient_scoped(record) {
+        return None;
+    }
+    record
+        .patient
+        .as_ref()
+        .map(|id| format!("Patient/{}", normalize_patient_id(id)))
 }
 pub(crate) use store::origin_allowed;
 
@@ -81,7 +129,7 @@ struct Credential {
     /// Where the server's own tokens are revoked. `None` for a trusted issuer's token, which
     /// stands until it expires.
     smart: Option<std::sync::Arc<SmartStore>>,
-    token: String,
+    token: Arc<str>,
     /// When the token expires, in seconds since the epoch.
     expires_at: u64,
 }
@@ -111,18 +159,34 @@ pub fn check(
     path: &str,
     _patient: Option<&str>,
 ) -> Option<Response> {
-    let record = match caller(app, headers, query) {
-        Caller::Open => return None,
-        Caller::Refused(why) => return Some(unauthorized(&why)),
-        Caller::Known { record, .. } => record,
+    check_caller(
+        app,
+        &caller(app, headers, query),
+        method,
+        resource_type,
+        path,
+    )
+}
+
+/// [`check`] for a caller already resolved.
+pub(crate) fn check_caller(
+    app: &AppState,
+    caller: &Caller,
+    method: &str,
+    resource_type: &str,
+    path: &str,
+) -> Option<Response> {
+    let scopes = match caller.scopes() {
+        Ok(Some(scopes)) => scopes,
+        Ok(None) => return None,
+        Err(refusal) => return Some(refusal),
     };
     let interaction = http_interaction(method, path);
     // Where a PUT may create what it names, the scope that lets it update must let it create too:
     // the request cannot be told apart beforehand from one that only updates.
     let creates = method == "PUT" && app.catalog.read().expect("catalog").update_create();
     let allowed = |interaction: &str| {
-        record
-            .scopes
+        scopes
             .iter()
             .any(|scope| scope_allows(scope, resource_type, interaction))
     };
@@ -132,7 +196,7 @@ pub fn check(
     let exports =
         path.split('/').any(|segment| segment == "$export") || path.starts_with("/export/");
     let reads_something = || {
-        record.scopes.iter().any(|scope| {
+        scopes.iter().any(|scope| {
             let head = scope.split('?').next().unwrap_or(scope);
             let type_name = head
                 .split('/')
@@ -150,7 +214,7 @@ pub fn check(
     let allowed_here = if exports {
         reads_something()
     } else if path == "/$changes" {
-        crate::feed::reads_some_type(&record.scopes)
+        crate::feed::reads_some_type(scopes)
     } else {
         allowed(interaction) && (!creates || allowed("create"))
     };
@@ -179,14 +243,14 @@ pub(crate) fn require_scopes(
     query: Option<&str>,
     needs: &[(String, &str)],
 ) -> Option<Response> {
-    let scopes = match caller(app, headers, query) {
+    let scopes = match caller(app, headers, query).scopes() {
+        Ok(Some(scopes)) => scopes.to_vec(),
         // The guard checked this request's token already; its scopes hold here too.
-        Caller::Open => match CALLER_SCOPES.try_with(|scopes| scopes.to_vec()) {
+        Ok(None) => match CALLER_SCOPES.try_with(|scopes| scopes.to_vec()) {
             Ok(scopes) => scopes,
             Err(_) => return None,
         },
-        Caller::Refused(why) => return Some(unauthorized(&why)),
-        Caller::Known { record, .. } => record.scopes,
+        Err(refusal) => return Some(refusal),
     };
     for (resource_type, interaction) in needs {
         if !scopes
@@ -218,49 +282,56 @@ pub fn patient_compartment(
     headers: &HeaderMap,
     query: Option<&str>,
 ) -> Option<String> {
-    let Caller::Known { record, .. } = caller(app, headers, query) else {
-        return None;
-    };
-    let patient_scope = record
-        .scopes
-        .iter()
-        .any(|scope| scope.starts_with("patient/"));
-    if !patient_scope {
-        return None;
+    if let Some(patient) = request_patient() {
+        return patient;
     }
-    record
-        .patient
-        .as_ref()
-        .map(|id| format!("Patient/{}", normalize_patient_id(id)))
+    match caller(app, headers, query) {
+        Caller::Known { patient, .. } => patient,
+        _ => None,
+    }
 }
 
-/// A known token may open `/sync`. Each later operation is checked with [`SyncSession::prepare`].
+/// A known token may open `/sync`, and so may a caller a gateway holds to some scopes. Each later
+/// operation is checked with [`SyncSession::prepare`].
 pub fn open_sync_session(
     app: &AppState,
     headers: &HeaderMap,
     query: Option<&str>,
 ) -> Result<SyncSession, Response> {
-    let (token, record, trusted) = match caller(app, headers, query) {
+    open_sync_session_for(app, headers, caller(app, headers, query))
+}
+
+/// [`open_sync_session`] for a caller already resolved.
+pub(crate) fn open_sync_session_for(
+    app: &AppState,
+    headers: &HeaderMap,
+    caller: Caller,
+) -> Result<SyncSession, Response> {
+    let update_create = app.catalog.read().expect("catalog").update_create();
+    let without_token = |scopes| SyncSession {
+        scopes,
+        update_create,
+        ..SyncSession::default()
+    };
+    let (token, record, trusted, patient) = match caller {
         // Where SMART is off any caller with no token may do anything, as over REST.
-        Caller::Open => {
-            return Ok(SyncSession {
-                scopes: vec!["system/*.cruds".into()],
-                update_create: app.catalog.read().expect("catalog").update_create(),
-                ..SyncSession::default()
-            })
-        }
-        Caller::Refused(why) => return Err(unauthorized(&why)),
+        Caller::Open => return Ok(without_token(vec!["system/*.cruds".into()])),
+        Caller::Limited(scopes) => return Ok(without_token(scopes)),
         Caller::Known {
             token,
             record,
             trusted,
-        } => (token, record, trusted),
+            patient,
+        } => (token, record, trusted, patient),
+        refused => return Err(refused.refusal()),
     };
-    if record.scopes.is_empty() {
+    // A token whose every scope the header took away is a good token: it opens a connection that
+    // is refused each operation, and is not told to sign in again.
+    if record.scopes.is_empty() && !headers.contains_key(ACCESS_HEADER) {
         return Err(unauthorized("token has no scopes"));
     }
     Ok(SyncSession {
-        update_create: app.catalog.read().expect("catalog").update_create(),
+        update_create,
         credential: Some(Credential {
             smart: (!trusted).then(|| app.smart.clone()),
             token,
@@ -268,16 +339,7 @@ pub fn open_sync_session(
         }),
         recheck: app.config.sync_token_recheck,
         scopes: record.scopes.clone(),
-        patient: record
-            .patient
-            .as_ref()
-            .filter(|_| {
-                record
-                    .scopes
-                    .iter()
-                    .any(|scope| scope.starts_with("patient/"))
-            })
-            .map(|id| format!("Patient/{}", normalize_patient_id(id))),
+        patient,
     })
 }
 
@@ -286,7 +348,13 @@ impl SyncSession {
         self.patient.as_deref()
     }
 
-    /// The scopes of the token the session was opened with.
+    /// Whether a token that was checked opened the session, and not only what a gateway says of
+    /// its caller.
+    pub(crate) fn authenticated(&self) -> bool {
+        self.credential.is_some()
+    }
+
+    /// The scopes the session is held to.
     pub(crate) fn scopes(&self) -> &[String] {
         &self.scopes
     }
@@ -333,7 +401,12 @@ impl SyncSession {
     /// Check scopes for one operation. Subscriptions must be reads.
     /// The args come back with the controls that say who is asking, among them the compartment a
     /// patient-scoped token is limited to; whatever the client sent under those names is gone.
+    /// Args with nowhere to put them are refused: the engine takes an operation that says nothing
+    /// of its caller for the server's own.
     pub fn prepare(&self, path: &str, args: &Value, subscribe: bool) -> Result<Value, String> {
+        if !args.is_object() {
+            return Err(format!("the args of {path} must be an object"));
+        }
         if path == "Bundle/transaction" || path == "Bundle/batch" {
             if subscribe {
                 return Err("bundle cannot be subscribed".into());
@@ -379,9 +452,7 @@ impl SyncSession {
     }
 
     fn stamp_controls(&self, args: &mut Value) {
-        let Some(object) = args.as_object_mut() else {
-            return;
-        };
+        let object = args.as_object_mut().expect("prepare refuses other args");
         // Whatever a client sent under these names is not the server's word about the caller.
         for name in refhir_fhir::CONTROL_ARGS {
             object.remove(name);
@@ -448,25 +519,22 @@ fn patient_args_match(patient: &str, args: &Value) -> bool {
 
 const OUTSIDE: &str = "token is limited to a different patient";
 
-/// Map an HTTP request onto an operation for patient-compartment checks.
-/// `Ok(None)` means search, which is limited by `_compartment` in the handler.
-pub fn patient_http_operation(
+/// Whether a patient-scoped token may send this REST request, by its method and path alone.
+/// The engine holds what the request reads and writes to the patient (`_patientCompartment`).
+/// `Ok(true)` is a Bundle, whose entries [`guard_patient_operation`] checks.
+pub fn patient_http_shape(
     method: &str,
     path: &str,
-    body: Option<&Value>,
-) -> Result<Option<(String, Value)>, String> {
+    patient: &str,
+    if_none_exist: bool,
+) -> Result<bool, String> {
     let trimmed = path.trim_start_matches('/');
     if trimmed.is_empty() {
-        if method == "POST" {
-            let body = body.ok_or_else(|| "request body is required".to_string())?;
-            let op = if body.get("type").and_then(|value| value.as_str()) == Some("batch") {
-                "Bundle/batch"
-            } else {
-                "Bundle/transaction"
-            };
-            return Ok(Some((op.to_string(), json!({"resource": body}))));
-        }
-        return Err(OUTSIDE.into());
+        return if method == "POST" {
+            Ok(true)
+        } else {
+            Err(OUTSIDE.into())
+        };
     }
     let mut parts = trimmed.split('/');
     let resource = parts.next().unwrap_or("");
@@ -477,75 +545,86 @@ pub fn patient_http_operation(
     {
         return Err(OUTSIDE.into());
     }
-    let id = parts.next();
-    let tail = parts.next();
-    // It prices a ChargeItem the path does not name, which may be another patient's.
-    if tail == Some("$apply") {
-        return Err(OUTSIDE.into());
-    }
-    // These two read the patient the path names. Their body is parameters, which belong to no
-    // patient's compartment, so it is not one of the resources the token's patient must hold.
-    if let (Some(id), Some("$summary" | "$health-cards-issue")) = (id, tail) {
-        if is_instance_id(id) {
-            return Ok(Some((format!("{resource}/read"), json!({"id": id}))));
-        }
-    }
+    let (id, tail, rest) = (parts.next(), parts.next(), parts.next());
     match (method, id, tail) {
-        ("GET" | "HEAD", None, None) => Ok(None),
-        ("POST", None, None) => {
-            let body = body.ok_or_else(|| "request body is required".to_string())?;
-            Ok(Some((
-                format!("{resource}/create"),
-                json!({"resource": body}),
-            )))
+        ("GET" | "HEAD", None, _) => Ok(false),
+        // A conditional create hands back a match it finds, which may be another patient's.
+        ("POST", None, _) if !if_none_exist => Ok(false),
+        (_, None, _) => Err(OUTSIDE.into()),
+        (_, Some(id), _) if !is_instance_id(id) => Err(OUTSIDE.into()),
+        ("PATCH", _, _) => Err(OUTSIDE.into()),
+        // Another Patient is refused without reading it, so a refusal does not say it exists.
+        (_, Some(id), tail)
+            if resource == "Patient"
+                && id != patient.trim_start_matches("Patient/")
+                && !tail.is_some_and(|tail| !tail.starts_with('$') && tail != "_history") =>
+        {
+            Err(OUTSIDE.into())
         }
-        ("PUT" | "DELETE" | "PATCH", None, None) => Err(OUTSIDE.into()),
-        (_, Some("_history"), _) => Err(OUTSIDE.into()),
-        (_, Some(id), None) if is_instance_id(id) => {
-            Ok(Some(instance_operation(resource, method, id, body)))
+        (_, Some(_), None) => Ok(false),
+        (_, Some(_), Some("_history")) => Ok(false),
+        (_, Some(id), Some(op)) if op.starts_with('$') => {
+            let own_patient = resource == "Patient" && id == patient.trim_start_matches("Patient/");
+            if rest.is_none()
+                && (PATIENT_INSTANCE_OPERATIONS.contains(&op) || (op == "$export" && own_patient))
+            {
+                Ok(false)
+            } else {
+                Err(OUTSIDE.into())
+            }
         }
-        (_, Some(id), Some("_history")) if is_instance_id(id) => {
-            Ok(Some((format!("{resource}/history"), json!({"id": id}))))
-        }
-        (_, Some(id), Some(vid)) if is_instance_id(id) && tail_is_version(vid) => {
-            Ok(Some((format!("{resource}/vread"), json!({"id": id}))))
-        }
-        (_, Some(id), _) if is_instance_id(id) => {
-            Ok(Some(instance_operation(resource, method, id, body)))
-        }
+        // A compartment search, which the engine limits to the patient as any search.
+        ("GET" | "HEAD", Some(_), Some(_)) if rest.is_none() => Ok(false),
         _ => Err(OUTSIDE.into()),
     }
 }
+
+/// The instance operations a patient-scoped token may send. The engine holds each to the patient.
+const PATIENT_INSTANCE_OPERATIONS: [&str; 11] = [
+    "$everything",
+    "$document",
+    "$meta",
+    "$summary",
+    "$health-cards-issue",
+    "$validate",
+    "$populate",
+    "$assemble",
+    "$next-question",
+    "$behavior",
+    "$extract",
+];
+
+/// The operations a patient-scoped token may run over `/sync`, besides the interactions. The
+/// engine holds each to the patient; any other is refused.
+const PATIENT_OPERATIONS: [&str; 19] = [
+    "$everything",
+    "$document",
+    "$meta",
+    "$meta-add",
+    "$meta-delete",
+    "$summary",
+    "$health-cards-issue",
+    "$validate",
+    "$populate",
+    "$assemble",
+    "$next-question",
+    "$behavior",
+    "$extract",
+    "$expand",
+    "$expandability",
+    "$validate-code",
+    "$lookup",
+    "$translate",
+    "$subsumes",
+];
 
 fn is_instance_id(id: &str) -> bool {
     !id.is_empty() && !id.starts_with('$') && !id.starts_with('_')
 }
 
-fn tail_is_version(tail: &str) -> bool {
-    !tail.is_empty() && !tail.starts_with('$') && tail != "_history"
-}
-
-fn instance_operation(
-    resource: &str,
-    method: &str,
-    id: &str,
-    body: Option<&Value>,
-) -> (String, Value) {
-    let op = match method {
-        "PUT" => "update",
-        "DELETE" => "delete",
-        "PATCH" => "patch",
-        _ => "read",
-    };
-    let mut args = json!({"id": id});
-    if let Some(body) = body {
-        if body.get("resourceType").is_some() {
-            args["resource"] = body.clone();
-        }
-    }
-    (format!("{resource}/{op}"), args)
-}
-
+/// Refuse a `/sync` operation a patient-scoped token may not run. The engine holds every resource
+/// an operation reads or writes to the patient; this refuses what reaches across patients, and
+/// checks the entries of a Bundle, which a transaction runs outside the engine's checks.
 pub fn guard_patient_operation(
     db: &Database,
     catalog: &Catalog,
@@ -563,13 +642,6 @@ pub fn guard_patient_operation(
     if op == "search" {
         return Ok(());
     }
-    // It reads every Patient there is, which is not this token's patient.
-    if op == "$match" {
-        return Err(OUTSIDE.into());
-    }
-    if resource == "Patient" && !patient_args_match(&format!("Patient/{patient_id}"), args) {
-        return Err(OUTSIDE.into());
-    }
     if resource == "system"
         || matches!(
             op,
@@ -578,48 +650,24 @@ pub fn guard_patient_operation(
     {
         return Err(OUTSIDE.into());
     }
-    if op == "history"
-        && args
-            .get("id")
-            .and_then(|value| value.as_str())
-            .unwrap_or("")
-            .is_empty()
-    {
+    if op.starts_with('$') && !PATIENT_OPERATIONS.contains(&op) {
         return Err(OUTSIDE.into());
     }
-    if let Some(id) = args.get("id").and_then(|value| value.as_str()) {
-        if !id.is_empty() {
-            match stored_in_patient(db, catalog, resource, id, patient_id)? {
-                Some(true) => {}
-                Some(false) => return Err(OUTSIDE.into()),
-                None => {}
-            }
-            // An older version may have been another patient's before it was moved, and history
-            // and vread return old versions: each one returned must be this patient's.
-            if matches!(op, "history" | "vread")
-                && !versions_in_patient(db, catalog, resource, op, args, patient_id)?
-            {
-                return Err(OUTSIDE.into());
-            }
-        }
+    if resource == "Patient" && !patient_args_match(&format!("Patient/{patient_id}"), args) {
+        return Err(OUTSIDE.into());
     }
-    // Its body is parameters, which belong to no patient's compartment, as over REST: the
-    // patient it reads is the id, checked above, and there must be one.
-    if op == "$health-cards-issue" {
-        let named = args
-            .get("id")
-            .and_then(|value| value.as_str())
-            .is_some_and(|id| !id.is_empty());
-        return if named { Ok(()) } else { Err(OUTSIDE.into()) };
-    }
-    if let Some(resource_body) = args.get("resource") {
-        if !body_in_patient(db, catalog, resource_body, patient_id)? {
-            return Err(OUTSIDE.into());
-        }
+    let named = args
+        .get("id")
+        .and_then(|value| value.as_str())
+        .is_some_and(|id| !id.is_empty());
+    if matches!(op, "history" | "$health-cards-issue" | "$summary") && !named {
+        return Err(OUTSIDE.into());
     }
     Ok(())
 }
 
+/// Whether a live query's new result may be pushed to a patient-scoped socket. A Bundle other than
+/// a search's page is checked entry by entry; a search is limited by the engine.
 pub fn delivered_in_patient(
     db: &Database,
     catalog: &Catalog,
@@ -629,11 +677,38 @@ pub fn delivered_in_patient(
     let Some(resource_type) = value.get("resourceType").and_then(|item| item.as_str()) else {
         return Ok(true);
     };
+    let patient_id = patient.trim_start_matches("Patient/");
     if resource_type == "Bundle" {
+        if value.get("type").and_then(Value::as_str) == Some("searchset") {
+            return Ok(true);
+        }
+        let mut tx = db.begin();
+        for resource in value
+            .get("entry")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| entry.get("resource"))
+        {
+            let belongs = resource
+                .get("resourceType")
+                .and_then(Value::as_str)
+                .is_some_and(|kind| belongs_to_patient(catalog, kind));
+            if belongs && !in_patient(catalog, &mut tx, resource, patient_id) {
+                return Ok(false);
+            }
+        }
         return Ok(true);
     }
-    let patient_id = patient.trim_start_matches("Patient/");
     body_in_patient(db, catalog, value, patient_id)
+}
+
+/// Whether a resource of `type_name` belongs to the Patient compartment at all.
+fn belongs_to_patient(catalog: &Catalog, type_name: &str) -> bool {
+    type_name == "Patient"
+        || catalog
+            .compartment("Patient")
+            .is_some_and(|compartment| compartment.params_for(type_name).is_some())
 }
 
 fn guard_bundle(
@@ -716,48 +791,6 @@ fn stored_in_patient(
         Err(err) => return Err(err.to_string()),
     };
     Ok(Some(in_patient(catalog, &mut tx, &resource, patient_id)))
-}
-
-/// Whether every version that a `history` or `vread` of a resource returns is in the patient's
-/// compartment.
-fn versions_in_patient(
-    db: &Database,
-    catalog: &Catalog,
-    resource_type: &str,
-    op: &str,
-    args: &Value,
-    patient_id: &str,
-) -> Result<bool, String> {
-    let mut tx = db.begin();
-    let mut call = json!({"id": args.get("id").cloned().unwrap_or(Value::Null)});
-    // A vread that does not say which version is checked over them all.
-    let op = match args.get("versionId") {
-        Some(version) if op == "vread" && version.is_string() => {
-            call["versionId"] = version.clone();
-            "vread"
-        }
-        _ => "history",
-    };
-    let answer =
-        match refhir_fhir::dispatch(&mut tx, catalog, &format!("{resource_type}/{op}"), &call) {
-            Ok(answer) => answer,
-            Err(FhirError::NotFound(_) | FhirError::Gone(_)) => return Ok(true),
-            Err(err) => return Err(err.to_string()),
-        };
-    let versions: Vec<Value> = if op == "vread" {
-        vec![answer]
-    } else {
-        answer
-            .get("entry")
-            .and_then(|value| value.as_array())
-            .into_iter()
-            .flatten()
-            .filter_map(|entry| entry.get("resource").cloned())
-            .collect()
-    };
-    Ok(versions
-        .iter()
-        .all(|version| in_patient(catalog, &mut tx, version, patient_id)))
 }
 
 fn body_in_patient(
@@ -864,12 +897,33 @@ pub fn resolve_token(headers: &HeaderMap, query: Option<&str>) -> Option<String>
     if let Some(value) = bearer(headers) {
         return Some(value.to_string());
     }
+    if let Some(value) = protocol_token(headers) {
+        return Some(value.to_string());
+    }
     query_token(query)
+}
+
+/// The WebSocket subprotocol a `/sync` client offers its token in.
+pub(crate) const SYNC_PROTOCOL: &str = "refhir.sync";
+const BEARER_PROTOCOL: &str = "refhir.bearer.";
+
+/// A token offered as the subprotocol `refhir.bearer.<token>`.
+fn protocol_token(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get_all(header::SEC_WEBSOCKET_PROTOCOL)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .find_map(|protocol| protocol.trim().strip_prefix(BEARER_PROTOCOL))
+        .filter(|token| !token.is_empty())
 }
 
 /// True when checking this request needs no database read: there is no token to look up, or
 /// it is cached.
 pub fn lookup_is_cheap(app: &AppState, headers: &HeaderMap, query: Option<&str>) -> bool {
+    if REQUEST_CALLER.try_with(|_| ()).is_ok() {
+        return true;
+    }
     let Some(token) = resolve_token(headers, query) else {
         return true;
     };
@@ -883,22 +937,112 @@ pub fn lookup_is_cheap(app: &AppState, headers: &HeaderMap, query: Option<&str>)
 }
 
 /// Who a request comes from, by the token it carries.
+#[derive(Clone)]
 pub(crate) enum Caller {
     /// SMART is off and the request carries no credential: it may do anything.
     Open,
+    /// As [`Caller::Open`], but a gateway holds the request to these scopes
+    /// ([`ACCESS_HEADER`]).
+    Limited(Vec<String>),
     /// A token that checks out: one the server issued, or one its trusted issuer did (`trusted`).
+    /// The scopes of its record are what the request may do: the token's, less what a gateway
+    /// takes away.
     Known {
-        token: String,
-        record: Box<Token>,
+        token: Arc<str>,
+        record: Arc<Token>,
         trusted: bool,
+        /// `Patient/{id}` when the token is patient-scoped, whichever of its scopes are left.
+        patient: Option<String>,
     },
     /// A credential that does not check out, or none where one is needed.
     Refused(String),
+    /// An [`ACCESS_HEADER`] that is not understood. The request is not served without it.
+    Unreadable(String),
+}
+
+impl Caller {
+    fn known(token: &str, record: Arc<Token>, trusted: bool) -> Self {
+        Self::Known {
+            token: Arc::from(token),
+            patient: patient_of(&record),
+            record,
+            trusted,
+        }
+    }
+
+    /// The scopes the request is held to, or `None` when it may do anything.
+    pub(crate) fn scopes(&self) -> Result<Option<&[String]>, Response> {
+        match self {
+            Self::Open => Ok(None),
+            Self::Limited(scopes) => Ok(Some(scopes)),
+            Self::Known { record, .. } => Ok(Some(&record.scopes)),
+            refused => Err(refused.refusal()),
+        }
+    }
+
+    /// The answer to a request that is not served.
+    fn refusal(&self) -> Response {
+        match self {
+            Self::Refused(why) => unauthorized(why),
+            Self::Unreadable(why) => {
+                crate::http::outcome_response(StatusCode::BAD_REQUEST, "invalid", why)
+            }
+            // Nothing asks for the refusal of a caller that is served.
+            Self::Open | Self::Limited(_) | Self::Known { .. } => unauthorized("not authorized"),
+        }
+    }
 }
 
 /// The caller of a request. A request that carries a credential is never [`Caller::Open`]: where
-/// SMART is off but an issuer is trusted, its token is checked, and refused if it fails.
+/// SMART is off but an issuer is trusted, its token is checked, and refused if it fails. What the
+/// request may do is settled here, a gateway's word included, so nothing that asks who is calling
+/// has to look for that itself.
 pub(crate) fn caller(app: &AppState, headers: &HeaderMap, query: Option<&str>) -> Caller {
+    if let Ok(resolved) = REQUEST_CALLER.try_with(|resolved| resolved.caller.clone()) {
+        return resolved;
+    }
+    resolve_caller(app, headers, query)
+}
+
+/// [`caller`], read from the request without what the guard resolved.
+pub(crate) fn resolve_caller(app: &AppState, headers: &HeaderMap, query: Option<&str>) -> Caller {
+    let limits = match access::limits(headers) {
+        Ok(limits) => limits,
+        Err(why) => return Caller::Unreadable(why),
+    };
+    let found = token_caller(app, headers, query);
+    let Some(limits) = limits else {
+        return found;
+    };
+    match found {
+        Caller::Open => Caller::Limited(limits),
+        Caller::Known {
+            token,
+            mut record,
+            trusted,
+            patient,
+        } => {
+            // A `patient/` scope with no patient has its token refused everything. Cutting that
+            // scope away must not leave the token's other scopes to work.
+            let scopes = if patient.is_none() && is_patient_scoped(&record) {
+                Vec::new()
+            } else {
+                narrow_scopes(&record.scopes, &limits)
+            };
+            Arc::make_mut(&mut record).scopes = scopes;
+            Caller::Known {
+                token,
+                record,
+                trusted,
+                patient,
+            }
+        }
+        refused => refused,
+    }
+}
+
+/// The caller by their token alone.
+fn token_caller(app: &AppState, headers: &HeaderMap, query: Option<&str>) -> Caller {
     let presented = resolve_token(headers, query);
     if let Some(issuer) = app.trust.get() {
         match &presented {
@@ -908,11 +1052,7 @@ pub(crate) fn caller(app: &AppState, headers: &HeaderMap, query: Option<&str>) -
             Some(token) if trust::looks_like_jwt(token) => {
                 let audience = issuer.audience(app.public_url().as_deref());
                 return match issuer.verify(token, audience.as_deref()) {
-                    Ok(record) => Caller::Known {
-                        token: token.clone(),
-                        record: Box::new(record),
-                        trusted: true,
-                    },
+                    Ok(record) => Caller::known(token, Arc::new(record), true),
                     Err(why) => Caller::Refused(why),
                 };
             }
@@ -931,12 +1071,41 @@ pub(crate) fn caller(app: &AppState, headers: &HeaderMap, query: Option<&str>) -
     match app.smart.token(&token) {
         None => Caller::Refused("unknown token".into()),
         Some(record) if record.exp <= now() => Caller::Refused("token expired".into()),
-        Some(record) => Caller::Known {
-            token,
-            record: Box::new(record),
-            trusted: false,
-        },
+        Some(record) => Caller::known(&token, record, false),
     }
+}
+
+/// Whether a `Host` header names this server: its public URL's host, a loopback name, or an
+/// address. Any other name may be one an attacker pointed here (DNS rebinding).
+pub(crate) fn host_is_ours(app: &AppState, host: &str) -> bool {
+    let Some(parsed) = store::parse_http_uri(&format!("http://{host}")) else {
+        return false;
+    };
+    store::is_loopback_host(&parsed.host)
+        || parsed.host.parse::<std::net::IpAddr>().is_ok()
+        || app
+            .public_url()
+            .and_then(|url| store::parse_http_uri(&url))
+            .is_some_and(|public| public.host == parsed.host)
+}
+
+/// Whether an `Origin` is this server's own, without asking which clients are registered: a
+/// loopback page, the public URL, or the address the request was sent to when that is ours.
+pub(crate) fn origin_is_ours(app: &AppState, origin: &str, host: Option<&str>) -> bool {
+    let Some(parsed) = store::parse_http_uri(origin) else {
+        return false;
+    };
+    if store::is_loopback_host(&parsed.host) {
+        return true;
+    }
+    let public = app.public_url().and_then(|url| store::parse_http_uri(&url));
+    if public.is_some_and(|public| {
+        public.scheme == parsed.scheme && public.host == parsed.host && public.port == parsed.port
+    }) {
+        return true;
+    }
+    let authority = origin.split_once("://").map_or(origin, |(_, rest)| rest);
+    host.is_some_and(|host| host.eq_ignore_ascii_case(authority) && host_is_ours(app, host))
 }
 
 /// Whether the server names an authorization server: SMART is on, or an issuer is trusted. Where
@@ -945,12 +1114,20 @@ pub(crate) fn advertised(app: &AppState) -> bool {
     app.config.auth || app.trust.get().is_some()
 }
 
+/// Whether this request is held to scopes: its token's, or those a gateway names
+/// ([`ACCESS_HEADER`]).
+pub(crate) fn enforced(app: &AppState, headers: &HeaderMap, query: Option<&str>) -> bool {
+    headers.contains_key(ACCESS_HEADER) || checks_token(app, headers, query)
+}
+
 /// Whether this request's token is checked: SMART is on, or an issuer is trusted and the request
 /// carries a credential.
-pub(crate) fn enforced(app: &AppState, headers: &HeaderMap, query: Option<&str>) -> bool {
+pub(crate) fn checks_token(app: &AppState, headers: &HeaderMap, query: Option<&str>) -> bool {
     app.config.auth
         || (app.trust.get().is_some()
-            && (headers.contains_key(header::AUTHORIZATION) || query_token(query).is_some()))
+            && (headers.contains_key(header::AUTHORIZATION)
+                || protocol_token(headers).is_some()
+                || query_token(query).is_some()))
 }
 
 /// Whether these scopes may read what the server recorded about its callers: a `system/` scope
@@ -974,22 +1151,30 @@ pub(crate) fn identity(
     let Caller::Known { record, .. } = caller(app, headers, query) else {
         return None;
     };
-    Some(crate::governance::Identity {
-        client_id: record.client_id,
-        user: record.sub,
-        fhir_user: record.fhir_user,
-    })
+    Some(identity_of(&record))
 }
 
+/// Who `record` belongs to, for attributing what it does.
+pub(crate) fn identity_of(record: &Token) -> crate::governance::Identity {
+    crate::governance::Identity {
+        client_id: record.client_id.clone(),
+        user: record.sub.clone(),
+        fhir_user: record.fhir_user.clone(),
+    }
+}
+
+/// The scopes this request is held to. `None` for one that may do anything, and for one that is
+/// refused: ask only where the request was let in, or where it is [`enforced`].
 pub fn token_scopes(
     app: &AppState,
     headers: &HeaderMap,
     query: Option<&str>,
 ) -> Option<Vec<String>> {
-    match caller(app, headers, query) {
-        Caller::Known { record, .. } => Some(record.scopes),
-        _ => None,
-    }
+    caller(app, headers, query)
+        .scopes()
+        .ok()
+        .flatten()
+        .map(<[String]>::to_vec)
 }
 
 fn bearer(headers: &HeaderMap) -> Option<&str> {

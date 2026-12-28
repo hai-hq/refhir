@@ -35,6 +35,9 @@ pub fn commit_operation(
         }
         return crate::npm::install_operation(store, db, catalog, args).map_err(RunError::Fhir);
     }
+    if db.is_read_only() && run::left_to_primary(path, args) {
+        return Err(RunError::Commit(CommitError::ReadOnly));
+    }
     preflight(store, catalog, path, args).map_err(RunError::Fhir)?;
     check_instance(store, db, path, args).map_err(RunError::Fhir)?;
     let result = {

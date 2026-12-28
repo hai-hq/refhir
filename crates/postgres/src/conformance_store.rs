@@ -507,6 +507,7 @@ impl PostgresPersistence {
         let mut guard = self.inner.lock()?;
         let mut tx = guard.client.transaction().map_err(definite)?;
         self.fence(&mut tx)?;
+        unlimited(&mut tx)?;
         if tx
             .query_opt(&sql_find_package(scope), &[&name, &version])
             .map_err(definite)?
@@ -618,6 +619,7 @@ impl PostgresPersistence {
         let mut guard = self.inner.lock()?;
         let mut tx = guard.client.transaction().map_err(definite)?;
         self.fence(&mut tx)?;
+        unlimited(&mut tx)?;
         // Waits for as long as another process builds the same package, however long that takes
         // (a very large one over a slow link may take minutes): the lock is tried, not waited
         // for, so no lock timeout can end the wait with an error, and it is said now and then.
@@ -840,6 +842,17 @@ impl PostgresPersistence {
             None => Ok(()),
         }
     }
+}
+
+/// Lifts the pool's `statement_timeout` for the rest of `tx`: a package install may run long.
+fn unlimited(tx: &mut Transaction<'_>) -> Result<(), PersistError> {
+    tx.batch_execute("SET LOCAL statement_timeout = 0")
+        .map_err(definite)
+}
+
+#[cfg(test)]
+pub(crate) fn unlimited_for_test(tx: &mut Transaction<'_>) {
+    unlimited(tx).unwrap();
 }
 
 impl ConformanceStore for PostgresPersistence {
@@ -1281,6 +1294,7 @@ impl ConformanceStore for PostgresPersistence {
             let mut guard = self.inner.lock()?;
             let mut tx = guard.client.transaction().map_err(definite)?;
             self.fence(&mut tx)?;
+            unlimited(&mut tx)?;
             // One transaction: the tenant's link to a shared package is what says the package has
             // a holder, and once it is given up nothing but this removal would find the package.
             delete_superseded(&mut tx, self.scope, &superseded)?;
@@ -1296,6 +1310,7 @@ impl ConformanceStore for PostgresPersistence {
             let mut guard = self.inner.lock()?;
             let mut tx = guard.client.transaction().map_err(definite)?;
             self.fence(&mut tx)?;
+            unlimited(&mut tx)?;
             let (outcome, heaviest) = install_in_tx(&mut tx, self.scope, package)?;
             tx.commit().map_err(definite)?;
             retire_if_swollen(&mut guard, heaviest);
@@ -1315,6 +1330,7 @@ impl ConformanceStore for PostgresPersistence {
             let mut guard = self.inner.lock()?;
             let mut tx = guard.client.transaction().map_err(definite)?;
             self.fence(&mut tx)?;
+            unlimited(&mut tx)?;
             let mut installer = Installer::begin(&mut tx, self.scope, name, version, fhir_version)?;
             feed(&mut installer)?;
             let (outcome, heaviest) = installer.finish()?;

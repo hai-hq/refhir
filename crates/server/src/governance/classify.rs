@@ -87,12 +87,9 @@ impl Class {
 
 /// The class of an HTTP request.
 pub fn classify(method: &str, path: &str) -> Class {
-    let segments: Vec<&str> = path
-        .split('/')
-        .filter(|segment| !segment.is_empty())
-        .collect();
+    let mut segments = path.split('/').filter(|segment| !segment.is_empty());
     let reading = matches!(method, "GET" | "HEAD");
-    let Some(&first) = segments.first() else {
+    let Some(first) = segments.next() else {
         return if method == "POST" {
             Class::Bundle
         } else {
@@ -112,37 +109,36 @@ pub fn classify(method: &str, path: &str) -> Class {
         _ if first.starts_with('$') => return Class::Operation,
         _ => {}
     }
-    match segments.len() {
-        1 => {
+    let Some(second) = segments.next() else {
+        return if reading { Class::Search } else { Class::Write };
+    };
+    let Some(third) = segments.next() else {
+        return match second {
+            "_history" => Class::Search,
+            "$export" => Class::Export,
+            // Operations that store what they are sent.
+            "$submit" | "$install" => Class::Write,
+            _ if second.starts_with('$') => Class::Operation,
+            _ if reading => Class::Read,
+            _ => Class::Write,
+        };
+    };
+    let more = segments.next().is_some();
+    match third {
+        "_history" if !more => Class::Search,
+        "_history" => Class::Read,
+        "$websocket" => Class::Sync,
+        "$export" => Class::Export,
+        "$meta" => {
             if reading {
-                Class::Search
+                Class::Read
             } else {
                 Class::Write
             }
         }
-        2 => match segments[1] {
-            "_history" => Class::Search,
-            "$export" => Class::Export,
-            second if second.starts_with('$') => Class::Operation,
-            _ if reading => Class::Read,
-            _ => Class::Write,
-        },
-        _ => match segments[2] {
-            "_history" if segments.len() == 3 => Class::Search,
-            "_history" => Class::Read,
-            "$websocket" => Class::Sync,
-            "$export" => Class::Export,
-            "$meta" => {
-                if reading {
-                    Class::Read
-                } else {
-                    Class::Write
-                }
-            }
-            third if third.starts_with('$') => Class::Operation,
-            // `/Patient/1/Observation`: a compartment listing.
-            _ => Class::Search,
-        },
+        _ if third.starts_with('$') => Class::Operation,
+        // `/Patient/1/Observation`: a compartment listing.
+        _ => Class::Search,
     }
 }
 
@@ -155,7 +151,9 @@ pub fn classify_operation(path: &str) -> Class {
         "read" | "vread" | "$meta" => Class::Read,
         "search" | "history" => Class::Search,
         "create" | "update" | "patch" | "delete" | "conditional-create" | "conditional-update"
-        | "conditional-delete" | "$meta-add" | "$meta-delete" => Class::Write,
+        | "conditional-delete" | "$meta-add" | "$meta-delete" | "$submit" | "$install" => {
+            Class::Write
+        }
         _ => Class::Operation,
     }
 }
@@ -213,6 +211,9 @@ pub fn describe(method: &str, path: &str, class: Class) -> (&'static str, String
             [kind, id, "_history", _] => interaction_of("vread", Some(kind), !id.is_empty()),
             _ => interaction_of("read", kind, true),
         },
+        Class::Write if segments.last().is_some_and(|last| last.starts_with('$')) => {
+            interaction_of("$operation", kind, false)
+        }
         Class::Write => interaction_of(
             match method {
                 "POST" => "create",
@@ -257,7 +258,8 @@ mod tests {
             ("GET", "/Patient/p1/Observation", Class::Search),
             ("POST", "/Patient/$validate", Class::Operation),
             ("POST", "/ValueSet/$expand", Class::Operation),
-            ("POST", "/ImplementationGuide/$install", Class::Operation),
+            ("POST", "/ImplementationGuide/$install", Class::Write),
+            ("POST", "/QuestionnaireResponse/$submit", Class::Write),
             ("POST", "/Patient/p1/$validate", Class::Operation),
             ("GET", "/Patient/p1/$everything", Class::Operation),
             ("GET", "/Patient/p1/$meta", Class::Read),
@@ -292,6 +294,8 @@ mod tests {
             ("Bundle/batch", Class::Bundle),
             ("ValueSet/$expand", Class::Operation),
             ("Patient/$everything", Class::Operation),
+            ("QuestionnaireResponse/$submit", Class::Write),
+            ("ImplementationGuide/$install", Class::Write),
         ] {
             assert_eq!(classify_operation(path), class, "{path}");
         }

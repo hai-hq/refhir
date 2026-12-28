@@ -69,7 +69,8 @@ pub fn apply(map: &Json, source: &Json, translate: &mut Translate<'_>) -> Result
         .and_then(|value| value.as_array())
         .cloned()
         .unwrap_or_default();
-    apply_rules(&rules, &mut vars, translate)?;
+    let mut budget = MAX_ROWS;
+    apply_rules(&rules, &mut vars, translate, &mut budget)?;
     vars.get(target_name)
         .cloned()
         .ok_or_else(|| "mapping produced no target".to_string())
@@ -200,13 +201,17 @@ fn split_path(path: &str) -> (String, String) {
     }
 }
 
+/// Most rows one transform may build, over every rule and nested rule.
+const MAX_ROWS: usize = 100_000;
+
 fn apply_rules(
     rules: &[Json],
     vars: &mut BTreeMap<String, Json>,
     translate: &mut Translate<'_>,
+    budget: &mut usize,
 ) -> Result<(), String> {
     for rule in rules {
-        apply_rule(rule, vars, translate)?;
+        apply_rule(rule, vars, translate, budget)?;
     }
     Ok(())
 }
@@ -215,6 +220,7 @@ fn apply_rule(
     rule: &Json,
     vars: &mut BTreeMap<String, Json>,
     translate: &mut Translate<'_>,
+    budget: &mut usize,
 ) -> Result<(), String> {
     let sources = rule
         .get("source")
@@ -245,6 +251,10 @@ fn apply_rule(
         } else {
             read_path(&base, element)
         };
+        let product = rows.len().saturating_mul(values.len()).max(1);
+        *budget = budget
+            .checked_sub(product)
+            .ok_or_else(|| format!("the map builds more than {MAX_ROWS} rows"))?;
         let mut next = Vec::new();
         for row in &rows {
             for value in &values {
@@ -289,7 +299,7 @@ fn apply_rule(
             apply_target(target, vars, &row, translate)?;
         }
         if !nested.is_empty() {
-            apply_rules(&nested, vars, translate)?;
+            apply_rules(&nested, vars, translate, budget)?;
         }
     }
     Ok(())
@@ -450,8 +460,13 @@ fn write_path(root: &mut Json, path: &str, value: Json, append: bool) {
 
 fn write_segments(node: &mut Json, segments: &[&str], value: Json, append: bool) {
     let key = segments[0];
+    if !node.is_object() {
+        *node = json!({});
+    }
+    let Some(object) = node.as_object_mut() else {
+        return;
+    };
     if segments.len() == 1 {
-        let object = node.as_object_mut().expect("object");
         if append {
             push_value(object, key, value);
         } else {
@@ -459,7 +474,6 @@ fn write_segments(node: &mut Json, segments: &[&str], value: Json, append: bool)
         }
         return;
     }
-    let object = node.as_object_mut().expect("object");
     let child = object.entry(key).or_insert_with(|| json!({}));
     if child.is_array() {
         if child.as_array().unwrap().is_empty() {
@@ -524,6 +538,34 @@ mod tests {
         .unwrap();
         assert_eq!(got["resourceType"], "QuestionnaireResponse");
         assert_eq!(got["status"], "female");
+    }
+
+    #[test]
+    fn writing_under_an_array_of_non_objects_does_not_panic() {
+        let mut root = json!({"a": ["text"], "b": "text"});
+        write_path(&mut root, "a.c", json!(1), false);
+        write_path(&mut root, "b.c", json!(2), true);
+        assert_eq!(root, json!({"a": [{"c": 1}], "b": {"c": [2]}}));
+    }
+
+    #[test]
+    fn a_rule_that_builds_too_many_rows_is_refused() {
+        let source =
+            |variable: &str| json!({"context": "src", "element": "n", "variable": variable});
+        let map = json!({
+            "resourceType": "StructureMap",
+            "group": [{
+                "name": "main",
+                "input": [
+                    {"name": "src", "mode": "source"},
+                    {"name": "out", "type": "Basic", "mode": "target"}
+                ],
+                "rule": [{"name": "many", "source": [source("a"), source("b"), source("c")]}]
+            }]
+        });
+        let numbers: Vec<u32> = (0..100).collect();
+        let error = apply(&map, &json!({"n": numbers}), &mut |_, _, _| None).unwrap_err();
+        assert!(error.contains("rows"), "{error}");
     }
 
     #[test]

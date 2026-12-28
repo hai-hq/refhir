@@ -455,7 +455,8 @@ async fn a_token_held_to_the_view_is_refused_the_full_record() {
                     "args": {"id": "p1", "_deidentify": "false"}
                 }]
             })
-            .to_string(),
+            .to_string()
+            .into(),
         ))
         .await
         .unwrap();
@@ -492,7 +493,8 @@ async fn a_watched_query_is_deidentified_on_every_push_with_the_same_pseudonyms(
                     "args": {"_id": "p1", "_deidentify": "true"}
                 }]
             })
-            .to_string(),
+            .to_string()
+            .into(),
         ))
         .await
         .unwrap();
@@ -517,7 +519,8 @@ async fn a_watched_query_is_deidentified_on_every_push_with_the_same_pseudonyms(
                 "udfPath": "Patient/update",
                 "args": {"id": "p1", "resource": changed}
             })
-            .to_string(),
+            .to_string()
+            .into(),
         ))
         .await
         .unwrap();

@@ -82,10 +82,14 @@ mod composite_search;
 mod criteria;
 mod date_search;
 mod driving_index;
+mod history_pages;
+mod if_none_match;
 mod ingest_work;
 mod page_reads;
 mod quantity_units;
 mod reference_reads;
+mod search_caps;
+mod specialized_unions;
 mod token_systems;
 mod total_count;
 
@@ -3890,6 +3894,7 @@ fn a_bare_id_the_parameter_cannot_place_is_refused_and_says_what_to_send() {
         tx: &mut tx,
         catalog: &catalog,
         scopes: None,
+        patient: None,
     };
     let query = |value: String| [("focus", value)];
     assert_eq!(
@@ -4090,6 +4095,27 @@ fn patch_conditional_history_batch_and_urn_references() {
     .unwrap();
     assert_eq!(again.status, 200);
     assert_eq!(again.value["id"], "p1");
+    // Without a search it can read, a conditional write neither makes a resource nor hands back,
+    // changes, or deletes the only one there is.
+    for (op, given) in [
+        ("conditional-create", json!({})),
+        ("conditional-create", json!({"ifNoneExist": 3})),
+        ("conditional-create", json!({"ifNoneExist": "&"})),
+        ("conditional-create", json!({"ifNoneExist": "name=Ann%E9"})),
+        ("conditional-update", json!({})),
+        ("conditional-delete", json!({"query": 3})),
+    ] {
+        let mut args = given.clone();
+        args["resource"] = patient("p1", false, "Changed");
+        let refused = run_op(&harness, &format!("Patient/{op}"), &args);
+        assert!(
+            matches!(refused, Err(RunError::Fhir(FhirError::Invalid(_)))),
+            "{op} {given}"
+        );
+    }
+    let all = apply(&harness, "Patient/search", json!({}));
+    assert_eq!(all["total"], 1);
+    assert_eq!(all["entry"][0]["resource"]["name"][0]["family"], "Ann");
 
     apply(
         &harness,
@@ -15599,7 +15625,8 @@ fn a_summary_holds_only_what_the_callers_scopes_let_them_read() {
         "Patient/$summary",
         json!({
             "id": "p1",
-            "_readScopes": ["patient/Patient.rs", "patient/Condition.rs"]
+            "_readScopes": ["patient/Patient.rs", "patient/Condition.rs"],
+            "_patientCompartment": "Patient/p1"
         }),
     );
     let ids = entry_ids(&narrow);
@@ -15626,7 +15653,8 @@ fn a_summary_holds_only_what_the_callers_scopes_let_them_read() {
         "Patient/$everything",
         json!({
             "id": "p1",
-            "_readScopes": ["patient/Patient.rs", "patient/Condition.rs"]
+            "_readScopes": ["patient/Patient.rs", "patient/Condition.rs"],
+            "_patientCompartment": "Patient/p1"
         }),
     );
     let types: std::collections::BTreeSet<_> = everything["entry"]
@@ -15659,7 +15687,7 @@ fn a_summary_and_everything_hold_only_what_a_query_limited_scope_finds() {
     let summary = apply(
         harness,
         "Patient/$summary",
-        json!({"id": "p1", "_readScopes": scopes}),
+        json!({"id": "p1", "_readScopes": scopes, "_patientCompartment": "Patient/p1"}),
     );
     let ids = entry_ids(&summary);
     assert!(!ids.contains(&"Condition/c1".to_string()), "{ids:?}");
@@ -15667,7 +15695,7 @@ fn a_summary_and_everything_hold_only_what_a_query_limited_scope_finds() {
     let everything = apply(
         harness,
         "Patient/$everything",
-        json!({"id": "p1", "_readScopes": scopes}),
+        json!({"id": "p1", "_readScopes": scopes, "_patientCompartment": "Patient/p1"}),
     );
     let conditions: Vec<&str> = everything["entry"]
         .as_array()
@@ -16018,6 +16046,7 @@ fn a_card_holds_only_what_the_callers_scopes_let_them_read() {
     let harness = summary_ready();
     let mut args = card_args("p1", json!([credential_type("Immunization")]));
     args["_readScopes"] = json!(["patient/Patient.rs"]);
+    args["_patientCompartment"] = json!("Patient/p1");
     let issued = apply(harness, "Patient/$health-cards-issue", args);
     assert_eq!(issued["credentials"], json!([]));
 }

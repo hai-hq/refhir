@@ -215,6 +215,32 @@ describe('how often a host may be asked', () => {
       expect((await makeLink(host, {}, ADMIN)).status).toBe(201); // asking after a link that does not exist is not a failed login
     }));
 
+  it('turns away an upload past the uploads it reads at once, and still answers other requests', async () => {
+    await using({ maxConcurrentUploads: 1 }, async (host) => {
+      const sockets: ReturnType<typeof rawRequest>[] = [];
+      try {
+        const link = (await makeLink(host)).json;
+        sockets.push(
+          rawRequest(
+            host.port,
+            [`POST /shl/${link.id}/file HTTP/1.1`, `Host: 127.0.0.1:${host.port}`, `Authorization: Bearer ${link.manageToken}`, 'Content-Length: 500', '', 'only-a-little'].join('\r\n'),
+          ),
+        );
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        const second = await call(`${host.base}/shl/${link.id}/file`, { method: 'POST', token: link.manageToken, body: 'x' });
+        expect(second.status).toBe(503);
+        expect(second.headers.get('retry-after')).toBe('1');
+        expect((await manifest(`${host.base}/shl/${link.id}`, { recipient: 'r' })).status).toBe(200);
+        for (const socket of sockets) socket.destroy();
+        await new Promise((resolve) => setTimeout(resolve, 200));
+        const after = await call(`${host.base}/shl/${link.id}/file`, { method: 'POST', token: link.manageToken, body: 'x' });
+        expect(after.status).toBe(400);
+      } finally {
+        for (const socket of sockets) socket.destroy();
+      }
+    });
+  });
+
   it('is told to come back by a host that is full, which still answers its probes, and one slow upload does not hold up the rest', async () => {
     await using({ maxConcurrent: 2 }, async (host) => {
       const sockets: ReturnType<typeof rawRequest>[] = [];
@@ -322,6 +348,44 @@ describe('how much one client may keep', () => {
       expect((await putFile(host, (await makeLink(host)).json, 'x'.repeat(400))).status).toBe(201); // the files of an ended link do not count
     }));
 
+  it('counts the files of a link that has expired until they are deleted', () =>
+    using({ maxStoredBytes: 1500 }, async (host) => {
+      const soon = (await makeLink(host, { expiresAt: Math.floor(host.now() / 1000) + 10 })).json;
+      expect((await putFile(host, soon, 'x'.repeat(400))).status).toBe(201);
+      expect((await putFile(host, soon, 'x'.repeat(400))).status).toBe(201);
+      host.advance(11);
+      expect((await putFile(host, (await makeLink(host)).json, 'x'.repeat(400))).status).toBe(413); // expired, but its files are still kept
+      await host.host.sweep();
+      expect((await putFile(host, (await makeLink(host)).json, 'x'.repeat(400))).status).toBe(201);
+    }));
+
+  it('does not go over the bytes a client may keep with files put at the same moment', async () => {
+    const inner = memoryStore();
+    // Every upload has passed the first look before any of them is kept.
+    const held: Array<() => void> = [];
+    let holding = false;
+    const store: Store = {
+      ...inner,
+      update: async (id, change) => {
+        if (holding) {
+          await new Promise<void>((resolve) => {
+            held.push(resolve);
+            if (held.length === 8) for (const go of held) go();
+          });
+        }
+        return inner.update(id, change);
+      },
+    };
+    await using({ store, maxStoredBytes: 3000 }, async (host) => {
+      const links = await Promise.all(Array.from({ length: 8 }, async () => (await makeLink(host)).json));
+      holding = true;
+      const puts = await Promise.all(links.map((link) => putFile(host, link, 'x'.repeat(400))));
+      expect(puts.filter((put) => put.status === 201)).toHaveLength(4); // about 600 bytes each
+      expect(puts.filter((put) => put.status === 413)).toHaveLength(4);
+      expect((await inner.usage('admin', Math.floor(host.now() / 1000))).bytes).toBeLessThanOrEqual(3000);
+    });
+  });
+
   it('is a limit of the client of the link, kept in the store, which the admin API can change', () =>
     using({ maxStoredBytes: 0 }, async (host) => {
       const made = await call(`${host.base}/admin/clients`, { method: 'POST', token: ADMIN, body: { name: 'small', maxStoredBytes: 1000 } });
@@ -390,18 +454,23 @@ describe('what a host says about itself', () => {
   it('lets a balancer tell whether it is up, whether it can take work, and when it is going', async () => {
     const store = memoryStore();
     let working = true;
+    let pings = 0;
     const original = store.ping.bind(store);
     store.ping = async () => {
+      pings += 1;
       if (!working) throw new Error('the database is full');
       return original();
     };
     await using({ store, rateLimits: { public: 1 } }, async (host) => {
       expect((await call(`${host.base}/readyz`)).json).toEqual({ status: 'ready' });
       working = false;
+      host.advance(1);
       expect((await call(`${host.base}/readyz`)).json).toEqual({ status: 'unavailable' }); // a host that cannot write is not ready
       expect((await call(`${host.base}/healthz`)).status).toBe(200); // though it is still up
       working = true;
+      host.advance(1);
       for (let index = 0; index < 5; index += 1) expect((await call(`${host.base}/readyz`)).status).toBe(200); // probes are not limited
+      expect(pings, 'probes within a second share one look at the store').toBe(3);
 
       host.host.drain();
       expect((await call(`${host.base}/readyz`)).json).toEqual({ status: 'draining' });

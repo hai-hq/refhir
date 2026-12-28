@@ -50,7 +50,7 @@ fn and_not_in(ids: &[i64]) -> String {
 impl SqlitePersistence {
     /// Every package stored, the ones a newer version of the same name has replaced included.
     fn all_packages(&self) -> Result<Vec<StoredPackage>, PersistError> {
-        let guard = self.inner.lock()?;
+        let guard = self.read()?;
         let mut stmt = guard
             .connection
             .prepare("SELECT id, name, version, fhir_version FROM packages ORDER BY id")
@@ -106,7 +106,7 @@ impl SqlitePersistence {
         let mut after: Option<(i64, String)> = None;
         loop {
             let page = {
-                let guard = self.inner.lock()?;
+                let guard = self.read()?;
                 let rows = match &after {
                     None => {
                         let mut stmt = guard.connection.prepare(&first).map_err(definite)?;
@@ -259,7 +259,7 @@ impl ConformanceStore for SqlitePersistence {
 
     fn load_structure_definitions(&self) -> Result<Vec<StoredStructureDefinition>, PersistError> {
         let (wher, _) = self.only_in_force()?;
-        let guard = self.inner.lock()?;
+        let guard = self.read()?;
         let mut stmt = guard
             .connection
             .prepare(&format!(
@@ -317,7 +317,7 @@ impl ConformanceStore for SqlitePersistence {
 
     fn load_search_parameters(&self) -> Result<Vec<StoredSearchParameter>, PersistError> {
         let (wher, _) = self.only_in_force()?;
-        let guard = self.inner.lock()?;
+        let guard = self.read()?;
         let mut stmt = guard
             .connection
             .prepare(&format!(
@@ -362,7 +362,7 @@ impl ConformanceStore for SqlitePersistence {
 
     fn load_terminology(&self) -> Result<Vec<StoredTerminology>, PersistError> {
         let (wher, _) = self.only_in_force()?;
-        let guard = self.inner.lock()?;
+        let guard = self.read()?;
         let mut stmt = guard
             .connection
             .prepare(&format!(
@@ -395,7 +395,7 @@ impl ConformanceStore for SqlitePersistence {
         urls: &[String],
     ) -> Result<Vec<StoredTerminology>, PersistError> {
         let (_, and) = self.only_in_force()?;
-        let guard = self.inner.lock()?;
+        let guard = self.read()?;
         let mut rows = Vec::new();
         // SQLite caps the number of bound parameters, so a long list goes in pieces.
         for chunk in urls.chunks(500) {
@@ -457,7 +457,7 @@ impl ConformanceStore for SqlitePersistence {
     }
 
     fn load_terminology_of(&self, package_id: i64) -> Result<Vec<StoredTerminology>, PersistError> {
-        let guard = self.inner.lock()?;
+        let guard = self.read()?;
         let mut stmt = guard
             .connection
             .prepare(
@@ -484,7 +484,7 @@ impl ConformanceStore for SqlitePersistence {
         &self,
         package_id: i64,
     ) -> Result<Vec<StoredSearchParameter>, PersistError> {
-        let guard = self.inner.lock()?;
+        let guard = self.read()?;
         let mut stmt = guard
             .connection
             .prepare(
@@ -529,7 +529,7 @@ impl ConformanceStore for SqlitePersistence {
 
     fn load_expansions(&self) -> Result<Vec<StoredExpansion>, PersistError> {
         let (wher, _) = self.only_in_force()?;
-        let guard = self.inner.lock()?;
+        let guard = self.read()?;
         let mut stmt = guard
             .connection
             .prepare(&format!(
@@ -564,7 +564,7 @@ impl ConformanceStore for SqlitePersistence {
         }
         let list: Vec<String> = replaced.iter().map(i64::to_string).collect();
         let list = list.join(", ");
-        let guard = self.inner.lock()?;
+        let guard = self.read()?;
         let mut stmt = guard
             .connection
             .prepare(&format!(
@@ -907,7 +907,7 @@ impl ConformanceStore for SqlitePersistence {
     }
 
     fn load_backfills(&self) -> Result<Vec<StoredBackfill>, PersistError> {
-        let guard = self.inner.lock()?;
+        let guard = self.read()?;
         let mut stmt = guard
             .connection
             .prepare(
@@ -1130,22 +1130,25 @@ impl PackageRows for Installer<'_, '_> {
         if self.existing {
             return Ok(());
         }
+        let mut insert = self
+            .tx
+            .prepare_cached(
+                "INSERT INTO structure_definitions \
+                 (package_id, url, type_name, kind, is_abstract, json) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            )
+            .map_err(definite)?;
         for definition in rows {
             let abstract_flag: i64 = if definition.is_abstract { 1 } else { 0 };
-            self.tx
-                .execute(
-                    "INSERT INTO structure_definitions \
-                     (package_id, url, type_name, kind, is_abstract, json) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                    params![
-                        self.package_id,
-                        definition.url,
-                        definition.type_name,
-                        definition.kind,
-                        abstract_flag,
-                        definition.json
-                    ],
-                )
+            insert
+                .execute(params![
+                    self.package_id,
+                    definition.url,
+                    definition.type_name,
+                    definition.kind,
+                    abstract_flag,
+                    definition.json
+                ])
                 .map_err(definite)?;
         }
         Ok(())
@@ -1157,13 +1160,27 @@ impl PackageRows for Installer<'_, '_> {
         }
         let tx = self.tx;
         let and_in_force = and_not_in(&self.superseded);
+        let mut find = tx
+            .prepare_cached(&format!(
+                "SELECT package_id, url, COALESCE(expression, ''), param_type, status, json \
+                 FROM search_parameters WHERE base = ?1 AND code = ?2{and_in_force}"
+            ))
+            .map_err(definite)?;
+        let mut remove_one = tx
+            .prepare_cached(
+                "DELETE FROM search_parameters \
+                 WHERE package_id = ?1 AND url = ?2 AND base = ?3 AND code = ?4",
+            )
+            .map_err(definite)?;
+        let mut insert = tx
+            .prepare_cached(
+                "INSERT INTO search_parameters \
+                 (package_id, url, base, code, param_type, expression, status, json) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            )
+            .map_err(definite)?;
         for param in rows {
-            let installed = tx
-                .prepare(&format!(
-                    "SELECT package_id, url, COALESCE(expression, ''), param_type, status, json \
-                     FROM search_parameters WHERE base = ?1 AND code = ?2{and_in_force}"
-                ))
-                .map_err(definite)?
+            let installed = find
                 .query_map(params![param.base, param.code], |row| {
                     let package_id: i64 = row.get(0)?;
                     Ok(InstalledParam {
@@ -1190,12 +1207,9 @@ impl PackageRows for Installer<'_, '_> {
                 ParamPlan::Insert { status, remove } => (status, remove),
             };
             for (owner, url) in remove {
-                tx.execute(
-                    "DELETE FROM search_parameters \
-                     WHERE package_id = ?1 AND url = ?2 AND base = ?3 AND code = ?4",
-                    params![owner, url, param.base, param.code],
-                )
-                .map_err(definite)?;
+                remove_one
+                    .execute(params![owner, url, param.base, param.code])
+                    .map_err(definite)?;
             }
             let is_new = existing.is_none();
             let status = existing.unwrap_or(param.status);
@@ -1205,11 +1219,8 @@ impl PackageRows for Installer<'_, '_> {
                     code: param.code.clone(),
                 });
             }
-            tx.execute(
-                "INSERT INTO search_parameters \
-                 (package_id, url, base, code, param_type, expression, status, json) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                params![
+            insert
+                .execute(params![
                     self.package_id,
                     param.url,
                     param.base,
@@ -1218,26 +1229,28 @@ impl PackageRows for Installer<'_, '_> {
                     param.expression,
                     status.as_str(),
                     param.json
-                ],
-            )
-            .map_err(definite)?;
+                ])
+                .map_err(definite)?;
         }
         Ok(())
     }
 
     fn terminology(&mut self, rows: &[NewTerminology]) -> Result<(), InstallError> {
+        let mut insert = self
+            .tx
+            .prepare_cached(
+                "INSERT OR IGNORE INTO terminology (package_id, resource_type, url, json) \
+                 VALUES (?1, ?2, ?3, ?4)",
+            )
+            .map_err(definite)?;
         for resource in rows {
-            self.tx
-                .execute(
-                    "INSERT OR IGNORE INTO terminology (package_id, resource_type, url, json) \
-                     VALUES (?1, ?2, ?3, ?4)",
-                    params![
-                        self.package_id,
-                        resource.resource_type,
-                        resource.url,
-                        resource.json
-                    ],
-                )
+            insert
+                .execute(params![
+                    self.package_id,
+                    resource.resource_type,
+                    resource.url,
+                    resource.json
+                ])
                 .map_err(definite)?;
         }
         Ok(())
@@ -1245,12 +1258,15 @@ impl PackageRows for Installer<'_, '_> {
 
     fn expansions(&mut self, rows: &[NewExpansion]) -> Result<(), InstallError> {
         self.clear_expansions()?;
+        let mut insert = self
+            .tx
+            .prepare_cached(
+                "INSERT INTO value_set_expansion (package_id, url, json) VALUES (?1, ?2, ?3)",
+            )
+            .map_err(definite)?;
         for expansion in rows {
-            self.tx
-                .execute(
-                    "INSERT INTO value_set_expansion (package_id, url, json) VALUES (?1, ?2, ?3)",
-                    params![self.package_id, expansion.url, expansion.json],
-                )
+            insert
+                .execute(params![self.package_id, expansion.url, expansion.json])
                 .map_err(definite)?;
         }
         Ok(())

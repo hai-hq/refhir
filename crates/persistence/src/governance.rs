@@ -365,6 +365,12 @@ pub trait GovernanceStore: Send + Sync {
     /// Newest first. Each row carries the id the store gave it.
     fn audit_query(&self, filter: &AuditFilter) -> Result<Vec<AuditRow>, PersistError>;
 
+    /// The key under which this tenant is shown its row ids, where tenants share one sequence of
+    /// ids. `None` where the ids are the tenant's own.
+    fn id_key(&self) -> Result<Option<[u8; 32]>, PersistError> {
+        Ok(None)
+    }
+
     /// Up to `limit` rows with an id above `after_id`, oldest first, with the hashes they were
     /// chained with. For [`verify_audit_chain`].
     fn audit_scan(&self, after_id: u64, limit: u32) -> Result<Vec<ChainedRow>, PersistError>;

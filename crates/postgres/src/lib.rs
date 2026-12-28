@@ -11,8 +11,8 @@ use postgres::types::ToSql;
 use postgres::{Client, NoTls, Row, Transaction};
 use refhir_persistence::{
     document_from_parts, index_target, spread_rows, ConflictStrategy, DocumentLogEntry,
-    IndexScanEntry, IndexScanRow, LatestDocument, Lease, LiveEntries, PersistError, Persistence,
-    PersistenceGlobalKey, PersistenceIndexEntry, PersistenceReader, Pool, PoolStats,
+    IndexScanEntry, IndexScanRow, LatestDocument, Lease, LiveEntries, LogFilter, PersistError,
+    Persistence, PersistenceGlobalKey, PersistenceIndexEntry, PersistenceReader, Pool, PoolStats,
     TimestampRange,
 };
 use refhir_types::{DocumentId, IndexId, Interval, Order, TabletId, Timestamp};
@@ -70,8 +70,8 @@ impl Inner {
         }
     }
 
-    /// `sql` prepared on this connection: the one prepared before, or a new one, kept. A pool that
-    /// several tenants share has a text for each tenant, so the kept ones are bounded.
+    /// `sql` prepared on this connection: the one prepared before, or a new one, kept. Tenants share
+    /// the texts that bind the tenant. The others have a text for each, so the kept ones are bounded.
     pub(crate) fn prepared(&mut self, sql: &str) -> Result<postgres::Statement, PersistError> {
         if let Some(statement) = self.statements.get(sql) {
             return Ok(statement.clone());
@@ -174,12 +174,16 @@ impl Default for ConnectOptions {
 ///
 /// That client drives its own tokio runtime and blocks on it for every call, which tokio refuses
 /// from a thread that is already inside a runtime ("Cannot start a runtime from within a
-/// runtime"). The server is async, and its handlers reach these tables directly, so on such a
-/// thread the call is made on a short-lived thread of its own and the caller waits for it, as it
-/// would wait for the database anyway. Anywhere else it is called in place.
+/// runtime"). The server is async, and its handlers reach these tables directly. On a
+/// multi-thread runtime `block_in_place` leaves the runtime for the call, with no new thread. On
+/// a current-thread runtime the call is made on a short-lived thread of its own and the caller
+/// waits for it, as it would wait for the database anyway. Anywhere else it is called in place.
 pub(crate) fn off_runtime<T: Send>(f: impl FnOnce() -> T + Send) -> T {
-    if tokio::runtime::Handle::try_current().is_err() {
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
         return f();
+    };
+    if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
+        return tokio::task::block_in_place(f);
     }
     std::thread::scope(|scope| match scope.spawn(f).join() {
         Ok(value) => value,
@@ -211,7 +215,12 @@ pub struct PostgresPersistence {
     /// For a reader of what every tenant shares: the expansions a catalog made for one tenant holds
     /// beyond the shared copy's, which the catalog reads from here. Empty for any other.
     overlay: Arc<std::collections::HashMap<(i64, String), String>>,
+    /// The connection the storage measurements run on, outside the pool and the tenant's share.
+    measurer: Measurer,
 }
+
+/// See the `measurer` field of [`PostgresPersistence`]. Opened when first needed.
+pub(crate) type Measurer = Arc<std::sync::Mutex<Option<Inner>>>;
 
 impl PostgresPersistence {
     pub fn connect(url: &str) -> Result<Self, PersistError> {
@@ -222,7 +231,7 @@ impl PostgresPersistence {
         off_runtime(|| {
             let mut client = Conn::new(connect_client(url)?);
             let scope = open_layout(&mut client, options)?;
-            set_tenant(&mut client, scope)?;
+            prepare_pooled(&mut client, scope)?;
             let row_security = check_row_security(&mut client, scope);
             let owned: Arc<str> = Arc::from(url);
             let factory_url = owned.clone();
@@ -235,11 +244,12 @@ impl PostgresPersistence {
                 options.pool_size,
                 vec![Inner::serving(client, scope)],
                 move || {
-                    connect_client_for(&factory_url, scope)
+                    connect_pooled(&factory_url, scope)
                         .map(|client| Inner::serving(Conn::new(client), scope))
                 },
                 |inner: &Inner| !inner.client.is_closed(),
             );
+            pool.set_timeout(refhir_persistence::checkout_timeout());
             Ok(Self {
                 inner: Arc::new(Connections::own(pool, scope)),
                 listener: Arc::new(Listener::Own(Box::new(std::sync::Mutex::new(None)))),
@@ -250,6 +260,7 @@ impl PostgresPersistence {
                 announcer,
                 row_security,
                 overlay: Arc::default(),
+                measurer: Measurer::default(),
             })
         })
     }
@@ -285,6 +296,7 @@ impl PostgresPersistence {
             announcer,
             row_security: shared.row_security,
             overlay: Arc::default(),
+            measurer: shared.measurer.clone(),
         })
     }
 
@@ -405,6 +417,7 @@ impl PostgresPersistence {
             ),
             row_security: self.row_security,
             overlay: Arc::new(overlay),
+            measurer: Measurer::default(),
         })
     }
 
@@ -443,9 +456,8 @@ impl PostgresPersistence {
     /// from `binary_objects`, which has a row for each object; the store is not asked. It gives up
     /// after 30 seconds.
     pub fn storage_usage(&self) -> Result<StorageUsage, PersistError> {
-        crate::off_runtime(|| {
-            let mut guard = self.inner.lock()?;
-            let mut tx = guard.client.transaction().map_err(definite)?;
+        self.measuring(|client| {
+            let mut tx = client.transaction().map_err(definite)?;
             tx.batch_execute("SET LOCAL statement_timeout = '30s'")
                 .map_err(definite)?;
             let mut measure = |table: &str, alias: &str| -> Result<(u64, u64), PersistError> {
@@ -507,6 +519,46 @@ impl PostgresPersistence {
         })
     }
 
+    /// Runs `f` on the measuring connection, serving this persistence's tenant, or on a connection
+    /// of its own while another measurement holds that one. Neither is the pool's.
+    pub(crate) fn measuring<T: Send>(
+        &self,
+        f: impl FnOnce(&mut Client) -> Result<T, PersistError> + Send,
+    ) -> Result<T, PersistError> {
+        crate::off_runtime(|| {
+            let mut slot = match self.measurer.try_lock() {
+                Ok(slot) => slot,
+                Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    let mut client = Conn::new(connect_client_for(&self.url, self.scope)?);
+                    return f(&mut client);
+                }
+            };
+            if slot.as_ref().is_some_and(|inner| inner.client.is_closed()) {
+                *slot = None;
+            }
+            let inner = match slot.as_mut() {
+                Some(inner) => inner,
+                None => slot.insert(Inner::new(Conn::new(connect_client(&self.url)?))),
+            };
+            if let Scope::Tenant(id) = self.scope {
+                if inner.tenant != Some(id) {
+                    inner.tenant = None;
+                    if let Err(err) = set_tenant(&mut inner.client, self.scope) {
+                        *slot = None;
+                        return Err(err);
+                    }
+                    inner.tenant = Some(id);
+                }
+            }
+            let outcome = f(&mut inner.client);
+            if outcome.is_err() {
+                *slot = None;
+            }
+            outcome
+        })
+    }
+
     /// The tenant this persistence serves, by its registry id (`None` for a classic database).
     pub fn tenant_id(&self) -> Option<i32> {
         match self.scope {
@@ -530,17 +582,12 @@ impl PersistenceReader for PostgresPersistence {
         order: Order,
     ) -> Result<Vec<DocumentLogEntry>, PersistError> {
         crate::off_runtime(|| {
-            let sql = sql_load_documents(self.scope, order);
+            let (start, end) = (i64_ts(range.start_inclusive)?, i64_ts(range.end_exclusive)?);
             let mut guard = self.inner.lock()?;
+            let statement = guard.prepared(&sql_load_documents(self.scope, order))?;
             let rows = guard
                 .client
-                .query(
-                    &sql,
-                    &[
-                        &i64_ts(range.start_inclusive)?,
-                        &i64_ts(range.end_exclusive)?,
-                    ],
-                )
+                .query(&statement, &with_tenant(vec![&start, &end], &self.scope))
                 .map_err(definite)?;
             rows.iter().map(entry_from_row).collect()
         })
@@ -554,11 +601,13 @@ impl PersistenceReader for PostgresPersistence {
         crate::off_runtime(|| {
             let mut guard = self.inner.lock()?;
             let statement = guard.prepared(&sql_latest_document(self.scope))?;
+            let ts = i64_ts(snapshot)?;
+            let table = id.tablet.as_bytes();
             let row = guard
                 .client
                 .query_opt(
                     &statement,
-                    &[&id.tablet.as_bytes(), &id.id, &i64_ts(snapshot)?],
+                    &with_tenant(vec![&table, &id.id, &ts], &self.scope),
                 )
                 .map_err(definite)?;
             row.as_ref().map(entry_from_row).transpose()
@@ -586,7 +635,10 @@ impl PersistenceReader for PostgresPersistence {
                 let keys: Vec<&[u8]> = chunk.iter().map(|id| id.id.as_slice()).collect();
                 let rows = guard
                     .client
-                    .query(&statement, &[&tables, &keys, &ts])
+                    .query(
+                        &statement,
+                        &with_tenant(vec![&tables, &keys, &ts], &self.scope),
+                    )
                     .map_err(definite)?;
                 for row in &rows {
                     let entry = entry_from_row(row)?;
@@ -610,17 +662,7 @@ impl PersistenceReader for PostgresPersistence {
         id: &DocumentId,
         at: Timestamp,
     ) -> Result<Option<DocumentLogEntry>, PersistError> {
-        crate::off_runtime(|| {
-            self.one(
-                &format!(
-                    "SELECT id, ts, table_id, json_value, deleted, prev_ts FROM documents \
-                     WHERE {}table_id = $1 AND id = $2 AND ts < $3 ORDER BY ts DESC LIMIT 1",
-                    self.scope.and()
-                ),
-                id,
-                at,
-            )
-        })
+        crate::off_runtime(|| self.one(&sql_previous_revision(self.scope), id, at))
     }
 
     fn exact_revision(
@@ -628,17 +670,7 @@ impl PersistenceReader for PostgresPersistence {
         id: &DocumentId,
         ts: Timestamp,
     ) -> Result<Option<DocumentLogEntry>, PersistError> {
-        crate::off_runtime(|| {
-            self.one(
-                &format!(
-                    "SELECT id, ts, table_id, json_value, deleted, prev_ts FROM documents \
-                     WHERE {}table_id = $1 AND id = $2 AND ts = $3",
-                    self.scope.and()
-                ),
-                id,
-                ts,
-            )
-        })
+        crate::off_runtime(|| self.one(&sql_exact_revision(self.scope), id, ts))
     }
 
     fn document_history(
@@ -647,17 +679,73 @@ impl PersistenceReader for PostgresPersistence {
         snapshot: Timestamp,
     ) -> Result<Vec<DocumentLogEntry>, PersistError> {
         crate::off_runtime(|| {
+            let ts = i64_ts(snapshot)?;
+            let table = id.tablet.as_bytes();
             let mut guard = self.inner.lock()?;
+            let statement = guard.prepared(&sql_document_history(self.scope))?;
             let rows = guard
                 .client
                 .query(
-                    &format!(
-                        "SELECT id, ts, table_id, json_value, deleted, prev_ts FROM documents \
-                         WHERE {}table_id = $1 AND id = $2 AND ts <= $3 ORDER BY ts DESC",
-                        self.scope.and()
-                    ),
-                    &[&id.tablet.as_bytes(), &id.id, &i64_ts(snapshot)?],
+                    &statement,
+                    &with_tenant(vec![&table, &id.id, &ts], &self.scope),
                 )
+                .map_err(definite)?;
+            rows.iter().map(entry_from_row).collect()
+        })
+    }
+
+    fn document_history_page(
+        &self,
+        id: &DocumentId,
+        snapshot: Timestamp,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Vec<DocumentLogEntry>, PersistError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        crate::off_runtime(|| {
+            let mut guard = self.inner.lock()?;
+            let statement = guard.prepared(&sql_document_history_page(self.scope))?;
+            let table = id.tablet.as_bytes();
+            let ts = i64_ts(snapshot)?;
+            let (limit, offset) = (clamp_i64(limit), clamp_i64(offset));
+            let rows = guard
+                .client
+                .query(
+                    &statement,
+                    &with_tenant(vec![&table, &id.id, &ts, &limit, &offset], &self.scope),
+                )
+                .map_err(definite)?;
+            rows.iter().map(entry_from_row).collect()
+        })
+    }
+
+    fn load_documents_page(
+        &self,
+        range: TimestampRange,
+        filter: LogFilter<'_>,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Vec<DocumentLogEntry>, PersistError> {
+        if limit == 0 || filter.only.is_some_and(|only| !filter.keeps(only)) {
+            return Ok(Vec::new());
+        }
+        crate::off_runtime(|| {
+            let table = filter.only.or(filter.except).map(|table| table.as_bytes());
+            let sql = sql_load_documents_page(self.scope, filter);
+            let mut guard = self.inner.lock()?;
+            let statement = guard.prepared(&sql)?;
+            let start = i64_ts(range.start_inclusive)?;
+            let end = i64_ts(range.end_exclusive)?;
+            let (limit, offset) = (clamp_i64(limit), clamp_i64(offset));
+            let mut params: Vec<&(dyn ToSql + Sync)> = vec![&start, &end, &limit, &offset];
+            if let Some(table) = &table {
+                params.push(table);
+            }
+            let rows = guard
+                .client
+                .query(&statement, &with_tenant(params, &self.scope))
                 .map_err(definite)?;
             rows.iter().map(entry_from_row).collect()
         })
@@ -671,24 +759,23 @@ impl PersistenceReader for PostgresPersistence {
         order: Order,
     ) -> Result<Vec<IndexScanRow>, PersistError> {
         crate::off_runtime(|| {
-            let upper = if interval.end.is_some() {
-                " AND key < $4"
-            } else {
-                ""
+            let (upper, tenant) = match interval.end {
+                Some(_) => (" AND key < $4", 5),
+                None => ("", 4),
             };
-            let sql = self.scan_sql(&format!("key >= $3{upper}"), order_sql(order));
-            let mut guard = self.inner.lock()?;
+            let sql = self.scan_sql(&format!("key >= $3{upper}"), order_sql(order), tenant);
             let ts = i64_ts(read_timestamp)?;
-            let rows = if let Some(end) = &interval.end {
-                guard
-                    .client
-                    .query(&sql, &[&index_id.as_bytes(), &ts, &interval.start, end])
-            } else {
-                guard
-                    .client
-                    .query(&sql, &[&index_id.as_bytes(), &ts, &interval.start])
+            let id = index_id.as_bytes();
+            let mut params: Vec<&(dyn ToSql + Sync)> = vec![&id, &ts, &interval.start];
+            if let Some(end) = &interval.end {
+                params.push(end);
             }
-            .map_err(definite)?;
+            let mut guard = self.inner.lock()?;
+            let statement = guard.prepared(&sql)?;
+            let rows = guard
+                .client
+                .query(&statement, &with_tenant(params, &self.scope))
+                .map_err(definite)?;
             rows.iter().map(|row| scan_row(index_id, row)).collect()
         })
     }
@@ -740,7 +827,9 @@ impl PersistenceReader for PostgresPersistence {
                         None => arms.push(format!("key >= ${start}")),
                     }
                 }
-                let sql = self.scan_sql(&format!("({})", arms.join(" OR ")), "ASC");
+                let sql =
+                    self.scan_sql(&format!("({})", arms.join(" OR ")), "ASC", params.len() + 1);
+                let params = with_tenant(params, &self.scope);
                 let mut guard = self.inner.lock()?;
                 let statement = match guard.ranges.get(&sql) {
                     Some(statement) => statement.clone(),
@@ -802,7 +891,10 @@ impl PersistenceReader for PostgresPersistence {
             let statement = guard.prepared(&sql_index_sizes(self.scope))?;
             let rows = guard
                 .client
-                .query(&statement, &[&ids, &starts, &ends, &ts, &limit])
+                .query(
+                    &statement,
+                    &with_tenant(vec![&ids, &starts, &ends, &ts, &limit], &self.scope),
+                )
                 .map_err(definite)?;
             drop(guard);
             if rows.len() != ranges.len() {
@@ -855,7 +947,7 @@ impl PersistenceReader for PostgresPersistence {
     ) -> Result<Option<JsonValue>, PersistError> {
         crate::off_runtime(|| {
             let mut guard = self.inner.lock()?;
-            read_global(&mut guard.client, self.scope, key)
+            read_global(&mut guard, self.scope, key)
         })
     }
 
@@ -864,16 +956,12 @@ impl PersistenceReader for PostgresPersistence {
         range: TimestampRange,
     ) -> Result<Vec<PersistenceIndexEntry>, PersistError> {
         crate::off_runtime(|| {
+            let (start, end) = (i64_ts(range.start_inclusive)?, i64_ts(range.end_exclusive)?);
             let mut guard = self.inner.lock()?;
+            let statement = guard.prepared(&sql_load_index_writes(self.scope))?;
             let rows = guard
                 .client
-                .query(
-                    &sql_load_index_writes(self.scope),
-                    &[
-                        &i64_ts(range.start_inclusive)?,
-                        &i64_ts(range.end_exclusive)?,
-                    ],
-                )
+                .query(&statement, &with_tenant(vec![&start, &end], &self.scope))
                 .map_err(definite)?;
             rows.iter().map(index_entry_from_row).collect()
         })
@@ -885,12 +973,11 @@ impl PersistenceReader for PostgresPersistence {
             // One statement, so the document log and the global are read from the same state. The
             // global holds the newest index-only commit; a value that is not a number is ignored.
             // GREATEST skips NULLs, so either side may be absent.
+            let statement = guard.prepared(&sql_max_ts(self.scope))?;
+            let key = PersistenceGlobalKey::MaxRepeatableTimestamp.as_str();
             let newest: Option<i64> = guard
                 .client
-                .query_one(
-                    &sql_max_ts(self.scope),
-                    &[&PersistenceGlobalKey::MaxRepeatableTimestamp.as_str()],
-                )
+                .query_one(&statement, &with_tenant(vec![&key], &self.scope))
                 .map_err(definite)?
                 .get(0);
             newest
@@ -929,12 +1016,8 @@ impl PostgresPersistence {
             // in the middle of a key's versions, so the next one starts again from that key, and
             // grows if one key alone fills a chunk.
             let ts = i64_ts(read_timestamp)?;
+            let id = index_id.as_bytes();
             let ord = order_sql(order);
-            let upper = if interval.end.is_some() {
-                " AND key < $4"
-            } else {
-                ""
-            };
             let mut chunk = limit
                 .filter(|_| order == Order::Asc)
                 .map(|limit| limit.saturating_mul(2).saturating_add(16));
@@ -946,22 +1029,28 @@ impl PostgresPersistence {
             let mut first = counted;
             loop {
                 // `LIMIT` is a bigint, and a client's `_count` can be any usize.
-                let cap = chunk
-                    .map(|rows| format!(" LIMIT {}", rows.min(i64::MAX as usize)))
-                    .unwrap_or_default();
-                let sql = sql_index_scan_ids(self.scope, upper, ord, &cap, first);
+                let cap = chunk.map(clamp_i64);
+                let sql = sql_index_scan_ids(
+                    self.scope,
+                    interval.end.is_some(),
+                    ord,
+                    cap.is_some(),
+                    first,
+                );
+                let mut params: Vec<&(dyn ToSql + Sync)> = vec![&id, &ts, &start];
+                if let Some(end) = &interval.end {
+                    params.push(end);
+                }
+                if let Some(cap) = &cap {
+                    params.push(cap);
+                }
                 let rows = {
                     let mut guard = self.inner.lock()?;
-                    if let Some(end) = &interval.end {
-                        guard
-                            .client
-                            .query(&sql, &[&index_id.as_bytes(), &ts, &start, end])
-                    } else {
-                        guard
-                            .client
-                            .query(&sql, &[&index_id.as_bytes(), &ts, &start])
-                    }
-                    .map_err(definite)?
+                    let statement = guard.prepared(&sql)?;
+                    guard
+                        .client
+                        .query(&statement, &with_tenant(params, &self.scope))
+                        .map_err(definite)?
                 };
                 let read = rows.len();
                 if first {
@@ -1013,15 +1102,15 @@ impl PostgresPersistence {
 
     /// The statement behind `index_scan`: the live document of each key of an index at a read
     /// timestamp, the keys picked by `key_filter` (`$1` is the index, `$2` the read timestamp, and
-    /// the filter's own parameters follow), in key order.
-    fn scan_sql(&self, key_filter: &str, ord: &str) -> String {
+    /// the filter's own parameters follow, then the tenant as `$tenant`), in key order.
+    fn scan_sql(&self, key_filter: &str, ord: &str, tenant: usize) -> String {
         // Every table the statement reads carries the tenant, so a join cannot pick up a row
         // of another tenant that happens to share an index id, key, table id or document id.
         let (on_a, on_b, on_c, on_d) = (
-            self.scope.and(),
-            self.scope.and_in("B"),
-            self.scope.and_in("C"),
-            self.scope.and_in("D"),
+            self.scope.and_at(tenant),
+            self.scope.and_in_at("B", tenant),
+            self.scope.and_in_at("C", tenant),
+            self.scope.and_in_at("D", tenant),
         );
         format!(
             r#"
@@ -1056,10 +1145,16 @@ ORDER BY B.key {ord}
         id: &DocumentId,
         ts: Timestamp,
     ) -> Result<Option<DocumentLogEntry>, PersistError> {
+        let ts = i64_ts(ts)?;
+        let table = id.tablet.as_bytes();
         let mut guard = self.inner.lock()?;
+        let statement = guard.prepared(sql)?;
         let row = guard
             .client
-            .query_opt(sql, &[&id.tablet.as_bytes(), &id.id, &i64_ts(ts)?])
+            .query_opt(
+                &statement,
+                &with_tenant(vec![&table, &id.id, &ts], &self.scope),
+            )
             .map_err(definite)?;
         row.as_ref().map(entry_from_row).transpose()
     }
@@ -1098,19 +1193,17 @@ impl Persistence for PostgresPersistence {
         conflict_strategy: ConflictStrategy,
     ) -> Result<(), PersistError> {
         crate::off_runtime(|| {
-            let mut guard = self.inner.lock()?;
+            let mut guard = self.inner.lock_for_commit()?;
             let inner: &mut Inner = &mut guard;
             let statements = WriteStatements::prepare(inner, self.scope, conflict_strategy)?;
-            let mut tx = inner.client.transaction().map_err(definite)?;
-            if let Some(epoch) = self.lease.epoch() {
-                if let Err(err) = lease::check_epoch(&mut tx, self.scope, epoch) {
-                    let _ = tx.rollback();
-                    return Err(err);
-                }
-            }
-            let written = write_in_tx(&mut tx, &statements, self.scope, documents, indexes);
+            // BEGIN and the epoch check, the rows, COMMIT: three round trips.
+            let tx = Begun::new(&mut inner.client);
+            let written = lease::begin_checked(tx.client, self.scope, self.lease.epoch())
+                .and_then(|()| write_in_tx(tx.client, &statements, self.scope, documents, indexes));
             if let Err(err) = written {
-                let _ = tx.rollback();
+                if tx.rollback().is_err() {
+                    guard.discard();
+                }
                 return Err(err);
             }
             let committed = tx.commit().map_err(uncertain);
@@ -1380,29 +1473,49 @@ impl Persistence for PostgresPersistence {
         if set.is_empty() && remove.is_empty() {
             return Ok(());
         }
+        // One statement may not change a row twice: the last value of a sink stands, as it did
+        // when each was a statement of its own.
+        let set = last_of_each(set, |(sink, _)| sink);
+        let sinks: Vec<&str> = set.iter().map(|(sink, _)| sink.as_str()).collect();
+        let timestamps: Vec<i64> = set.iter().map(|(_, ts)| ts.as_u64() as i64).collect();
         crate::off_runtime(|| {
             let mut guard = self.inner.lock()?;
-            let mut tx = guard.client.transaction().map_err(definite)?;
-            if let Some(epoch) = self.lease.epoch() {
-                lease::check_epoch(&mut tx, self.scope, epoch)?;
-            }
-            let upsert = format!(
-                "INSERT INTO feed_checkpoints ({}sink, ts) VALUES ({}$1, $2) \
+            let upsert = guard.prepared(&format!(
+                "INSERT INTO feed_checkpoints ({}sink, ts) \
+                 SELECT {}r.* FROM UNNEST($1::text[], $2::int8[]) AS r \
                  ON CONFLICT {} DO UPDATE SET ts = EXCLUDED.ts",
                 self.scope.cols(),
-                self.scope.vals(),
+                self.scope.vals_at(3),
                 self.scope.conflict("sink")
-            );
-            for (sink, ts) in set {
-                tx.execute(&upsert, &[sink, &(ts.as_u64() as i64)])
-                    .map_err(definite)?;
-            }
-            let delete = format!(
+            ))?;
+            let delete = guard.prepared(&format!(
                 "DELETE FROM feed_checkpoints WHERE {}sink = ANY($1)",
-                self.scope.and()
-            );
-            if !remove.is_empty() {
-                tx.execute(&delete, &[&remove]).map_err(definite)?;
+                self.scope.and_at(2)
+            ))?;
+            let inner: &mut Inner = &mut guard;
+            let tx = Begun::new(&mut inner.client);
+            let written =
+                lease::begin_checked(tx.client, self.scope, self.lease.epoch()).and_then(|()| {
+                    if !sinks.is_empty() {
+                        tx.client
+                            .execute(
+                                &upsert,
+                                &with_tenant(vec![&sinks, &timestamps], &self.scope),
+                            )
+                            .map_err(definite)?;
+                    }
+                    if !remove.is_empty() {
+                        tx.client
+                            .execute(&delete, &with_tenant(vec![&remove], &self.scope))
+                            .map_err(definite)?;
+                    }
+                    Ok(())
+                });
+            if let Err(err) = written {
+                if tx.rollback().is_err() {
+                    guard.discard();
+                }
+                return Err(err);
             }
             tx.commit().map_err(definite)
         })
@@ -1578,10 +1691,45 @@ fn copy_rows(
     Ok(())
 }
 
-/// The two statements a commit writes its rows with, prepared on the connection that writes them.
+/// A transaction begun by hand (see `lease::begin_checked`). Dropped unfinished, it rolls back.
+struct Begun<'a> {
+    client: &'a mut Client,
+    done: bool,
+}
+
+impl<'a> Begun<'a> {
+    fn new(client: &'a mut Client) -> Self {
+        Self {
+            client,
+            done: false,
+        }
+    }
+
+    fn commit(mut self) -> Result<(), postgres::Error> {
+        self.done = true;
+        self.client.batch_execute("COMMIT")
+    }
+
+    fn rollback(mut self) -> Result<(), postgres::Error> {
+        self.done = true;
+        self.client.batch_execute("ROLLBACK")
+    }
+}
+
+impl Drop for Begun<'_> {
+    fn drop(&mut self) {
+        if !self.done {
+            let _ = self.client.batch_execute("ROLLBACK");
+        }
+    }
+}
+
+/// The statements a commit writes its rows with, prepared on the connection that writes them.
 struct WriteStatements {
     documents: postgres::Statement,
     indexes: postgres::Statement,
+    /// Both tables at once, for a commit whose rows fit one statement of each.
+    both: postgres::Statement,
     /// Whether a row may replace one with the same key. Rows that share a key are then sent in
     /// separate statements, since one statement may not change a row twice.
     overwrite: bool,
@@ -1597,17 +1745,19 @@ impl WriteStatements {
         Ok(Self {
             documents: inner.prepared(&sql_insert_documents(scope, overwrite))?,
             indexes: inner.prepared(&sql_insert_indexes(scope, overwrite))?,
+            both: inner.prepared(&sql_insert_both(scope, overwrite))?,
             overwrite,
         })
     }
 }
 
 /// Writes the rows of one commit, a statement for each chunk of rows of a table (see
-/// `ROWS_PER_INSERT`), and returns how many statements it sent. A commit of a thousand documents
-/// and their index rows is a few statements, not one per row; what a statement does to each row is
-/// what one statement per row did, and a duplicate key still fails the whole transaction.
+/// `ROWS_PER_INSERT`), or one for both tables when each is one chunk, and returns how many
+/// statements it sent. A commit of a thousand documents and their index rows is a few statements,
+/// not one per row; what a statement does to each row is what one statement per row did, and a
+/// duplicate key still fails the whole transaction.
 fn write_in_tx(
-    tx: &mut Transaction<'_>,
+    tx: &mut impl postgres::GenericClient,
     statements: &WriteStatements,
     scope: Scope,
     documents: &[DocumentLogEntry],
@@ -1622,28 +1772,6 @@ fn write_in_tx(
     let document_size = |document: &&DocumentLogEntry| {
         document.id.id.len() + document.value.as_ref().map_or(0, String::len) + ROW_OVERHEAD
     };
-    for chunk in size_chunks(&documents, document_size) {
-        let mut ids: Vec<&[u8]> = Vec::with_capacity(chunk.len());
-        let mut timestamps: Vec<i64> = Vec::with_capacity(chunk.len());
-        let mut tables: Vec<&[u8]> = Vec::with_capacity(chunk.len());
-        let mut values: Vec<Option<&str>> = Vec::with_capacity(chunk.len());
-        let mut deleted: Vec<i32> = Vec::with_capacity(chunk.len());
-        let mut previous: Vec<Option<i64>> = Vec::with_capacity(chunk.len());
-        for document in chunk {
-            ids.push(&document.id.id);
-            timestamps.push(i64_ts(document.ts)?);
-            tables.push(document.id.tablet.as_bytes());
-            values.push(document.value.as_deref());
-            deleted.push(i32::from(document.value.is_none()));
-            previous.push(document.prev_ts.and_then(|ts| ts.to_i64().ok()));
-        }
-        tx.execute(
-            &statements.documents,
-            &[&ids, &timestamps, &tables, &values, &deleted, &previous],
-        )
-        .map_err(definite)?;
-        sent += 1;
-    }
     let indexes: Vec<&PersistenceIndexEntry> = if statements.overwrite {
         last_of_each(indexes, |index| (&index.index_id, &index.key, index.ts))
     } else {
@@ -1655,33 +1783,38 @@ fn write_in_tx(
             + index.value.as_ref().map_or(0, |id| id.id.len())
             + ROW_OVERHEAD
     };
-    for chunk in size_chunks(&indexes, index_size) {
-        let mut index_ids: Vec<&[u8]> = Vec::with_capacity(chunk.len());
-        let mut timestamps: Vec<i64> = Vec::with_capacity(chunk.len());
-        let mut keys: Vec<&[u8]> = Vec::with_capacity(chunk.len());
-        let mut deleted: Vec<i32> = Vec::with_capacity(chunk.len());
-        let mut tables: Vec<Option<&[u8]>> = Vec::with_capacity(chunk.len());
-        let mut document_ids: Vec<Option<&[u8]>> = Vec::with_capacity(chunk.len());
-        for index in chunk {
-            index_ids.push(index.index_id.as_bytes());
-            timestamps.push(i64_ts(index.ts)?);
-            keys.push(&index.key);
-            deleted.push(i32::from(index.value.is_none()));
-            tables.push(index.value.as_ref().map(|id| id.tablet.as_bytes()));
-            document_ids.push(index.value.as_ref().map(|id| id.id.as_slice()));
-        }
+    let document_chunks = size_chunks(&documents, document_size);
+    let index_chunks = size_chunks(&indexes, index_size);
+    let bytes = documents.iter().map(document_size).sum::<usize>()
+        + indexes.iter().map(index_size).sum::<usize>();
+    if let ([document_rows], [index_rows], true) = (
+        &document_chunks[..],
+        &index_chunks[..],
+        bytes <= BYTES_PER_INSERT,
+    ) {
+        let (document_columns, index_columns) = (
+            DocumentColumns::new(document_rows)?,
+            IndexColumns::new(index_rows)?,
+        );
+        let mut params = document_columns.params();
+        params.extend(index_columns.params());
+        tx.execute(&statements.both, &with_tenant(params, &scope))
+            .map_err(definite)?;
+        return Ok(1);
+    }
+    for chunk in document_chunks {
+        let columns = DocumentColumns::new(chunk)?;
         tx.execute(
-            &statements.indexes,
-            &[
-                &index_ids,
-                &timestamps,
-                &keys,
-                &deleted,
-                &tables,
-                &document_ids,
-            ],
+            &statements.documents,
+            &with_tenant(columns.params(), &scope),
         )
         .map_err(definite)?;
+        sent += 1;
+    }
+    for chunk in index_chunks {
+        let columns = IndexColumns::new(chunk)?;
+        tx.execute(&statements.indexes, &with_tenant(columns.params(), &scope))
+            .map_err(definite)?;
         sent += 1;
     }
     // A commit with documents is found by `MAX(documents.ts)`. Only an index-only commit (a
@@ -1709,6 +1842,98 @@ fn write_in_tx(
         }
     }
     Ok(sent)
+}
+
+/// The columns of a chunk of document rows, as the arrays an insert binds.
+struct DocumentColumns<'a> {
+    ids: Vec<&'a [u8]>,
+    timestamps: Vec<i64>,
+    tables: Vec<&'a [u8]>,
+    values: Vec<Option<&'a str>>,
+    deleted: Vec<i32>,
+    previous: Vec<Option<i64>>,
+}
+
+impl<'a> DocumentColumns<'a> {
+    fn new(chunk: &[&'a DocumentLogEntry]) -> Result<Self, PersistError> {
+        let mut columns = Self {
+            ids: Vec::with_capacity(chunk.len()),
+            timestamps: Vec::with_capacity(chunk.len()),
+            tables: Vec::with_capacity(chunk.len()),
+            values: Vec::with_capacity(chunk.len()),
+            deleted: Vec::with_capacity(chunk.len()),
+            previous: Vec::with_capacity(chunk.len()),
+        };
+        for document in chunk {
+            columns.ids.push(&document.id.id);
+            columns.timestamps.push(i64_ts(document.ts)?);
+            columns.tables.push(document.id.tablet.as_bytes());
+            columns.values.push(document.value.as_deref());
+            columns.deleted.push(i32::from(document.value.is_none()));
+            columns
+                .previous
+                .push(document.prev_ts.and_then(|ts| ts.to_i64().ok()));
+        }
+        Ok(columns)
+    }
+
+    fn params(&self) -> Vec<&(dyn ToSql + Sync)> {
+        vec![
+            &self.ids,
+            &self.timestamps,
+            &self.tables,
+            &self.values,
+            &self.deleted,
+            &self.previous,
+        ]
+    }
+}
+
+/// The columns of a chunk of index rows, as the arrays an insert binds.
+struct IndexColumns<'a> {
+    index_ids: Vec<&'a [u8]>,
+    timestamps: Vec<i64>,
+    keys: Vec<&'a [u8]>,
+    deleted: Vec<i32>,
+    tables: Vec<Option<&'a [u8]>>,
+    document_ids: Vec<Option<&'a [u8]>>,
+}
+
+impl<'a> IndexColumns<'a> {
+    fn new(chunk: &[&'a PersistenceIndexEntry]) -> Result<Self, PersistError> {
+        let mut columns = Self {
+            index_ids: Vec::with_capacity(chunk.len()),
+            timestamps: Vec::with_capacity(chunk.len()),
+            keys: Vec::with_capacity(chunk.len()),
+            deleted: Vec::with_capacity(chunk.len()),
+            tables: Vec::with_capacity(chunk.len()),
+            document_ids: Vec::with_capacity(chunk.len()),
+        };
+        for index in chunk {
+            columns.index_ids.push(index.index_id.as_bytes());
+            columns.timestamps.push(i64_ts(index.ts)?);
+            columns.keys.push(&index.key);
+            columns.deleted.push(i32::from(index.value.is_none()));
+            columns
+                .tables
+                .push(index.value.as_ref().map(|id| id.tablet.as_bytes()));
+            columns
+                .document_ids
+                .push(index.value.as_ref().map(|id| id.id.as_slice()));
+        }
+        Ok(columns)
+    }
+
+    fn params(&self) -> Vec<&(dyn ToSql + Sync)> {
+        vec![
+            &self.index_ids,
+            &self.timestamps,
+            &self.keys,
+            &self.deleted,
+            &self.tables,
+            &self.document_ids,
+        ]
+    }
 }
 
 /// Most rows one INSERT of a commit sends. An array parameter has no limit of its own, so this and
@@ -1774,20 +1999,31 @@ fn commit_timestamp(
 }
 
 fn read_global(
-    client: &mut Client,
+    inner: &mut Inner,
     scope: Scope,
     key: PersistenceGlobalKey,
 ) -> Result<Option<JsonValue>, PersistError> {
-    let row = client
-        .query_opt(
-            &format!(
-                "SELECT json_value FROM persistence_globals WHERE {}key = $1",
-                scope.and()
-            ),
-            &[&key.as_str()],
-        )
+    let statement = inner.prepared(&format!(
+        "SELECT json_value FROM persistence_globals WHERE {}key = $1",
+        scope.and_at(2)
+    ))?;
+    let key = key.as_str();
+    let row = inner
+        .client
+        .query_opt(&statement, &with_tenant(vec![&key], &scope))
         .map_err(definite)?;
     parse_global(row)
+}
+
+/// `params` and, for a tenant, its id after them (see [`Scope::param`]).
+fn with_tenant<'a>(
+    mut params: Vec<&'a (dyn ToSql + Sync)>,
+    scope: &'a Scope,
+) -> Vec<&'a (dyn ToSql + Sync)> {
+    if let Some(id) = scope.param() {
+        params.push(id);
+    }
+    params
 }
 
 fn parse_global(row: Option<Row>) -> Result<Option<JsonValue>, PersistError> {
@@ -1846,11 +2082,68 @@ fn entry_from_row(row: &Row) -> Result<DocumentLogEntry, PersistError> {
 /// Documents written in a timestamp range, `$1` up to but not including `$2`.
 fn sql_load_documents(scope: Scope, order: Order) -> String {
     let ord = order_sql(order);
-    let scoped = scope.and();
+    let scoped = scope.and_at(3);
     format!(
         "SELECT id, ts, table_id, json_value, deleted, prev_ts FROM documents \
          WHERE {scoped}ts >= $1 AND ts < $2 ORDER BY ts {ord}, table_id {ord}, id {ord}"
     )
+}
+
+/// The revisions of document `$2` of table `$1` at or before `$3`, newest first: `$4` of them
+/// after the first `$5`.
+fn sql_document_history_page(scope: Scope) -> String {
+    format!(
+        "SELECT id, ts, table_id, json_value, deleted, prev_ts FROM documents \
+         WHERE {}table_id = $1 AND id = $2 AND ts <= $3 ORDER BY ts DESC LIMIT $4 OFFSET $5",
+        scope.and_at(6)
+    )
+}
+
+/// Every revision of document `$2` of table `$1` at or before `$3`, newest first.
+fn sql_document_history(scope: Scope) -> String {
+    format!(
+        "SELECT id, ts, table_id, json_value, deleted, prev_ts FROM documents \
+         WHERE {}table_id = $1 AND id = $2 AND ts <= $3 ORDER BY ts DESC",
+        scope.and_at(4)
+    )
+}
+
+/// The newest revision of document `$2` of table `$1` before `$3`.
+fn sql_previous_revision(scope: Scope) -> String {
+    format!(
+        "SELECT id, ts, table_id, json_value, deleted, prev_ts FROM documents \
+         WHERE {}table_id = $1 AND id = $2 AND ts < $3 ORDER BY ts DESC LIMIT 1",
+        scope.and_at(4)
+    )
+}
+
+/// The revision of document `$2` of table `$1` at `$3`.
+fn sql_exact_revision(scope: Scope) -> String {
+    format!(
+        "SELECT id, ts, table_id, json_value, deleted, prev_ts FROM documents \
+         WHERE {}table_id = $1 AND id = $2 AND ts = $3",
+        scope.and_at(4)
+    )
+}
+
+/// A page of the documents written from `$1` up to but not including `$2`, newest first: `$3` of
+/// them after the first `$4`. `$5` is the one table the page holds, or the one it leaves out.
+/// One table is read along `documents_by_table_and_ts`.
+fn sql_load_documents_page(scope: Scope, filter: LogFilter<'_>) -> String {
+    let (table, order, tenant) = match (filter.only, filter.except) {
+        (Some(_), _) => ("table_id = $5 AND ", "ts DESC, id DESC", 6),
+        (None, Some(_)) => ("table_id <> $5 AND ", "ts DESC, table_id DESC, id DESC", 6),
+        (None, None) => ("", "ts DESC, table_id DESC, id DESC", 5),
+    };
+    let scoped = scope.and_at(tenant);
+    format!(
+        "SELECT id, ts, table_id, json_value, deleted, prev_ts FROM documents \
+         WHERE {scoped}{table}ts >= $1 AND ts < $2 ORDER BY {order} LIMIT $3 OFFSET $4"
+    )
+}
+
+fn clamp_i64(value: usize) -> i64 {
+    i64::try_from(value).unwrap_or(i64::MAX)
 }
 
 /// The newest revision of document `$2` of table `$1` at or before `$3`.
@@ -1858,7 +2151,7 @@ fn sql_latest_document(scope: Scope) -> String {
     format!(
         "SELECT id, ts, table_id, json_value, deleted, prev_ts FROM documents \
          WHERE {}table_id = $1 AND id = $2 AND ts <= $3 ORDER BY ts DESC LIMIT 1",
-        scope.and()
+        scope.and_at(4)
     )
 }
 
@@ -1874,19 +2167,41 @@ fn sql_latest_documents(scope: Scope) -> String {
              WHERE {}table_id = k.table_id AND id = k.id AND ts <= $3 \
              ORDER BY ts DESC LIMIT 1 \
          ) d",
-        scope.and()
+        scope.and_at(4)
     )
 }
 
 /// Document rows from six arrays, one element per row: id, ts, table_id, json_value, deleted,
 /// prev_ts. With `overwrite`, a row replaces the one with its key.
 fn sql_insert_documents(scope: Scope, overwrite: bool) -> String {
+    insert_documents(scope, overwrite, 1, 7)
+}
+
+/// Index rows from six arrays, one element per row: index_id, ts, key, deleted, table_id,
+/// document_id. With `overwrite`, a row replaces the one with its key.
+fn sql_insert_indexes(scope: Scope, overwrite: bool) -> String {
+    insert_indexes(scope, overwrite, 1, 7)
+}
+
+/// `sql_insert_documents` (`$1` to `$6`) and `sql_insert_indexes` (`$7` to `$12`) in one
+/// statement.
+fn sql_insert_both(scope: Scope, overwrite: bool) -> String {
+    format!(
+        "WITH written AS ({}) {}",
+        insert_documents(scope, overwrite, 1, 13),
+        insert_indexes(scope, overwrite, 7, 13)
+    )
+}
+
+/// The arrays are `$first` to `$first + 5`, and the tenant is `$tenant`.
+fn insert_documents(scope: Scope, overwrite: bool, first: usize, tenant: usize) -> String {
+    let [a, b, c, d, e, f] = std::array::from_fn(|at| first + at);
     let mut sql = format!(
         "INSERT INTO documents ({}id, ts, table_id, json_value, deleted, prev_ts) \
-         SELECT {}r.* FROM UNNEST($1::bytea[], $2::int8[], $3::bytea[], $4::text[], $5::int4[], \
-         $6::int8[]) AS r",
+         SELECT {}r.* FROM UNNEST(${a}::bytea[], ${b}::int8[], ${c}::bytea[], ${d}::text[], \
+         ${e}::int4[], ${f}::int8[]) AS r",
         scope.cols(),
-        scope.vals()
+        scope.vals_at(tenant)
     );
     if overwrite {
         sql.push_str(&format!(
@@ -1898,15 +2213,15 @@ fn sql_insert_documents(scope: Scope, overwrite: bool) -> String {
     sql
 }
 
-/// Index rows from six arrays, one element per row: index_id, ts, key, deleted, table_id,
-/// document_id. With `overwrite`, a row replaces the one with its key.
-fn sql_insert_indexes(scope: Scope, overwrite: bool) -> String {
+/// The arrays are `$first` to `$first + 5`, and the tenant is `$tenant`.
+fn insert_indexes(scope: Scope, overwrite: bool, first: usize, tenant: usize) -> String {
+    let [a, b, c, d, e, f] = std::array::from_fn(|at| first + at);
     let mut sql = format!(
         "INSERT INTO indexes ({}index_id, ts, key, deleted, table_id, document_id) \
-         SELECT {}r.* FROM UNNEST($1::bytea[], $2::int8[], $3::bytea[], $4::int4[], $5::bytea[], \
-         $6::bytea[]) AS r",
+         SELECT {}r.* FROM UNNEST(${a}::bytea[], ${b}::int8[], ${c}::bytea[], ${d}::int4[], \
+         ${e}::bytea[], ${f}::bytea[]) AS r",
         scope.cols(),
-        scope.vals()
+        scope.vals_at(tenant)
     );
     if overwrite {
         sql.push_str(&format!(
@@ -1918,12 +2233,29 @@ fn sql_insert_indexes(scope: Scope, overwrite: bool) -> String {
     sql
 }
 
-/// The rows of index `$1` from key `$3` (to `$4` when `upper` is ` AND key < $4`) at or before
-/// timestamp `$2`, in key order. `cap` is empty or ` LIMIT n`.
-fn sql_index_scan_ids(scope: Scope, upper: &str, ord: &str, cap: &str, counted: bool) -> String {
-    let scoped = scope.and();
+/// The rows of index `$1` from key `$3` (to `$4` when `bounded`) at or before timestamp `$2`, in
+/// key order, and with `capped` no more than the next parameter. The tenant is the last.
+fn sql_index_scan_ids(
+    scope: Scope,
+    bounded: bool,
+    ord: &str,
+    capped: bool,
+    counted: bool,
+) -> String {
+    let (upper, mut next) = if bounded {
+        (" AND key < $4", 5)
+    } else {
+        ("", 4)
+    };
+    let cap = if capped {
+        next += 1;
+        format!(" LIMIT ${}", next - 1)
+    } else {
+        String::new()
+    };
+    let scoped = scope.and_at(next);
     let total = if counted {
-        format!(", ({})", sql_index_count(scope, upper))
+        format!(", ({})", sql_index_count(scope, upper, next))
     } else {
         String::new()
     };
@@ -1937,8 +2269,8 @@ fn sql_index_scan_ids(scope: Scope, upper: &str, ord: &str, cap: &str, counted: 
 /// How many documents have a live row in index `$1` from key `$3` (up to `$4` when `upper` names
 /// it) at timestamp `$2`: the latest row of each key, read backward along the primary key, unless
 /// it is a tombstone.
-fn sql_index_count(scope: Scope, upper: &str) -> String {
-    let scoped = scope.and();
+fn sql_index_count(scope: Scope, upper: &str, tenant: usize) -> String {
+    let scoped = scope.and_at(tenant);
     format!(
         "SELECT count(DISTINCT document_id) FROM (SELECT DISTINCT ON (key) deleted, document_id \
          FROM indexes WHERE {scoped}index_id = $1 AND ts <= $2 AND key >= $3{upper} \
@@ -1949,7 +2281,7 @@ fn sql_index_count(scope: Scope, upper: &str) -> String {
 /// For each index `$1[i]`, how many of its rows from key `$2[i]` up to but not including `$3[i]` are at
 /// or before timestamp `$4`, counting no further than `$5`, in the order of the arrays.
 fn sql_index_sizes(scope: Scope) -> String {
-    let scoped = scope.and();
+    let scoped = scope.and_at(6);
     format!(
         "SELECT (SELECT count(*) FROM (SELECT 1 FROM indexes \
              WHERE {scoped}index_id = r.index_id AND ts <= $4 \
@@ -1966,7 +2298,7 @@ fn sql_load_index_writes(scope: Scope) -> String {
     format!(
         "SELECT index_id, ts, key, deleted, table_id, document_id FROM indexes \
          WHERE {}ts >= $1 AND ts < $2 ORDER BY ts, index_id, key",
-        scope.and()
+        scope.and_at(3)
     )
 }
 
@@ -1979,8 +2311,8 @@ fn sql_max_ts(scope: Scope) -> String {
          (SELECT json_value::bigint FROM persistence_globals
           WHERE {}key = $1 AND json_value ~ '^[0-9]+$')
      )",
-        scope.where_only(),
-        scope.and()
+        scope.where_at(2),
+        scope.and_at(2)
     )
 }
 
@@ -2070,9 +2402,20 @@ pub(crate) fn connect_client_tuned(
     url: &str,
     tune: impl FnOnce(&mut postgres::Config),
 ) -> Result<Client, PersistError> {
-    let (rest, settings) = tls::split(url).map_err(definite)?;
+    let (rest, settings, mode_given) = tls::split_noting_mode(url).map_err(definite)?;
     let mut config: postgres::Config = rest.parse().map_err(definite)?;
     tune(&mut config);
+    if tls::plaintext_over_network(&config, mode_given) {
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| {
+            tracing::warn!(
+                target: "refhir",
+                "the Postgres connection string names a host that is not on this machine and \
+                 has no sslmode, so passwords and data cross the network unencrypted. Set \
+                 sslmode=verify-full (or sslmode=disable to keep plain text and stop this warning)"
+            );
+        });
+    }
     // Like libpq, never use TLS over a Unix socket: it is a local, access-controlled channel.
     let local = tls::all_unix_sockets(&config);
     config.ssl_mode(if local {
@@ -2109,6 +2452,31 @@ pub(crate) fn set_tenant(client: &mut Client, scope: Scope) -> Result<(), Persis
             .map_err(definite)?;
     }
     Ok(())
+}
+
+/// A connection for a pool: it serves `scope`, and no statement on it runs longer than
+/// `refhir_persistence::statement_timeout`.
+pub(crate) fn connect_pooled(url: &str, scope: Scope) -> Result<Client, PersistError> {
+    let mut client = connect_client(url)?;
+    prepare_pooled(&mut client, scope)?;
+    Ok(client)
+}
+
+/// Makes `client`, already connected, one that [`connect_pooled`] would have made. One round trip.
+pub(crate) fn prepare_pooled(client: &mut Client, scope: Scope) -> Result<(), PersistError> {
+    let mut sql = match refhir_persistence::statement_timeout() {
+        Some(limit) => format!("SET statement_timeout = {}; ", limit.as_millis()),
+        None => String::new(),
+    };
+    if let Scope::Tenant(id) = scope {
+        sql.push_str(&format!(
+            "SELECT set_config('refhir.tenant', '{id}', false)"
+        ));
+    }
+    if sql.is_empty() {
+        return Ok(());
+    }
+    client.batch_execute(&sql).map_err(definite)
 }
 
 /// [`connect_client`], for a connection that reads or writes the rows of `scope`.
@@ -2278,6 +2646,93 @@ mod tests {
         conformance::exercise_index_scan_ranges(&persistence);
         conformance::exercise_older_snapshots(&persistence);
         conformance::exercise_index_scan_ids_counted(&persistence);
+        conformance::exercise_log_pages(&persistence);
+    }
+
+    /// A point read from async code and from a blocking task: `cargo test -p refhir-postgres
+    /// --release -- --ignored --nocapture point_read_from_a_runtime`.
+    #[test]
+    #[ignore]
+    fn point_read_from_a_runtime() {
+        let Some(url) = test_url("postgres point read cost") else {
+            return;
+        };
+        let persistence = Arc::new(PostgresPersistence::connect(&url).expect("connect"));
+        let id = DocumentId::new(TabletId::new("bench"), b"one");
+        let ts = persistence
+            .max_ts()
+            .unwrap()
+            .map_or(1, |ts| ts.as_u64() + 1);
+        let ts = Timestamp::from_u64(ts).unwrap();
+        persistence
+            .write(
+                &[DocumentLogEntry {
+                    ts,
+                    id: id.clone(),
+                    value: Some("{}".into()),
+                    prev_ts: None,
+                }],
+                &[],
+                ConflictStrategy::Error,
+            )
+            .unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let reads = 5_000u32;
+        let (p, i) = (persistence.clone(), id.clone());
+        let blocking = runtime.block_on(async move {
+            tokio::task::spawn_blocking(move || {
+                let started = std::time::Instant::now();
+                for _ in 0..reads {
+                    p.latest_document(&i, ts).unwrap();
+                }
+                started.elapsed() / reads
+            })
+            .await
+            .unwrap()
+        });
+        let (p, i) = (persistence.clone(), id.clone());
+        let in_task = runtime.block_on(async move {
+            tokio::spawn(async move {
+                let started = std::time::Instant::now();
+                for _ in 0..reads {
+                    p.latest_document(&i, ts).unwrap();
+                }
+                started.elapsed() / reads
+            })
+            .await
+            .unwrap()
+        });
+        let started = std::time::Instant::now();
+        for _ in 0..reads {
+            persistence.latest_document(&id, ts).unwrap();
+        }
+        let plain = started.elapsed() / reads;
+        eprintln!("latest_document: {blocking:?} in a blocking task, {in_task:?} in a task, {plain:?} off any runtime");
+    }
+
+    /// A pool connection stops a statement that runs too long; a package install does not.
+    #[test]
+    fn pool_connections_limit_how_long_a_statement_runs_when_configured() {
+        let Some(url) = test_url("postgres statement timeout") else {
+            return;
+        };
+        let persistence = PostgresPersistence::connect(&url).expect("connect");
+        let mut guard = persistence.inner.lock().expect("postgres");
+        let limit: String = guard
+            .client
+            .query_one("SHOW statement_timeout", &[])
+            .unwrap()
+            .get(0);
+        assert_eq!(limit, "5min");
+        let mut tx = guard.client.transaction().unwrap();
+        crate::conformance_store::unlimited_for_test(&mut tx);
+        let inside: String = tx.query_one("SHOW statement_timeout", &[]).unwrap().get(0);
+        assert_eq!(inside, "0");
+        tx.rollback().unwrap();
     }
 
     #[test]
@@ -2360,8 +2815,8 @@ mod tests {
         Ok(sent)
     }
 
-    /// A commit is a statement per table, however many rows it has, until a statement would grow
-    /// past its bound; what it wrote reads back as written, all ids at once; and a key that is
+    /// A commit is one statement for both tables, however many rows it has, until a statement
+    /// would grow past its bound; what it wrote reads back as written, all ids at once; and a key that is
     /// already there fails the whole commit, as a statement per row did.
     #[test]
     fn a_commit_of_many_rows_is_a_few_statements() {
@@ -2372,7 +2827,9 @@ mod tests {
         for (n, ts) in [(1, 1), (10, 2), (1_000, 3)] {
             let (documents, indexes) = commit_rows(n, ts, &format!("c{ts}"));
             let sent = statements_for(&p, &documents, &indexes, ConflictStrategy::Error).unwrap();
-            assert_eq!(sent, 2, "a commit of {n} documents");
+            // Past `BYTES_PER_INSERT` together, each table has a statement of its own.
+            let expected = if n < 1_000 { 1 } else { 2 };
+            assert_eq!(sent, expected, "a commit of {n} documents");
         }
 
         // Large documents are split into statements of a bounded size, not one per row.

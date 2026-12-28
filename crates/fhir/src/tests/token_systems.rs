@@ -111,7 +111,7 @@ fn a_database_made_before_systems_were_indexed_gets_the_rows_when_the_new_releas
         );
         assert_eq!(found(&harness), expected);
     }
-    // What the release before left: no row for a system or an identifier, and schema version 8.
+    // What the release before left: no row for a system or an identifier, and schema version 10.
     let rows = |connection: &rusqlite::Connection| -> i64 {
         connection
             .query_row("SELECT count(*) FROM indexes", [], |row| row.get(0))
@@ -136,7 +136,7 @@ fn a_database_made_before_systems_were_indexed_gets_the_rows_when_the_new_releas
         }
         connection
             .execute_batch(
-                "DELETE FROM schema_migrations WHERE version >= 9; \
+                "DELETE FROM schema_migrations WHERE version >= 11; \
                  DELETE FROM index_backfills; DELETE FROM backfill_parameter;",
             )
             .unwrap();

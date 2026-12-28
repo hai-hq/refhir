@@ -16,6 +16,8 @@ spec:
     metadata:
       labels:
         {{- include "refhir.labels" . | nindent 8 }}
+      annotations:
+        {{- include "refhir.podAnnotations" . | nindent 8 }}
     spec:
       {{- include "refhir.pod" (dict "root" . "role" "" "data" "pvc") | nindent 6 }}
 {{- end }}

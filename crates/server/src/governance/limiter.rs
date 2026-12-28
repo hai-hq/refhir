@@ -135,6 +135,39 @@ impl Limiter {
         }
     }
 
+    /// Spend `cost` from `key`'s bucket whatever it holds. What it lacks is owed, and is paid
+    /// back from the refill before the caller is served again.
+    pub fn charge(&self, key: &str, rate: f64, burst: u32, cost: u32, now: u64) {
+        if cost == 0 {
+            return;
+        }
+        let rate = rate.max(f64::MIN_POSITIVE);
+        let burst_tokens = f64::from(burst.max(1));
+        let mut buckets = self.buckets.lock().expect("limiter");
+        if !buckets.contains_key(key) && buckets.len() >= self.capacity {
+            return;
+        }
+        let bucket = buckets.entry(key.to_string()).or_insert(Bucket {
+            tokens: burst_tokens,
+            at: now,
+            rate,
+            burst: burst_tokens,
+        });
+        bucket.rate = rate;
+        bucket.burst = burst_tokens;
+        bucket.tokens = bucket.refilled(now) - f64::from(cost);
+        bucket.at = now;
+    }
+
+    /// Give `amount` back to `key`'s bucket, up to its size.
+    pub fn refund(&self, key: &str, amount: u32, now: u64) {
+        let mut buckets = self.buckets.lock().expect("limiter");
+        if let Some(bucket) = buckets.get_mut(key) {
+            bucket.tokens = (bucket.refilled(now) + f64::from(amount)).min(bucket.burst);
+            bucket.at = now;
+        }
+    }
+
     /// Whether `key` has at least a token, without spending one. A key never seen has.
     pub fn has_token(&self, key: &str, rate: f64, burst: u32, now: u64) -> bool {
         let rate = rate.max(f64::MIN_POSITIVE);
@@ -162,6 +195,62 @@ impl Limiter {
     #[cfg(test)]
     pub fn len(&self) -> usize {
         self.buckets.lock().expect("limiter").len()
+    }
+}
+
+/// One token bucket, for a caller that is known in advance and needs no table.
+pub struct Single(Mutex<Option<Bucket>>);
+
+impl Default for Single {
+    fn default() -> Self {
+        Self(Mutex::new(None))
+    }
+}
+
+impl Single {
+    /// As [`Limiter::take`], for this bucket.
+    pub fn take(&self, rate: f64, burst: u32, cost: u32, now: u64) -> Decision {
+        let rate = rate.max(f64::MIN_POSITIVE);
+        let burst_tokens = f64::from(burst.max(1));
+        let cost = f64::from(cost).min(burst_tokens);
+        let mut slot = self.0.lock().expect("limiter");
+        let bucket = slot.get_or_insert(Bucket {
+            tokens: burst_tokens,
+            at: now,
+            rate,
+            burst: burst_tokens,
+        });
+        bucket.rate = rate;
+        bucket.burst = burst_tokens;
+        bucket.tokens = bucket.refilled(now);
+        bucket.at = now;
+        let allowed = bucket.tokens >= cost;
+        let retry_after = if allowed {
+            Duration::ZERO
+        } else {
+            span((cost - bucket.tokens) / rate)
+        };
+        if allowed {
+            bucket.tokens -= cost;
+        }
+        Decision {
+            allowed,
+            limit: burst.max(1),
+            remaining: bucket.tokens.floor() as u32,
+            retry_after,
+            reset: span((bucket.burst - bucket.tokens) / rate),
+        }
+    }
+
+    /// Give a token back, up to the bucket's size.
+    pub fn refund(&self, rate: f64, burst: u32, now: u64) {
+        let mut slot = self.0.lock().expect("limiter");
+        if let Some(bucket) = slot.as_mut() {
+            bucket.rate = rate.max(f64::MIN_POSITIVE);
+            bucket.burst = f64::from(burst.max(1));
+            bucket.tokens = (bucket.refilled(now) + 1.0).min(bucket.burst);
+            bucket.at = now;
+        }
     }
 }
 

@@ -1,8 +1,13 @@
--- Version 10: a token index holds each resource by the system of its codes too, and a reference
--- index by the identifier of its reference. The same change as version 9 of the SQLite schema (see
--- `crates/sqlite/migrations/0009_token_systems.sql`): each `token` and `reference` parameter of a
--- type that has a document goes back to `pending`, and a backfill is queued for the type. The
--- server runs the backfills as it starts.
+-- Version 11: a token index holds each resource by the system of its codes too, so that a search for
+-- a system alone (`identifier=http://example.org/mrn|`) reads the resources that have one. A reference
+-- index holds each resource by the identifier of its reference, which `owner:identifier=` reads. A
+-- resource stored before this release has neither key, so a search would miss it. Each `token` and
+-- `reference` parameter goes back to `pending` and a backfill is queued for the type that holds it,
+-- as in version 6. The backfill adds the new keys and leaves the others as they are.
+--
+-- A type with no document has nothing to index, so its parameters stay ready. A backfill of such a
+-- parameter that an earlier release did not finish starts again from the first resource, since what
+-- it had done lacks the new keys.
 --
 -- FROZEN once released: add a new numbered migration instead of editing this file.
 
@@ -15,11 +20,10 @@ WHERE done = 0 AND EXISTS (
 
 UPDATE search_parameters SET status = 'reindexing'
 WHERE param_type IN ('token', 'reference') AND status = 'ready'
-  AND EXISTS (
-      SELECT 1 FROM documents d WHERE d.table_id = convert_to(search_parameters.base, 'UTF8'));
+  AND EXISTS (SELECT 1 FROM documents d WHERE d.table_id = CAST(search_parameters.base AS BLOB));
 
 INSERT INTO index_backfills (package_id, watermark_ts, tablet, cursor_id, done, claimed_epoch)
-SELECT DISTINCT package_id, (SELECT COALESCE(MAX(ts), 0) FROM documents), base, NULL::text, 0, -1::bigint
+SELECT DISTINCT package_id, (SELECT COALESCE(MAX(ts), 0) FROM documents), base, NULL, 0, -1
 FROM search_parameters
 WHERE status = 'reindexing'
 ORDER BY package_id, base;

@@ -60,7 +60,14 @@ var FeatureVariants = []Variant{
 // gets the same text through --reset. The largest Synthea Bundle is past the default
 // request limit, and Suite B's hook receiver is on a private address. A write that names what it rests
 // on is checked in any case; bench/replay also plays agents that do not name it.
-const BaseConfig = `[server]
+// The harness opens more /sync sockets and live queries for one caller than the server allows by
+// default. The keys sit before [server] so that the config has no [rate_limit] table, and rate
+// limiting stays off.
+const BaseConfig = `rate_limit.enabled = false
+rate_limit.max_sync_connections = 0
+rate_limit.max_live_queries = 0
+
+[server]
 max_request_bytes = 268435456
 
 [features]
