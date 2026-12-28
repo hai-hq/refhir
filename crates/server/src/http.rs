@@ -1666,10 +1666,11 @@ async fn create(
         Err(response) => return response,
     };
     let raw = raw.then_some(&body);
-    let if_none_exist = headers
-        .get("if-none-exist")
-        .and_then(|value| value.to_str().ok());
-    let (path, mut args) = if let Some(query) = if_none_exist {
+    let condition = match if_none_exist(&headers) {
+        Ok(condition) => condition,
+        Err(err) => return error_response(err),
+    };
+    let (path, mut args) = if let Some(query) = condition {
         (
             format!("{resource_type}/conditional-create"),
             json!({"resource": resource, "ifNoneExist": query}),
@@ -2228,6 +2229,22 @@ pub(crate) fn if_match(headers: &HeaderMap) -> Result<Option<&str>, RunError> {
                 "invalid If-Match: it is the ETag of a version, such as W/\"3\"".into(),
             ))
         })
+}
+
+/// The `If-None-Exist` of a create. One that cannot be read is refused, not left out: without it,
+/// the create would make a second of what the client asked to have once. So is one sent twice, of
+/// which a replica would send the primary only the last.
+pub(crate) fn if_none_exist(headers: &HeaderMap) -> Result<Option<&str>, RunError> {
+    let mut values = headers.get_all("if-none-exist").iter();
+    let first = values.next().map(|value| value.to_str()).transpose();
+    match (first, values.next()) {
+        (Ok(query), None) => Ok(query),
+        _ => Err(RunError::Fhir(FhirError::Invalid(
+            "invalid If-None-Exist: it is sent once, and is a search with characters that are not \
+             ASCII percent-encoded, such as name=Zo%C3%AB"
+                .into(),
+        ))),
+    }
 }
 
 /// The `If-None-Match` of a request that writes, sent once or more (a list, RFC 9110 section 5.3).

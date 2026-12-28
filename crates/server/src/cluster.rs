@@ -473,6 +473,9 @@ fn conditions(
         return Ok(crate::http::none_match(headers).unwrap_or(None));
     }
     crate::http::if_match(headers)?;
+    if *method == Method::POST {
+        crate::http::if_none_exist(headers)?;
+    }
     crate::http::none_match(headers)
 }
 

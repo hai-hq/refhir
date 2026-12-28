@@ -34,6 +34,11 @@ another version. When the search finds none, a write with `If-Match` is a `412` 
 creates nothing. Without the header, that update creates the resource and that delete is a `404`. A
 search that finds several is a `412` either way.
 
+A conditional create (`POST [type]` with `If-None-Exist`, or a Bundle entry with
+`request.ifNoneExist`), update or delete needs a search it can read. One with no parameter in it, not
+UTF-8, or not a string in a Bundle is a `400`, and nothing is written. Send `If-None-Exist` once, with
+characters that are not ASCII percent-encoded as UTF-8: `name=Zo%C3%AB`.
+
 A write that conflicts with writes from other clients runs again, up to 4 times. When it loses
 each time, the server sheds it with `503 Service Unavailable`, `Retry-After: 1`, and an
 `OperationOutcome` whose code is `transient`. The server wrote nothing, so you can send the same

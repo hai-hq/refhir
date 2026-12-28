@@ -924,7 +924,9 @@ pub(crate) fn search_ids(
     search_ids_limited(tx, catalog, model, query, &Limits::default())
 }
 
-/// The ids `query` matches among what `limits` let the caller find.
+/// The ids `query` matches among what `limits` let the caller find. A `query` with no search in it is
+/// refused, and one that cannot be read: it would match every resource, or none, and the write that
+/// rests on it would change the only one there is or make a second of one that is there.
 pub(crate) fn search_ids_limited(
     tx: &mut Transaction,
     catalog: &Catalog,
@@ -934,6 +936,22 @@ pub(crate) fn search_ids_limited(
 ) -> Result<Vec<String>, FhirError> {
     let mut params = crate::patch::parse_query(query);
     params.remove(crate::search::PATIENT_COMPARTMENT);
+    if params.is_empty() {
+        return Err(FhirError::Invalid(format!(
+            "a conditional operation on {} needs a search, such as identifier=http://example.org|1",
+            model.name
+        )));
+    }
+    let unreadable = |text: &String| text.contains(char::REPLACEMENT_CHARACTER);
+    if params
+        .iter()
+        .any(|(name, value)| unreadable(name) || unreadable(value))
+    {
+        return Err(FhirError::Invalid(format!(
+            "the search of a conditional operation on {} is not UTF-8",
+            model.name
+        )));
+    }
     if let Some(compartment) = &limits.compartment {
         params.insert(
             crate::search::PATIENT_COMPARTMENT.into(),

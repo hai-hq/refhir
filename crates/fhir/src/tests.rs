@@ -4094,6 +4094,27 @@ fn patch_conditional_history_batch_and_urn_references() {
     .unwrap();
     assert_eq!(again.status, 200);
     assert_eq!(again.value["id"], "p1");
+    // Without a search it can read, a conditional write neither makes a resource nor hands back,
+    // changes, or deletes the only one there is.
+    for (op, given) in [
+        ("conditional-create", json!({})),
+        ("conditional-create", json!({"ifNoneExist": 3})),
+        ("conditional-create", json!({"ifNoneExist": "&"})),
+        ("conditional-create", json!({"ifNoneExist": "name=Ann%E9"})),
+        ("conditional-update", json!({})),
+        ("conditional-delete", json!({"query": 3})),
+    ] {
+        let mut args = given.clone();
+        args["resource"] = patient("p1", false, "Changed");
+        let refused = run_op(&harness, &format!("Patient/{op}"), &args);
+        assert!(
+            matches!(refused, Err(RunError::Fhir(FhirError::Invalid(_)))),
+            "{op} {given}"
+        );
+    }
+    let all = apply(&harness, "Patient/search", json!({}));
+    assert_eq!(all["total"], 1);
+    assert_eq!(all["entry"][0]["resource"]["name"][0]["family"], "Ann");
 
     apply(
         &harness,

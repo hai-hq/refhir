@@ -922,7 +922,8 @@ async fn stored(app: &axum::Router, id: &str) -> String {
 
 /// `If-None-Match` on a write (RFC 9110, section 13.1.2): `*` is for a client that names the id of
 /// a new resource and must not write over one that is there, which may be someone else's. An
-/// `If-Match` that cannot be read, or that is on a write to what a search finds, is held to as well.
+/// `If-Match` that cannot be read, or that is on a write to what a search finds, is held to as well,
+/// and so is the `If-None-Exist` of a create.
 #[tokio::test]
 async fn if_none_match_keeps_a_write_from_what_is_there() {
     let (db, catalog, store) = memory();
@@ -1110,6 +1111,30 @@ async fn if_none_match_keeps_a_write_from_what_is_there() {
             &[("if-match", b"W/\"1\xff\"")],
             400,
         ),
+        (
+            "a create, an If-None-Exist that is not ASCII",
+            "POST",
+            "/Patient",
+            &without_id,
+            &[("if-none-exist", "name=Ann\u{e9}".as_bytes())],
+            400,
+        ),
+        (
+            "a create, an If-None-Exist that is not UTF-8 once decoded",
+            "POST",
+            "/Patient",
+            &without_id,
+            &[("if-none-exist", b"name=Ann%E9")],
+            400,
+        ),
+        (
+            "a create, an If-None-Exist with no search in it",
+            "POST",
+            "/Patient",
+            &without_id,
+            &[("if-none-exist", b" ")],
+            400,
+        ),
     ] {
         let (status, answer) = write(method, uri, body.clone(), headers).await;
         assert_eq!(status, expected, "{name}: {answer}");
@@ -1149,24 +1174,33 @@ async fn if_none_match_keeps_a_write_from_what_is_there() {
     assert_eq!(stored(&app, "x").await, first);
     let both = json!({"ifMatch": current, "ifNoneMatch": "*"});
     let not_a_string = json!({"ifMatch": 3});
+    let no_condition = json!({"ifNoneExist": 3});
+    let no_search = json!({"ifNoneExist": ""});
     for kind in ["transaction", "batch"] {
-        for (url, given) in [
-            ("Patient/x", &both),
-            ("Patient/x", &not_a_string),
-            ("Patient?name=Ann", &both),
-            ("Patient?name=Ann", &not_a_string),
+        for (method, url, given) in [
+            ("PUT", "Patient/x", &both),
+            ("PUT", "Patient/x", &not_a_string),
+            ("PUT", "Patient?name=Ann", &both),
+            ("PUT", "Patient?name=Ann", &not_a_string),
+            ("POST", "Patient", &no_condition),
+            ("POST", "Patient", &no_search),
         ] {
-            let mut request = json!({"method": "PUT", "url": url});
-            let given = given.as_object().unwrap().clone();
-            request.as_object_mut().unwrap().extend(given);
+            let mut request = json!({"method": method, "url": url});
+            let given = given.as_object().unwrap();
+            request.as_object_mut().unwrap().extend(given.clone());
             let entry = json!({"request": request, "resource": named("x", "Changed")});
             let one = json!({"resourceType": "Bundle", "type": kind, "entry": [entry]});
             let (status, answer) = write("POST", "/", one, &[]).await;
             let status = answer["entry"][0]["response"]["status"]
                 .as_str()
                 .map_or(status.to_string(), str::to_string);
-            assert!(status.starts_with("400"), "{kind} {url}: {answer}");
+            assert!(
+                status.starts_with("400"),
+                "{kind} {url} {given:?}: {answer}"
+            );
             assert_eq!(stored(&app, "x").await, first, "{kind} {url}");
+            let all = send(&app, "GET", "/Patient", None, None).await;
+            assert_eq!(all.body["total"], 2, "{kind} {url}: {}", all.body);
         }
     }
 
@@ -1193,6 +1227,31 @@ async fn if_none_match_keeps_a_write_from_what_is_there() {
     let (status, body) = write("PUT", "/Patient/x", named("x", "Cee"), any).await;
     assert_eq!(status, 201, "{body}");
     assert!(stored(&app, "x").await.ends_with("Cee"));
+
+    // A create finds a name with an accent, percent-encoded in the header and as it is in a Bundle.
+    let (status, body) = write("PUT", "/Patient/z", named("z", "Zo\u{eb}"), any).await;
+    assert_eq!(status, 201, "{body}");
+    let again = named("again", "Zo\u{eb}");
+    let (status, body) = write(
+        "POST",
+        "/Patient",
+        again.clone(),
+        &[("if-none-exist", b"name=Zo%C3%AB")],
+    )
+    .await;
+    assert_eq!((status, &body["id"]), (200, &json!("z")), "{body}");
+    for kind in ["transaction", "batch"] {
+        let one = json!({"resourceType": "Bundle", "type": kind, "entry": [{
+            "request": {"method": "POST", "url": "Patient", "ifNoneExist": "name=Zo\u{eb}"},
+            "resource": again
+        }]});
+        let (status, answer) = write("POST", "/", one, &[]).await;
+        assert_eq!(status, 200, "{kind}: {answer}");
+        assert_eq!(
+            answer["entry"][0]["resource"]["id"], "z",
+            "{kind}: {answer}"
+        );
+    }
 }
 
 /// R4's conditional read: `304` and no body for a version the caller has.
@@ -8172,14 +8231,20 @@ mod cluster {
         }
         // A condition that cannot be sent on is refused, not left out.
         let nobody = r#"[{"udfPath": "Patient/search", "args": {"name": "José"}}]"#;
-        for (name, value) in [
-            ("if-none-match", b"\xff".as_slice()),
-            ("if-match", b"W/\"1\xff\""),
-            (crate::ASSUMPTIONS_HEADER, nobody.as_bytes()),
+        for (method, uri, name, value) in [
+            ("PUT", "/Patient/p1", "if-none-match", b"\xff".as_slice()),
+            ("PUT", "/Patient/p1", "if-match", b"W/\"1\xff\""),
+            ("POST", "/Patient", "if-none-exist", b"name=Ann\xff"),
+            (
+                "PUT",
+                "/Patient/p1",
+                crate::ASSUMPTIONS_HEADER,
+                nobody.as_bytes(),
+            ),
         ] {
             let request = Request::builder()
-                .method("PUT")
-                .uri("/Patient/p1")
+                .method(method)
+                .uri(uri)
                 .header("content-type", "application/fhir+json")
                 .header(name, value)
                 .body(Body::from(named("p1", "Changed").to_string()))

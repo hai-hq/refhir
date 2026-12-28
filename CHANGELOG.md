@@ -270,6 +270,15 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   version. Now it answers `412` and writes nothing when that resource is at another version. A search
   that finds none is a `412` as well: an update with `If-Match` creates nothing, and a delete with it
   is no longer a `404`. See [Interactions](docs/fhir-api.md#interactions).
+- **A create with an `If-None-Exist` that cannot be read is refused.** A header that is not ASCII, and
+  an `ifNoneExist` that is not a string in a `transaction`, were ignored, so the create made a second
+  resource. Now it is a `400`, and nothing is written. So is a conditional create, update or delete
+  with no search in it: it matched every resource of the type, so when there was only one, the create
+  answered with it, the update changed it, and the delete deleted it. See
+  [Interactions](docs/fhir-api.md#interactions).
+- **A conditional write finds a name with an accent.** The search of a conditional create, update or
+  delete, and of a `GET` entry in a `batch`, was not read as UTF-8, so `name=Zo%C3%AB` found nobody,
+  and a create or an update made a second resource.
 - **A replica refuses an `X-Refhir-Assumptions` header that is not ASCII.** It sent the write to the
   primary without the header, and the primary wrote it with nothing checked. Now the replica answers
   `400`, as the primary does.

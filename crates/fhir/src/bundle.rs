@@ -389,7 +389,7 @@ fn apply_entry(
                 ));
             }
             let assigned = entry.get(ASSIGNED).and_then(|value| value.as_str());
-            if let Some(query) = request.get("ifNoneExist").and_then(|value| value.as_str()) {
+            if let Some(query) = if_none_exist(request)? {
                 let resource = entry.get("resource").cloned().unwrap_or(Value::Null);
                 let resource = with_assigned_id(resource, assigned);
                 let resource = crate::sdc::prepare_store(tx, catalog, args, resource)?;
@@ -516,6 +516,18 @@ fn authorize_entry(
         }
     }
     Ok(())
+}
+
+/// The `ifNoneExist` of a Bundle entry's `request`. One that is not a string is refused, not left
+/// out: without it, the entry would create a second of what the client asked to have once.
+fn if_none_exist(request: &Value) -> Result<Option<&str>, FhirError> {
+    match request.get("ifNoneExist") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(query)) => Ok(Some(query)),
+        Some(_) => Err(FhirError::Invalid(
+            "invalid ifNoneExist: it is a search, such as identifier=http://example.org|1".into(),
+        )),
+    }
 }
 
 fn parse_url(url: &str) -> Result<(String, Option<String>), FhirError> {
@@ -916,27 +928,21 @@ fn batch_call(method: &str, url: &str, entry: &Value) -> Result<(String, Value),
     // Passed on for a PUT, PATCH or DELETE as the headers are; null when absent.
     let given = |name: &str| entry["request"][name].clone();
     match method {
-        "POST" if !query.is_empty() || entry.pointer("/request/ifNoneExist").is_some() => {
-            let query = if query.is_empty() {
-                entry
-                    .pointer("/request/ifNoneExist")
-                    .and_then(|value| value.as_str())
-                    .unwrap_or("")
+        "POST" => {
+            let condition = if query.is_empty() {
+                if_none_exist(&entry["request"])?
             } else {
-                query
+                Some(query)
             };
-            Ok((
-                format!("{type_name}/conditional-create"),
-                json!({
-                    "resource": resource.unwrap_or(Value::Null),
-                    "ifNoneExist": query
-                }),
-            ))
+            let resource = resource.unwrap_or(Value::Null);
+            Ok(match condition {
+                Some(query) => (
+                    format!("{type_name}/conditional-create"),
+                    json!({"resource": resource, "ifNoneExist": query}),
+                ),
+                None => (format!("{type_name}/create"), json!({"resource": resource})),
+            })
         }
-        "POST" => Ok((
-            format!("{type_name}/create"),
-            json!({"resource": resource.unwrap_or(Value::Null)}),
-        )),
         "PUT" if !query.is_empty() => Ok((
             format!("{type_name}/conditional-update"),
             json!({
