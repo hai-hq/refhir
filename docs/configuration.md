@@ -2,19 +2,19 @@
 
 ## Configuration file
 
-Set `[fhir].version = "r4"` (default) to install that release’s defaults (**hl7.fhir.r4.core@4.0.1**, **hl7.fhir.uv.sdc@4.0.0**) from [packages.fhir.org](https://packages.fhir.org) on first startup (skipped when already in the database). Release archives and container images install them from a prepared file beside the binary and reach no registry; a binary you built yourself has none, and the server downloads nothing unless `[conformance].package_download = true`. `[conformance].package_bundle` names another prepared file, or `"off"` to ignore any file. A file that is there but unusable stops the start (once a package of it has to be read: the packages a database already holds are not read again). Add other IGs with `[conformance].packages` (`name@version`, a `.tgz`, or a local folder). See [refhir.toml.example](../refhir.toml.example).
+Set `[fhir].version = "r4"` (default) to install that release’s defaults (**hl7.fhir.r4.core@4.0.1** and **hl7.fhir.uv.sdc@4.0.0**) on first startup. They come from [packages.fhir.org](https://packages.fhir.org). The server skips this when they are already in the database. Release archives and container images install them from a prepared file beside the binary, and reach no registry. A binary you built yourself has no such file. The server downloads nothing unless `[conformance].package_download = true`. `[conformance].package_bundle` names another prepared file, or `"off"` to ignore any file. A file that is there but unusable stops the start, once the server has to read a package from it. The server does not read again the packages a database already holds. Add other IGs with `[conformance].packages` (`name@version`, a `.tgz`, or a local folder). See [refhir.toml.example](../refhir.toml.example).
 
-**Production:** [deploy/refhir.production.toml](../deploy/refhir.production.toml) and [deploy/production.md](../deploy/production.md) (Postgres, SMART secrets via env, Helm, `cargo install --git …`).
+**Production:** [deploy/refhir.production.toml](../deploy/refhir.production.toml) and [deploy/production.md](../deploy/production.md) (Postgres, SMART secrets via env, Helm, and `cargo install --git …`).
 
 Configuration file search order: `./refhir.toml`, `/etc/refhir/refhir.toml`, or `REFHIR_CONFIG`. CLI flags override the file. In containers, set `REFHIR_CONFIG=/etc/refhir/refhir.toml` and mount the file there.
 
-`[server].default_page_size` (or `REFHIR_DEFAULT_PAGE_SIZE`, and it has no CLI flag) is how many matches a search `GET` returns on a page when it names no `_count`: 100 by default, and `0` returns every match in one response. See [FHIR API](fhir-api.md#search).
+`[server].default_page_size` (or `REFHIR_DEFAULT_PAGE_SIZE`, and it has no CLI flag) is how many matches a search `GET` returns on a page when it names no `_count`. It is 100 by default. `0` returns every match in one response. See [FHIR API](fhir-api.md#search).
 
-`[server].allow_unauthenticated` (or `REFHIR_ALLOW_UNAUTHENTICATED=1`, and it has no CLI flag) lets the server start without SMART on a bind other than loopback. Without SMART every request may read, change and delete every resource, so the server refuses to start that way unless this says a gateway in front decides who gets through; it then warns at start-up. Off by default. The container image listens on `0.0.0.0`, so running it without SMART needs this too: publish the port on `127.0.0.1` (`-p 127.0.0.1:8080:8080`) unless something in front authenticates. A host that serves every tenant keeps SMART per tenant and is not checked.
+`[server].allow_unauthenticated` (or `REFHIR_ALLOW_UNAUTHENTICATED=1`, and it has no CLI flag) lets the server start without SMART on a bind other than loopback. Without SMART, every request may read, change, and delete every resource. The server therefore refuses to start that way, unless this setting says that a gateway in front decides who gets through. It then warns at start-up. Off by default. The container image listens on `0.0.0.0`, so running it without SMART needs this too. Unless something in front authenticates, publish the port on `127.0.0.1` (`-p 127.0.0.1:8080:8080`). A host that serves every tenant keeps SMART per tenant and is not checked.
 
-`[server].max_assumptions` (or `REFHIR_MAX_ASSUMPTIONS`, and it has no CLI flag) is the most [assumptions](fhir-api.md#writes-that-rest-on-what-a-query-returned-assumptions) one write may carry, over REST or `/sync`. Each is a search the write runs when it commits. It is 16 by default; a write with more is refused with `400` before any runs, and `0` refuses every write that carries one.
+`[server].max_assumptions` (or `REFHIR_MAX_ASSUMPTIONS`, and it has no CLI flag) is the most [assumptions](fhir-api.md#writes-that-rest-on-what-a-query-returned-assumptions) one write may carry, over REST or `/sync`. Each is a search the write runs when it commits. It is 16 by default. The server refuses a write that carries more with `400`, before any runs. `0` refuses every write that carries one.
 
-`[server].max_request_bytes` (or `REFHIR_MAX_REQUEST_BYTES`, and it has no CLI flag) is the largest request the server takes, in bytes: a REST request's body, or one `/sync` message. It is 33554432 (32 MiB) by default, room for a 10 MB file sent as a `Binary` in JSON. A larger request is refused with `413` and an `OperationOutcome` (`too-costly`); a `/sync` message more than twice as large closes the socket (close code 1009). A replica holds a request to the same limit before it sends it to the primary, and a host that serves every tenant (`--all-tenants`) applies it to each tenant. A `/sync` client must read messages as large as the limit for a reply that carries a large `Binary`.
+`[server].max_request_bytes` (or `REFHIR_MAX_REQUEST_BYTES`, and it has no CLI flag) is the largest request the server takes, in bytes: a REST request's body, or one `/sync` message. It is 33554432 (32 MiB) by default, room for a 10 MB file sent as a `Binary` in JSON. The server refuses a larger request with `413` and an `OperationOutcome` (`too-costly`). A `/sync` message more than twice as large closes the socket (close code 1009). A replica holds a request to the same limit before it sends it to the primary. A host that serves every tenant (`--all-tenants`) applies it to each tenant. A `/sync` client must read messages as large as the limit for a reply that carries a large `Binary`.
 
 `[cluster].commit_bus` (or `REFHIR_COMMIT_BUS`, and it has no CLI flag) sets how a replica hears of the primary's commits. Use it with Postgres only.
 
@@ -25,9 +25,23 @@ Configuration file search order: `./refhir.toml`, `/etc/refhir/refhir.toml`, or 
 
 With `"primary"`, give every process (primary, standby, and replica) the same cluster secret in `REFHIR_CLUSTER_SECRET`. The secret has 16 characters or more. To make one, run `openssl rand -hex 32`. A process with `"primary"` and no secret does not start. Set the same value of `commit_bus` on every process. See [The commit stream](clustering.md#the-commit-stream).
 
-`[mcp]` sets up the [MCP](mcp.md) endpoint at `/mcp`: `enabled` (on by default), `writes` (off by default) and `write_types` (the resource types MCP clients may write, needed when `writes` is on), `require_basis` (on: a write must say what it was decided on), `approval` (on: write tools say they need a person's approval), `max_sessions` (1000), `max_sessions_per_caller` (16), `max_watches` (100, the resources one session may subscribe to) and `session_idle_seconds` (1800).
+`[mcp]` sets up the [MCP](mcp.md) endpoint at `/mcp`:
 
-`[deidentify]` changes what the [de-identified view](fhir-api.md#de-identified-view) hides: `data_types` and `types.<Type>.elements` set an action (`remove`, `mask`, `generalise` or `keep`) for a data type or an element, `types.<Type>.free_text` and `types.<Type>.extensions` keep or remove a type's free text and extensions, and `keep_types` and `keep_extensions` replace the lists of types returned as stored and extensions kept. A host that serves every tenant applies it to each tenant.
+- `enabled` (on by default)
+- `writes` (off by default) and `write_types` (the resource types MCP clients may write, needed when `writes` is on)
+- `require_basis` (on: a write must say what it was decided on)
+- `approval` (on: write tools say they need a person's approval)
+- `max_sessions` (1000) and `max_sessions_per_caller` (16)
+- `max_watches` (100, the resources one session may subscribe to)
+- `session_idle_seconds` (1800)
+
+`[deidentify]` changes what the [de-identified view](fhir-api.md#de-identified-view) hides:
+
+- `data_types` and `types.<Type>.elements` set an action (`remove`, `mask`, `generalise`, or `keep`) for a data type or an element.
+- `types.<Type>.free_text` and `types.<Type>.extensions` keep or remove a type's free text and extensions.
+- `keep_types` and `keep_extensions` replace the lists of types returned as stored and extensions kept.
+
+A host that serves every tenant applies `[deidentify]` to each tenant.
 
 `[events]` sets up what other systems can follow:
 
@@ -89,30 +103,30 @@ Set the same value on every process of a deployment. A replica reads the rows on
 built them before the replica started.
 
 The rows make the index log larger. Each word, trigram, or overflow row has the same cost as any
-other index row. On the XS benchmark data set, the rows add 16% to the rows of the index log.
+other index row. On the XS data set, the rows add 16% to the rows of the index log.
 
 ## Upgrading a package
 
-Start the server with a newer version of a package it already holds (`--package ./ig-0.2.0`, `name@0.2.0`, or `[conformance].packages`) and it serves what that version defines. The newest version of a package is the one in force, so the same `--package` can stay on every start and moving to a new release is a change to it.
+Start the server with a newer version of a package it already holds (`--package ./ig-0.2.0`, `name@0.2.0`, or `[conformance].packages`). It then serves what that version defines. The newest version of a package is the one in force. The same `--package` can therefore stay on every start, and moving to a new release is a change to it.
 
-A newer version replaces the older one: from the moment it is installed the server serves only what the newer version defines. What the new version leaves out is gone, and what it changes is what the server uses from then on. Resources of a type that only the older version defined stay in the database, but the server does not serve them. A version that is written differently but means the same, such as `0.10` for `0.10.0`, replaces the one installed.
+A newer version replaces the older one. From the moment it is installed, the server serves only what the newer version defines. What the new version leaves out is gone. What it changes is what the server uses from then on. Resources of a type that only the older version defined stay in the database, but the server does not serve them. A version that is written differently but means the same, such as `0.10` for `0.10.0`, replaces the one installed.
 
-The older version's rows are removed at the next start, not at once: its profiles, value sets, code systems, search parameters and what was indexed under a search parameter that only it defined. That is how a replica can go on reading them until it has moved to the new catalog. A server that is given packages with `$install` and is never restarted keeps the older versions stored until it is, though none of them is in force. On a database that several tenants share, a tenant gives up the older version the same way, and a package the tenants have in common leaves the shared catalog when the last tenant that had it has given it up.
+The server removes the older version's rows at the next start, not at once. These rows are its profiles, value sets, code systems, search parameters, and what was indexed under a search parameter that only it defined. That is how a replica can go on reading them until it has moved to the new catalog. A server that is given packages with `$install` and is never restarted keeps the older versions stored until it is restarted. None of them is in force. On a database that several tenants share, a tenant gives up the older version the same way. A package the tenants have in common leaves the shared catalog when the last tenant that had it has given it up.
 
 For the package's search parameters:
 
-- One that the new version defines again takes the new definition. If its expression changed, the resources already stored are indexed again for it before the server answers requests (or, for `$install`, before it returns), and every resource written after is indexed with it. One whose type, expression and targets did not change is not indexed again.
-- One whose `code` changed is searched by the new code only. A search that names the old code is refused like any parameter the server does not have (`400`, with the default strict handling), and the CapabilityStatement lists the new code.
+- One that the new version defines again takes the new definition. If its expression changed, the server indexes the resources already stored again for it before it answers requests (or, for `$install`, before it returns). Every resource written after is indexed with it. One whose type, expression, and targets did not change is not indexed again.
+- One whose `code` changed is searched by the new code only. A search that names the old code is refused like any parameter the server does not have (`400`, with the default strict handling). The CapabilityStatement lists the new code.
 - One that the new version leaves out is no longer accepted or listed.
-- Parameters of other packages are never replaced. If a parameter of the new version has the same resource type and code as a parameter of another package but another expression, the install is refused and the database stays as it was.
+- Parameters of other packages are never replaced. A parameter of the new version can have the same resource type and code as a parameter of another package, but another expression. If so, the server refuses the install, and the database stays as it was.
 
-The same holds for a package that another package depends on: installing one that needs a newer version of it replaces the older version.
+The same holds for a package that another package depends on. Installing one that needs a newer version of it replaces the older version.
 
-A package that replaces an older version counts as installed when it replaces it. That matters only when two packages define the same profile: the server uses the one with more elements and, if both have as many, the one installed first.
+A package that replaces an older version counts as installed when it replaces it. That matters only when two packages define the same profile. The server uses the one with more elements. If both have as many, it uses the one installed first.
 
-A replica keeps answering from the catalog it had until the process that installed the package has finished indexing, and only then takes up the new one. Until then it still finds the profiles, value sets and code systems of the replaced version, which stay stored, and the index of a search parameter the new version dropped, so it lists and answers that parameter as before. It answers a parameter whose expression changed from an index that is being rebuilt, so a search by it can return a mix of the old and the new until indexing is done, and it does not know a parameter the new version adds until that parameter's index is complete.
+A replica keeps answering from the catalog it had until the process that installed the package has finished indexing. Only then does it take up the new one. Until then, it still finds the profiles, value sets, and code systems of the replaced version, which stay stored. It also finds the index of a search parameter the new version dropped, so it lists and answers that parameter as before. It answers a parameter whose expression changed from an index that is being rebuilt. A search by it can return a mix of the old and the new until indexing is done. It does not know a parameter the new version adds until that parameter's index is complete.
 
-Installing the same version again, or a version older than the one the server holds, changes nothing, so a server that is started again on an earlier release of its package keeps what it has. A new version that cannot be installed leaves the database on the version it had, and the server can be started again with either.
+Installing the same version again, or a version older than the one the server holds, changes nothing. A server that is started again on an earlier release of its package therefore keeps what it has. A new version that cannot be installed leaves the database on the version it had. You can start the server again with either.
 
 ## CLI reference
 
@@ -120,8 +134,8 @@ Installing the same version again, or a version older than the one the server ho
 |------|---------|
 | `--config path` | Config file (also `REFHIR_CONFIG`) |
 | `--sqlite path` | SQLite file (default `refhir.sqlite`) |
-| `--memory` | SQLite in RAM; no file (not with `--sqlite` or `--postgres`) |
-| `--postgres url` | Postgres (not with `--sqlite` or `--memory`; or `REFHIR_POSTGRES_URL`). TLS is set in the URL: see [Postgres and TLS](operations.md#postgres-and-tls) |
+| `--memory` | SQLite in RAM, with no file (not with `--sqlite` or `--postgres`) |
+| `--postgres url` | Postgres (or `REFHIR_POSTGRES_URL`). Not with `--sqlite` or `--memory`. TLS is set in the URL. See [Postgres and TLS](operations.md#postgres-and-tls) |
 | `--bind host:port` | Default `127.0.0.1:8080` |
 | `--package spec` | FHIR IG. Repeatable. Installed after `[fhir].version` defaults. Directory, `.tgz`, or `name@version`. |
 | `--smart` | SMART App Launch 2.2 (`/.well-known/smart-configuration`, `/oauth/*`) |
@@ -130,25 +144,25 @@ Installing the same version again, or a version older than the one the server ho
 | `--smart-encounter id` | Encounter for EHR launch |
 | `--smart-fhir-user Resource/id` | `fhirUser` claim (demo login only) |
 | `--oidc-issuer url`, `--oidc-client-id id` | Sign SMART users in through an OpenID Connect provider (secret: `REFHIR_OIDC_CLIENT_SECRET`) |
-| `--smart-demo-login` | Testing only: accept any username, verify nothing |
-| `--references strict\|fhir` | How references are checked on write (default `strict`; `reference_policy` under `[conformance]`). See [FHIR API](fhir-api.md#reference-checking) |
+| `--smart-demo-login` | Testing only: accepts any username and verifies nothing |
+| `--references strict\|fhir` | How references are checked on write (`reference_policy` under `[conformance]`). Default `strict`. See [FHIR API](fhir-api.md#reference-checking) |
 | `--export-dir path` | Where `$export` writes its NDJSON files (`[export].dir`) |
 | `--terminology url` | Pull terminology from this URL into the internal index (`[terminology].urls`). Not consulted per request |
-| `--sdc-archiver` | Store completed `QuestionnaireResponse` resources unchanged instead of validating them first (the SDC form archiver role; `[features].sdc_archiver`) |
-| `--smart-dcr-token token`, `--smart-confidential-secret secret` | Dynamic client registration token and the `confidential` client's secret. Prefer `REFHIR_SMART_DCR_TOKEN` and `REFHIR_SMART_CONFIDENTIAL_SECRET` in production |
+| `--sdc-archiver` | Store completed `QuestionnaireResponse` resources unchanged instead of validating them first. This is the SDC form archiver role (`[features].sdc_archiver`) |
+| `--smart-dcr-token token`, `--smart-confidential-secret secret` | Dynamic client registration token and the `confidential` client's secret. In production, prefer `REFHIR_SMART_DCR_TOKEN` and `REFHIR_SMART_CONFIDENTIAL_SECRET` |
 | `--version`, `-V` | Print the version and exit |
-| `--update-as-create` | Let `PUT [type]/[id]` create a resource under an id the client names (also `[conformance].update_as_create`). Off by default: the server assigns ids. |
-| `--role primary\|standby\|replica` | What this process does next to others on one database (default `primary`; or `REFHIR_ROLE`). See [Several processes](clustering.md#several-processes-on-one-database) |
+| `--update-as-create` | Let `PUT [type]/[id]` create a resource under an id the client names (also `[conformance].update_as_create`). Off by default, so the server assigns ids. |
+| `--role primary\|standby\|replica` | What this process does next to others on one database (or `REFHIR_ROLE`). Default `primary`. See [Several processes](clustering.md#several-processes-on-one-database) |
 | `--standby` | Same as `--role standby` |
 | `--primary-url url` | Where a replica sends writes (or `REFHIR_PRIMARY_URL`) |
-| `--db-pool n` | Most Postgres connections (default 8), or on SQLite the read connections next to its one writer (default 4); or `REFHIR_DB_POOL` |
+| `--db-pool n` | Most Postgres connections (default 8). On SQLite, the read connections next to its one writer (default 4). Or `REFHIR_DB_POOL` |
 | `--tenant name` | The tenant this process serves, in a Postgres database that many tenants share (`tenant` under `[database]`, or `REFHIR_TENANT`). See [Tenants](clustering.md#tenants-on-one-database) |
 | `--all-tenants` | Serve every tenant of a shared Postgres database from this process (`serve_all` under `[tenants]`, or `REFHIR_ALL_TENANTS=1`). Not with `--tenant`. See [Many tenants in one process](clustering.md#many-tenants-in-one-process) |
-| `--tenant-path-prefix path` | With `--all-tenants`, tenants are at `{path}/{tenant}/…` (default `/t`; empty turns path routing off; `path_prefix` under `[tenants]`) |
+| `--tenant-path-prefix path` | With `--all-tenants`, tenants are at `{path}/{tenant}/…` (`path_prefix` under `[tenants]`). Default `/t`. Empty turns path routing off |
 | `--tenant-domain domain` | With `--all-tenants`, tenants are also at `{tenant}.{domain}` (`domain` under `[tenants]`) |
 | `--admin-bind host:port` | With `--all-tenants`, serve the admin API and the probes on a listener of their own (`admin_bind` under `[tenants]`) |
 | `refhir package-bundle [--out file]` | Prepare the release's FHIR packages ahead of time into one file that a first start installs instead of downloading them. See [Preparing the packages](../deploy/production.md#preparing-the-packages) |
-| `refhir tenant create\|list\|show\|delete\|restore\|purge` | Add, list, remove and bring back the tenants of a shared Postgres database. See [Tenants](clustering.md#tenants-on-one-database) |
+| `refhir tenant create\|list\|show\|delete\|restore\|purge` | Add, list, remove, and bring back the tenants of a shared Postgres database. See [Tenants](clustering.md#tenants-on-one-database) |
 | `refhir migrate --status\|--dry-run` | Report the database's schema version and what startup would do to it, without changing anything. See [Schema migrations](migrations.md) |
 
 ## Search index (`[search]`)
@@ -221,7 +235,7 @@ A plain search `GET` uses the index, for example `GET /Observation?code=...` and
   copy has caught up.
 - When an all-tenants host purges a deleted tenant, it also deletes the tenant's index directory.
 - The audit event of a search records the path as `search path: index` or `search path: database`
-  in its outcome description, and the request log line has a `search_path` field. Both are present
+  in its outcome description. The request log line has a `search_path` field. Both are present
   only when `backend = "tantivy"`.
 
 ### The state of the index
@@ -237,7 +251,7 @@ With `backend = "tantivy"`, `GET /healthz?verbose=1` has a `search` part:
 | `fallbacks` | The plain searches that the database answered since the process started. |
 | `build_seconds` | The time from the start of the process until the index first caught up. `null` before it is ready. |
 
-The index holds identified data. Protect `tantivy.dir` as you protect the database: encrypt the
+The index holds identified data. Protect `tantivy.dir` as you protect the database. Encrypt the
 disk, and keep the same retention and backups policy.
 
 ## Serving many tenants (`[tenants]`)
@@ -247,28 +261,31 @@ Read when the process is started with `--all-tenants`. See
 
 | Setting | Default | Meaning |
 |---------|---------|---------|
-| `serve_all` | `false` | Same as `--all-tenants`; or `REFHIR_ALL_TENANTS=1` |
+| `serve_all` | `false` | Same as `--all-tenants`, or `REFHIR_ALL_TENANTS=1` |
 | `path_prefix` | `"/t"` | Tenants are at `{path_prefix}/{tenant}/…`. `""` turns it off |
 | `domain` | none | Tenants are at `{tenant}.{domain}` |
-| `public_url` | `--public-url` | Each tenant's address: `https://{tenant}.fhir.example.com`, or `https://fhir.example.com/t/{tenant}`, or a base the path prefix is added to. Required unless the bind is loopback. A tenant given an address of its own over the admin API is reached at that instead ([a tenant's own address](clustering.md#a-tenants-own-address)); Health Cards a tenant issued before its address changed still name the old one as `iss` |
-| `admin_token` | none | Bearer token of the admin API, 16 characters or more; prefer `REFHIR_ADMIN_TOKEN`. Without one the admin API refuses everything |
-| `admin_bind` | none | A listener of its own for `/admin` and the probes; `/admin` is then not served on the public listener |
+| `public_url` | `--public-url` | Each tenant's address: `https://{tenant}.fhir.example.com`, or `https://fhir.example.com/t/{tenant}`, or a base the path prefix is added to. Required unless the bind is loopback. A tenant given an address of its own over the admin API is reached at that instead ([a tenant's own address](clustering.md#a-tenants-own-address)). Health Cards that a tenant issued before its address changed still name the old one as `iss` |
+| `admin_token` | none | Bearer token of the admin API, 16 characters or more. Prefer `REFHIR_ADMIN_TOKEN`. Without one, the admin API refuses everything |
+| `admin_bind` | none | A listener of its own for `/admin` and the probes. The public listener then does not serve `/admin` |
 | `allow_row_security_bypass` | `false` | Let an all-tenants host run as a superuser or `BYPASSRLS` role, which row-level security does not bind (`REFHIR_ALLOW_ROW_SECURITY_BYPASS`) |
 | `connections_per_tenant` | half of `--db-pool` | Pool connections one tenant may hold at once |
-| `warm_up` | `true` | A primary makes what a new tenant starts from when it starts (see [How long a new tenant takes](clustering.md#how-long-a-new-tenant-takes)); `REFHIR_TENANTS_WARM_UP=0` turns it off |
-| `delete_grace` | `"7d"` | How long a deleted tenant's rows are kept (`30s`, `15m`, `24h`, `7d`) |
+| `warm_up` | `true` | A primary makes what a new tenant starts from when it starts (see [How long a new tenant takes](clustering.md#how-long-a-new-tenant-takes)). `REFHIR_TENANTS_WARM_UP=0` turns it off |
+| `delete_grace` | `"7d"` | How long a deleted tenant's rows are kept (`30s`, `15m`, `24h`, or `7d`) |
 | `export_on_delete` | `true` | Write a tenant's resources out before it is deleted |
 | `delete_hook` | none | A URL sent a `POST` when a tenant is deleted |
 | `storage_check_interval` | `"5m"` | How often each tenant's storage (`storage_bytes`) is measured |
-| `disk_check_interval` | none | How often [each tenant's disk](clustering.md#what-a-tenant-takes-on-disk) (`disk_bytes`, `audit_bytes`) is measured in the background. Not set, it is measured only when a tenant is asked for (`GET /admin/tenants/{name}`) |
+| `disk_check_interval` | none | How often [each tenant's disk](clustering.md#what-a-tenant-takes-on-disk) (`disk_bytes` and `audit_bytes`) is measured in the background. When it is not set, the disk is measured only when a tenant is asked for (`GET /admin/tenants/{name}`) |
 | `limits.requests_per_second`, `limits.burst`, `limits.storage_bytes`, `limits.connections` | none | The limits of a tenant that sets none of its own |
 
-With `--all-tenants`, `--db-pool` defaults to 16, `[health_cards] key_file` is refused (each tenant
-signs with a key of its own, from `health_cards` at creation; its issuer and its replaced keys are
-set per tenant [over the admin API](health-cards.md#a-tenants-issuer-and-keys), and `[health_cards]`
-`issuer` and `extra_keys_file` are not read), and what `--smart`, `--update-as-create`
-and `--package` say are the defaults and the packages for every tenant, to which a tenant's own
-settings add.
+With `--all-tenants`:
+
+- `--db-pool` defaults to 16.
+- `[health_cards] key_file` is refused. Each tenant signs with a key of its own, from `health_cards`
+  at creation. Its issuer and its replaced keys are set per tenant
+  [over the admin API](health-cards.md#a-tenants-issuer-and-keys). `[health_cards]` `issuer` and
+  `extra_keys_file` are not read.
+- What `--smart`, `--update-as-create`, and `--package` say are the defaults and the packages for
+  every tenant. A tenant's own settings add to them.
 
 ## Object storage (`[objects]`)
 
@@ -338,7 +355,7 @@ each deployment.
 `Binary` content is stored under its SHA-256, so the same content is stored once. A stored `Binary`
 holds the hash in an extension on `data`
 (`https://refhir.dev/StructureDefinition/object-sha256`) instead of the content. Clients never see
-this extension: every read puts the content back. To change `prefix`, move the objects to the new
+this extension. Every read puts the content back. To change `prefix`, move the objects to the new
 keys first.
 
 ### Consistency
@@ -351,19 +368,20 @@ keys first.
   to an object that does not exist.
 - **Sweep.** An object that no version of any `Binary` refers to is an orphan, for example after a
   commit that failed. The primary deletes orphans older than `sweep_grace`. It reads every `Binary`
-  version in the database to find the references, so keep `sweep_interval` long on a large
-  database.
+  version in the database to find the references. On a large database, keep `sweep_interval`
+  long.
 - **Sizes.** The database records the size of each `Binary` object after its upload and before the
-  commit, and removes the record when the sweep deletes the object. Each sweep also compares the
+  commit. It removes the record when the sweep deletes the object. Each sweep also compares the
   records with the store, so an object that you add or remove yourself is counted right after the next
   one. With the sweep off, an object that you delete yourself goes on counting. These sizes are
   part of [what a tenant stores](clustering.md#files-in-the-object-store).
-- **A deleted tenant.** Its objects, `Binary` content and export files, are deleted when its rows are
-  removed: at the end of the grace period, or at once with `grace=0`. They go first. If the store does
-  not answer, the rows stay too, and the primary tries again a minute later. `refhir tenant purge`
-  and `refhir tenant delete --grace 0` do the same, so give them the server's configuration file and
-  the keys of the store. The objects stay in the bucket if `prefix` has no `{tenant}`, because
-  other tenants may use them, or if the command has no `[objects]` settings. Both are reported.
+- **A deleted tenant.** Its objects (`Binary` content and export files) are deleted when its rows are
+  removed. That is at the end of the grace period, or at once with `grace=0`. They go first. If the
+  store does not answer, the rows stay too, and the primary tries again a minute later.
+  `refhir tenant purge` and `refhir tenant delete --grace 0` do the same. Give them the server's
+  configuration file and the keys of the store. The objects stay in the bucket if `prefix` has no
+  `{tenant}`, because other tenants may use them. They also stay if the command has no `[objects]`
+  settings. Both cases are reported.
 - **Import.** `refhir import` uses the same `[objects]` settings. It stores large `Binary` content
   before each commit, as the server does.
 

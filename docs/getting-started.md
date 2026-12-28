@@ -6,10 +6,10 @@ Pick one path. **Docker** is for running a server (your machine, VM, or cluster)
 |---|--------|-------------------|
 | **You need** | Docker (and optionally Docker Compose) | Rust 1.89 ([rust-toolchain.toml](../rust-toolchain.toml)), Git |
 | **You get** | A `refhir` process in a container | `cargo run -p refhir` from a clone |
-| **Config** | `refhir.toml` on the host (recommended) | `refhir.toml` in the clone and/or command-line flags |
-| **Data** | Docker volume (e.g. `/data`) | `refhir.sqlite` in the clone, or `--memory` |
+| **Config** | `refhir.toml` on the host (recommended) | `refhir.toml` in the clone, command-line flags, or both |
+| **Data** | Docker volume (for example, `/data`) | `refhir.sqlite` in the clone, or `--memory` |
 
-Configuration is a `refhir.toml` file plus command-line flags; see [Configuration](configuration.md) for the file search order, the packages installed on first start, and every flag. For a production deployment start from [deploy/production.md](../deploy/production.md).
+Configuration is a `refhir.toml` file plus command-line flags. For the file search order, the packages installed on first start, and every flag, see [Configuration](configuration.md). For a production deployment, start from [deploy/production.md](../deploy/production.md).
 
 ## Docker
 
@@ -32,7 +32,7 @@ Use this when you only want to **run** ReFHIR, not build it from source.
 cp refhir.toml.example refhir.toml
 ```
 
-Edit `refhir.toml` for bind address, database path under `/data`, optional `packages` (IGs), SMART, and terminology. The image ships a minimal default at `/etc/refhir/refhir.toml`; mounting your own file replaces it.
+Edit `refhir.toml` for bind address, database path under `/data`, optional `packages` (IGs), SMART, and terminology. The image ships a minimal default at `/etc/refhir/refhir.toml`. If you mount your own file, it replaces the default.
 
 **3. Run**
 
@@ -53,7 +53,7 @@ docker run --rm -p 127.0.0.1:8080:8080 \
   ghcr.io/hai-hq/refhir:latest
 ```
 
-Use `refhir:local` instead of `ghcr.io/hai-hq/refhir:latest` if you built locally.
+If you built locally, use `refhir:local` instead of `ghcr.io/hai-hq/refhir:latest`.
 
 **Kubernetes:** [deploy/helm/refhir](../deploy/helm/refhir/README.md).
 
@@ -75,11 +75,11 @@ cd refhir
 cp refhir.toml.example refhir.toml
 ```
 
-For a quick try you can skip the file and pass flags only (next step).
+For a quick try, you can skip the file and pass flags only (next step).
 
 **3. Run the server**
 
-A build from source has no prepared packages file, so these commands set `REFHIR_PACKAGE_DOWNLOAD=true`, which lets the first start download the R4 packages (nothing is downloaded without it). `refhir package-bundle` makes the file once, and then the setting is not needed; see [deploy/production.md](../deploy/production.md#preparing-the-packages).
+A build from source has no prepared packages file. For this reason, these commands set `REFHIR_PACKAGE_DOWNLOAD=true`. This setting lets the first start download the R4 packages. Without it, the server downloads nothing. `refhir package-bundle` makes the file once. After that, you do not need the setting. See [deploy/production.md](../deploy/production.md#preparing-the-packages).
 
 A SQLite file in the clone:
 
@@ -95,9 +95,9 @@ REFHIR_PACKAGE_DOWNLOAD=true cargo run -p refhir -- --memory
 
 **4. Load demo data (optional)**
 
-The demo files name their own ids, so they are loaded with `PUT [type]/[id]`. A server accepts that only
-when it is started with `--update-as-create` (or `update_as_create = true` under `[conformance]`), so
-start it that way:
+The demo files name their own ids, so the seed script loads them with `PUT [type]/[id]`. A server
+accepts that only when it starts with `--update-as-create` (or `update_as_create = true` under
+`[conformance]`). Start the server that way:
 
 ```bash
 REFHIR_PACKAGE_DOWNLOAD=true cargo run -p refhir -- --memory --update-as-create
@@ -111,11 +111,11 @@ cd clients/go && go run ./cmd/seed -url http://127.0.0.1:8080
 
 See [fixtures/mock-fhir/README.md](../fixtures/mock-fhir/README.md) and [clients/go/README.md](../clients/go/README.md#demo-data-seed-script).
 
-**Packages at runtime:** `[conformance].packages` or repeat `--package` to add IGs after the `[fhir].version` defaults. After startup, `POST /ImplementationGuide/$install` can install `name@version` from the registry when SMART is enabled (`system/*.write`). Override the package source with `REFHIR_PACKAGE_REGISTRY`: a registry or mirror URL, or `s3://bucket/prefix` for a bundle you host yourself, built with `scripts/package-bundle.py` (see [deploy/production.md](../deploy/production.md#package-source)). Release archives and container images carry the release defaults in a prepared file (`refhir-packages.bundle`, beside the binary), so their first start needs no network. The server downloads nothing unless `[conformance].package_download = true`: a binary you built yourself makes the file with `refhir package-bundle` (see [deploy/production.md](../deploy/production.md#preparing-the-packages)), or sets that and downloads the packages from the source above on its first start.
+**Packages at runtime:** To add IGs after the `[fhir].version` defaults, use `[conformance].packages` or repeat `--package`. After startup, `POST /ImplementationGuide/$install` can install `name@version` from the registry when SMART is enabled (`system/*.write`). To override the package source, set `REFHIR_PACKAGE_REGISTRY`. Its value is a registry or mirror URL, or `s3://bucket/prefix` for a bundle that you host yourself. You build that bundle with `scripts/package-bundle.py` (see [deploy/production.md](../deploy/production.md#package-source)). Release archives and container images carry the release defaults in a prepared file (`refhir-packages.bundle`, beside the binary). Their first start needs no network. The server downloads nothing unless `[conformance].package_download = true`. For a binary that you built yourself, make the file with `refhir package-bundle` (see [deploy/production.md](../deploy/production.md#preparing-the-packages)). Alternatively, turn on that setting, and the binary downloads the packages from the source above on its first start.
 
 ## Verify the server
 
-Base URL defaults to **http://127.0.0.1:8080** (or the host/port in `refhir.toml` / `--bind`).
+The base URL defaults to **http://127.0.0.1:8080** (or the host/port in `refhir.toml` / `--bind`).
 
 ```bash
 curl -s http://127.0.0.1:8080/metadata

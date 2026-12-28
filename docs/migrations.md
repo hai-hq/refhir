@@ -1,47 +1,47 @@
 # Schema migrations
 
-ReFHIR keeps its tables in SQLite or Postgres. Their shape is versioned: every database records
-which schema version it has, and the binary knows which versions it can run against.
+ReFHIR keeps its tables in SQLite or Postgres. Their shape is versioned. Every database records
+which schema version it has. The binary knows which versions it can run against.
 
-**Migrations are forward-only and not reversible. Take a backup before upgrading ReFHIR.** There
-is no downgrade: a database that a newer ReFHIR has migrated cannot be used by an older one, and
-the way back is to restore the backup.
+**Before you upgrade ReFHIR, take a backup. Migrations are forward-only and not reversible.** There
+is no downgrade. An older ReFHIR cannot use a database that a newer ReFHIR has migrated. The way
+back is to restore the backup.
 
 ## How it works
 
 - The binary carries an ordered list of migrations. Version numbers are `1, 2, 3, ...`.
-- The database has a `schema_migrations` table: `version`, `applied_at` (UTC), `checksum`
+- The database has a `schema_migrations` table: `version`, `applied_at` (UTC), and `checksum`
   (SHA-256 of the migration's SQL). A row means that migration is applied.
 - At startup, the process compares what the database recorded with what it knows:
 
   | The database | Startup |
   |---|---|
-  | has everything the binary knows | does nothing. It reads `schema_migrations` and takes no lock and writes nothing |
-  | is behind | applies the pending migrations in order, in **one transaction**: either all of them apply or none do |
+  | has everything the binary knows | does nothing. It reads `schema_migrations`, takes no lock, and writes nothing. |
+  | is behind | applies the pending migrations in order, in **one transaction**. Either all of them apply or none do. |
   | is new | applies every migration |
   | has no `schema_migrations` (a database from a build before 0.0.1) | adopts it as version 1, the baseline |
   | records a version the binary does not know | **refuses to start** (see below) |
   | records a checksum that differs from the binary's | **refuses to start**: the migration was changed after it was applied |
 
-- On Postgres, `refhir migrate --apply` does what startup would and exits. Run it as the role that
-  owns the tables when the servers connect as a role that may not change them
-  ([governance](governance.md)): such a server finds the schema current and has nothing to do.
-- Two processes starting together cannot both migrate. On Postgres the migration runs behind a
-  transaction-scoped advisory lock; on SQLite it runs in a `BEGIN IMMEDIATE` transaction. The
-  second process waits, then finds nothing to do.
+- On Postgres, `refhir migrate --apply` does what startup would do, and exits. When the servers
+  connect as a role that may not change the tables ([governance](governance.md)), run it as the
+  role that owns them. Such a server then finds the schema current and has nothing to do.
+- Two processes starting together cannot both migrate. On Postgres, the migration runs behind a
+  transaction-scoped advisory lock. On SQLite, it runs in a `BEGIN IMMEDIATE` transaction. The
+  second process waits, and then finds nothing to do.
 - On Postgres, a process started with `--role replica` never runs DDL. It waits (up to two
-  minutes) for the primary to bring the database to the version it knows, and refuses at once if
-  the database is *ahead* of it, since waiting would not help. A database that has the whole
+  minutes) for the primary to bring the database to the version that it knows. If the database is
+  *ahead* of it, it refuses at once, because waiting would not help. A database that has the whole
   current schema but no `schema_migrations` (its primary still runs the previous release) is
-  usable as it is, so the replica starts without waiting. On SQLite, which has no separate
-  schema step for replicas, every process that opens the file migrates it, as above: start the
-  primary first if you want it to be the one that does.
-- On Postgres, a migration waits at most two minutes for a lock (the advisory lock another
-  migrating process holds, or a table lock held by an open transaction), then fails startup with
-  an error instead of hanging.
+  usable as it is. The replica then starts without waiting. SQLite has no separate schema step for
+  replicas. On SQLite, every process that opens the file migrates it, as above. If you want the
+  primary to be the one that migrates, start it first.
+- On Postgres, a migration waits at most two minutes for a lock. The lock is the advisory lock
+  that another migrating process holds, or a table lock held by an open transaction. After that,
+  the migration fails startup with an error instead of hanging.
 
-If a migration fails, the transaction rolls back, nothing is recorded, the database is as it was,
-and the process exits with the error. Fix the cause and start again.
+If a migration fails, the transaction rolls back and nothing is recorded. The database is as it
+was, and the process exits with the error. Fix the cause and start again.
 
 ## A database that is newer than the binary
 
@@ -50,7 +50,7 @@ the database is at schema version 3, but this build only knows versions up to 2:
 by a newer ReFHIR. Refusing to start. ...
 ```
 
-An older binary cannot know what a newer migration changed, so it will not run. Use the same
+An older binary cannot know what a newer migration changed, so it does not run. Use the same
 ReFHIR version everywhere that shares a database, or restore a backup taken before the upgrade.
 The server writes nothing before it refuses.
 
@@ -61,34 +61,34 @@ refhir migrate --status [--config path] [--sqlite path | --postgres url]
 refhir migrate --dry-run [...]
 ```
 
-Both read the database that `refhir` would open (same config file, `REFHIR_POSTGRES_URL` and
-flags) and change nothing. A SQLite file that does not exist is reported as new and is not
+Both read the database that `refhir` would open (same config file, `REFHIR_POSTGRES_URL`, and
+flags). They change nothing. A SQLite file that does not exist is reported as new and is not
 created. The Postgres URL is not printed.
 
 - `--status`: the version this build knows, the versions the database recorded (name, time,
   checksum prefix), and what startup would do.
 - `--dry-run`: the same, plus the SQL that would run.
 
-Exit codes: `0` when it could read the database and this build would start (including when
-migrations are pending); `1` when this build would refuse to start (a newer database, a changed
-checksum, a damaged `schema_migrations`); `2` when it could not tell (bad arguments, an
-unreadable config file or database). A script can therefore tell "refused" from "could not
-look". It does not apply anything; the server applies migrations itself when it starts.
+The exit code is `0` when it could read the database and this build would start (including when
+migrations are pending). It is `1` when this build would refuse to start (a newer database, a
+changed checksum, a damaged `schema_migrations`). It is `2` when it could not tell (bad arguments,
+an unreadable config file or database). A script can therefore tell "refused" from "could not
+look". It does not apply anything. The server applies migrations itself when it starts.
 
 ## Upgrading
 
-Restore-and-test first, then upgrade in place:
+Restore and test first, and then upgrade in place:
 
 1. Back up the database (`pg_dump`, or copy the SQLite file with its `-wal`/`-shm` while ReFHIR
    is stopped). For a database that holds [tenants](clustering.md), do it as a superuser or a role
-   with `BYPASSRLS`, which row-level security does not hide rows from.
-2. Restore the backup into a scratch database and run `refhir migrate --dry-run` against it with
-   the **new** binary. Start the new binary on it and test.
-3. Stop every old process that uses the production database before the new one starts. An old
+   with `BYPASSRLS`. Row-level security does not hide rows from such a role.
+2. Restore the backup into a scratch database. Run `refhir migrate --dry-run` against it with the
+   **new** binary. Start the new binary on it and test.
+3. Before the new binary starts, stop every old process that uses the production database. An old
    binary does not look at `schema_migrations`, so it cannot notice a migration happening under
-   it. Run the new version on the primary, standbys and replicas alike: a new replica waits for
-   the primary's migration, but an old one does not know there is anything to wait for.
-4. Start the new binary. The first process to start migrates; the rest wait and continue.
+   it. Run the new version on the primary, standbys, and replicas alike. A new replica waits for
+   the primary's migration, but an old one does not know that there is anything to wait for.
+4. Start the new binary. The first process to start migrates. The rest wait and continue.
 
 To go back, restore the backup taken in step 1.
 
@@ -97,27 +97,28 @@ To go back, restore the backup taken in step 1.
 | Version | Name | What it does |
 |---|---|---|
 | 1 | `baseline` | The schema of the last release that created its tables at startup. |
-| 2 | `governance` | Adds `usage_daily`, `request_log`, `audit_log` (hash-chained) and `governance_members`, which record what each caller used, the recent requests, who touched which resource, and how many servers share the database. Purely additive. |
-| 3 | `near_index` | Changes no table. The `near` search parameter now has an index of its own (see [FHIR API](fhir-api.md#search)), and a place stored by an earlier release has no key in it, so the migration puts `near` back to pending and queues a backfill for the type that holds it. The server runs the backfill as it starts, before it answers requests (`/readyz` says starting): it takes seconds for tens of thousands of places on SQLite and minutes on Postgres, and a replica answers `near` with `400` (unsupported search parameter) until it is done. A database with no places has nothing to index. |
-| 4 (SQLite), 5 (Postgres) | `date_spans` | Changes no table. A date index now holds a span key for each resource whose dates are two or more days apart, and a search with a lower and an upper bound reads these keys (see [FHIR API](fhir-api.md#searching-by-a-date-or-a-time)). The migration puts each `date` search parameter back to pending and queues a backfill for each type that has one. The server runs the backfills as it starts, before it answers requests. A resource that needs no span key is not written again. |
-| 5 (SQLite), 6 (Postgres) | `composite_pairs` | Changes no table. A composite index now holds a pair key for each code and value, when the first component is a token and the second is a number, a quantity, or a date. A composite search reads these keys (see [FHIR API](fhir-api.md#search)). The migration puts each `composite` search parameter back to pending and queues a backfill for each type that has one. The server runs the backfills as it starts, before it answers requests. A resource whose keys are already complete is not written again. |
-| 6 (SQLite), 7 (Postgres) | `quantity_canonical` | Changes no table. A quantity index now holds each value whose code is a known UCUM unit in the canonical unit of its dimension, in place of its own unit. A search in a UCUM unit then reads the values stored in other units of that dimension (see [FHIR API](fhir-api.md#searching-by-a-quantity)). The migration puts each `quantity` search parameter back to pending and queues a backfill for each type that has one. The server runs the backfills as it starts, before it answers requests. The backfill removes the old key of each resource and writes the new one. |
+| 2 | `governance` | Adds `usage_daily`, `request_log`, `audit_log` (hash-chained), and `governance_members`. These tables record what each caller used, the recent requests, who touched which resource, and how many servers share the database. Purely additive. |
+| 3 | `near_index` | Changes no table. The `near` search parameter now has an index of its own (see [FHIR API](fhir-api.md#search)). A place stored by an earlier release has no key in it. The migration therefore puts `near` back to pending and queues a backfill for the type that holds it. The server runs the backfill as it starts, before it answers requests (`/readyz` says starting). It takes seconds for tens of thousands of places on SQLite, and minutes on Postgres. Until it is done, a replica answers `near` with `400` (unsupported search parameter). A database with no places has nothing to index. |
+| 4 (SQLite), 5 (Postgres) | `date_spans` | Changes no table. A date index now holds a span key for each resource whose dates are two or more days apart. A search with a lower and an upper bound reads these keys (see [FHIR API](fhir-api.md#searching-by-a-date-or-a-time)). The migration puts each `date` search parameter back to pending and queues a backfill for each type that has one. The server runs the backfills as it starts, before it answers requests. A resource that needs no span key is not written again. |
+| 5 (SQLite), 6 (Postgres) | `composite_pairs` | Changes no table. A composite index now holds a pair key for each code and value. This applies when the first component is a token and the second is a number, a quantity, or a date. A composite search reads these keys (see [FHIR API](fhir-api.md#search)). The migration puts each `composite` search parameter back to pending and queues a backfill for each type that has one. The server runs the backfills as it starts, before it answers requests. A resource whose keys are already complete is not written again. |
+| 6 (SQLite), 7 (Postgres) | `quantity_canonical` | Changes no table. Some values have a code that is a known UCUM unit. A quantity index now holds each such value in the canonical unit of its dimension, in place of its own unit. A search in a UCUM unit then reads the values stored in other units of that dimension (see [FHIR API](fhir-api.md#searching-by-a-quantity)). The migration puts each `quantity` search parameter back to pending and queues a backfill for each type that has one. The server runs the backfills as it starts, before it answers requests. The backfill removes the old key of each resource and writes the new one. |
 | 7 (SQLite), 8 (Postgres) | `feed_checkpoints` | Adds the `feed_checkpoints` table. It holds where each follower of the change log got to. R4 Subscription delivery stores its checkpoint there, so a restart or a failover sends the notifications that the old process did not send. Purely additive. |
-| 8 (SQLite), 9 (Postgres) | `binary_objects` | Adds the `binary_objects` table. It holds the size of each `Binary` object in the [object store](configuration.md#object-storage-objects), and is empty without one. With one, the server lists the objects that are there already once after it starts, and records their sizes. Purely additive. |
+| 8 (SQLite), 9 (Postgres) | `binary_objects` | Adds the `binary_objects` table. It holds the size of each `Binary` object in the [object store](configuration.md#object-storage-objects). It is empty without an object store. With one, the server lists the objects that are there already once after it starts, and records their sizes. Purely additive. |
 
 A replica on a database that a previous release's primary still owns waits for the primary to
-apply the migrations this build knows, as it would for any later one: it never runs DDL itself.
-A database that holds [tenants](clustering.md) in one shared layout is numbered on its own (row-level
-security is its version 3), and its version 4 is `near_index`, which does for each tenant what
+apply the migrations that this build knows. It waits as it would for any later migration. It never
+runs DDL itself.
+A database that holds [tenants](clustering.md) in one shared layout is numbered on its own. Row-level
+security is its version 3. Its version 4 is `near_index`, which does for each tenant what
 version 3 does above. Its version 8 is `date_spans`, and its version 9 is `composite_pairs`. Each
 does the same for each tenant.
 Its version 10 is `shared_rows_in_place`. A tenant no longer holds a copy of the search parameters and
-value set expansions of the packages that tenants share, only the rows that differ. The migration
-compares what each tenant holds with the shared copy, keeps the differences, and gives the space back
-to the disk at once (13 MB for each tenant with the packages of R4). It changes no answer and queues no
-backfill. It takes about 0.6 seconds for each tenant, in one transaction as the server starts, so
-allow about ten minutes for a thousand tenants. It holds a lock on those tables while it runs, and
-needs room in the database's temporary space for the rows it keeps.
+value set expansions of the packages that tenants share. It holds only the rows that differ. The
+migration compares what each tenant holds with the shared copy, and keeps the differences. It gives
+the space back to the disk at once (13 MB for each tenant with the packages of R4). It changes no
+answer and queues no backfill. It takes about 0.6 seconds for each tenant, in one transaction as the
+server starts. Allow about ten minutes for a thousand tenants. It holds a lock on those tables while
+it runs. It needs room in the database's temporary space for the rows that it keeps.
 Its version 11 is `quantity_canonical`, which does for each tenant what version 6 (SQLite) does
 above. A shared `quantity` parameter that a tenant has indexed gets a pending row of the tenant's
 own until its backfill is done.

@@ -3,7 +3,7 @@
 Node client for [ReFHIR](https://github.com/hai-hq/refhir): reactive FHIR over `/sync`, plus HTTP for metadata.
 
 Package: `@haihq/refhir`  
-**Node 20+** uses `ws` with `Authorization` on upgrade. **Browsers** use native `WebSocket` and pass SMART tokens as `?access_token=` on `/sync` (server accepts header or query).
+**Node 20+** uses `ws` with `Authorization` on upgrade. **Browsers** use native `WebSocket` and pass SMART tokens as `?access_token=` on `/sync` (the server accepts the header or the query).
 
 ## Install
 
@@ -37,7 +37,7 @@ console.log(updated);
 await client.close();
 ```
 
-The server assigns the id of every resource it creates and ignores one in the body; see [Resource ids](../../docs/fhir-api.md#resource-ids).
+The server assigns the id of every resource that it creates, and ignores an id in the body. See [Resource ids](../../docs/fhir-api.md#resource-ids).
 
 SMART (Node):
 
@@ -45,7 +45,7 @@ SMART (Node):
 const client = await dial("http://127.0.0.1:8080", { token: accessToken });
 ```
 
-A token that expires (a gateway's five-minute OAuth tokens, say) is given as a function. The client calls it for the first upgrade, for every redial and for every REST call, so a session can outlive any one token:
+Give a token that expires (for example, a gateway's five-minute OAuth tokens) as a function. The client calls it for the first upgrade, for every redial, and for every REST call. A session can then outlive any one token:
 
 ```ts
 const client = await dial("http://127.0.0.1:8080", {
@@ -85,13 +85,13 @@ function PatientList() {
 | Method | Purpose |
 |--------|---------|
 | `dial(baseURL, options?)` | Open `/sync` session |
-| `client.watch(path, args?)` | Subscribe; blocks until first result |
+| `client.watch(path, args?)` | Subscribe. Blocks until the first result. |
 | `watch.latest()` / `watch.next()` | Read committed JSON |
 | `watch.close()` | Remove subscription |
 | `client.mutate(path, args, { signal, assume }?)` | Write operation |
-| `client.connected` | `false` while the client dials again; `mutate` rejects with `NotSentError` until it is `true` |
+| `client.connected` | `false` while the client dials again. `mutate` rejects with `NotSentError` until it is `true`. |
 | `client.search` / `read` / `query` | Helpers |
-| `client.create` / `update` / `delete` / `transaction` | Mutations; each takes `{ signal, assume }` last |
+| `client.create` / `update` / `delete` / `transaction` | Mutations. Each takes `{ signal, assume }` last. |
 | `watch.assumption()` | What the watch holds now, as an assumption a write can rest on |
 | `fingerprint(result)` | The fingerprint of a result read some other way |
 | `client.metadata()` | `GET /metadata` |
@@ -101,7 +101,7 @@ function PatientList() {
 
 ### Read-your-writes
 
-Against a replica, a read right after a write could be served before the replica has applied that write. The client tracks the highest commit timestamp it has seen, from `X-Refhir-Commit-Ts` on REST responses and `ts` on successful `/sync` mutations, and sends it as `X-Refhir-Min-Ts` on every later REST request (`doRequest`, `metadata`, SDC calls). The server holds the read until it has caught up, or forwards it to the primary. The value only moves up and is a `bigint` because timestamps are u64.
+Against a replica, a read right after a write could be served before the replica has applied that write. The client tracks the highest commit timestamp that it has seen. It reads it from `X-Refhir-Commit-Ts` on REST responses, and from `ts` on successful `/sync` mutations. It sends the timestamp as `X-Refhir-Min-Ts` on every later REST request (`doRequest`, `metadata`, SDC calls). The server holds the read until it has caught up, or forwards it to the primary. The value only moves up. It is a `bigint` because timestamps are u64.
 
 ```ts
 const client = await dial(url);                          // read-your-writes on
@@ -112,16 +112,16 @@ await client.doRequest("GET", `/Patient/${created.id}`);  // sends X-Refhir-Min-
 await dial(url, { readYourWrites: false });              // never send the header
 ```
 
-With `readYourWrites: false`, `lastCommitTs` still tracks. In browsers, `fetch` can only read `X-Refhir-Commit-Ts` if the server lists it in `Access-Control-Expose-Headers`; timestamps from `/sync` mutations always count. Watches are not affected: they follow committed state over `/sync`.
+With `readYourWrites: false`, `lastCommitTs` still tracks. In browsers, `fetch` can only read `X-Refhir-Commit-Ts` if the server lists it in `Access-Control-Expose-Headers`. Timestamps from `/sync` mutations always count. Watches are not affected. They follow committed state over `/sync`.
 
 Failed mutations throw `OutcomeError` with `.outcome`. HTTP errors throw `HttpError` with `.status` and `.body`.
 
 ### Writes that rest on a live query
 
-A write can rest on what live queries returned: the server refuses it if any of their results has
-changed by the time it commits, even when the change is a resource that newly matches, which
-`ifMatch` cannot catch. Take the assumption when the decision is made, from the result it is made
-on, and pass it to the write:
+A write can rest on what live queries returned. The server refuses the write if any of their
+results has changed by the time it commits. This is true even when the change is a resource that
+newly matches, which `ifMatch` cannot catch. Take the assumption when the decision is made, from
+the result that it is made on. Pass the assumption to the write:
 
 ```ts
 const allergies = await client.search("AllergyIntolerance", { patient: "Patient/123" });
@@ -145,7 +145,7 @@ has the rules.
 
 ### Failed live queries
 
-When the server stops answering a live query, `watch.next()` (and `client.watch`, if the first run failed) rejects with a `QueryError`. Its `message` is plain text whose wording is not a contract; switch on `code`, the FHIR IssueType the server gave:
+When the server stops answering a live query, `watch.next()` (and `client.watch`, if the first run failed) rejects with a `QueryError`. Its `message` is plain text whose wording is not a contract. Switch on `code`, the FHIR IssueType that the server gave:
 
 ```ts
 try {
@@ -157,29 +157,29 @@ try {
 }
 ```
 
-The codes are `deleted` (a watched resource was deleted, the usual cause), `not-found`, `forbidden` (scopes), `throttled` (a rate limit), `too-costly` (a cap, such as the number of live queries), `invalid`, `transient` and `exception`. `code` is `""` for a server that sends none. `err.path` is the watched operation and `err.detail` the server's text. The query is over once it has failed: call `client.watch` again to watch again. The codes are listed in [the protocol](../../docs/sync-protocol.md#query-failure-codes).
+The codes are `deleted` (a watched resource was deleted, the usual cause), `not-found`, `forbidden` (scopes), `throttled` (a rate limit), `too-costly` (a cap, such as the number of live queries), `invalid`, `transient`, and `exception`. `code` is `""` for a server that sends none. `err.path` is the watched operation, and `err.detail` is the server's text. The query is over once it has failed. To watch again, call `client.watch` again. The codes are listed in [the protocol](../../docs/sync-protocol.md#query-failure-codes).
 
 ### Reconnecting
 
-After a dropped socket the client redials with backoff (50 ms doubling to 1 s, with jitter) until it is back or `close()` is called. Then it resumes the connection: it sends `Resume` with the last version it saw, and the server sends only the results that changed. When the server cannot resume, the client adds every live query again under the same ids. Watches stay open and see the current result.
+After a dropped socket, the client redials with backoff (50 ms doubling to 1 s, with jitter) until it is back or `close()` is called. Then it resumes the connection. It sends `Resume` with the last version that it saw, and the server sends only the results that changed. When the server cannot resume, the client adds every live query again under the same ids. Watches stay open and see the current result.
 
-**Tokens.** The server ends a socket whose token expired or was revoked, so a session that outlives its token needs a new one at the redial. With `token` as a function, the client calls it for each dial. If the server answers with HTTP 401, it calls the function once more and dials again before giving up, since the function may have renewed the token in the meantime; a second 401, or a function that returns the very token just refused, ends the session. HTTP 403 ends it at once. An error thrown by the function is not final: the redial tries again after the backoff, and `dial` rejects with it. With a plain string token the client has nothing to ask, so a 401 at a redial ends the session. When the session ends, every watch and `mutate` rejects with an `UpgradeError` (a subclass of `HttpError`, with `.status` and `.retryAfterMs`), as does `dial` if the first upgrade is refused. Any other refusal is retried after the longer of the backoff and the server's `Retry-After`, up to a minute. Only Node can see why an upgrade failed; in a browser every failure is retried, asking the function each time.
+**Tokens.** The server ends a socket whose token expired or was revoked. A session that outlives its token therefore needs a new one at the redial. With `token` as a function, the client calls it for each dial. If the server answers with HTTP 401, the client calls the function once more and dials again before it gives up. The function may have renewed the token in the meantime. A second 401 ends the session. So does a function that returns the same token that the 401 refused. HTTP 403 ends it at once. An error thrown by the function is not final. The redial tries again after the backoff, and `dial` rejects with the error. With a plain string token, the client has nothing to ask, so a 401 at a redial ends the session. When the session ends, every watch and `mutate` rejects with an `UpgradeError`. It is a subclass of `HttpError`, with `.status` and `.retryAfterMs`. If the first upgrade is refused, `dial` also rejects with it. Any other refusal is retried after the longer of the backoff and the server's `Retry-After`, up to a minute. Only Node can see why an upgrade failed. In a browser, the client retries every failure, and asks the function each time.
 
 **Mutations.** They are not retried. Two errors say how far one got:
 
-- `NotSentError`: nothing was written, because the client had no socket (it is dialling again) or the call's `signal` had aborted. Safe to try again once `client.connected` is `true`. A mutation is never held until the redial and sent then.
-- `DisconnectedError`: it was sent and the socket dropped before the answer, so it may have been applied. Check before sending a `create` again.
+- `NotSentError`: nothing was written. The client had no socket (it is dialing again), or the call's `signal` had aborted. It is safe to try again once `client.connected` is `true`. The client never holds a mutation to send it after the redial.
+- `DisconnectedError`: the mutation was sent, and the socket dropped before the answer. It may have been applied. Check before you send a `create` again.
 
-A `signal` passed to `mutate` or `watch` gives up the call: one that has not been sent is not sent, and one waiting for its answer rejects with the signal's reason (a mutation already sent may still be applied). A `watch` made while the client dials again is added after the redial, unless its signal aborts first.
+A `signal` passed to `mutate` or `watch` gives up the call. A call that has not been sent is not sent. A call that waits for its answer rejects with the signal's reason. A mutation already sent may still be applied. A `watch` made while the client dials again is added after the redial, unless its signal aborts first.
 
-Batching and protocol details match the Go client (see [clients/go/README.md](../go/README.md)); the reconnect backoff differs. The protocol side of reconnecting is in [Reconnect and recovery](../../docs/sync-protocol.md#reconnect-and-recovery), and of tokens in [Renewing a token](../../docs/sync-protocol.md#renewing-a-token).
+Batching and protocol details match the Go client (see [clients/go/README.md](../go/README.md)). The reconnect backoff differs. The protocol side of reconnecting is in [Reconnect and recovery](../../docs/sync-protocol.md#reconnect-and-recovery). The protocol side of tokens is in [Renewing a token](../../docs/sync-protocol.md#renewing-a-token).
 
 ## Mock data
 
-Seed JSON from `fixtures/mock-fhir/library` while the server is running. The data names its own ids, so each resource is sent as `PUT [type]/[id]`, which needs a server started with `--update-as-create`:
+Seed JSON from `fixtures/mock-fhir/library` while the server is running. The data names its own ids, so the seed script sends each resource as `PUT [type]/[id]`. This needs a server started with `--update-as-create`:
 
 ```bash
 cd clients/ts && npm run seed -- -url http://127.0.0.1:8080
 ```
 
-Or the Go command (`clients/go/cmd/seed`) — same batches and ordering.
+You can also use the Go command (`clients/go/cmd/seed`). It uses the same batches and ordering.
