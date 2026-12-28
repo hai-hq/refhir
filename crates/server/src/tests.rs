@@ -836,6 +836,7 @@ async fn a_graphql_value_ends_only_at_its_closing_quote() {
     // The search gets the value whole, and the selection after it still holds.
     for (args, want) in [
         (r#"_filter: "(active eq false)""#, "word"),
+        ("_filter: 'not(active eq true)'", "word"),
         (r#"name: "Ann (Bee)""#, "bee"),
         (r#"name: "Ann (B", _count: "5""#, "bee"),
         (r#"name: "a}b{c""#, "brace"),
