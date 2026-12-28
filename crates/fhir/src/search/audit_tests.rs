@@ -95,12 +95,15 @@ fn a_limited_caller_cannot_chain_past_its_compartment() {
     let harness = harness(r4_dir());
     seed(
         &harness,
-        json!({"resourceType": "Patient", "id": "p1", "name": [{"family": "Own"}]}),
+        json!({"resourceType": "Organization", "id": "org1", "name": "Clinic"}),
     );
-    seed(
-        &harness,
-        json!({"resourceType": "Patient", "id": "p2", "name": [{"family": "Other"}]}),
-    );
+    for (id, family) in [("p1", "Own"), ("p2", "Other")] {
+        seed(
+            &harness,
+            json!({"resourceType": "Patient", "id": id, "name": [{"family": family}],
+                "managingOrganization": {"reference": "Organization/org1"}}),
+        );
+    }
     seed(
         &harness,
         json!({"resourceType": "Observation", "id": "o1", "status": "final",
@@ -117,6 +120,15 @@ fn a_limited_caller_cannot_chain_past_its_compartment() {
     let has = json!({"_has:Observation:subject:performer": "Patient/p2",
         "_patientCompartment": "Patient/p1"});
     assert_eq!(ids(&op(&harness, "Patient/search", has).unwrap()), ["p1"]);
+
+    // An Organization is in no patient's compartment, so the limit does not hold there, and it does
+    // for what the Organization leads to.
+    for (family, expected) in [("Own", &["p1"][..]), ("Other", &[])] {
+        let through = json!({"organization:Organization._has:Patient:organization:family": family,
+            "_patientCompartment": "Patient/p1"});
+        let found = op(&harness, "Patient/search", through).unwrap();
+        assert_eq!(ids(&found), expected, "{family}");
+    }
 
     // A scope limited by a search is not applied inside a sub-search, so it is refused there.
     let scoped = json!({"performer:Patient.name": "Other",
@@ -397,4 +409,121 @@ fn no_search_reads_a_linked_type_that_the_caller_may_not_search() {
     assert_eq!(made["id"], "ward");
     let args = json!({"_has:Encounter:subject:status": "finished", "_deidentify": "true"});
     assert_eq!(ids(&op(&harness, "Patient/search", args).unwrap()), ["p1"]);
+}
+
+/// A form can hold queries, and filling it runs them for the caller. What such a query links to or
+/// includes is held to the caller's scopes and patient, as in a search of their own. Beyond them it
+/// finds nothing, as a query on a type out of reach does.
+#[test]
+fn a_query_in_a_form_finds_only_what_its_caller_may_search() {
+    let harness = harness(r4_dir());
+    seed(
+        &harness,
+        json!({"resourceType": "Organization", "id": "org1", "name": "Clinic"}),
+    );
+    for (patient, family) in [("p1", "Own"), ("p2", "Other")] {
+        for resource in [
+            json!({"resourceType": "Patient", "id": patient, "name": [{"family": family}]}),
+            json!({"resourceType": "Encounter", "id": format!("e-{patient}"),
+                "status": "finished", "class": {"code": "AMB"}, "identifier": [{"value": family}],
+                "subject": {"reference": format!("Patient/{patient}")},
+                "serviceProvider": {"reference": "Organization/org1"}}),
+        ] {
+            seed(&harness, resource);
+        }
+    }
+    // The two ways a form names a query: a variable, and a batch that its map reads.
+    let variable = |query: &str, shown: &str| {
+        json!({"resourceType": "Questionnaire", "status": "active",
+        "extension": [{"url": "http://hl7.org/fhir/StructureDefinition/variable",
+            "valueExpression": {"name": "found", "language": "application/x-fhir-query",
+                "expression": query}}],
+        "item": [{"linkId": "a", "type": "string", "extension": [{
+            "url": "http://hl7.org/fhir/uv/sdc/StructureDefinition/sdc-questionnaire-initialExpression",
+            "valueExpression": {"language": "text/fhirpath",
+                "expression": format!("%found.where(id = '{shown}').id")}}]}]})
+    };
+    let batch = |query: &str| {
+        json!({"resourceType": "Questionnaire", "status": "active",
+        "contained": [
+            {"resourceType": "Bundle", "id": "queries", "type": "batch",
+                "entry": [{"request": {"method": "GET", "url": query}}]},
+            {"resourceType": "StructureMap", "id": "map", "status": "active", "group": [{
+                "name": "main",
+                "input": [{"name": "src", "mode": "source"},
+                    {"name": "out", "type": "QuestionnaireResponse", "mode": "target"}],
+                "rule": [{"name": "id",
+                    "source": [{"context": "src", "element": "entry.resource.entry.resource.id",
+                        "variable": "id"}],
+                    "target": [{"context": "out", "element": "id", "transform": "copy",
+                        "parameter": [{"valueId": "id"}]}]}]}]}],
+        "extension": [
+            {"url": "http://hl7.org/fhir/uv/sdc/StructureDefinition/sdc-questionnaire-sourceQueries",
+                "valueReference": {"reference": "#queries"}},
+            {"url": "http://hl7.org/fhir/uv/sdc/StructureDefinition/sdc-questionnaire-sourceStructureMap",
+                "valueCanonical": "#map"}]})
+    };
+    let mut wrong = Vec::new();
+    let mut check = |form: Value, caller: &Value, what: String, shown: Option<&str>| {
+        let mut args = caller.clone();
+        args["resource"] = form;
+        let filled = op(&harness, "Questionnaire/$populate", args).unwrap();
+        let found = filled
+            .pointer("/item/0/answer/0/valueString")
+            .or_else(|| filled.get("id"))
+            .and_then(Value::as_str);
+        if found != shown {
+            wrong.push(format!("{what}: {found:?}, not {shown:?}"));
+        }
+    };
+
+    let has = "Patient?_has:Encounter:subject:identifier=Own";
+    let chain = "Encounter?subject:Patient.family=Own";
+    for (query, scopes, shown) in [
+        (has, "user/Patient.rs", None),
+        (
+            has,
+            "user/Patient.rs user/Encounter.rs?status=finished",
+            None,
+        ),
+        (has, "user/Patient.rs user/Encounter.rs", Some("p1")),
+        (chain, "user/Encounter.rs", None),
+        (chain, "user/Encounter.rs user/Patient.rs", Some("e-p1")),
+    ] {
+        let caller = json!({"_readScopes": scopes.split(' ').collect::<Vec<_>>()});
+        let id = shown.unwrap_or(if query == has { "p1" } else { "e-p1" });
+        check(
+            variable(query, id),
+            &caller,
+            format!("variable {query} with {scopes}"),
+            shown,
+        );
+        check(
+            batch(query),
+            &caller,
+            format!("batch {query} with {scopes}"),
+            shown,
+        );
+    }
+
+    // An Organization is in no patient's compartment, and a form may read one. What links it to the
+    // caller's own records is found, and what links it to another patient's is not.
+    let caller = json!({"_readScopes": ["patient/*.rs"], "_patientCompartment": "Patient/p1"});
+    let visits = "Organization?_has:Encounter:service-provider";
+    let with_visits = "Organization?_id=org1&_revinclude=Encounter:service-provider";
+    for (query, id, found) in [
+        (format!("{visits}:identifier=Own"), "org1", true),
+        (format!("{visits}:identifier=Other"), "org1", false),
+        (
+            format!("{visits}:subject:Patient.family=Other"),
+            "org1",
+            false,
+        ),
+        (with_visits.to_string(), "e-p1", true),
+        (with_visits.to_string(), "e-p2", false),
+    ] {
+        let what = format!("{query} of p1, {id}");
+        check(variable(&query, id), &caller, what, found.then_some(id));
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

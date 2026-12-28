@@ -98,17 +98,22 @@ impl Chart for Bridge<'_> {
         };
         let (mut indexed, rest) = split_params(model, params);
         indexed.remove(search::PATIENT_COMPARTMENT);
-        if let Some(patient) = self.limited(type_name) {
-            indexed.insert(
-                search::PATIENT_COMPARTMENT.into(),
-                format!("Patient/{patient}"),
-            );
-        }
-        let bundle = match search::search(self.tx, self.catalog, model, &indexed) {
+        let may_link = match &self.scopes {
+            Some(scopes) => search::linked_within_scopes(self.catalog, model, &indexed, scopes),
+            None => Ok(()),
+        };
+        let found = may_link.and_then(|()| match &self.patient {
+            Some(patient) => {
+                search::search_for_patient(self.tx, self.catalog, model, &indexed, patient)
+            }
+            None => search::search(self.tx, self.catalog, model, &indexed),
+        });
+        let bundle = match found {
             Ok(bundle) => bundle,
-            // An id the parameter cannot place found nothing before the server read bare ids; a
-            // form's query should not fail the whole operation for it.
-            Err(FhirError::Unsupported(_)) => return Ok(Vec::new()),
+            // A query that links to a type out of the caller's reach finds nothing, as one on the
+            // type itself does. So does an id the parameter cannot place: it found nothing before
+            // the server read bare ids, and a form's query should not fail the whole operation.
+            Err(FhirError::Forbidden(_) | FhirError::Unsupported(_)) => return Ok(Vec::new()),
             Err(err) => return Err(err.to_string()),
         };
         let mut rows = bundle_resources(&bundle);

@@ -196,6 +196,9 @@ struct Controls {
     /// Every one of these must contain a match: the caller's own `_compartment`, and the limit the
     /// server set on the caller (`_patientCompartment`).
     compartments: Vec<Within>,
+    /// The compartment the server limited the caller to (`_patientCompartment`). What the search
+    /// links to or includes has to respect it as well as a match.
+    limit: Option<Within>,
     /// Where the search's one `near` is, which each entry's distance and `_sort=near` are measured
     /// from. Not set by `controls_from`: it comes from the clauses.
     near: Option<Near>,
@@ -204,12 +207,10 @@ struct Controls {
 }
 
 /// A compartment a search is limited to.
+#[derive(Clone)]
 struct Within {
     type_name: String,
     id: String,
-    /// Set by the server (`_patientCompartment`), not asked for by the caller. A resource that
-    /// `_include` or `_revinclude` adds has to respect it as well as a match.
-    limit: bool,
 }
 
 /// Most documents a page may have for the index-only path to read them by id.
@@ -235,9 +236,14 @@ impl Controls {
         self.summary.as_deref() != Some("count") && !self.ids_only
     }
 
-    /// The compartment the server limited the caller to, if it did.
-    fn limit(&self) -> Option<&Within> {
-        self.compartments.iter().find(|within| within.limit)
+    /// Hold a search of `model` to the compartment the server limited its caller to. A type that
+    /// belongs to no such compartment (an Organization) is searched in full, and the limit is kept
+    /// for what the search links to and includes, however many links away.
+    fn hold_to(&mut self, catalog: &Catalog, model: &ResourceModel, limit: &Within) {
+        if belongs_to(catalog, model, &limit.type_name) {
+            self.compartments.push(limit.clone());
+        }
+        self.limit = Some(limit.clone());
     }
 }
 
@@ -450,12 +456,40 @@ pub(crate) fn search_handling(
     search_counted(tx, catalog, model, params, handling).map(|(bundle, _)| bundle)
 }
 
+/// `search`, for a query the server runs for a caller limited to `patient`, where a type that is
+/// in no patient's compartment may be searched too (a form's Questionnaire, a ValueSet).
+pub(crate) fn search_for_patient(
+    tx: &mut Transaction,
+    catalog: &Catalog,
+    model: &ResourceModel,
+    params: &BTreeMap<String, String>,
+    patient: &str,
+) -> Result<Value, FhirError> {
+    let limit = Within {
+        type_name: "Patient".into(),
+        id: patient.into(),
+    };
+    search_held(tx, catalog, model, params, Handling::Strict, Some(&limit))
+        .map(|(bundle, _)| bundle)
+}
+
 pub(crate) fn search_counted(
     tx: &mut Transaction,
     catalog: &Catalog,
     model: &ResourceModel,
     params: &BTreeMap<String, String>,
     handling: Handling,
+) -> Result<(Value, Work), FhirError> {
+    search_held(tx, catalog, model, params, handling, None)
+}
+
+fn search_held(
+    tx: &mut Transaction,
+    catalog: &Catalog,
+    model: &ResourceModel,
+    params: &BTreeMap<String, String>,
+    handling: Handling,
+    limit: Option<&Within>,
 ) -> Result<(Value, Work), FhirError> {
     catalog.deny_response_read(&model.name)?;
     if let Some(query) = params.get("_query") {
@@ -474,6 +508,9 @@ pub(crate) fn search_counted(
     // aside is in neither, and a `_cursor` is checked against the same parameters it was made from.
     let ran = without_ignored(params, &ignored);
     let mut controls = controls_from(&ran)?;
+    if let Some(limit) = limit {
+        controls.hold_to(catalog, model, limit);
+    }
     controls.near = near;
     if let Some(route) = index::take_route() {
         if let Some((bundle, work)) = index::answer(
@@ -507,7 +544,7 @@ fn find_page(
     clauses: &[Clause],
     controls: &Controls,
 ) -> Result<Page, FhirError> {
-    let chain_ids = chain_sets(tx, catalog, model, clauses, controls.limit())?;
+    let chain_ids = chain_sets(tx, catalog, model, clauses, controls.limit.as_ref())?;
     let scan = if catalog.text_rows().ready {
         text_scan::choose_with_text(tx, model, clauses)?
     } else {
@@ -933,7 +970,7 @@ pub(crate) fn search_reference_reading(
     let (clauses, _) = clauses_from(catalog, model, params, Handling::Strict)?;
     let mut controls = controls_from(params)?;
     controls.near = near_of(model, &clauses);
-    let chain_ids = chain_sets(tx, catalog, model, &clauses, controls.limit())?;
+    let chain_ids = chain_sets(tx, catalog, model, &clauses, controls.limit.as_ref())?;
     let scan = choose_index(tx, model, &clauses, measured)?;
     let (scan, has_first) = if measured {
         narrow_by_reference(tx, catalog, model, &clauses, &controls, &chain_ids, scan)?
@@ -1059,20 +1096,21 @@ fn controls_from(params: &BTreeMap<String, String>) -> Result<Controls, FhirErro
         compartments.push(Within {
             type_name: type_name.to_string(),
             id: id.to_string(),
-            limit: false,
         });
     }
     // The server's limit has to hold or the search must not run: ignoring a malformed one would
     // search without it.
+    let mut limit = None;
     if let Some(text) = params.get(PATIENT_COMPARTMENT) {
         let (type_name, id) = text
             .split_once('/')
             .ok_or_else(|| FhirError::Invalid(format!("{PATIENT_COMPARTMENT} must be Type/id")))?;
-        compartments.push(Within {
+        let within = Within {
             type_name: type_name.to_string(),
             id: id.to_string(),
-            limit: true,
-        });
+        };
+        compartments.push(within.clone());
+        limit = Some(within);
     }
     let summary = params.get("_summary").cloned();
     // `_summary=count` returns how many match, not the matches (R4): its page is empty, whatever
@@ -1096,6 +1134,7 @@ fn controls_from(params: &BTreeMap<String, String>) -> Result<Controls, FhirErro
         include: include_specs(params, "_include")?,
         revinclude: include_specs(params, "_revinclude")?,
         compartments,
+        limit,
         near: None,
         ids_only: false,
     })
@@ -2420,7 +2459,7 @@ fn narrow_by_reference(
             model,
             other,
             (ref_param, search_param, modifier.as_deref(), value),
-            controls.limit(),
+            controls.limit.as_ref(),
         )?;
         has_first[position] = Some(ids.clone());
         keep(ids, &mut known);
@@ -2615,8 +2654,7 @@ fn chain_sets(
                 Some(modifier) => format!("{target_param}:{modifier}"),
                 None => target_param.clone(),
             };
-            let params = linked_params(catalog, target, key, value, limit);
-            for (id, _) in linked_search(tx, catalog, target, &params, false)? {
+            for (id, _) in linked_search(tx, catalog, target, (key, value), limit, false)? {
                 ids.insert(format!("{type_name}/{id}"));
             }
         }
@@ -2639,39 +2677,28 @@ fn belongs_to(catalog: &Catalog, model: &ResourceModel, type_name: &str) -> bool
             .is_some_and(|compartment| compartment.params_for(&model.name).is_some())
 }
 
-/// The parameters of the search behind a chain or `_has` on `target`. The caller's compartment
-/// limit holds for it when `target` belongs to that compartment, as it does for `_include`.
-fn linked_params(
-    catalog: &Catalog,
-    target: &ResourceModel,
-    key: String,
-    value: &str,
-    limit: Option<&Within>,
-) -> BTreeMap<String, String> {
-    let mut params = BTreeMap::from([(key, value.to_string())]);
-    if let Some(within) = limit.filter(|within| belongs_to(catalog, target, &within.type_name)) {
-        params.insert(
-            PATIENT_COMPARTMENT.to_string(),
-            format!("{}/{}", within.type_name, within.id),
-        );
-    }
-    params.insert("_count".into(), (MAX_LINKED + 1).to_string());
-    params.insert("_total".into(), "none".into());
-    params
-}
-
-/// The matches of the search behind a chain or `_has`, with their documents when `documents` is
-/// set. More than `MAX_LINKED` is refused.
+/// The matches of the search of `model` for `key=value` behind a chain or `_has`, held to the
+/// compartment the caller is limited to, with their documents when `documents` is set. More than
+/// `MAX_LINKED` is refused.
 fn linked_search(
     tx: &mut Transaction,
     catalog: &Catalog,
     model: &ResourceModel,
-    params: &BTreeMap<String, String>,
+    (key, value): (String, &str),
+    limit: Option<&Within>,
     documents: bool,
 ) -> Result<Vec<(String, Value)>, FhirError> {
     catalog.deny_response_read(&model.name)?;
-    let (clauses, _) = clauses_from(catalog, model, params, Handling::Strict)?;
-    let mut controls = controls_from(params)?;
+    let params = BTreeMap::from([
+        (key, value.to_string()),
+        ("_count".into(), (MAX_LINKED + 1).to_string()),
+        ("_total".into(), "none".into()),
+    ]);
+    let (clauses, _) = clauses_from(catalog, model, &params, Handling::Strict)?;
+    let mut controls = controls_from(&params)?;
+    if let Some(limit) = limit {
+        controls.hold_to(catalog, model, limit);
+    }
     controls.near = near_of(model, &clauses);
     controls.ids_only = !documents;
     let (page, _, _) = find_page(tx, catalog, model, &clauses, &controls)?;
@@ -2719,7 +2746,7 @@ fn has_sets(
     // A probe does not hold the caller's compartment limit, so a limited search takes the first way.
     let exact = probing
         && catalog.reference_policy() == ReferencePolicy::Strict
-        && controls.limit().is_none();
+        && controls.limit.is_none();
     for (position, clause) in checks.clauses.iter().enumerate() {
         if let Some(Some(ids)) = found.get(position) {
             work.searched += 1;
@@ -2763,7 +2790,7 @@ fn has_sets(
             model,
             other,
             (ref_param, search_param, modifier.as_deref(), value),
-            controls.limit(),
+            controls.limit.as_ref(),
         )?);
     }
     // What was decoded to find the places is handed on, so the page does not decode it again.
@@ -2791,8 +2818,7 @@ fn has_set_by_search(
         Some(modifier) => format!("{search_param}:{modifier}"),
         None => search_param.to_string(),
     };
-    let params = linked_params(catalog, other, key, value, limit);
-    let found = linked_search(tx, catalog, other, &params, true)?;
+    let found = linked_search(tx, catalog, other, (key, value), limit, true)?;
     let mut ids = BTreeSet::new();
     let Some(param) = other.ready_param(ref_param) else {
         return Ok(ids);
@@ -3944,9 +3970,7 @@ fn outside_limit(
     model: &ResourceModel,
     resource: &Value,
 ) -> bool {
-    let Some(Within { type_name, id, .. }) =
-        controls.compartments.iter().find(|within| within.limit)
-    else {
+    let Some(Within { type_name, id }) = &controls.limit else {
         return false;
     };
     if !belongs_to(catalog, model, type_name) {

@@ -388,11 +388,12 @@ A history of a resource, of a type, or of the server comes in pages, newest firs
   patients, as a search does. Resource types that are in no patient's compartment (a Practitioner,
   an Organization) are still included.
 - Under a patient-scoped token, the search behind a chain or `_has` finds only the resources in
-  that patient's compartment. Types that are in no patient's compartment are searched in full.
+  that patient's compartment. Types that are in no patient's compartment are searched in full, and
+  what they lead to in turn is again held to the patient.
 - A chain or `_has` that reaches a type the token may read only through a search
   (`patient/Patient.rs?active=true`) is a `403`. The search behind a chain cannot apply that scope.
   The same holds for the search of a conditional create, update or delete, of a conditional
-  reference, and of a transaction entry.
+  reference, and of a transaction entry. A query in a Questionnaire finds nothing there instead.
 - `_revinclude=*` is a `400`: name the parameter that points at the match. The escapes `\$` and
   `\|` in a search value are not interpreted.
 - An unknown search parameter is a `400`, not silently ignored.

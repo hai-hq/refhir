@@ -333,8 +333,12 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
 - **A chain or `_has` needs the scope for every type it reads, wherever the search runs.** With SMART
   scopes, a search could depend on a type that the token may not search. Now every link of a chain
   or a `_has` is checked, also in a conditional create, update or delete, in a conditional reference
-  and in a transaction entry, and is a `403` without the scope. The de-identified view checks every
-  link too. See [Search](docs/fhir-api.md#search).
+  and in a transaction entry, and is a `403` without the scope. A query in a Questionnaire finds
+  nothing without it. The de-identified view checks every link too. See
+  [Search](docs/fhir-api.md#search).
+- **A token limited to one patient stays limited through every link.** The limit now holds for all
+  that a chain, a `_has`, `_include` or `_revinclude` reaches, and in a query in a Questionnaire. See
+  [Search](docs/fhir-api.md#search).
 - **The scope check of a chain with no types stays short.** It follows each type once for each link of
   the chain, however many links the name has.
 - **The whole name of a `_has` is read.** What came after the fourth part of the name was ignored, so
