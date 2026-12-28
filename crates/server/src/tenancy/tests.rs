@@ -375,7 +375,7 @@ async fn sync_on_one_tenant_hears_only_its_own_writes() {
             json!({"type": "ModifyQuerySet", "baseVersion": 0, "newVersion": 1, "modifications": [
                 {"type": "Add", "queryId": 1, "udfPath": "Patient/search", "args": {"active": "true"}}
             ]})
-            .to_string(),
+            .to_string().into(),
         ))
         .await
         .unwrap();
@@ -410,7 +410,8 @@ async fn sync_on_one_tenant_hears_only_its_own_writes() {
         .send(Message::Text(
             json!({"type": "Mutation", "requestId": 1, "udfPath": "Patient/create",
                    "args": {"resource": {"resourceType": "Patient", "active": false}}})
-            .to_string(),
+            .to_string()
+            .into(),
         ))
         .await
         .unwrap();
@@ -443,7 +444,7 @@ async fn a_full_tenant_refuses_what_a_socket_writes_until_it_has_room() {
     ) -> Value {
         let message = json!({"type": "Mutation", "requestId": 7, "udfPath": path, "args": args});
         socket
-            .send(Message::Text(message.to_string()))
+            .send(Message::Text(message.to_string().into()))
             .await
             .unwrap();
         let reply = tokio::time::timeout(Duration::from_secs(10), socket.next()).await;
@@ -620,7 +621,8 @@ async fn over_sync_a_tenant_signs_its_cards_as_its_rest_does_with_its_issuer_and
         .send(Message::Text(
             json!({"type": "Mutation", "requestId": 7, "udfPath": "Patient/$health-cards-issue",
                    "args": {"id": "p1", "resource": parameters}})
-            .to_string(),
+            .to_string()
+            .into(),
         ))
         .await
         .unwrap();
@@ -684,7 +686,8 @@ async fn over_sync_a_tenant_signs_its_cards_as_its_rest_does_with_its_issuer_and
         .send(Message::Text(
             json!({"type": "Mutation", "requestId": 8, "udfPath": "Patient/$health-cards-issue",
                    "args": {"id": "p1", "resource": parameters}})
-            .to_string(),
+            .to_string()
+            .into(),
         ))
         .await
         .unwrap();

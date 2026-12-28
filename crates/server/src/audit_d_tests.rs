@@ -159,10 +159,11 @@ fn batch(entries: &[(&str, &str)]) -> Value {
 
 fn add(query_id: u64, base: u64, id: &str) -> Message {
     Message::Text(
-        json!({"type": "ModifyQuerySet", "baseVersion": base, "newVersion": base + 1,
+        (json!({"type": "ModifyQuerySet", "baseVersion": base, "newVersion": base + 1,
                "modifications": [{"type": "Add", "queryId": query_id, "udfPath": "Patient/read",
                                   "args": {"id": id}}]})
-        .to_string(),
+        .to_string())
+        .into(),
     )
 }
 

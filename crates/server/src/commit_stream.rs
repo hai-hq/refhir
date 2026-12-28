@@ -934,7 +934,7 @@ async fn connect_once(follower: &CommitFollower) -> Result<(), String> {
     .map_err(|err| format!("connecting: {err}"))?;
     follower.asking.lock().expect("asking").clear();
     socket
-        .send(Wire::Text(follower.follow_message(None)))
+        .send(Wire::Text(follower.follow_message(None).into()))
         .await
         .map_err(|err| err.to_string())?;
     {
@@ -953,7 +953,7 @@ async fn connect_once(follower: &CommitFollower) -> Result<(), String> {
                 let names = std::mem::take(&mut *follower.asking.lock().expect("asking"));
                 if !names.is_empty() {
                     socket
-                        .send(Wire::Text(follower.follow_message(Some(&names))))
+                        .send(Wire::Text(follower.follow_message(Some(&names)).into()))
                         .await
                         .map_err(|err| err.to_string())?;
                 }

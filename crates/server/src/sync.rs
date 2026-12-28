@@ -112,11 +112,9 @@ impl UpstreamLink {
             }
         }
         // The primary's answer echoes what was written, so it is as large as the request may be.
-        let config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig {
-            max_message_size: Some(socket_cap(upstream.max_message)),
-            max_frame_size: Some(socket_cap(upstream.max_message)),
-            ..Default::default()
-        };
+        let config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
+            .max_message_size(Some(socket_cap(upstream.max_message)))
+            .max_frame_size(Some(socket_cap(upstream.max_message)));
         let (socket, _) = tokio::time::timeout(
             Duration::from_secs(10),
             tokio_tungstenite::connect_async_with_config(request, Some(config), false),
@@ -170,12 +168,12 @@ async fn forward_mutation(
     let mut socket = match link.reusable() {
         Some(mut socket) => {
             // A send that fails did not reach the primary, so it is sent again on a new one.
-            if socket.send(Wire::Text(text.clone())).await.is_ok() {
+            if socket.send(Wire::Text(text.clone().into())).await.is_ok() {
                 socket
             } else {
                 let mut fresh = link.connect().await?;
                 fresh
-                    .send(Wire::Text(text))
+                    .send(Wire::Text(text.into()))
                     .await
                     .map_err(|err| format!("sending to the primary: {err}"))?;
                 fresh
@@ -184,7 +182,7 @@ async fn forward_mutation(
         None => {
             let mut fresh = link.connect().await?;
             fresh
-                .send(Wire::Text(text))
+                .send(Wire::Text(text.into()))
                 .await
                 .map_err(|err| format!("sending to the primary: {err}"))?;
             fresh

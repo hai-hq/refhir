@@ -40,7 +40,7 @@ uuid = { version = "1", features = ["v4"] }
 tracing = "0.1"
 libc = "0.2"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-tokio-tungstenite = "0.24"
+tokio-tungstenite = "0.29"
 futures-util = "0.3"
 http-body-util = "0.1"
 ureq = { version = "2.12", default-features = false, features = ["tls"] }

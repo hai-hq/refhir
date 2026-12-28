@@ -280,7 +280,7 @@ async fn serve(store: &Contended, db: &Arc<Database>, catalog: &Arc<RwLock<Catal
 
 async fn send(socket: &mut Socket, message: Value) {
     socket
-        .send(Message::Text(message.to_string()))
+        .send(Message::Text(message.to_string().into()))
         .await
         .unwrap();
 }

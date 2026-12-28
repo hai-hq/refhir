@@ -676,7 +676,7 @@ async fn binary_content_reads_back_over_sync() {
         "args": {"resource": {"resourceType": "Binary", "contentType": "image/png",
                               "data": base64(&file)}}});
     socket
-        .send(Message::Text(create.to_string()))
+        .send(Message::Text(create.to_string().into()))
         .await
         .unwrap();
     let made = next_json(&mut socket).await;
@@ -685,7 +685,10 @@ async fn binary_content_reads_back_over_sync() {
     assert_eq!(served.fake.keys().len(), 1);
     let read = json!({"type": "Mutation", "requestId": 2, "udfPath": "Binary/read",
         "args": {"id": id}});
-    socket.send(Message::Text(read.to_string())).await.unwrap();
+    socket
+        .send(Message::Text(read.to_string().into()))
+        .await
+        .unwrap();
     let read = next_json(&mut socket).await;
     assert_eq!(read["result"]["data"], base64(&file), "{read}");
 }

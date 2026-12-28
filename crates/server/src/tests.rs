@@ -482,7 +482,7 @@ async fn a_bare_id_searches_like_type_slash_id_over_http_and_over_sync() {
             json!({"type": "ModifyQuerySet", "baseVersion": 0, "newVersion": 1, "modifications": [
                 {"type": "Add", "queryId": 1, "udfPath": "Observation/search", "args": {"subject": "p1"}}
             ]})
-            .to_string(),
+            .to_string().into(),
         ))
         .await
         .unwrap();
@@ -1068,7 +1068,8 @@ async fn sync_subscription_transitions_after_mutation() {
                     "args": {"active": "true"}
                 }]
             })
-            .to_string(),
+            .to_string()
+            .into(),
         ))
         .await
         .unwrap();
@@ -1099,7 +1100,8 @@ async fn sync_subscription_transitions_after_mutation() {
                     }
                 }
             })
-            .to_string(),
+            .to_string()
+            .into(),
         ))
         .await
         .unwrap();
@@ -2282,7 +2284,7 @@ async fn a_live_search_under_smart_returns_results_and_follows_writes() {
             json!({"type": "ModifyQuerySet", "baseVersion": 0, "newVersion": 1, "modifications": [
                 {"type": "Add", "queryId": 1, "udfPath": "Patient/search", "args": {"active": "true"}}
             ]})
-            .to_string(),
+            .to_string().into(),
         ))
         .await
         .unwrap();
@@ -2504,7 +2506,8 @@ async fn smart_scopes_gate_http_and_sync() {
                     "args": {"active": "true"}
                 }]
             })
-            .to_string(),
+            .to_string()
+            .into(),
         ))
         .await
         .unwrap();
@@ -2531,7 +2534,8 @@ async fn smart_scopes_gate_http_and_sync() {
                     "args": {}
                 }]
             })
-            .to_string(),
+            .to_string()
+            .into(),
         ))
         .await
         .unwrap();
@@ -2552,7 +2556,8 @@ async fn smart_scopes_gate_http_and_sync() {
                 "udfPath": "Patient/update",
                 "args": {"id": "p1", "resource": {"resourceType": "Patient", "id": "p1"}}
             })
-            .to_string(),
+            .to_string()
+            .into(),
         ))
         .await
         .unwrap();
@@ -4053,7 +4058,7 @@ async fn a_patient_token_cannot_point_a_live_search_at_another_compartment() {
     socket
         .send(Message::Text(
             json!({"type": "ModifyQuerySet", "baseVersion": 0, "newVersion": 1, "modifications": mods})
-                .to_string(),
+                .to_string().into(),
         ))
         .await
         .unwrap();
@@ -4097,7 +4102,7 @@ async fn a_patient_token_cannot_point_a_live_search_at_another_compartment() {
         socket
             .send(Message::Text(
                 json!({"type": "Mutation", "requestId": id, "udfPath": format!("Bundle/{}", bundle["type"].as_str().unwrap()), "args": {"resource": bundle}})
-                    .to_string(),
+                    .to_string().into(),
             ))
             .await
             .unwrap();
@@ -4155,7 +4160,8 @@ async fn include_search_invalidates_when_the_included_patient_changes() {
                     "args": {"_id": "o1", "_include": "Observation:subject"}
                 }]
             })
-            .to_string(),
+            .to_string()
+            .into(),
         ))
         .await
         .unwrap();
@@ -4178,7 +4184,8 @@ async fn include_search_invalidates_when_the_included_patient_changes() {
                     }
                 }
             })
-            .to_string(),
+            .to_string()
+            .into(),
         ))
         .await
         .unwrap();
@@ -7277,7 +7284,8 @@ mod cluster {
                             "resource": {"resourceType": "Patient", "id": "p1", "active": true}
                         }
                     })
-                    .to_string(),
+                    .to_string()
+                    .into(),
                 ))
                 .await
                 .unwrap();
@@ -7671,7 +7679,8 @@ mod cluster {
                         "args": {"active": "true"}
                     }]
                 })
-                .to_string(),
+                .to_string()
+                .into(),
             ))
             .await
             .unwrap();
@@ -7696,7 +7705,8 @@ mod cluster {
                         }
                     }
                 })
-                .to_string(),
+                .to_string()
+                .into(),
             ))
             .await
             .unwrap();
@@ -7795,11 +7805,9 @@ mod cluster {
         };
         // A plain write is sent on, which is what a batch has to be too.
         socket
-            .send(Message::Text(ask(
-                1,
-                "Patient/create",
-                json!({"resource": patient("single")}),
-            )))
+            .send(Message::Text(
+                ask(1, "Patient/create", json!({"resource": patient("single")})).into(),
+            ))
             .await
             .unwrap();
         let created = next_json(&mut socket).await;
@@ -7813,7 +7821,7 @@ mod cluster {
                     {"request": {"method": "POST", "url": "Patient"}, "resource": patient("batched")},
                     {"request": {"method": "GET", "url": "Patient?_count=1"}}
                 ]}}),
-            )))
+            ).into()))
             .await
             .unwrap();
         let batch = next_json(&mut socket).await;
@@ -7871,7 +7879,8 @@ mod cluster {
                         "udfPath": "Patient/create",
                         "args": {"resource": patient(&format!("p{request_id}"))}
                     })
-                    .to_string(),
+                    .to_string()
+                    .into(),
                 ))
                 .await
                 .unwrap();
@@ -8184,7 +8193,7 @@ pub(crate) mod sync_gaps {
 
     async fn say(socket: &mut Socket, message: Value) {
         socket
-            .send(Message::Text(message.to_string()))
+            .send(Message::Text(message.to_string().into()))
             .await
             .unwrap();
     }
@@ -8708,7 +8717,9 @@ pub(crate) async fn sync_mutation(url: &str, path: &str, args: Value) -> Value {
     let (mut socket, _) = connect(url).await;
     socket
         .send(Message::Text(
-            json!({"type": "Mutation", "requestId": 1, "udfPath": path, "args": args}).to_string(),
+            json!({"type": "Mutation", "requestId": 1, "udfPath": path, "args": args})
+                .to_string()
+                .into(),
         ))
         .await
         .unwrap();

@@ -154,9 +154,10 @@ async fn sockets_that_watch_one_query_share_one_run_and_keep_their_own_versions(
     for (socket, at) in &mut sockets {
         socket
             .send(Message::Text(
-                json!({"type": "ModifyQuerySet", "baseVersion": *at, "newVersion": *at + 1,
+                (json!({"type": "ModifyQuerySet", "baseVersion": *at, "newVersion": *at + 1,
                        "modifications": [{"type": "Remove", "queryId": 7}]})
-                .to_string(),
+                .to_string())
+                .into(),
             ))
             .await
             .unwrap();
@@ -344,7 +345,8 @@ async fn callers_with_different_access_never_share_a_result() {
             json!({"type": "Mutation", "requestId": 1, "udfPath": "Observation/create",
                    "args": {"resource": {"resourceType": "Observation", "status": "final",
                    "code": {"text": "y"}, "subject": {"reference": "Patient/p2"}}}})
-            .to_string(),
+            .to_string()
+            .into(),
         ))
         .await
         .unwrap();

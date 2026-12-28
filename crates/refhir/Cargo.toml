@@ -35,7 +35,7 @@ mimalloc = ["dep:mimalloc"]
 refhir-fhir = { path = "../fhir", features = ["fake-s3"] }
 postgres = { workspace = true }
 ureq = { workspace = true }
-tungstenite = "0.24"
+tungstenite = "0.29"
 serde_json = { workspace = true }
 rusqlite = { workspace = true }
 base64 = { workspace = true }

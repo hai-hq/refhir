@@ -483,7 +483,7 @@ async fn a_sync_mutation_carries_assumptions_and_cannot_put_them_where_the_serve
             json!({"type": "ModifyQuerySet", "baseVersion": 0, "newVersion": 1, "modifications": [
                 {"type": "Add", "queryId": 1, "udfPath": "Observation/search", "args": readings_of("p1")}
             ]})
-            .to_string(),
+            .to_string().into(),
         ))
         .await
         .unwrap();
@@ -497,7 +497,7 @@ async fn a_sync_mutation_carries_assumptions_and_cannot_put_them_where_the_serve
         if let Some(assumptions) = assumptions {
             message["assumptions"] = assumptions;
         }
-        Message::Text(message.to_string())
+        Message::Text(message.to_string().into())
     };
     let update = json!({"id": "p1", "resource": patient("p1")});
 
@@ -514,7 +514,8 @@ async fn a_sync_mutation_carries_assumptions_and_cannot_put_them_where_the_serve
         .send(Message::Text(
             json!({"type": "Mutation", "requestId": 99, "udfPath": "Observation/update",
                    "args": {"id": "o2", "resource": observation("o2", "p1", "8480-6")}})
-            .to_string(),
+            .to_string()
+            .into(),
         ))
         .await
         .unwrap();
