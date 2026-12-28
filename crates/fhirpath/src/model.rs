@@ -1,8 +1,12 @@
 //! Element types and the FHIR type hierarchy, built from StructureDefinition snapshots.
 
+use std::borrow::Borrow;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::hash::{Hash, Hasher};
 use std::ops::Bound;
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use serde_json::Value;
 
@@ -20,12 +24,13 @@ struct ModelInner {
     /// Concrete type -> parent type. `code` -> `string`, `Age` -> `Quantity`.
     parents: BTreeMap<String, String>,
     types: BTreeSet<String>,
-    steps: Steps,
+    /// Names this model's steps in the threads' caches. A copy has the same data and the same id.
+    id: u64,
 }
 
 /// What reading the member `name` of a node at `path` takes from the model. Evaluating does this
 /// for every member of every expression on every resource, and each answer is several lookups
-/// in maps of long keys built for the purpose, so the model works each pair out once.
+/// in maps of long keys built for the purpose, so each thread works each pair out once.
 #[derive(Debug)]
 pub(crate) struct Step {
     /// `path.name[x]` when `name` is a choice element there.
@@ -41,15 +46,18 @@ pub(crate) struct Step {
     pub child_path: Arc<str>,
 }
 
-/// The steps worked out so far, by path and then by name, so a lookup needs no key built for it.
-#[derive(Debug, Default)]
-struct Steps {
-    known: RwLock<Known>,
+thread_local! {
+    /// Each thread's steps, for the few models it used last, so a step takes no lock.
+    static STEPS: RefCell<Vec<(u64, Steps)>> = const { RefCell::new(Vec::new()) };
 }
 
+/// Ids for built models. The empty model is 0.
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+/// The steps one thread has worked out for one model.
 #[derive(Debug, Default)]
-struct Known {
-    by_path: HashMap<String, HashMap<String, Arc<Step>>>,
+struct Steps {
+    by_pair: HashMap<Pair, Arc<Step>>,
     count: usize,
     /// Pairs whose name the model does not know, which a caller can choose.
     unknown: usize,
@@ -61,12 +69,67 @@ impl Steps {
     const KEPT: usize = 200_000;
     /// Most pairs kept whose name the model does not know.
     const KEPT_UNKNOWN: usize = 10_000;
+    /// Most models a thread keeps steps for. The oldest goes first.
+    const MODELS: usize = 4;
 }
 
-// A model is cloned as a whole only while it is built; the steps are worked out again after.
-impl Clone for Steps {
-    fn clone(&self) -> Self {
-        Self::default()
+/// A path and a member name in one allocation, hashed with the default keyed hasher: names come
+/// from client expressions.
+#[derive(Debug, PartialEq, Eq)]
+struct Pair {
+    text: Box<str>,
+    split: usize,
+}
+
+impl Pair {
+    fn new(path: &str, name: &str) -> Self {
+        Self {
+            text: format!("{path}{name}").into(),
+            split: path.len(),
+        }
+    }
+}
+
+/// Lets a `(&str, &str)` look up a [`Pair`] without building one.
+trait PairKey {
+    fn parts(&self) -> (&str, &str);
+}
+
+impl PairKey for Pair {
+    fn parts(&self) -> (&str, &str) {
+        self.text.split_at(self.split)
+    }
+}
+
+impl PairKey for (&str, &str) {
+    fn parts(&self) -> (&str, &str) {
+        (self.0, self.1)
+    }
+}
+
+impl Hash for dyn PairKey + '_ {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.parts().hash(state);
+    }
+}
+
+impl PartialEq for dyn PairKey + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.parts() == other.parts()
+    }
+}
+
+impl Eq for dyn PairKey + '_ {}
+
+impl Hash for Pair {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.parts().hash(state);
+    }
+}
+
+impl<'a> Borrow<dyn PairKey + 'a> for Pair {
+    fn borrow(&self) -> &(dyn PairKey + 'a) {
+        self
     }
 }
 
@@ -142,6 +205,7 @@ impl ModelBuilder {
             }
             inner.references.insert(path, target);
         }
+        inner.id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         Model {
             inner: Arc::new(inner),
         }
@@ -244,44 +308,39 @@ impl Model {
 
     /// What reading the member `name` of a node at `path` takes from the model; see [`Step`].
     pub(crate) fn step(&self, path: &str, name: &str) -> Arc<Step> {
-        let steps = &self.inner.steps.known;
-        if let Some(step) = steps
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .by_path
-            .get(path)
-            .and_then(|names| names.get(name))
-        {
-            return step.clone();
-        }
-        let step = Arc::new(self.work_out_step(path, name));
-        let full = |known: &Known| {
-            if step.known {
-                known.count >= Steps::KEPT
-            } else {
-                known.unknown >= Steps::KEPT_UNKNOWN
+        let kept = STEPS.try_with(|models| {
+            let mut models = models.borrow_mut();
+            let at = match models.iter().position(|(id, _)| *id == self.inner.id) {
+                Some(at) => at,
+                None => {
+                    if models.len() >= Steps::MODELS {
+                        models.remove(0);
+                    }
+                    models.push((self.inner.id, Steps::default()));
+                    models.len() - 1
+                }
+            };
+            let steps = &mut models[at].1;
+            let key: &dyn PairKey = &(path, name);
+            if let Some(step) = steps.by_pair.get(key) {
+                return step.clone();
             }
-        };
-        if full(
-            &steps
-                .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()),
-        ) {
-            return step;
-        }
-        let mut known = steps
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if !full(&known) {
-            let names = known.by_path.entry(path.to_string()).or_default();
-            if names.insert(name.to_string(), step.clone()).is_none() {
-                known.count += 1;
+            let step = Arc::new(self.work_out_step(path, name));
+            let full = if step.known {
+                steps.count >= Steps::KEPT
+            } else {
+                steps.unknown >= Steps::KEPT_UNKNOWN
+            };
+            if !full {
+                steps.by_pair.insert(Pair::new(path, name), step.clone());
+                steps.count += 1;
                 if !step.known {
-                    known.unknown += 1;
+                    steps.unknown += 1;
                 }
             }
-        }
-        step
+            step
+        });
+        kept.unwrap_or_else(|_| Arc::new(self.work_out_step(path, name)))
     }
 
     fn work_out_step(&self, path: &str, name: &str) -> Step {
@@ -409,8 +468,11 @@ mod tests {
             assert!(!model.step("Patient", &format!("bogus{index}")).known);
         }
         let held = |model: &Model| {
-            let known = model.inner.steps.known.read().unwrap();
-            (known.count, known.unknown)
+            STEPS.with(|models| {
+                let models = models.borrow();
+                let (_, steps) = models.iter().find(|(id, _)| *id == model.inner.id).unwrap();
+                (steps.count, steps.unknown)
+            })
         };
         assert_eq!(held(&model), (Steps::KEPT_UNKNOWN, Steps::KEPT_UNKNOWN));
         assert!(model.step("Patient", "gender").known);
@@ -514,13 +576,40 @@ mod tests {
                 assert_eq!(&*step.child_path, child_path, "{at}");
             }
         }
-        // A copy of the model keeps none of them and works them out the same.
+        // A copy of the model holds the same data, so it shares the steps.
         let copy = Model {
             inner: Arc::new((*model.inner).clone()),
         };
         let step = copy.step("Patient", "contact");
         assert_eq!(&*step.child_path, "Patient.contact");
-        assert!(!Arc::ptr_eq(&step, &model.step("Patient", "contact")));
+        assert!(Arc::ptr_eq(&step, &model.step("Patient", "contact")));
+    }
+
+    #[test]
+    fn each_model_and_each_thread_keeps_its_own_steps() {
+        let first = model();
+        let step = first.step("Patient", "contact");
+        let second = model();
+        assert_ne!(first.inner.id, second.inner.id);
+        assert!(!Arc::ptr_eq(&step, &second.step("Patient", "contact")));
+        let elsewhere = std::thread::scope(|scope| {
+            scope
+                .spawn(|| first.step("Patient", "contact"))
+                .join()
+                .unwrap()
+        });
+        assert!(!Arc::ptr_eq(&step, &elsewhere));
+        assert_eq!(elsewhere.child_path, step.child_path);
+        // A thread keeps the models it used last.
+        let others: Vec<Model> = (0..Steps::MODELS).map(|_| model()).collect();
+        for other in &others {
+            other.step("Patient", "contact");
+        }
+        let held: Vec<u64> =
+            STEPS.with(|models| models.borrow().iter().map(|(id, _)| *id).collect());
+        let wanted: Vec<u64> = others.iter().map(|other| other.inner.id).collect();
+        assert_eq!(held, wanted);
+        assert!(!Arc::ptr_eq(&step, &first.step("Patient", "contact")));
     }
 
     #[test]
