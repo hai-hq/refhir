@@ -52,7 +52,19 @@ fn a_system_alone_reads_only_the_rows_of_that_system() {
             ("urn:staff", &format!("u{n}")),
         ));
     }
+    for n in 0..50 {
+        store(
+            json!({"resourceType": "RelatedPerson", "id": format!("r{n:02}"),
+            "patient": {"reference": "Patient/x000"},
+            "telecom": [{"system": "phone", "value": format!("0803 123 45{n:02}")}]}),
+        );
+    }
     drop(catalog);
+
+    // A phone number written another way is a row of its own, not a read of every person.
+    let (ids, work) = search(&harness, "RelatedPerson", &[("phone", "0803-123-4507")]);
+    assert_eq!(ids, ["r07"]);
+    assert_eq!((work.rows, work.checked), (1, 1));
 
     for query in [("code", "urn:desk|"), ("owner:identifier", "urn:staff|")] {
         let (ids, work) = search(&harness, "Task", &[query]);

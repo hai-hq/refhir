@@ -1504,19 +1504,19 @@ fn candidate_in_scope(
     Ok(organizations[id].as_deref() == Some(scope))
 }
 
-/// How a phone number the server may hold is written, when all that is known is what it dials: as
-/// the request wrote it, with and without its `+`, and the national number with and without the
-/// zero it is dialled with at home. Spacing is not guessed at: a number written with spaces is
-/// found by its name, and compared by what it dials.
+/// How a phone number the server may hold is written, when all that is known is what it dials: with
+/// its country code, and the national number with and without the zero it is dialled with at home,
+/// alone or after the code. The spaces and punctuation of a number are not part of it here: a search
+/// for a phone number ignores them, so each of these is only digits.
 fn phone_spellings(key: &str, written: &str, country_code: &str) -> Vec<String> {
     let mut spellings = vec![
-        written.trim().to_string(),
-        format!("+{key}"),
+        written.chars().filter(char::is_ascii_digit).collect(),
         key.to_string(),
     ];
     if let Some(national) = key.strip_prefix(country_code) {
         spellings.push(format!("0{national}"));
         spellings.push(national.to_string());
+        spellings.push(format!("{country_code}0{national}"));
     }
     let mut seen = BTreeSet::new();
     spellings.retain(|spelling| seen.insert(spelling.clone()));
@@ -2508,11 +2508,10 @@ mod tests {
         assert_eq!(
             asked("phone"),
             [
-                "0805 550 0001",
-                "+2348055500001",
-                "2348055500001",
                 "08055500001",
-                "8055500001"
+                "2348055500001",
+                "8055500001",
+                "23408055500001"
             ]
         );
         assert_eq!(asked("email"), ["Chioma@Example.org", "chioma@example.org"]);

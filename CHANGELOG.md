@@ -408,6 +408,12 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   system must write `owner:identifier=u1`.** It works wherever `[system]|` does. A conditional create
   or update with `identifier=|abc` now finds the resource that is there. The index rows do not change.
   See [Search](docs/fhir-api.md#search).
+- **A search for a phone number finds it however it is written.** `Patient?phone=08031234567` missed a
+  number stored as `0803 123 4567`. A token search on a `ContactPoint` that is dialled (`phone`, `fax`,
+  `pager`, `sms`) now ignores spaces and punctuation, as R4 allows, also in a live query, through a
+  chain and with `:not`. It adds two index rows for each such number, which the same first start adds
+  for the resources that are stored. `RelatedPerson/$match` finds a carer by a number stored with
+  spaces. See [Search](docs/fhir-api.md#search).
 - **A full tenant refuses writes over `/sync` too.** A tenant over its `storage_bytes` limit refused
   REST writes with `507`, but took every write a `/sync` socket sent. Now such a mutation fails with
   a `too-costly` outcome, also on a socket that was open before. Reads and deletes go on. See
