@@ -1,33 +1,41 @@
 ---
 // A grid of what is in the box. Every tile is in the "What is in it" table in README.md, in
-// docs/fhir-api.md, docs/clustering.md or docs/governance.md. The strict defaults are linked, not
-// hidden: someone evaluating a FHIR server should hear them.
-const tiles = [
-  { big: 'FHIR R4', wide: true },
-  { big: 'Search' },
-  { big: 'Transactions' },
-  { big: 'Bulk' },
+// docs/fhir-api.md, docs/clustering.md or docs/governance.md. The notes are literal names from the
+// README. The strict defaults are linked, not hidden: someone evaluating a FHIR server should hear them.
+type Tile = { big: string; note?: string; wide?: boolean; tone?: 'red' | 'dark' };
+const tiles: Tile[] = [
+  { big: 'FHIR R4', note: '4.0.1', wide: true, tone: 'red' },
+  { big: 'Search', note: '_has _include _revinclude' },
+  { big: 'Transactions', note: 'batch transaction' },
+  { big: 'Bulk export', note: '$export' },
   { big: 'GraphQL' },
-  { big: 'Subscriptions' },
+  { big: 'Subscriptions', note: 'rest-hook websocket' },
   { big: 'SMART sign-in' },
-  { big: 'Every version kept' },
-  { big: 'Validation' },
-  { big: 'SQLite or Postgres', wide: true },
-  { big: 'Docker, Helm, binary' },
+  { big: 'Every version kept', note: '_history vread' },
+  { big: 'Validation', note: '$validate' },
+  { big: 'SQLite or Postgres', wide: true, tone: 'dark' },
+  { big: 'Docker, Helm, or a binary' },
   { big: 'Standby and replicas' },
   { big: 'Audit trail', wide: true },
 ];
+const classes = (tile: Tile) =>
+  [tile.wide && 'bento__wide', tile.tone && `bento__${tile.tone}`].filter(Boolean).join(' ') || undefined;
 ---
 
 <section class="section" id="features" aria-labelledby="features-title">
   <div class="wrap">
     <p class="kicker">What is inside</p>
-    <h2 id="features-title">A real FHIR server underneath.</h2>
+    <h2 id="features-title">And underneath, it is still a complete FHIR server.</h2>
+    <p class="intro">
+      Live queries sit on top of the standard FHIR API, so software that already speaks FHIR can use ReFHIR as well.
+      Here is everything that comes with it.
+    </p>
     <ul class="bento">
       {
         tiles.map((tile) => (
-          <li class={tile.wide ? 'bento__wide' : undefined}>
+          <li class={classes(tile)}>
             <strong>{tile.big}</strong>
+            {tile.note && <code>{tile.note}</code>}
           </li>
         ))
       }

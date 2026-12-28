@@ -8,9 +8,9 @@ helm install refhir ./deploy/helm/refhir \
 
 The image tag is the chart's `appVersion` unless you set `image.tag`.
 
-Production notes (Postgres URL, SMART secrets, export storage): [../production.md](../../production.md).
+Production notes (Postgres URL, SMART secrets, and export storage): [../production.md](../../production.md).
 
-Set `server.publicUrl` when SMART is enabled behind an ingress. Put credentials in `secretEnv` (creates a Secret and wires env vars).
+When SMART is enabled behind an ingress, set `server.publicUrl`. Put credentials in `secretEnv`. It creates a Secret and wires env vars.
 
 ## Values that the chart checks
 
@@ -71,9 +71,9 @@ networkPolicy:
 
 ## Several processes on one database
 
-With `cluster.enabled=true` the chart runs a writers Deployment and a replicas Deployment against
-one Postgres database instead of a single pod (SQLite cannot be shared between pods, so
-`database.kind` must be `postgres`).
+With `cluster.enabled=true`, the chart runs a writers Deployment and a replicas Deployment against
+one Postgres database, instead of a single pod. SQLite cannot be shared between pods, so
+`database.kind` must be `postgres`.
 
 ```bash
 helm install refhir ./deploy/helm/refhir \
@@ -85,22 +85,22 @@ helm install refhir ./deploy/helm/refhir \
   --set cluster.replicas=2
 ```
 
-- **Writers** all start as standbys. One takes the writer lease and serves; the others wait and
+- **Writers** all start as standbys. One takes the writer lease and serves. The others wait, and
   take over within a couple of seconds if it goes away. A rolling update or a lost node pauses
   writes only for that handover.
-- **Replicas** serve reads from the same database and send writes, `$export` and
+- **Replicas** serve reads from the same database. They send writes, `$export`, and
   `ImplementationGuide/$install` to the live writer through the `<release>-primary` Service.
-- Readiness is `GET /healthz`: 200 from the live writer and from a replica that is keeping up, 503
-  from a standby and from a replica that has fallen behind. The main Service therefore only ever
+- Readiness is `GET /healthz`. The live writer and a replica that is keeping up answer 200. A
+  standby and a replica that has fallen behind answer 503. The main Service therefore only ever
   routes to pods that can answer. `<release>-primary` only ever has the live writer behind it.
-- Clients may send `X-Refhir-Min-Ts` with the `X-Refhir-Commit-Ts` they last saw (the Go and
-  TypeScript clients do this on their own) to read their own writes from a replica.
-- Without `smart.enabled` a pod refuses to start, since anyone who reaches it could change every
-  resource, unless `REFHIR_GATEWAY_TOKENS` in `secretEnv` gives it the secret of the gateway in front
-  ([Gateway tokens](../../../docs/configuration.md#gateway-tokens)), or
-  `server.allowUnauthenticated=true` says that the network lets only a gateway through.
+- To read their own writes from a replica, clients may send `X-Refhir-Min-Ts` with the
+  `X-Refhir-Commit-Ts` that they last saw. The Go and TypeScript clients do this on their own.
+- Without `smart.enabled`, a pod refuses to start, because anyone who reaches it could change every
+  resource. The pod starts when `REFHIR_GATEWAY_TOKENS` in `secretEnv` gives it the secret of the
+  gateway in front ([Gateway tokens](../../../docs/configuration.md#gateway-tokens)). It also starts
+  with `server.allowUnauthenticated=true`, which says that the network lets only a gateway through.
 - With `smart.enabled`, set `REFHIR_SMART_DCR_TOKEN` and `REFHIR_SMART_CONFIDENTIAL_SECRET` in
   `secretEnv`. Every pod must use the same values, and a pod refuses to start without them. Every
   pod must also use the same signing key passphrase.
-- Each pod keeps its own package cache and export directory on an `emptyDir`; export jobs are
-  tracked by the writer that accepted them.
+- Each pod keeps its own package cache and export directory on an `emptyDir`. The writer that
+  accepted an export job tracks it.

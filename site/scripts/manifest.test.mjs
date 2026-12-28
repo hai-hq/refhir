@@ -53,7 +53,9 @@ test('every page written in site/ is in the sidebar, so none is an orphan', () =
     }
   };
   walk(root);
-  for (const slug of pages) assert.ok(sidebarSlugs.includes(slug), `${slug} is written in site/ but not in the sidebar`);
+  // The articles index is left out of the sidebar while there are no articles.
+  const listed = articleSlugs().length > 0 ? pages : pages.filter((slug) => slug !== 'docs/articles');
+  for (const slug of listed) assert.ok(sidebarSlugs.includes(slug), `${slug} is written in site/ but not in the sidebar`);
 });
 
 test('no slug appears in the sidebar twice', () => {

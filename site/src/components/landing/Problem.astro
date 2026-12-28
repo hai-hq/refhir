@@ -1,0 +1,44 @@
+---
+// The layer of code a team writes around a plain FHIR server, and the live query that replaces it.
+// docs/design.md ("Product thesis"): subscribe to the result of a query, not to change events.
+const layer = ['polling loop', 'Subscription handler', 'cache', 'refresh logic'];
+---
+
+<section class="section" id="problem" aria-labelledby="problem-title">
+  <div class="wrap">
+    <p class="kicker">The problem</p>
+    <h2 id="problem-title">Here is the trouble with a normal FHIR search.</h2>
+    <p class="intro">
+      A FHIR server answers your search once, and then it forgets that you asked. If a doctor stops a medication a
+      minute later, your screen keeps showing it. To catch changes like that, your team builds an extra layer of code
+      around the server. Every team builds that same layer, and then has to keep it working for as long as the product
+      lives.
+    </p>
+
+    <div class="stack">
+      <figure class="stack__card">
+        <figcaption class="stack__label">Today</figcaption>
+        <p class="stack__box">Your app</p>
+        <span class="stack__wire" aria-hidden="true"></span>
+        <div class="stack__layer">
+          <ul>
+            {layer.map((item) => <li>{item}</li>)}
+          </ul>
+          <p>Code you write, test, and keep</p>
+        </div>
+        <span class="stack__wire" aria-hidden="true"></span>
+        <p class="stack__box">FHIR server</p>
+      </figure>
+
+      <figure class="stack__card stack__card--live">
+        <figcaption class="stack__label">With ReFHIR</figcaption>
+        <div class="stack__body">
+          <p class="stack__box">Your app</p>
+          <p class="stack__live"><span class="stack__dot" aria-hidden="true"></span><span>live query</span></p>
+          <p class="stack__box stack__box--solid">ReFHIR</p>
+        </div>
+        <p class="stack__note">ReFHIR keeps the result current, so that whole layer goes away.</p>
+      </figure>
+    </div>
+  </div>
+</section>

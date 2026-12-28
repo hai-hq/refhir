@@ -41,7 +41,7 @@ not build them when it starts ([Configuration](configuration.md)).
 | `--batch n` | The number of resources in one commit | 10000 |
 | `--jobs n` | The number of files that are read and parsed at the same time | The number of cores, at most 8 |
 
-The import writes its progress to standard error every 5 seconds. At the end it writes the total
+The import writes its progress to standard error every 5 seconds. At the end, it writes the total
 number of resources and the rate to standard output.
 
 ## Rules
@@ -123,9 +123,9 @@ file.
 ## Speed
 
 - On Postgres, the import writes each commit with `COPY` and does not wait for the log to reach
-  the disk at each commit. At the end it runs `ANALYZE` on the document and index tables.
+  the disk at each commit. At the end, it runs `ANALYZE` on the document and index tables.
 - On Postgres, a role that row-level security binds cannot use `COPY`. That role writes with
   `INSERT` statements.
-- On SQLite, the import turns off `synchronous` and uses a larger page cache. At the end it
+- On SQLite, the import turns off `synchronous` and uses a larger page cache. At the end, it
   restores the settings and checkpoints the log.
 - The commits run one after another on one thread. Other threads read and parse the files.

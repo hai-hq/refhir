@@ -106,7 +106,7 @@ TypeScript client (`npm install @haihq/refhir`).
 | [Live sync protocol](docs/sync-protocol.md) | The `/sync` WebSocket, for client authors |
 | [MCP](docs/mcp.md) | Connect an AI client to `/mcp`, and [try a first query](docs/mcp-first-query.md) |
 | [SMART on FHIR](docs/smart.md) | Authorization, sign-in, [SMART support](docs/smart-compliance.md) |
-| [Rate limits, quotas, metering and audit](docs/governance.md) | Governing and recording access |
+| [Rate limits, quotas, metering, and audit](docs/governance.md) | Governing and recording access |
 | [Operations](docs/operations.md) | Health probes, Postgres and TLS, export jobs |
 | [Several processes](docs/clustering.md) | Failover and read replicas on one database |
 | [Production deployment](deploy/production.md) | Postgres, secrets, Helm, a reverse proxy |

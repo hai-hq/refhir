@@ -64,7 +64,7 @@ subscriber can see a batch half applied.
 
 - **The full result, every time.** A push is never a diff, and for one query the latest
   `QueryUpdated` wins.
-- **Membership, not just edits.** A resource that stops matching leaves the result. A resource that
+- **Membership changes too.** A resource that stops matching leaves the result. A resource that
   starts matching enters it. The sort order is part of the query, so it stays correct as data
   changes.
 - **Commits can be folded.** Every query invalidated since the last push is re-run and reported

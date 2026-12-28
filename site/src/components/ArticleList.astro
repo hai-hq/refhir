@@ -1,33 +1,26 @@
 ---
-// Every published article, newest first, for the articles index page. An article is any page in
-// src/content/docs/docs/articles/ other than the index.
-import { getCollection } from 'astro:content';
+// Every published article, newest first, for the articles index page.
+import { isoDate, publishedArticles, showDate } from '../lib/articles';
 
-import { isoDate, showDate } from '../lib/articles';
-
-const articles = (await getCollection('docs', (e) => e.id.startsWith('docs/articles/') && !e.data.draft)).sort(
-  (a, b) => (b.data.date?.getTime() ?? 0) - (a.data.date?.getTime() ?? 0) || a.id.localeCompare(b.id),
-);
+const articles = await publishedArticles();
 ---
 
-{
-  articles.length === 0 ? (
-    <p>No articles yet.</p>
-  ) : (
-    <ul class="articles not-content">
-      {articles.map((a) => (
-        <li>
-          <a href={`/${a.id}/`}>{a.data.title}</a>
+<ul class="articles not-content">
+  {
+    articles.map((a) => (
+      <li>
+        <a href={`/${a.id}/`}>{a.data.title}</a>
+        {a.data.date && (
           <p class="meta">
-            {a.data.author && <span>{a.data.author}</span>}
-            {a.data.date && <time datetime={isoDate(a.data.date)}>{showDate(a.data.date)}</time>}
+            {a.data.author && `${a.data.author}, `}
+            <time datetime={isoDate(a.data.date)}>{showDate(a.data.date)}</time>
           </p>
-          {a.data.description && <p>{a.data.description}</p>}
-        </li>
-      ))}
-    </ul>
-  )
-}
+        )}
+        {a.data.description && <p>{a.data.description}</p>}
+      </li>
+    ))
+  }
+</ul>
 
 <style>
   .articles {
@@ -51,14 +44,7 @@ const articles = (await getCollection('docs', (e) => e.id.startsWith('docs/artic
     color: var(--sl-color-gray-2);
   }
   .articles .meta {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 0 0.75rem;
     color: var(--sl-color-gray-3);
     font-size: var(--sl-text-sm);
-  }
-  .meta span + time::before {
-    content: '·';
-    margin-inline-end: 0.75rem;
   }
 </style>

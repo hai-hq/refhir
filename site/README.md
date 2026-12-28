@@ -55,6 +55,7 @@ behaviour as a fact. When a fix merges, update its pages in the same change:
    `date` (`2026-12-14`) and an `author`. That is all: the sidebar and the
    articles index (`/docs/articles/`) list articles newest first, and the date
    and author show under the title. `draft: true` keeps one out of the build.
+   While there is no article, the site has no Articles links and does not build the index.
 4. `npm test` checks that every synced page is in the sidebar and every sidebar slug has a page.
    The build fails on any link that does not resolve.
 
@@ -125,9 +126,9 @@ from `haihq.org/refhir` to this site.
   every docs page and no copy has MDX left in it; the release the docs pin is the one in
   `Cargo.toml`. See `CLAIMS.md`.
 - **`csp` fails** when `public/_headers` has no `'inline-script-hashes'` in its
-  `Content-Security-Policy`. The build replaces that word with the hashes of the inline scripts in
-  `dist/`. To load something new, such as a script or an image from another origin, add its source to
-  the policy in `public/_headers`.
+  `Content-Security-Policy`. The build replaces that placeholder with the hashes of the inline
+  scripts in `dist/`. To load something new, such as a script or an image from another origin, add
+  its source to the policy in `public/_headers`.
 - **The share image** is `docs/brand/og-image.png`. To change it, redesign it at 1200 by 630 and keep
   it under 600 KB; the check fails otherwise.
 - **A Node error** on Cloudflare usually means the project's Node version is older than 22.12. Set

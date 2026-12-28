@@ -1,6 +1,5 @@
 ---
-// Starlight's page title, plus a byline on pages that have a `date` (the articles): who wrote it and
-// when it was published.
+// Starlight's page title, plus a byline on pages that have a `date` (the articles).
 import Default from '@astrojs/starlight/components/PageTitle.astro';
 
 import { isoDate, showDate } from '../lib/articles';
@@ -12,7 +11,7 @@ const { date, author } = Astro.locals.starlightRoute.entry.data;
 {
   date && (
     <p class="byline">
-      {author && <span>{author}</span>}
+      {author && `${author}, `}
       <time datetime={isoDate(date)}>{showDate(date)}</time>
     </p>
   )
@@ -20,15 +19,8 @@ const { date, author } = Astro.locals.starlightRoute.entry.data;
 
 <style>
   .byline {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 0 0.75rem;
     margin-top: 0.5rem;
     color: var(--sl-color-gray-3);
     font-size: var(--sl-text-sm);
-  }
-  .byline span + time::before {
-    content: '·';
-    margin-inline-end: 0.75rem;
   }
 </style>

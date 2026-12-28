@@ -17,9 +17,10 @@ stands" section, the hero's facts line and feature strip, the "simulation" and "
 npm note and the agents note are all gone. That makes the "must not say" table below more important, not less:
 the page still must not claim certification, stable APIs, performance figures or a comparison with another FHIR
 server. The TypeScript client is on npm (`@haihq/refhir` 0.0.4 on 2026-11-27; `npm view @haihq/refhir version` shows the latest). The page
-carries its message in a terminal, two timelines, a comparison grid, an interactive demo, a figure and a loop,
-and keeps prose to a line or two per section, because nobody reads a wall of text on a landing page. Each
-claim below has a source.
+tells one story, one section at a time. It starts with the problem with a plain FHIR search, then shows how
+ReFHIR solves it. Next it compares live queries with Subscriptions, explains why they matter for agents, shows
+how to try ReFHIR, and lists what else the server has. A demo, two drawings, a figure, a table, and a loop carry
+the story, with a short paragraph in each section. Each claim below has a source.
 
 ## What the page must not say
 
@@ -38,21 +39,21 @@ claim below has a source.
 
 | Section | Claim | Source |
 |---|---|---|
-| Hero | FHIR is the standard way healthcare software shares patient data | hl7.org/fhir: "FHIR is a standard for health care data exchange, published by HL7" |
-| Hero | ReFHIR is an open-source FHIR server that keeps query results live: ask once, and the new answer arrives when the data changes | `README.md` (intro), `docs/design.md` ("Product thesis") |
-| Hero terminal | The five printed lines and what each change was (create Ann, create Bee, deactivate Ann, create Cho and Dee in one transaction). The reveal is staged and the card says it is output from the tutorial | `site/src/content/docs/docs/tutorial.mdx`, run against a live server |
-| Problem | A plain query shows the old list after the record changes; a live query updates at once. The times are an example | `docs/design.md` ("The problem") |
-| Playground | The simulation's four changes and what each panel shows; a transaction arrives as one step. The demo runs in the browser with example data and no server; the page no longer says so | `docs/design.md` ("Transaction consistency"), `docs/concepts/vs-subscriptions` |
-| Queries, not events | An event says something changed; a live query says what the answer is now | `docs/design.md`, `README.md` ("Queries, not events") |
-| Queries, not events | The grid: a plain query receives one answer; a Subscription sends a ping per matching record created or updated, nothing when a record stops matching, one per record in a transaction; a live query sends the whole answer each time and a transaction as one step. The rows are the tutorial's scenario | `docs/concepts/vs-subscriptions` (side-by-side table), `site/src/content/docs/docs/tutorial.mdx`, checked against a running server |
-| How it works | A write commits; only queries that read what it changed wake; each gets the whole new answer. The figure uses example queries | `docs/design.md` ("How a write becomes a live-query update"), `docs/sync-protocol.md` |
-| Run it, watch it | `git clone`, `docker compose up --build`; the image build downloads and prepares the FHIR packages, so the first start needs no network; the printed lines | `README.md` ("Quick start", read at build time), `docs/tutorial` run against a live server |
-
-| Run it, watch it | TypeScript, React, Go and raw `/sync` examples, read at build time | `README.md`, `clients/ts/README.md`, `clients/go/README.md` |
-| AI agents | The four-step loop, and that a write is refused if what it rests on changed; the printed lines | `docs/concepts/agents` (run against a live server), `docs/fhir-api.md` ("Writes that rest on what a query returned") |
+| Hero | Run a FHIR search once, and ReFHIR keeps its result current: the app gets each new answer without polling or refresh code | `README.md` (intro), `docs/design.md` ("Product thesis") |
+| Hero demo | The four changes and what each panel shows. The demo opens after the first change. A transaction arrives as one step. The demo runs in the browser with example data and no server; the page does not say so | `docs/design.md` ("Transaction consistency"), `docs/concepts/vs-subscriptions` |
+| The problem | A plain search answers once; to see changes, a team builds polling, Subscription handling, a cache and refresh logic around the server | `docs/design.md` ("Product thesis"), `README.md` ("Queries, not events") |
+| How it works | ReFHIR remembers what a live query read; a write runs again only the queries it could change, and each gets the whole new result. The figure uses example queries | `docs/design.md` ("How a write becomes a live-query update"), `docs/sync-protocol.md` |
+| How it works | A transaction Bundle reaches a subscriber all at once, never in part | `docs/sync-protocol.md` ("Transactions") |
+| How it works | A REST read after a write waits until a replica has that write | `README.md` ("What is in it", Live sync) |
+| Compare | ReFHIR supports FHIR Subscriptions. A Subscription says that something changed, so the app searches again; a live query sends the whole new answer | `README.md` ("What is in it", "Queries, not events"), `docs/design.md` |
+| Compare | The table: a Subscription sends a ping per matching record created or updated, nothing when a record stops matching, one per record in a transaction; a live query sends the whole answer each time and a transaction as one step. The rows are the tutorial's scenario | `docs/concepts/vs-subscriptions` (side-by-side table), `site/src/content/docs/docs/tutorial.mdx`, checked against a running server |
+| Build with it | `git clone`, `docker compose up --build`; the image build downloads and prepares the FHIR packages, so the first start needs no network | `README.md` ("Quick start", read at build time) |
+| Build with it | TypeScript, React, Go and raw `/sync` examples, read at build time | `README.md`, `clients/ts/README.md`, `clients/go/README.md` |
+| AI agents | The four-step loop, and that a write is refused if what it rests on changed, so the agent can look again; the printed lines | `docs/concepts/agents` (run against a live server), `docs/fhir-api.md` ("Writes that rest on what a query returned") |
 | AI agents | AI clients connect over MCP at `/mcp`; the link to the first-query page | `docs/mcp.md` ("Connecting"), `docs/mcp-first-query.md` (run against a live server) |
-| Features | R4, search, transactions, `$everything`, `$export`, GraphQL, Subscriptions, SMART 2.2, validation, SDC, SQLite or Postgres with TLS and forward-only migrations, Docker, Helm, binary, health probes, standby and replicas, audit trail, metering, every version kept | `README.md` ("What is in it"), `docs/fhir-api.md`, `docs/clustering.md`, `docs/governance.md`, `docs/migrations.md`, `docs/design.md` |
-| Closing | Open source under Apache-2.0, from HAIHQ, a nonprofit | `LICENSE`, haihq.org |
+| What is inside | R4, search, transactions, `$everything`, `$export`, GraphQL, Subscriptions, SMART 2.2, validation, SDC, SQLite or Postgres with TLS and forward-only migrations, Docker, Helm, binary, health probes, standby and replicas, audit trail, metering, every version kept | `README.md` ("What is in it"), `docs/fhir-api.md`, `docs/clustering.md`, `docs/governance.md`, `docs/migrations.md`, `docs/design.md` |
+| What is inside | The literal names under the tiles: `4.0.1`, `_has _include _revinclude`, `batch transaction`, `$export`, `rest-hook websocket`, `_history vread`, `$validate` | `README.md` ("What is in it"), `docs/fhir-api.md` |
+| What is inside | Software that already speaks FHIR can use ReFHIR as well | `docs/fhir-api.md` |
 | Footer | Copyright line and the FHIR trademark sentence | `NOTICE`, `README.md` (License) |
 
 ## Search and sharing metadata

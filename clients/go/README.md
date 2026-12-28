@@ -31,9 +31,9 @@ cd clients/go
 go run ./cmd/seed -url http://127.0.0.1:8080
 ```
 
-The data names its own ids, so each resource is sent as `PUT [type]/[id]`; the server must be started with `--update-as-create`.
+The data names its own ids, so the script sends each resource as `PUT [type]/[id]`. The server must be started with `--update-as-create`.
 
-Default `-dir` resolves `fixtures/mock-fhir/library` from the repo root or `../../fixtures/mock-fhir/library` when run from `clients/go`.
+Default `-dir` resolves `fixtures/mock-fhir/library` from the repo root, or `../../fixtures/mock-fhir/library` when run from `clients/go`.
 
 | Flag | Meaning |
 |------|---------|
@@ -107,14 +107,14 @@ The server assigns the id of every resource it creates and ignores one in the bo
 | Piece | Role |
 |--------|------|
 | `Client` | One WebSocket session to `/sync` |
-| `Watch` | Subscription to a read-only operation; `Latest` and `Next` |
-| `Mutate` | One write operation; waits for `MutationResponse` |
+| `Watch` | Subscription to a read-only operation, with `Latest` and `Next` |
+| `Mutate` | One write operation. It waits for `MutationResponse` |
 
 Reads and searches go through **watch**. Creates, updates, deletes, and transaction bundles go through **mutate**. Both use the same socket, so a watch on `Patient/search` updates when a `Patient/update` on that session (or another connection) commits.
 
 FHIR REST CRUD is not duplicated on HTTP in this client. Use `Metadata` and `Do` when you need a single HTTP round trip without a subscription.
 
-Resources are **JSON** (`json.RawMessage`). There are no generated R4 structs; types match whatever packages the server installed.
+Resources are **JSON** (`json.RawMessage`). There are no generated R4 structs. Types match whatever packages the server installed.
 
 ## Connecting
 
@@ -134,7 +134,7 @@ refhir.Dial(ctx, baseURL, refhir.Bearer(accessToken))
 
 `Bearer` sets `Authorization` on the WebSocket upgrade and on `Metadata` / `Do`, always to the same token.
 
-A token that expires (a gateway's five-minute OAuth tokens, say) is given as a source instead:
+Give a token that expires as a source instead (for example, a gateway's five-minute OAuth tokens):
 
 ```go
 refhir.Dial(ctx, baseURL, refhir.WithTokenSource(func(ctx context.Context) (string, error) {
@@ -142,7 +142,7 @@ refhir.Dial(ctx, baseURL, refhir.WithTokenSource(func(ctx context.Context) (stri
 }))
 ```
 
-`WithTokenSource` is asked for the first upgrade, for every redial and for every `Do` / `Metadata` call, so a session can outlive any one token. It runs on the session's goroutine and on callers of `Do`, so it must be safe for that. See [Reconnect](#reconnect) for what the client does when the server refuses a token.
+The client calls the `WithTokenSource` function for the first upgrade, for every redial, and for every `Do` / `Metadata` call. A session can therefore outlive any one token. It runs on the session's goroutine and on callers of `Do`, so it must be safe for that. See [Reconnect](#reconnect) for what the client does when the server refuses a token.
 
 ```go
 refhir.Dial(ctx, baseURL, refhir.WithReadYourWrites(false)) // default: on
@@ -160,7 +160,7 @@ refhir.Dial(ctx, baseURL, refhir.WithHTTPClient(httpClient))
 refhir.Dial(ctx, "http://refhir:8080", refhir.WithInsecureTransport())
 ```
 
-`WithInsecureTransport` allows `http://` and `ws://` to a host that is not loopback. Use it only on a network that you trust: the token and the data cross the network unencrypted.
+`WithInsecureTransport` allows `http://` and `ws://` to a host that is not loopback. Use it only on a network that you trust. The token and the data cross the network unencrypted.
 
 Always call `Close` when finished. It tears down watches and the background session loop.
 
@@ -224,10 +224,10 @@ bundle, err := client.Transaction(ctx, transactionBundleJSON)
 
 ### Writes that rest on a live query
 
-Every write takes `WriteOption`s last. `Assume` makes the write rest on what live queries returned:
-the server refuses it if any of their results has changed by the time it commits, even when the
-change is a resource that newly matches, which `ifMatch` cannot catch. Take the assumption with
-`Watch.Assumption` when the decision is made, from the result it is made on:
+Every write takes `WriteOption`s last. `Assume` makes the write rest on what live queries returned.
+The server refuses the write if any of their results has changed by the time it commits. This
+holds even when the change is a resource that newly matches, which `ifMatch` cannot catch. Take
+the assumption with `Watch.Assumption` when the decision is made, from the result it is made on:
 
 ```go
 allergies, err := client.Search(ctx, "AllergyIntolerance", map[string]string{"patient": "Patient/123"})
@@ -262,7 +262,7 @@ result, err := client.Mutate(ctx, "Patient/update", map[string]any{
 })
 ```
 
-Paths are `{ResourceType}/{operation}` for any type the server catalog includes, for example `Patient/create`, `Observation/search`, `Bundle/transaction`.
+Paths are `{ResourceType}/{operation}` for any type the server catalog includes, for example `Patient/create`, `Observation/search`, and `Bundle/transaction`.
 
 ### Operation arguments
 
@@ -281,7 +281,7 @@ Subscribed paths must be read-only. Subscribing to a write operation yields `Que
 
 ### Errors
 
-A live query the server stopped answering fails `Watch.Next` (or the `Watch` call, if its first run failed) with a `*refhir.QueryError`. `Message` is plain text whose wording is not a contract; switch on `Code`, the FHIR IssueType the server gave:
+A live query the server stopped answering fails `Watch.Next` (or the `Watch` call, if its first run failed) with a `*refhir.QueryError`. `Message` is plain text whose wording is not a contract. Switch on `Code`, the FHIR IssueType the server gave:
 
 ```go
 var failed *refhir.QueryError
@@ -290,7 +290,7 @@ if errors.As(err, &failed) && failed.Code == refhir.CodeDeleted {
 }
 ```
 
-The codes are `CodeDeleted` (a watched resource was deleted, the usual cause), `CodeNotFound`, `CodeForbidden` (scopes), `CodeThrottled` (a rate limit), `CodeTooCostly` (a cap, such as the number of live queries), `CodeInvalid`, `CodeTransient` and `CodeException`. `Code` is empty for a server that sends none. The query is over once it has failed: call `Watch` again to watch again. The codes are listed in [the protocol](../../docs/sync-protocol.md#query-failure-codes).
+The codes are `CodeDeleted` (a watched resource was deleted, the usual cause), `CodeNotFound`, `CodeForbidden` (scopes), `CodeThrottled` (a rate limit), `CodeTooCostly` (a cap, such as the number of live queries), `CodeInvalid`, `CodeTransient`, and `CodeException`. `Code` is empty for a server that sends none. The query is over once it has failed. To watch again, call `Watch` again. The codes are listed in [the protocol](../../docs/sync-protocol.md#query-failure-codes).
 
 Failed mutations return `*refhir.OutcomeError`. `Outcome` is the full `OperationOutcome` JSON from the server. The error message holds only its first 256 bytes.
 
@@ -320,42 +320,42 @@ Against a replica, a read right after a write could be served before the replica
 - `X-Refhir-Commit-Ts` on every REST response (`Do`, `Metadata`)
 - `ts` on every successful `/sync` `MutationResponse` (`Create`, `Update`, `Delete`, `Transaction`, `Mutate`)
 
-and sends it as `X-Refhir-Min-Ts` on every later REST request. The server holds the read until it has caught up to that timestamp, or forwards it to the primary. The timestamp only moves up; a stale response never lowers it.
+The client sends it as `X-Refhir-Min-Ts` on every later REST request. The server holds the read until it has caught up to that timestamp, or forwards it to the primary. The timestamp only moves up. A stale response never lowers it.
 
 ```go
 ts := client.LastCommitTs() // 0 until the server has reported one
 ```
 
-This is on by default. `WithReadYourWrites(false)` stops the header from being sent; `LastCommitTs` still tracks. Watches are not affected: they follow committed state over `/sync`.
+This is on by default. `WithReadYourWrites(false)` stops the header from being sent. `LastCommitTs` still tracks. Watches are not affected. They follow committed state over `/sync`.
 
 ## Reconnect
 
 If the WebSocket drops or the server sends `FatalError`, the client dials again and resumes the connection. It sends `Resume` with the last version it saw and every live `Watch`. The server sends only the results that changed while the client was away. When the server cannot resume, the client resets its query-set version to `0` and sends **Add** for every live `Watch`.
 
 - A `Watch` whose result changed gets the new result through `Next` (or `Latest` after that). A `Watch` whose result did not change gets nothing new.
-- **In-flight mutations are not retried.** They fail with `refhir.ErrDisconnected`, which means "in doubt": the write may have been applied, so check before sending a create again.
-- **A mutation is never held until the redial and sent then.** While the client has no socket, `Mutate` fails at once with `refhir.ErrNotSent`: nothing was written, so it is safe to try again once `client.Connected()` is true. A call whose `ctx` ends while the client dials again is not sent when the connection returns, whether a `Mutate` or a `Watch`. A `Watch` made during the redial waits and is added after it.
+- **In-flight mutations are not retried.** They fail with `refhir.ErrDisconnected`, which means "in doubt". The write may have been applied. Check before you send a create again.
+- **A mutation is never held until the redial and sent then.** While the client has no socket, `Mutate` fails at once with `refhir.ErrNotSent`. Nothing was written, so it is safe to try again once `client.Connected()` is true. A `Mutate` or a `Watch` whose `ctx` ends while the client dials again is not sent when the connection returns. A `Watch` made during the redial waits and is added after it.
 
 The client sends a ping every 25 seconds. If the pong does not come in 10 seconds, the client closes the socket and dials again. Each dial has a 10-second timeout. After a failed dial, the client waits a random time before it dials again. The longest possible wait doubles after each failure, up to 30 seconds.
 
 After a reconnect, `Latest` of every `Watch` is the current committed state, or a newer result follows. The protocol side is in [Reconnect and recovery](../../docs/sync-protocol.md#reconnect-and-recovery).
 
-**A refused upgrade, and renewing the token.** The server ends a socket whose token expired or was revoked, so a long-lived session needs a new token at the redial. With `WithTokenSource` the client asks the source for each dial. If the server answers HTTP 401, it asks the source once more and dials again before giving up, since the source may have renewed the token in the meantime; the watches stay open and see the new result, as after any drop. A second 401, or a source that returns the very token just refused, ends the session, as does HTTP 403 at once, since the token will not work if asked again: every `Watch` and `Mutate` returns a `*refhir.UpgradeError` (`Status`, `RetryAfter`), as does `Dial` if the first upgrade is refused. With `Bearer` the client has only the one token, so a 401 at a redial ends the session. An error from the source is not final: the redial tries again after the backoff, and `Dial` returns it. Any other refusal is retried after the longer of the backoff and the server's `Retry-After` (at most a minute). The protocol side is in [Renewing a token](../../docs/sync-protocol.md#renewing-a-token).
+**A refused upgrade, and renewing the token.** The server ends a socket whose token expired or was revoked. A long-lived session therefore needs a new token at the redial. With `WithTokenSource`, the client asks the source for each dial. If the server answers HTTP 401, the client asks the source once more and dials again before it gives up. The source may have renewed the token in the meantime. The watches stay open and see the new result, as after any drop. A second 401, or a source that returns the same token that the server refused, ends the session. HTTP 403 ends it at once, because asking again does not make the token work. Every `Watch` and `Mutate` then returns a `*refhir.UpgradeError` (`Status`, `RetryAfter`). `Dial` returns one too if the first upgrade is refused. With `Bearer`, the client has only the one token, so a 401 at a redial ends the session. An error from the source is not final. The redial tries again after the backoff, and `Dial` returns it. Any other refusal is retried after the longer of the backoff and the server's `Retry-After` (at most a minute). The protocol side is in [Renewing a token](../../docs/sync-protocol.md#renewing-a-token).
 
 ## Auth (SMART)
 
-When the server runs with `--smart`, complete the SMART App Launch code+PKCE flow (or `POST /oauth/register` with `--smart-dcr-token`, then `client_credentials`), then:
+When the server runs with `--smart`, complete the SMART App Launch code+PKCE flow. Alternatively, use `POST /oauth/register` with `--smart-dcr-token`, then `client_credentials`. Then dial with the token:
 
 ```go
 client, err := refhir.Dial(ctx, baseURL, refhir.Bearer(token))
 ```
 
-Dial without a token is rejected on protected routes.
+The server rejects a dial without a token on protected routes.
 
 ## Protocol (summary)
 
-Client → server: `ModifyQuerySet` (add/remove queries), `Mutation` (writes).  
-Server → client: `Transition` (query results), `MutationResponse`, `FatalError`.
+Client → server: `ModifyQuerySet` (add/remove queries) and `Mutation` (writes).  
+Server → client: `Transition` (query results), `MutationResponse`, and `FatalError`.
 
 Operation names use the `udfPath` field, for example `Patient/search`, not REST URLs.
 
