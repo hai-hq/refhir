@@ -439,6 +439,10 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   (8 patients, 7,224 Observations), it decodes 476 of the 24,378.
 - **A chain compares the type of a reference, not only its id.** A chain that found `Patient/1` also
   matched a reference to `Group/1`. Now it matches `Patient/1` only.
+- **A Subscription's `$websocket` needs the scope for every type its criteria reach.** Opening one is
+  a `403` unless the token may search, without a query limit, the type of the criteria and the types
+  behind each `_has` and chain, as for a token that writes the Subscription. See
+  [Subscriptions](docs/fhir-api.md#subscriptions).
 
 ### Security
 

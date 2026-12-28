@@ -85,6 +85,7 @@ pub use run::{
     stamp_stored_json, RunError, RunResult, CONTROL_ARGS, MAX_OCC_FAILURES, PROVENANCE,
 };
 pub use scopes::{narrow_scopes, scope_allows, ResourceScope};
+pub use sdc::criteria_within_scopes;
 pub use search::{
     add_param, definitions_stamp, join_repeated, resource_in_compartment, take_search_work,
     Criteria, SortOrder, Work as SearchWork, AND, DEFAULT_COUNT, HANDLING, PATIENT_COMPARTMENT,

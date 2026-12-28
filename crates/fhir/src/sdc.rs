@@ -236,9 +236,8 @@ fn subscribed_type(subscription: &Value) -> &str {
 /// Validate a completed QuestionnaireResponse before it is stored.
 /// An archiver stores the body unchanged.
 /// A Subscription sends whatever matches its criteria to its endpoint, so the token that writes
-/// one must be allowed to search all of what it matches: the type, and the types its criteria
-/// reach through `_has` and chains. A token limited to one patient, or to part of a type, may
-/// not write one, since what is sent is not limited the same way.
+/// one must be allowed to search all of that ([`criteria_within_scopes`]). A token limited to one
+/// patient may not write one, since what is sent is not limited the same way.
 fn subscription_within_scopes(
     catalog: &Catalog,
     args: &Value,
@@ -256,6 +255,18 @@ fn subscription_within_scopes(
         .get("criteria")
         .and_then(|value| value.as_str())
         .unwrap_or("");
+    criteria_within_scopes(catalog, &scopes, criteria)
+}
+
+/// Refuse unless `scopes` allow search of all that a Subscription's `criteria` match: the type, and
+/// the types reached through `_has` and chains, since which resources match says what those hold.
+/// A scope with a query allows only part of a type, so it does not do. Asked of the token that
+/// writes a Subscription and of the one that opens its `$websocket`.
+pub fn criteria_within_scopes(
+    catalog: &Catalog,
+    scopes: &[String],
+    criteria: &str,
+) -> Result<(), FhirError> {
     let (type_name, query) = criteria.split_once('?').unwrap_or((criteria, ""));
     let type_name = type_name.trim_start_matches('/');
     if type_name.is_empty() {
@@ -270,10 +281,10 @@ fn subscription_within_scopes(
         )?);
     }
     for type_name in types {
-        if crate::scopes::reach(&scopes, &type_name, "search")? != crate::scopes::Reach::All {
+        if crate::scopes::reach(scopes, &type_name, "search")? != crate::scopes::Reach::All {
             return Err(FhirError::Forbidden(format!(
                 "scope allows search of only some {type_name} resources, and a Subscription \
-                 would be sent all of what it matches"
+                 is sent all of what it matches"
             )));
         }
     }

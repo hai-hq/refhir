@@ -1250,14 +1250,15 @@ Notifications that wait to be sent, or to be tried again, are held **in memory**
 a restart drops them. The stored `status` and `error` are in the database and survive it. (Only
 [`$export`](operations.md#export-jobs) jobs are durable.)
 
-**`websocket`.** `GET /{type}/{id}/$websocket` upgrades to a WebSocket, where `{id}` is the id of
-a Subscription with a `websocket` channel. For each matching create or update the server sends the
+**`websocket`.** `GET /{type}/{id}/$websocket` upgrades to a WebSocket, where `{id}` is the id of a
+Subscription with a `websocket` channel. For each matching create or update the server sends the
 resource as a raw JSON text frame. There is no handshake (R4's `bind` and `bound` messages are not
-implemented) and frames from the client are ignored. The route does not check that `{id}` names a
-Subscription or that `{type}` is right, and keeps one socket per id: a second connection for the
-same id replaces the first, which is closed. A notification made while no socket is connected is
-lost. A client that is more than 1024 notifications behind when the server makes more is
-disconnected. Delivery does not wait for a slow client. `status` never changes for this channel, since there is no delivery to fail.
+implemented) and frames from the client are ignored. The route is a `404` unless `{type}` is
+`Subscription` and `{id}` names one. With SMART it is a `403` unless the token may search all that
+the criteria reach, as for a token that writes a Subscription. One Subscription can have several
+sockets. A notification made while no socket is connected is lost. A client that is more than 1024
+notifications behind when the server makes more is disconnected. Delivery does not wait for a slow
+client. `status` never changes for this channel, since there is no delivery to fail.
 
 R5 topic-based Subscriptions (`SubscriptionTopic`) are not supported.
 
