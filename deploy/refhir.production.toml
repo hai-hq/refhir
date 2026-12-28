@@ -10,7 +10,8 @@ public_url = "https://refhir.example.com/fhir"
 # Reverse proxies in front of this server (load balancer, ingress). Behind one, every client
 # looks like the proxy unless this is set, and per-address limits and the audit trail then
 # record the proxy's address for everyone. See deploy/production.md.
-trusted_proxy_hops = 1
+# To use it, set both settings. The server refuses hops without peers on a non-loopback bind.
+# trusted_proxy_hops = 1
 # The networks the proxies connect from, so that X-Forwarded-For is believed only from them and
 # not from a client that reaches the server directly. Set it to your ingress or load balancer's
 # range (the pod network, for an in-cluster ingress); see deploy/production.md.
@@ -18,7 +19,8 @@ trusted_proxy_hops = 1
 
 [database]
 kind = "postgres"
-# Prefer REFHIR_POSTGRES_URL in Kubernetes instead of inline credentials.
+# Prefer REFHIR_POSTGRES_URL (or REFHIR_POSTGRES_URL_FILE) instead of inline credentials. A file
+# that holds a password must not be readable by other users: run chmod 600 on it.
 # verify-full checks the server certificate and its host name against the CA in sslrootcert.
 # `sslmode=require` alone encrypts but trusts anyone who answers.
 postgres_url = "postgresql://refhir:CHANGE_ME@postgres:5432/refhir?sslmode=verify-full&sslrootcert=/etc/refhir-pg-tls/ca.crt"
@@ -44,6 +46,7 @@ enabled = true
 # REFHIR_SMART_DCR_TOKEN
 # REFHIR_SMART_CONFIDENTIAL_SECRET
 # REFHIR_OIDC_CLIENT_SECRET
+# REFHIR_SIGNING_KEY_PASSPHRASE (encrypts the signing key; the server refuses to start without it)
 
 # Users sign in at your OpenID Connect provider (Keycloak, Okta, Entra ID, Auth0, ...).
 # Register this redirect URI there: <public_url>/oauth/oidc/callback

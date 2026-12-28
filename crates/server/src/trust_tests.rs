@@ -502,7 +502,8 @@ async fn a_token_without_write_scope_writes_nothing() {
         .send(Message::Text(
             json!({"type": "Mutation", "requestId": 1, "udfPath": "Patient/create",
                    "args": {"resource": patient("pat-new")}})
-            .to_string(),
+            .to_string()
+            .into(),
         ))
         .await
         .unwrap();

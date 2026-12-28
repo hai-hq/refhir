@@ -17,6 +17,7 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
+use futures_util::StreamExt as _;
 use refhir_types::Timestamp;
 use serde_json::{json, Value};
 
@@ -534,14 +535,32 @@ pub(crate) async fn forward(
             request.send_bytes(&body)
         };
         // A 4xx or 5xx from the primary is still its answer.
-        match result {
-            Ok(response) | Err(ureq::Error::Status(_, response)) => Ok(response),
-            Err(err) => Err(err.to_string()),
+        let response = match result {
+            Ok(response) | Err(ureq::Error::Status(_, response)) => response,
+            Err(err) => return Err(err.to_string()),
+        };
+        let status = response.status();
+        let mut headers = HeaderMap::new();
+        for name in response.headers_names() {
+            if is_hop_by_hop(&name.to_ascii_lowercase()) {
+                continue;
+            }
+            let Ok(header) = HeaderName::from_bytes(name.as_bytes()) else {
+                continue;
+            };
+            for value in response.all(&name) {
+                if let Ok(value) = HeaderValue::from_str(value) {
+                    headers.append(header.clone(), value);
+                }
+            }
         }
+        let (first, rest) = read_head(response.into_reader())
+            .map_err(|err| format!("reading the primary's response: {err}"))?;
+        Ok((status, headers, first, rest))
     })
     .await;
-    let response = match outcome {
-        Ok(Ok(response)) => response,
+    let (status, headers, first, rest) = match outcome {
+        Ok(Ok(answer)) => answer,
         Ok(Err(message)) => return bad_gateway(&message),
         Err(_) => return bad_gateway("forwarding task stopped"),
     };
@@ -549,33 +568,48 @@ pub(crate) async fn forward(
     if let Some(scope) = &scope {
         scope.mark_forwarded();
     }
-    let status = StatusCode::from_u16(response.status()).unwrap_or(StatusCode::BAD_GATEWAY);
-    let mut headers = HeaderMap::new();
-    for name in response.headers_names() {
-        if is_hop_by_hop(&name.to_ascii_lowercase()) {
-            continue;
-        }
-        let Ok(header) = HeaderName::from_bytes(name.as_bytes()) else {
-            continue;
-        };
-        for value in response.all(&name) {
-            if let Ok(value) = HeaderValue::from_str(value) {
-                headers.append(header.clone(), value);
-            }
-        }
-    }
-    let mut bytes = Vec::new();
-    {
-        use std::io::Read;
-        let mut reader = response.into_reader();
-        if let Err(err) = reader.read_to_end(&mut bytes) {
-            return bad_gateway(&format!("reading the primary's response: {err}"));
-        }
-    }
-    let mut out = Response::new(Body::from(bytes));
+    let status = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
+    let body = match rest {
+        None => Body::from(first),
+        // A large answer, such as an export file, is sent on as it is read.
+        Some(rest) => Body::from_stream(
+            futures_util::stream::once(std::future::ready(Ok(Bytes::from(first))))
+                .chain(crate::jobs::read_stream(rest)),
+        ),
+    };
+    let mut out = Response::new(body);
     *out.status_mut() = status;
     *out.headers_mut() = headers;
     out
+}
+
+/// The most of a forwarded answer read before it is sent on.
+const FORWARD_HEAD: usize = 256 * 1024;
+
+type Reader = Box<dyn std::io::Read + Send>;
+
+/// Up to [`FORWARD_HEAD`] bytes of `reader`, and the reader when there is more.
+fn read_head(reader: Reader) -> std::io::Result<(Vec<u8>, Option<Reader>)> {
+    use std::io::Read as _;
+    let mut head = Vec::new();
+    let mut limited = reader.take(FORWARD_HEAD as u64);
+    limited.read_to_end(&mut head)?;
+    let mut reader = limited.into_inner();
+    if head.len() < FORWARD_HEAD {
+        return Ok((head, None));
+    }
+    let mut probe = [0_u8; 1];
+    loop {
+        match reader.read(&mut probe) {
+            Ok(0) => return Ok((head, None)),
+            Ok(_) => {
+                head.push(probe[0]);
+                return Ok((head, Some(reader)));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(err),
+        }
+    }
 }
 
 /// `http://host:port` becomes `ws://host:port/sync`.
@@ -607,4 +641,29 @@ fn bad_gateway(message: &str) -> Response {
         .to_string(),
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_forwarded_answer_is_read_whole_only_when_it_is_short() {
+        let short = vec![7_u8; 1000];
+        let (head, rest) = read_head(Box::new(std::io::Cursor::new(short.clone()))).unwrap();
+        assert_eq!(head, short);
+        assert!(rest.is_none());
+
+        let exact = vec![1_u8; FORWARD_HEAD];
+        let (head, rest) = read_head(Box::new(std::io::Cursor::new(exact.clone()))).unwrap();
+        assert_eq!(head, exact);
+        assert!(rest.is_none());
+
+        let long: Vec<u8> = (0..FORWARD_HEAD * 3).map(|index| index as u8).collect();
+        let (mut head, rest) = read_head(Box::new(std::io::Cursor::new(long.clone()))).unwrap();
+        assert!(head.len() <= FORWARD_HEAD + 1);
+        let mut rest = rest.expect("the rest is streamed");
+        std::io::Read::read_to_end(&mut rest, &mut head).unwrap();
+        assert_eq!(head, long);
+    }
 }

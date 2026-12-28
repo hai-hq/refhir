@@ -236,5 +236,5 @@ fn has_matches(
         modifier,
         value.as_str(),
     );
-    Ok(has_set_by_search(tx, catalog, model, other, asked)?.contains(id))
+    Ok(has_set_by_search(tx, catalog, model, other, asked, None)?.contains(id))
 }

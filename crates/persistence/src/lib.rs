@@ -10,7 +10,10 @@ mod version;
 pub mod migrate;
 pub mod work;
 
-pub use pool::{Pool, PoolGuard, PoolStats};
+pub use pool::{
+    checkout_timeout, statement_timeout, Pool, PoolGuard, PoolStats, DEFAULT_CHECKOUT_TIMEOUT,
+    DEFAULT_STATEMENT_TIMEOUT,
+};
 pub use version::compare_versions;
 
 use std::collections::HashMap;
@@ -96,6 +99,22 @@ pub struct DocumentLogEntry {
 impl DocumentLogEntry {
     pub fn deleted(&self) -> bool {
         self.value.is_none()
+    }
+}
+
+/// Which tables a page of the document log holds (`PersistenceReader::load_documents_page`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LogFilter<'a> {
+    /// Only this table.
+    pub only: Option<&'a TabletId>,
+    /// Every table but this one.
+    pub except: Option<&'a TabletId>,
+}
+
+impl LogFilter<'_> {
+    pub fn keeps(&self, tablet: &TabletId) -> bool {
+        self.only.is_none_or(|only| only == tablet)
+            && self.except.is_none_or(|except| except != tablet)
     }
 }
 
@@ -266,6 +285,20 @@ pub enum PersistError {
     /// A newer writer holds the lease. Nothing was written, and this process must stop
     /// writing: it is a stale primary.
     Fenced(String),
+    /// No connection was free in time. Nothing was read or written, and a retry may succeed.
+    Unavailable(String),
+}
+
+impl PersistError {
+    /// What a client may be told. The text of the error, which can hold the database's own
+    /// message and the names of its tables, is for the log.
+    pub fn client_message(&self) -> &'static str {
+        match self {
+            PersistError::Unavailable(_) => "The database is busy. Retry the request.",
+            PersistError::Fenced(_) => "This server is no longer the primary.",
+            PersistError::Definite(_) | PersistError::Uncertain(_) => "The database failed.",
+        }
+    }
 }
 
 impl std::fmt::Display for PersistError {
@@ -274,6 +307,7 @@ impl std::fmt::Display for PersistError {
             PersistError::Definite(msg) => write!(f, "{msg}"),
             PersistError::Uncertain(msg) => write!(f, "uncertain persistence write: {msg}"),
             PersistError::Fenced(msg) => write!(f, "fenced by a newer writer: {msg}"),
+            PersistError::Unavailable(msg) => write!(f, "database unavailable: {msg}"),
         }
     }
 }
@@ -358,6 +392,41 @@ pub trait PersistenceReader: Send + Sync {
         id: &DocumentId,
         snapshot: Timestamp,
     ) -> Result<Vec<DocumentLogEntry>, PersistError>;
+
+    /// A page of `document_history`, newest first: `limit` revisions after the first `offset`.
+    fn document_history_page(
+        &self,
+        id: &DocumentId,
+        snapshot: Timestamp,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Vec<DocumentLogEntry>, PersistError> {
+        Ok(self
+            .document_history(id, snapshot)?
+            .into_iter()
+            .skip(offset)
+            .take(limit)
+            .collect())
+    }
+
+    /// A page of the document log in `range`, newest first (by `ts`, then table, then id): the
+    /// rows `filter` keeps, `limit` of them after the first `offset`. A backend with an index on
+    /// (table, ts) reads only the page.
+    fn load_documents_page(
+        &self,
+        range: TimestampRange,
+        filter: LogFilter<'_>,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Vec<DocumentLogEntry>, PersistError> {
+        Ok(self
+            .load_documents(range, Order::Desc)?
+            .into_iter()
+            .filter(|row| filter.keeps(&row.id.tablet))
+            .skip(offset)
+            .take(limit)
+            .collect())
+    }
 
     /// Latest index row per key with `ts <= read_timestamp`, skipping tombstones,
     /// joined to the document written in the same commit.
@@ -4577,6 +4646,101 @@ pub mod conformance {
             .unwrap()
             .unwrap();
         assert_eq!(total, 1, "two keys of one document count once");
+    }
+
+    /// `load_documents_page` and `document_history_page` give the rows that filtering and paging
+    /// `load_documents` and `document_history` gives, for any table filter, offset and limit, with
+    /// several documents in one commit. Writes timestamps after any the database holds.
+    pub fn exercise_log_pages(p: &dyn Persistence) {
+        let base = p.max_ts().unwrap().map_or(0, |ts| ts.as_u64()) + 1;
+        let at = |n: u64| Timestamp::from_u64(base + n).unwrap();
+        let a = TabletId::new("pages_a");
+        let b = TabletId::new("pages_b");
+        for commit in 0..6u64 {
+            let mut documents = Vec::new();
+            for (tablet, name) in [(&a, "x"), (&b, "y"), (&a, "z")] {
+                if commit % 2 == 1 && name == "y" {
+                    continue;
+                }
+                documents.push(DocumentLogEntry {
+                    ts: at(commit),
+                    id: DocumentId::new(tablet.clone(), name.as_bytes()),
+                    value: (commit != 4 || name != "x").then(|| format!("{{\"n\":{commit}}}")),
+                    prev_ts: commit.checked_sub(1).map(at),
+                });
+            }
+            p.write(&documents, &[], ConflictStrategy::Error)
+                .expect("write");
+        }
+        let range = |from: u64, to: u64| TimestampRange {
+            start_inclusive: at(from),
+            end_exclusive: at(to),
+        };
+        let summary = |rows: Vec<DocumentLogEntry>| -> Vec<(u64, String, String, bool)> {
+            rows.into_iter()
+                .map(|row| {
+                    (
+                        row.ts.as_u64() - base,
+                        row.id.tablet.as_str().to_string(),
+                        row.id.id_str().unwrap().to_string(),
+                        row.deleted(),
+                    )
+                })
+                .collect()
+        };
+        let filters = [
+            LogFilter::default(),
+            LogFilter {
+                only: Some(&a),
+                except: None,
+            },
+            LogFilter {
+                only: None,
+                except: Some(&a),
+            },
+            LogFilter {
+                only: Some(&a),
+                except: Some(&a),
+            },
+        ];
+        for (from, to) in [(0, 6), (2, 5), (5, 6), (6, 9)] {
+            let all = p.load_documents(range(from, to), Order::Desc).unwrap();
+            for filter in filters {
+                let kept: Vec<DocumentLogEntry> = all
+                    .iter()
+                    .filter(|row| filter.keeps(&row.id.tablet))
+                    .cloned()
+                    .collect();
+                for offset in [0usize, 1, 2, 5, 40] {
+                    for limit in [0usize, 1, 3, 100, usize::MAX] {
+                        let expected: Vec<DocumentLogEntry> =
+                            kept.iter().skip(offset).take(limit).cloned().collect();
+                        let page = p
+                            .load_documents_page(range(from, to), filter, offset, limit)
+                            .unwrap();
+                        assert_eq!(
+                            summary(page),
+                            summary(expected),
+                            "{from}..{to} {filter:?} from {offset}, {limit}"
+                        );
+                    }
+                }
+            }
+        }
+        let x = DocumentId::new(a.clone(), b"x".as_slice());
+        for snapshot in [0, 3, 5, 9] {
+            let whole = p.document_history(&x, at(snapshot)).unwrap();
+            for offset in [0usize, 1, 4, 10] {
+                for limit in [0usize, 1, 2, 100] {
+                    let page = p
+                        .document_history_page(&x, at(snapshot), offset, limit)
+                        .unwrap();
+                    let expected: Vec<DocumentLogEntry> =
+                        whole.iter().skip(offset).take(limit).cloned().collect();
+                    assert_eq!(page, expected, "at {snapshot} from {offset}, {limit}");
+                }
+            }
+        }
     }
 
     /// `index_sizes` answers for each range in the order asked, never past the limit, at least the

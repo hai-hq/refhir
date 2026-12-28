@@ -17,14 +17,14 @@ const (
 	headerMinTs = "X-Refhir-Min-Ts"
 )
 
-// HTTPError is a non-2xx REST response. Body is the raw response.
+// HTTPError is a non-2xx REST response. Body is the full raw response. Error shortens it.
 type HTTPError struct {
 	Status int
 	Body   []byte
 }
 
 func (e *HTTPError) Error() string {
-	return fmt.Sprintf("refhir: HTTP %d: %s", e.Status, e.Body)
+	return fmt.Sprintf("refhir: HTTP %d: %s", e.Status, clip(e.Body))
 }
 
 // Metadata fetches GET /metadata.

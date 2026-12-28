@@ -1,5 +1,4 @@
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 
 use regex::Regex;
 use serde_json::Value as Json;
@@ -200,39 +199,102 @@ fn builtin(code: &str) -> Option<&'static str> {
 
 /// Whether `text` matches `pattern`; a pattern that does not compile lets anything through.
 ///
-/// A pattern is compiled once and kept: there is one for each primitive type, and compiling them
-/// for every value was most of what validating a resource cost (a bundle of a thousand Slots
-/// spent seconds in it).
+/// The patterns of the common types are checked without a regex, and the others are compiled
+/// once for each thread, so a write takes no lock and hashes no pattern for each primitive.
 fn regex_match(pattern: &str, text: &str) -> bool {
-    /// More distinct patterns than this is a catalog with many of its own; they are compiled again.
-    const KEPT: usize = 256;
-    // Kept behind an `Arc`: a clone of a `Regex` starts with no matching caches of its own.
-    static COMPILED: OnceLock<Mutex<HashMap<String, Option<Arc<Regex>>>>> = OnceLock::new();
-    let compiled = COMPILED.get_or_init(Mutex::default);
-    let known = compiled
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .get(pattern)
-        .cloned();
-    let regex = match known {
-        Some(regex) => regex,
-        None => {
-            let regex = Regex::new(pattern).ok().map(Arc::new);
-            let mut kept = compiled
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if kept.len() >= KEPT {
-                kept.clear();
-            }
-            kept.insert(pattern.to_string(), regex.clone());
-            regex
+    match pattern {
+        r#"^[\s\S]+$"# => !text.is_empty(),
+        r#"^[\s\S]*$"# => true,
+        r"^\S*$" => !text.chars().any(char::is_whitespace),
+        r"^[^\s]+( [^\s]+)*$" => is_code(text),
+        r"^[A-Za-z0-9\-\.]{1,64}$" => {
+            (1..=64).contains(&text.len())
+                && text
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'.')
         }
-    };
-    regex.is_none_or(|regex| regex.is_match(text))
+        _ => compiled(pattern).is_none_or(|regex| regex.is_match(text)),
+    }
+}
+
+/// `^[^\s]+( [^\s]+)*$`: words with one space between each.
+fn is_code(text: &str) -> bool {
+    !text.is_empty()
+        && !text.starts_with(' ')
+        && !text.ends_with(' ')
+        && !text.contains("  ")
+        && text.chars().all(|ch| ch == ' ' || !ch.is_whitespace())
+}
+
+/// More distinct patterns than this is a catalog with many of its own; they are compiled again.
+const KEPT: usize = 64;
+
+thread_local! {
+    // Kept behind an `Arc`: a clone of a `Regex` starts with no matching caches of its own.
+    static COMPILED: std::cell::RefCell<Vec<(String, Option<Arc<Regex>>)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// `pattern` compiled, from this thread's cache when it was compiled before.
+fn compiled(pattern: &str) -> Option<Arc<Regex>> {
+    COMPILED.with(|kept| {
+        if let Some((_, regex)) = kept.borrow().iter().find(|(known, _)| known == pattern) {
+            return regex.clone();
+        }
+        let regex = Regex::new(pattern).ok().map(Arc::new);
+        let mut kept = kept.borrow_mut();
+        if kept.len() >= KEPT {
+            kept.clear();
+        }
+        kept.push((pattern.to_string(), regex.clone()));
+        regex
+    })
 }
 
 pub fn compiled_regex_ok(pattern: &str) -> bool {
     static _LOCK: OnceLock<()> = OnceLock::new();
     let _ = _LOCK;
     Regex::new(pattern).is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{builtin, compiled, regex_match};
+
+    #[test]
+    fn the_patterns_checked_without_a_regex_agree_with_the_regex() {
+        let samples = [
+            "",
+            " ",
+            "a",
+            "a b",
+            "a  b",
+            " a",
+            "a ",
+            "a\tb",
+            "a\nb",
+            "\u{a0}",
+            "x\u{2003}y",
+            "abc-1.2",
+            "a_b",
+            "é",
+            "#frag",
+            "http://x.org/a b",
+        ];
+        let long = "a".repeat(65);
+        let patterns = ["string", "id", "code", "uri"]
+            .map(|code| builtin(code).unwrap())
+            .into_iter()
+            .chain([r#"^[\s\S]*$"#]);
+        for pattern in patterns {
+            let regex = compiled(pattern).unwrap();
+            for text in samples.iter().copied().chain([long.as_str(), &long[1..]]) {
+                assert_eq!(
+                    regex_match(pattern, text),
+                    regex.is_match(text),
+                    "{pattern} {text:?}"
+                );
+            }
+        }
+    }
 }

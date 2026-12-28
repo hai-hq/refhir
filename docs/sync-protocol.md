@@ -33,9 +33,10 @@ The URL is the server origin with the path `/sync`: `ws://host:port/sync`, or `w
 The server reads a bearer token from the HTTP upgrade request, in this order:
 
 1. The header `Authorization: Bearer <token>`. The prefix is case-sensitive.
-2. The query parameter `access_token=<token>`, percent-decoded.
+2. The header `Sec-WebSocket-Protocol`, as an entry `refhir.bearer.<token>`.
+3. The query parameter `access_token=<token>`, percent-decoded.
 
-The Go client and the TypeScript client on Node send the header. The TypeScript client in a browser sends the query parameter, because the browser WebSocket API cannot set headers. A token in a URL can end up in proxy logs; the server redacts `access_token` in its own request logs.
+The Go client and the TypeScript client on Node send the header. A browser WebSocket cannot set headers. In a browser, send the subprotocols `refhir.sync` and `refhir.bearer.<token>`, and the server selects `refhir.sync`. A token in a URL can end up in proxy logs, so use the query parameter only when you cannot send a subprotocol. The server redacts `access_token` in its own request logs, and it never logs `Sec-WebSocket-Protocol`.
 
 The token is checked when the socket opens, and only when the server runs with `--smart`. It is checked again while the socket is open (see [Token lifetime](#token-lifetime)).
 
@@ -46,7 +47,7 @@ The token is checked when the socket opens, and only when the server runs with `
 | SMART on, unknown, expired, or scopeless token | HTTP 401 (`unknown token`, `token expired`, `token has no scopes`). |
 | SMART on, valid token | The upgrade succeeds. The token's scopes are copied into the connection. |
 
-A 401 carries a `WWW-Authenticate` header and an `OperationOutcome` body. No WebSocket exists after a refused upgrade, so none of the messages below apply. Rate limits can refuse an upgrade with HTTP 429; see [Limits](#limits-and-rate-limiting). The server does not check the `Origin` header.
+A 401 carries a `WWW-Authenticate` header and an `OperationOutcome` body. No WebSocket exists after a refused upgrade, so none of the messages below apply. Rate limits can refuse an upgrade with HTTP 429; see [Limits](#limits-and-rate-limiting). The server refuses an upgrade with HTTP 403 when the `Origin` header is from a site that is not this server or a registered client. A loopback origin and the origin of `public_url` are this server. An origin equal to the `Host` header is this server only when that host is the host of `public_url`, a loopback name, or an IP address. This stops DNS rebinding. A request with no `Origin`, such as one from a native client, is accepted. The same check applies to `Subscription/[id]/$websocket` and to `/mcp`.
 
 With SMART on, scopes are checked per message, not at the upgrade. A token that may open the socket can still be refused every operation.
 
@@ -507,7 +508,7 @@ The server sends no pings and sets no idle timeout, and neither shipped client s
 A replica serves `/sync` like a primary, using the process roles described in [Several processes on one database](clustering.md).
 
 - **Queries** run against the replica's own snapshot. They are invalidated when the replica applies a commit that the primary made, so a live query on a replica trails the primary by the replica's refresh lag.
-- **Mutations** are tried locally. When the commit fails because the process is read-only and `--primary-url` is set, the replica opens a new WebSocket to the primary's `/sync` for that one mutation, sends it with the caller's bearer token as an `Authorization` header (taken from the header or the query parameter), and relays the primary's `MutationResponse` unchanged. The primary applies the same scopes and limits and audits the message as its own. The replica connects with a 10 s timeout and waits up to 120 s for the answer.
+- **Mutations** are tried locally. When the commit fails because the process is read-only and `--primary-url` is set, the replica sends the mutation to the primary's `/sync` and relays the primary's `MutationResponse` unchanged. Each client socket has one WebSocket to the primary. The replica opens it for the first mutation that goes there, uses it for the mutations after that, and closes it after 30 s with no mutation or when the client socket ends. The replica sends the caller's bearer token as an `Authorization` header (taken from the header or the query parameter). The primary applies the same scopes and limits and audits each message as its own. The replica connects with a 10 s timeout and waits up to 120 s for each answer.
 - **Before it relays the answer,** the replica waits up to 500 ms for its own snapshot to reach the commit's `ts`. A live query on the replica then reflects the write by the time the caller hears of it. If the wait times out the response is sent anyway.
 - **Failures:** with no `--primary-url`, the mutation fails with code `transient` and `this server is a read-only replica; send writes to the primary`. If the primary cannot be reached, it fails with code `transient` and `could not reach the primary: ...`. Both have `ts: null`.
 - **`Bundle/batch`** is sent to the primary when it has an entry that is not a read, like any other write. A batch of reads is answered by the replica. (Each entry of a batch commits on its own, so a replica that ran one itself would refuse its writes entry by entry inside a successful response.)

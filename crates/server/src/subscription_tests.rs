@@ -199,7 +199,8 @@ async fn late_delivery_goes_by_what_the_subscription_asked_at_the_commit_and_whe
     put(&app, person("last", false, "Last")).await;
     drop(held);
 
-    assert_eq!(ids(&up_to(new, "last").await), ["before", "last"]);
+    // What was matched under the old criteria and endpoint is not sent to the new one.
+    assert_eq!(ids(&up_to(new, "last").await), ["last"]);
     assert_eq!(ids(&up_to(made, "last").await), ["after", "last"]);
     let stray: Vec<String> = old.try_iter().collect();
     assert!(stray.is_empty(), "{stray:?}");
@@ -403,15 +404,14 @@ async fn a_receiver_that_falls_far_behind_is_told_of_everything_in_order() {
     put(&app, person("p1", true, "First")).await;
     delivery.matched().await;
     assert!(delivery.is_behind());
-    // Matched again, each version is still judged as it was, and by the criteria there were.
+    // Matched again, each version is still judged as it was.
     put(&app, person("p1", false, "Second")).await;
     put(&app, person("p2", true, "Gone")).await;
     delete(&app, "/Patient/p2").await;
-    put(&app, subscription("sub-slow", "Patient?name=wanted", port)).await;
     put(&app, person("p3", true, "Other")).await;
     put(&app, person("last", false, "Wanted")).await;
     delivery.matched().await;
-    expected.extend(["p1", "p2", "last"].map(String::from));
+    expected.extend(["p1", "p2", "p3"].map(String::from));
     delivery.hold_sending(false);
     delivery.caught_up().await;
 
@@ -451,4 +451,56 @@ async fn a_subscription_that_is_turned_off_is_not_sent_what_waited_for_it() {
     delivery.caught_up().await;
     let told: Vec<Value> = requests.try_iter().map(|request| body(&request)).collect();
     assert_eq!(ids(&told), ["p2"], "{told:?}");
+}
+
+#[tokio::test]
+async fn an_archiving_server_refuses_a_subscription_to_questionnaire_responses() {
+    let (db, catalog, store) = crate::tests::subscription_parts();
+    let app = crate::app_with(
+        db,
+        catalog,
+        store,
+        crate::ServerConfig {
+            sdc_archiver: true,
+            ..Default::default()
+        },
+    );
+    for (criteria, expected) in [
+        (
+            "QuestionnaireResponse?status=completed",
+            StatusCode::BAD_REQUEST,
+        ),
+        ("Patient", StatusCode::CREATED),
+    ] {
+        let subscription = json!({"resourceType": "Subscription", "status": "requested",
+            "criteria": criteria, "channel": {"type": "websocket"}});
+        let made = send(&app, "POST", "/Subscription", Some(subscription), None).await;
+        assert_eq!(made.status, expected, "{criteria}: {}", made.body);
+        if expected == StatusCode::BAD_REQUEST {
+            assert!(made.body.to_string().contains("archives"), "{}", made.body);
+        }
+    }
+}
+
+#[tokio::test]
+async fn with_no_subscription_delivery_reads_no_commit_until_one_is_written() {
+    let (app, delivery) = probed_subscription_app();
+    put(&app, person("first", true, "One")).await;
+    delivery.matched().await;
+    let reads = delivery.commit_reads();
+    for index in 0..3 {
+        put(&app, person(&format!("p{index}"), true, "More")).await;
+        delivery.matched().await;
+    }
+    assert_eq!(
+        delivery.commit_reads(),
+        reads,
+        "commits read with nothing to match"
+    );
+
+    let (port, requests) = hook_receiver("200 OK");
+    put(&app, subscription("all", "Patient", port)).await;
+    put(&app, person("after", true, "Last")).await;
+    let seen = up_to(requests, "after").await;
+    assert_eq!(ids(&seen), ["after"]);
 }

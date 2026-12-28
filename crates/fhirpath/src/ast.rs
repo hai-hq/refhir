@@ -2,6 +2,124 @@ use rust_decimal::Decimal;
 
 use crate::value::Temporal;
 
+macro_rules! functions {
+    ($($variant:ident = $name:literal,)*) => {
+        /// A function an expression calls, resolved from its name when the expression is parsed.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum Func {
+            $($variant,)*
+            /// A name this evaluator does not know: a call to it fails when it is evaluated.
+            Unknown,
+        }
+
+        impl Func {
+            pub fn of(name: &str) -> Self {
+                match name {
+                    $($name => Self::$variant,)*
+                    _ => Self::Unknown,
+                }
+            }
+        }
+    };
+}
+
+functions! {
+    Where = "where",
+    Select = "select",
+    Repeat = "repeat",
+    All = "all",
+    Exists = "exists",
+    Aggregate = "aggregate",
+    Iif = "iif",
+    Trace = "trace",
+    Sort = "sort",
+    Is = "is",
+    As = "as",
+    Empty = "empty",
+    Count = "count",
+    Not = "not",
+    First = "first",
+    Last = "last",
+    Tail = "tail",
+    Single = "single",
+    Skip = "skip",
+    Take = "take",
+    Distinct = "distinct",
+    IsDistinct = "isDistinct",
+    Combine = "combine",
+    Intersect = "intersect",
+    Exclude = "exclude",
+    SubsetOf = "subsetOf",
+    SupersetOf = "supersetOf",
+    AllTrue = "allTrue",
+    AnyTrue = "anyTrue",
+    AllFalse = "allFalse",
+    AnyFalse = "anyFalse",
+    OfType = "ofType",
+    Extension = "extension",
+    HasValue = "hasValue",
+    HtmlChecks = "htmlChecks",
+    Resolve = "resolve",
+    MemberOf = "memberOf",
+    Weight = "weight",
+    Ordinal = "ordinal",
+    Sum = "sum",
+    Avg = "avg",
+    Min = "min",
+    Max = "max",
+    Type = "type",
+    Children = "children",
+    Descendants = "descendants",
+    Today = "today",
+    Now = "now",
+    TimeOfDay = "timeOfDay",
+    ToString = "toString",
+    ToInteger = "toInteger",
+    ToDecimal = "toDecimal",
+    ToBoolean = "toBoolean",
+    ToDate = "toDate",
+    ToDateTime = "toDateTime",
+    ToTime = "toTime",
+    ToQuantity = "toQuantity",
+    ConvertsToString = "convertsToString",
+    ConvertsToInteger = "convertsToInteger",
+    ConvertsToDecimal = "convertsToDecimal",
+    ConvertsToBoolean = "convertsToBoolean",
+    ConvertsToDate = "convertsToDate",
+    ConvertsToDateTime = "convertsToDateTime",
+    ConvertsToTime = "convertsToTime",
+    ConvertsToQuantity = "convertsToQuantity",
+    Union = "union",
+    ConformsTo = "conformsTo",
+    Length = "length",
+    Upper = "upper",
+    Lower = "lower",
+    ToChars = "toChars",
+    IndexOf = "indexOf",
+    Substring = "substring",
+    StartsWith = "startsWith",
+    EndsWith = "endsWith",
+    Contains = "contains",
+    Replace = "replace",
+    Matches = "matches",
+    MatchesFull = "matchesFull",
+    ReplaceMatches = "replaceMatches",
+    Abs = "abs",
+    Ceiling = "ceiling",
+    Floor = "floor",
+    Truncate = "truncate",
+    Round = "round",
+    Sqrt = "sqrt",
+    Exp = "exp",
+    Ln = "ln",
+    Log = "log",
+    Power = "power",
+    LowBoundary = "lowBoundary",
+    HighBoundary = "highBoundary",
+    Precision = "precision",
+    Comparable = "comparable",
+}
+
 #[derive(Clone, Debug)]
 pub enum Expr {
     Empty,
@@ -24,6 +142,7 @@ pub enum Expr {
     Call {
         focus: Option<Box<Expr>>,
         name: String,
+        func: Func,
         args: Vec<Expr>,
     },
     Unary(UnaryOp, Box<Expr>),
@@ -75,7 +194,9 @@ impl Expr {
     pub fn depends_on_host(&self) -> bool {
         match self {
             Self::Variable(_) => true,
-            Self::Call { name, focus, args } => {
+            Self::Call {
+                name, focus, args, ..
+            } => {
                 crate::host::HOST_FUNCTIONS.contains(&name.as_str())
                     || focus.as_ref().is_some_and(|focus| focus.depends_on_host())
                     || args.iter().any(|arg| arg.depends_on_host())
@@ -102,6 +223,13 @@ impl Expr {
             }
             _ => vec![self],
         }
+    }
+
+    /// `a | b | c` from its operands, grouped as the parser groups them. `None` for no operand.
+    pub fn union_of(operands: impl IntoIterator<Item = Expr>) -> Option<Expr> {
+        operands
+            .into_iter()
+            .reduce(|left, right| Self::binary(BinOp::Union, left, right))
     }
 
     /// The name an expression reads from: `Observation` in `Observation.subject.where(..)`.
@@ -136,8 +264,9 @@ impl Expr {
     pub fn resolve_filter(&self) -> Option<(&Expr, &str)> {
         let Self::Call {
             focus: Some(focus),
-            name,
+            func,
             args,
+            ..
         } = self
         else {
             return None;
@@ -147,9 +276,9 @@ impl Expr {
         };
         let resolves = matches!(
             subject.as_ref(),
-            Self::Call { focus: None, name, args } if name == "resolve" && args.is_empty()
+            Self::Call { focus: None, func: Func::Resolve, args, .. } if args.is_empty()
         );
-        (name == "where" && resolves).then_some((focus.as_ref(), type_name.as_str()))
+        (*func == Func::Where && resolves).then_some((focus.as_ref(), type_name.as_str()))
     }
 
     /// Whether evaluating this can never fail when the host is not strict, and gives at most one
@@ -180,11 +309,13 @@ impl Expr {
             | Self::Total
             | Self::Ident(_) => true,
             Self::Member(focus, _) => focus.lenient_total(),
-            Self::Call { focus, name, args } => {
+            Self::Call {
+                focus, func, args, ..
+            } => {
                 args.is_empty()
                     && matches!(
-                        name.as_str(),
-                        "count" | "empty" | "exists" | "hasValue" | "children"
+                        func,
+                        Func::Count | Func::Empty | Func::Exists | Func::HasValue | Func::Children
                     )
                     && focus.as_ref().is_none_or(|focus| focus.lenient_total())
             }
@@ -221,9 +352,12 @@ impl Expr {
             | Self::Time(_)
             | Self::Quantity(..)
             | Self::IndexVar => true,
-            Self::Call { name, args, .. } => {
+            Self::Call { func, args, .. } => {
                 args.is_empty()
-                    && matches!(name.as_str(), "count" | "empty" | "exists" | "hasValue")
+                    && matches!(
+                        func,
+                        Func::Count | Func::Empty | Func::Exists | Func::HasValue
+                    )
             }
             Self::Binary(op, ..) => matches!(
                 op,

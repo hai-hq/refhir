@@ -723,6 +723,16 @@ fn guarded() -> axum::Router {
             );
             smart.install_token("reader", &["user/*.read"], None);
             smart.install_token(
+                "resubmitter",
+                &["user/Claim.cs", "user/ClaimResponse.c"],
+                None,
+            );
+            smart.install_token(
+                "resubmitter-who-reads",
+                &["user/Claim.cs", "user/ClaimResponse.crs"],
+                None,
+            );
+            smart.install_token(
                 "patient",
                 &["patient/*.read", "patient/*.write"],
                 Some("billed"),
@@ -1813,5 +1823,35 @@ async fn a_fraction_that_is_only_shown_needs_no_base_price() {
     assert!(
         components[0].get("amount").is_none(),
         "no price to take a fraction of"
+    );
+}
+
+#[tokio::test]
+async fn a_repeated_submission_answers_only_a_token_that_may_read_the_response() {
+    let submission = |key: &str| {
+        let mut claim = claim("claim");
+        claim["identifier"] = json!([{"system": "http://example.org/resubmitted", "value": key}]);
+        // Not Patient/billed, whose claims another test on this server counts.
+        claim["patient"] = json!({"reference": "Patient/put-patient"});
+        parameters(
+            json!({"resourceType": "Bundle", "type": "transaction", "entry": [
+                {"resource": claim, "request": {"method": "POST", "url": "Claim",
+                    "ifNoneExist": format!("identifier=http://example.org/resubmitted|{key}")}}
+            ]}),
+        )
+    };
+    let (status, body) = submit_as("resubmitter", "Claim", submission("hidden")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = submit_as("resubmitter", "Claim", submission("hidden")).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(issues(&body).contains("not readable"), "{body}");
+
+    let (status, first) = submit_as("resubmitter-who-reads", "Claim", submission("shown")).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    let (status, again) = submit_as("resubmitter-who-reads", "Claim", submission("shown")).await;
+    assert_eq!(status, StatusCode::OK, "{again}");
+    assert_eq!(
+        again["entry"][0]["resource"]["id"],
+        first["entry"][0]["resource"]["id"]
     );
 }

@@ -1118,7 +1118,9 @@ fn mutate_over_sync(host: &Host, tenant: &str, path: &str, args: Value) -> Value
     let (mut socket, _) = tungstenite::connect(url).expect("open /sync");
     socket
         .send(tungstenite::Message::Text(
-            json!({"type": "Mutation", "requestId": 1, "udfPath": path, "args": args}).to_string(),
+            json!({"type": "Mutation", "requestId": 1, "udfPath": path, "args": args})
+                .to_string()
+                .into(),
         ))
         .unwrap();
     loop {

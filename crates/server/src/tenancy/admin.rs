@@ -332,16 +332,17 @@ pub trait TenantAdmin: Send + Sync {
 pub(super) fn routes() -> Router<Arc<TenantHost>> {
     Router::new()
         .route("/tenants", get(list).post(create))
-        .route("/tenants/:name", get(read).patch(update).delete(remove))
-        .route("/tenants/:name/restore", post(restore))
+        .route("/tenants/{name}", get(read).patch(update).delete(remove))
+        .route("/tenants/{name}/restore", post(restore))
         .route(
-            "/tenants/:name/health-cards/rotate",
+            "/tenants/{name}/health-cards/rotate",
             post(rotate_health_cards),
         )
         .route("/metrics", get(metrics))
 }
 
-/// Whether the request carries the admin token, compared in constant time.
+/// Whether the request carries the admin token, compared in constant time. A wrong one is counted
+/// against its address, as at the admin API, and an address with too many is not checked.
 pub(super) fn holds_admin_token(host: &TenantHost, headers: &HeaderMap) -> bool {
     let Some(expected) = host
         .config
@@ -351,17 +352,88 @@ pub(super) fn holds_admin_token(host: &TenantHost, headers: &HeaderMap) -> bool 
     else {
         return false;
     };
-    token_matches(headers, expected)
+    if !headers.contains_key(header::AUTHORIZATION) {
+        return false;
+    }
+    let address = peer_key();
+    if admin_failures_recent(host, &address) >= ADMIN_FAILURES_PER_MINUTE {
+        return false;
+    }
+    if token_matches(headers, expected) {
+        return true;
+    }
+    note_admin_failure(host, address);
+    false
 }
 
-/// How many wrong admin tokens the process takes in a minute. Past that, every admin request is
+/// How many wrong admin tokens one address may send in a minute. Past that, its admin requests are
 /// refused with 429 until the minute is over, the right token too, so guessing it gets nowhere.
+/// Other addresses are not affected.
 const ADMIN_FAILURES_PER_MINUTE: usize = 60;
 
-fn admin_failures_recent(host: &TenantHost) -> usize {
+/// Addresses whose wrong tokens are counted one by one; past it they share one count.
+const ADMIN_FAILURE_ADDRESSES: usize = 4_096;
+
+tokio::task_local! {
+    /// The address of the connection the admin request came on.
+    static PEER: Option<std::net::IpAddr>;
+}
+
+/// Note the connection's address for the admin API and `/healthz`.
+pub(super) async fn remember_peer(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let peer = request
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|info| crate::governance::unmapped(info.0.ip()));
+    PEER.scope(peer, next.run(request)).await
+}
+
+fn peer() -> Option<std::net::IpAddr> {
+    PEER.try_with(|peer| *peer).ok().flatten()
+}
+
+fn peer_key() -> String {
+    crate::governance::ip_key(peer())
+}
+
+fn admin_failures_recent(host: &TenantHost, address: &str) -> usize {
     let mut failures = host.admin_failures.lock().expect("admin failures");
-    failures.retain(|at| at.elapsed() < std::time::Duration::from_secs(60));
-    failures.len()
+    let minute = std::time::Duration::from_secs(60);
+    let Some(times) = failures.get_mut(address) else {
+        return 0;
+    };
+    times.retain(|at| at.elapsed() < minute);
+    let count = times.len();
+    if count == 0 {
+        failures.remove(address);
+    }
+    count
+}
+
+fn note_admin_failure(host: &TenantHost, address: String) {
+    let mut failures = host.admin_failures.lock().expect("admin failures");
+    let minute = std::time::Duration::from_secs(60);
+    let address = if failures.contains_key(&address) || failures.len() < ADMIN_FAILURE_ADDRESSES {
+        address
+    } else {
+        failures.retain(|_, times| times.iter().any(|at| at.elapsed() < minute));
+        if failures.len() < ADMIN_FAILURE_ADDRESSES {
+            address
+        } else {
+            "overflow".to_string()
+        }
+    };
+    tracing::warn!(
+        remote = %peer().map_or_else(|| "unknown".to_string(), |ip| ip.to_string()),
+        "admin request with a missing or wrong token"
+    );
+    failures
+        .entry(address)
+        .or_default()
+        .push(std::time::Instant::now());
 }
 
 /// The admin token, compared in constant time; `None` when the request may go on.
@@ -378,10 +450,11 @@ fn refuse_unauthenticated(host: &TenantHost, headers: &HeaderMap) -> Option<Resp
              REFHIR_ADMIN_TOKEN)",
         )));
     };
-    if admin_failures_recent(host) >= ADMIN_FAILURES_PER_MINUTE {
+    let address = peer_key();
+    if admin_failures_recent(host, &address) >= ADMIN_FAILURES_PER_MINUTE {
         let mut response = error(&AdminError::new(
             StatusCode::TOO_MANY_REQUESTS,
-            "too many wrong admin tokens; try again in a minute",
+            "too many wrong admin tokens from this address; try again in a minute",
         ));
         response
             .headers_mut()
@@ -391,11 +464,7 @@ fn refuse_unauthenticated(host: &TenantHost, headers: &HeaderMap) -> Option<Resp
     if token_matches(headers, expected) {
         return None;
     }
-    host.admin_failures
-        .lock()
-        .expect("admin failures")
-        .push(std::time::Instant::now());
-    tracing::warn!("admin API request with a missing or wrong token");
+    note_admin_failure(host, address);
     let mut response = error(&AdminError::new(
         StatusCode::UNAUTHORIZED,
         "the admin API needs the admin token as a bearer token",
@@ -963,9 +1032,25 @@ fn with_served(host: &TenantHost, mut tenant: Value) -> Value {
 async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, AdminError> + Send + 'static,
 ) -> Result<T, AdminError> {
-    tokio::task::spawn_blocking(work)
-        .await
-        .unwrap_or_else(|_| Err(AdminError::internal("the admin task stopped")))
+    let address = peer();
+    tokio::task::spawn_blocking(move || {
+        BLOCKING_PEER.set(address);
+        let done = work();
+        BLOCKING_PEER.set(None);
+        done
+    })
+    .await
+    .unwrap_or_else(|_| Err(AdminError::internal("the admin task stopped")))
+}
+
+thread_local! {
+    static BLOCKING_PEER: std::cell::Cell<Option<std::net::IpAddr>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// The address the admin request being served came from, for its audit row.
+pub fn admin_peer() -> Option<std::net::IpAddr> {
+    peer().or_else(|| BLOCKING_PEER.get())
 }
 
 fn reply(status: StatusCode, body: Value) -> Response {

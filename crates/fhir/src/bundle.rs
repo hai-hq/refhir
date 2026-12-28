@@ -724,6 +724,23 @@ fn replace_urns(value: &mut Value, assigned: &std::collections::BTreeMap<String,
     }
 }
 
+/// The most bytes of response entries one batch holds. The entries after that are not run.
+pub const MAX_BATCH_RESPONSE: usize = 64 * 1024 * 1024;
+
+/// Counts what is written to it.
+struct Counter(usize);
+
+impl std::io::Write for Counter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 += bytes.len();
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 pub fn batch(
     db: &refhir_database::Database,
     catalog: &Catalog,
@@ -744,16 +761,31 @@ pub fn batch(
     let mut last = db.latest_ts();
     let mut wrote = false;
     let mut writes = Vec::new();
+    let mut size = Counter(0);
     for entry in entries {
-        match batch_entry(db, catalog, args, entry) {
+        if size.0 > MAX_BATCH_RESPONSE {
+            response.push(json!({
+                "response": {
+                    "status": "400 Bad Request",
+                    "outcome": operation_outcome(
+                        "too-costly",
+                        &format!("not run: the response is past {MAX_BATCH_RESPONSE} bytes"),
+                    )
+                }
+            }));
+            continue;
+        }
+        let value = match batch_entry(db, catalog, args, entry) {
             Ok(result) => {
                 wrote |= result.wrote;
                 last = result.ts;
                 writes.extend(result.writes);
-                response.push(result.value);
+                result.value
             }
-            Err(err) => response.push(batch_failure(&err)),
-        }
+            Err(err) => batch_failure(&err),
+        };
+        let _ = serde_json::to_writer(&mut size, &value);
+        response.push(value);
     }
     Ok(crate::run::RunResult {
         value: json!({

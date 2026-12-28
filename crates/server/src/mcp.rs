@@ -318,18 +318,42 @@ impl RpcError {
     }
 }
 
+/// Without a token, a page that rebinds its own name to this server could reach it. Its `Host`
+/// is its own name, which is not this server's.
+fn foreign_host(
+    app: &AppState,
+    headers: &HeaderMap,
+    query: Option<&str>,
+    known: bool,
+) -> Option<Response> {
+    if known || crate::auth::enforced(app, headers, query) {
+        return None;
+    }
+    let host = headers.get(header::HOST)?;
+    match host.to_str() {
+        Ok(host) if crate::auth::host_is_ours(app, host) => None,
+        _ => Some(crate::http::forbidden_response(
+            "this request's Host is not this server's: set public_url to the address clients use",
+        )),
+    }
+}
+
 /// `POST /mcp`: one JSON-RPC message from the client.
 pub(crate) async fn post(
     State(app): State<AppState>,
     headers: HeaderMap,
     RawQuery(query): RawQuery,
     auth: Option<Extension<SyncSession>>,
+    known: Option<Extension<crate::tenancy::KnownHost>>,
     body: Bytes,
 ) -> Response {
     if !app.config.mcp.enabled {
         return StatusCode::NOT_FOUND.into_response();
     }
-    if let Some(refusal) = check_origin(&headers) {
+    if let Some(refusal) = crate::http::foreign_browser(&app, &headers).await {
+        return refusal;
+    }
+    if let Some(refusal) = foreign_host(&app, &headers, query.as_deref(), known.is_some()) {
         return refusal;
     }
     let auth = match caller(&app, &headers, query.as_deref(), auth) {
@@ -389,11 +413,15 @@ pub(crate) async fn get(
     headers: HeaderMap,
     RawQuery(query): RawQuery,
     auth: Option<Extension<SyncSession>>,
+    known: Option<Extension<crate::tenancy::KnownHost>>,
 ) -> Response {
     if !app.config.mcp.enabled {
         return StatusCode::NOT_FOUND.into_response();
     }
-    if let Some(refusal) = check_origin(&headers) {
+    if let Some(refusal) = crate::http::foreign_browser(&app, &headers).await {
+        return refusal;
+    }
+    if let Some(refusal) = foreign_host(&app, &headers, query.as_deref(), known.is_some()) {
         return refusal;
     }
     if let Err(response) = caller(&app, &headers, query.as_deref(), auth) {
@@ -458,9 +486,16 @@ pub(crate) async fn delete(
     headers: HeaderMap,
     RawQuery(query): RawQuery,
     auth: Option<Extension<SyncSession>>,
+    known: Option<Extension<crate::tenancy::KnownHost>>,
 ) -> Response {
     if !app.config.mcp.enabled {
         return StatusCode::NOT_FOUND.into_response();
+    }
+    if let Some(refusal) = crate::http::foreign_browser(&app, &headers).await {
+        return refusal;
+    }
+    if let Some(refusal) = foreign_host(&app, &headers, query.as_deref(), known.is_some()) {
+        return refusal;
     }
     if let Err(response) = caller(&app, &headers, query.as_deref(), auth) {
         return response;
@@ -546,24 +581,6 @@ fn caller(
             StatusCode::UNAUTHORIZED.into_response(),
         )),
     }
-}
-
-/// A page another site opened must not reach a server on this machine through the browser (DNS
-/// rebinding): a request that says where it comes from is let in only from this server's own
-/// address.
-fn check_origin(headers: &HeaderMap) -> Option<Response> {
-    let origin = headers.get(header::ORIGIN)?.to_str().ok()?;
-    let host = headers
-        .get(header::HOST)
-        .and_then(|value| value.to_str().ok());
-    let origin_host = origin
-        .split_once("://")
-        .map(|(_, rest)| rest)
-        .unwrap_or(origin);
-    if Some(origin_host) == host {
-        return None;
-    }
-    Some((StatusCode::FORBIDDEN, "origin not allowed").into_response())
 }
 
 fn check_version(headers: &HeaderMap) -> Option<Response> {

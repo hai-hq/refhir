@@ -10,7 +10,7 @@
   "scripts": {
     "sync": "node scripts/sync-content.mjs",
     "dev": "npm run sync && astro dev",
-    "build": "npm run sync && astro check && astro build && node scripts/check-built.mjs",
+    "build": "npm run sync && astro check && astro build && node scripts/csp.mjs && node scripts/check-built.mjs",
     "preview": "astro preview",
     "test": "node --test \"scripts/**/*.test.mjs\"",
     "astro": "astro"
@@ -27,6 +27,7 @@
     "typescript": "^6.0.3"
   },
   "overrides": {
-    "css-what": "^8.1.0"
+    "css-what": "^8.1.0",
+    "domutils": "^4.1.2"
   }
 }

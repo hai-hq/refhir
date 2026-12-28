@@ -99,7 +99,26 @@ pub struct Constraint {
     /// What makes this the rule it is (key, severity and wording), which the validator runs once
     /// per node however many times the snapshot repeats it. Made once here, not per node.
     pub rule: Arc<str>,
+    /// A check the validator runs in place of the expression, which says the same.
+    pub native: Option<Native>,
 }
+
+/// A stock invariant the validator checks without the FHIRPath evaluator where it can.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Native {
+    /// `dom-3`: each contained resource is referred to, or refers to its container.
+    ContainedReferredTo,
+    /// `ele-1`: an element has a value or a child.
+    HasValueOrChildren,
+    /// `ext-1`: an extension has a value or nested extensions, not both.
+    ValueOrExtensions,
+}
+
+const ELE_1: &str = "hasValue() or (children().count() > id.count())";
+const EXT_1: &str = "extension.exists() != value.exists()";
+
+/// The expression of `dom-3` in the R4 `DomainResource`.
+const DOM_3: &str = "contained.where((('#'+id in (%resource.descendants().reference | %resource.descendants().as(canonical) | %resource.descendants().as(uri) | %resource.descendants().as(url))) or descendants().where(reference = '#').exists() or descendants().where(as(canonical) = '#').exists() or descendants().where(as(canonical) = '#').exists()).not()).trace('unmatched', id).empty()";
 
 #[derive(Clone, Debug)]
 pub struct ElementDef {
@@ -845,12 +864,19 @@ fn compile_constraint(value: &Json) -> Option<Constraint> {
         .unwrap_or(expression)
         .to_string();
     let rule = format!("{key}|{severity:?}|{human}").into();
+    let native = match (key.as_str(), expression) {
+        ("dom-3", DOM_3) => Some(Native::ContainedReferredTo),
+        ("ele-1", ELE_1) => Some(Native::HasValueOrChildren),
+        ("ext-1", EXT_1) => Some(Native::ValueOrExtensions),
+        _ => None,
+    };
     Some(Constraint {
         key,
         severity,
         human,
         parsed,
         rule,
+        native,
     })
 }
 

@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import { rateLimiter } from '../src/limits.js';
-import { PRIVATE_RANGES, addressList, callerKey, clientAddress } from '../src/util.js';
+import { PRIVATE_RANGES, addressList, callerKey, callerPrefix, clientAddress } from '../src/util.js';
 
 function clocked() {
   let clock = 1_000_000;
@@ -86,6 +86,38 @@ describe('a rate limiter', () => {
     expect(limiter.blocked('newcomer').ok).toBe(true); // counted on its own again, in a window that was over
     expect(limiter.size).toBeLessThanOrEqual(3);
   });
+
+  it('counts a flood by its network when it is full, so that it shuts out no caller of another network', () => {
+    const time = clocked();
+    let overflowed = 0;
+    const limiter = rateLimiter({
+      limit: 2,
+      windowSeconds: 300,
+      now: time.now,
+      maxKeys: 3,
+      evict: false,
+      overflowKey: callerPrefix,
+      onOverflow: () => void (overflowed += 1),
+    });
+    for (const key of ['198.51.100.1', '198.51.100.2', '198.51.100.3']) limiter.hit(key);
+    for (let index = 0; index < 1000; index += 1) limiter.hit(callerKey(`2001:db8:1:${(index % 60000).toString(16)}::1`));
+    expect(overflowed).toBe(1000);
+    expect(limiter.blocked(callerKey('2001:db8:1:ffff::9')).ok).toBe(false); // a newcomer of the flood's /48 is shut out with it
+    expect(limiter.blocked(callerKey('2001:db8:2::9')).ok).toBe(true); // one of another network is not
+    expect(limiter.blocked('203.0.113.7').ok).toBe(true);
+    for (let index = 0; index < 5; index += 1) limiter.hit(`203.0.113.${index + 10}`);
+    expect(limiter.blocked('203.0.113.99').ok).toBe(false); // an IPv4 flood is counted by its /24
+    expect(limiter.blocked('203.0.114.1').ok).toBe(true);
+  });
+
+  it('bounds the windows of networks too', () => {
+    const time = clocked();
+    const limiter = rateLimiter({ limit: 2, windowSeconds: 300, now: time.now, maxKeys: 3, evict: false, overflowKey: callerPrefix });
+    for (let index = 0; index < 3; index += 1) limiter.hit(`198.51.100.${index}`);
+    for (let index = 0; index < 10_000; index += 1) limiter.hit(`10.${index >> 8}.${index & 255}.1`);
+    expect(limiter.blocked('198.51.100.0').ok).toBe(true); // the keys it counts keep their own windows
+    expect(limiter.size).toBe(3);
+  });
 });
 
 describe('what a caller is counted by', () => {
@@ -99,6 +131,13 @@ describe('what a caller is counted by', () => {
     expect(callerKey('fe80::1%eth0')).toBe('fe80:0:0:0::/64');
     expect(callerKey('2001:db8:1:3::1')).not.toBe(callerKey('2001:db8:1:2::1'));
     expect(callerKey('')).toBe('');
+  });
+
+  it('is grouped by its network when a limiter is full: the /24 of an IPv4 address, the /48 of an IPv6 one', () => {
+    expect(callerPrefix('203.0.113.9')).toBe('203.0.113.0/24');
+    expect(callerPrefix(callerKey('2001:db8:1:2::1'))).toBe('2001:db8:1::/48');
+    expect(callerPrefix(callerKey('2001:db8:1:ffff::1'))).toBe('2001:db8:1::/48');
+    expect(callerPrefix('')).toBe('');
   });
 
   it('believes X-Forwarded-For only from a proxy it was told of', () => {

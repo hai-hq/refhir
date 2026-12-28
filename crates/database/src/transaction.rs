@@ -7,7 +7,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use refhir_persistence::{
-    work, DocumentLogEntry, PersistError, PersistenceIndexEntry, PersistenceReader, TimestampRange,
+    work, DocumentLogEntry, LogFilter, PersistError, PersistenceIndexEntry, PersistenceReader,
+    TimestampRange,
 };
 use refhir_types::{exact_key, DocumentId, IndexId, Interval, Order, TabletId, Timestamp};
 use serde_json::Value;
@@ -31,9 +32,10 @@ pub struct Scanned {
 }
 
 /// A row of an index range whose document has not been decoded yet. `P` is what the row carries
-/// instead: the document's JSON text (`ScannedText`), or, for a range read without the documents,
-/// `Some` JSON text for a document this transaction staged itself and `None` for one that is still
-/// in storage (`ScannedEntry`, whose `ts` is `None`: `entries_json` returns the revision's own).
+/// instead: the document's JSON text or staged value (`ScannedText`), or, for a range read without
+/// the documents, `Some` value for a document this transaction staged itself and `None` for one
+/// that is still in storage (`ScannedEntry`, whose `ts` is `None`: `entries_json` returns the
+/// revision's own).
 #[derive(Clone, Debug)]
 pub struct ScannedRow<P> {
     pub key: Vec<u8>,
@@ -42,13 +44,23 @@ pub struct ScannedRow<P> {
     payload: P,
 }
 
-pub type ScannedText = ScannedRow<String>;
-pub type ScannedEntry = ScannedRow<Option<String>>;
+pub type ScannedText = ScannedRow<Body>;
+pub type ScannedEntry = ScannedRow<Option<Value>>;
 
-impl ScannedRow<String> {
+/// A document of a range read: the text storage returned, or what this transaction staged.
+#[derive(Clone, Debug)]
+pub enum Body {
+    Text(String),
+    Staged(Value),
+}
+
+impl ScannedRow<Body> {
     /// Decodes the document.
     pub fn json(&self) -> Result<Value, PersistError> {
-        parse_json(&self.payload)
+        match &self.payload {
+            Body::Text(text) => parse_json(text),
+            Body::Staged(value) => Ok(value.clone()),
+        }
     }
 }
 
@@ -97,7 +109,8 @@ pub struct DocumentWrite {
 pub(crate) struct BufferedWrite {
     pub tablet: TabletId,
     pub id: String,
-    pub new_json: Option<String>,
+    /// Serialized once, at commit, after the stamp.
+    pub new_json: Option<Value>,
     pub prev_ts: Option<Timestamp>,
     pub new_keys: Vec<(IndexId, Vec<u8>)>,
     pub old_keys: Vec<(IndexId, Vec<u8>)>,
@@ -154,16 +167,12 @@ impl Transaction {
         !self.writes.is_empty()
     }
 
-    pub fn document_writes(&self) -> Vec<DocumentWrite> {
+    /// How many documents the transaction creates, updates, or deletes.
+    pub fn document_write_count(&self) -> usize {
         self.writes
             .values()
             .filter(|write| !write.index_only)
-            .map(|write| DocumentWrite {
-                tablet: write.tablet.as_str().to_string(),
-                id: write.id.clone(),
-                json: write.new_json.clone(),
-            })
-            .collect()
+            .count()
     }
 
     /// Live keys in `index` at this transaction's snapshot. One entry per key.
@@ -218,7 +227,7 @@ impl Transaction {
                     Some(json) => Ok(Some(Stored {
                         ts: None,
                         prev_ts: write.prev_ts,
-                        json: parse_json(json)?,
+                        json: json.clone(),
                     })),
                     None => Ok(None),
                 };
@@ -312,11 +321,13 @@ impl Transaction {
                     row.key,
                     Some(row.document.ts),
                     row.document.id,
-                    row.document.value,
+                    Body::Text(row.document.value),
                 )
             })
             .collect();
-        Ok(self.merge_scanned(index, &interval, persisted, |json| json.to_string()))
+        Ok(self.merge_scanned(index, &interval, persisted, |json| {
+            Body::Staged(json.clone())
+        }))
     }
 
     /// How many intervals the backend reads in one statement (`index_ranges_text` splits a longer
@@ -385,11 +396,13 @@ impl Transaction {
                             row.key,
                             Some(row.document.ts),
                             row.document.id,
-                            row.document.value,
+                            Body::Text(row.document.value),
                         )
                     })
                     .collect();
-                self.merge_scanned(index, interval, persisted, |json| json.to_string())
+                self.merge_scanned(index, interval, persisted, |json| {
+                    Body::Staged(json.clone())
+                })
             })
             .collect())
     }
@@ -410,7 +423,7 @@ impl Transaction {
             .into_iter()
             .map(|row| (row.key, None, row.id, None))
             .collect();
-        Ok(self.merge_scanned(index, &interval, persisted, |json| Some(json.to_string())))
+        Ok(self.merge_scanned(index, &interval, persisted, |json| Some(json.clone())))
     }
 
     /// The first `wanted` rows of `index_range_entries` and whether the range holds more, reading
@@ -451,7 +464,7 @@ impl Transaction {
                 .map(|row| (row.key, None, row.id, None))
                 .collect();
             let mut rows =
-                self.merge_scanned(index, &interval, persisted, |json| Some(json.to_string()));
+                self.merge_scanned(index, &interval, persisted, |json| Some(json.clone()));
             if rows.len() > wanted || exhausted {
                 let more = rows.len() > wanted;
                 rows.truncate(wanted);
@@ -485,8 +498,7 @@ impl Transaction {
             .into_iter()
             .map(|row| (row.key, None, row.id, None))
             .collect();
-        let mut rows =
-            self.merge_scanned(index, &interval, persisted, |json| Some(json.to_string()));
+        let mut rows = self.merge_scanned(index, &interval, persisted, |json| Some(json.clone()));
         if rows.len() > wanted || exhausted {
             self.reads.record(index.clone(), interval);
             let more = rows.len() > wanted;
@@ -520,7 +532,7 @@ impl Transaction {
         .into_iter();
         rows.iter()
             .map(|row| match &row.payload {
-                Some(text) => Ok((parse_json(text)?, None)),
+                Some(json) => Ok((json.clone(), None)),
                 None => stored_json(row, found.next().flatten()),
             })
             .collect()
@@ -552,7 +564,7 @@ impl Transaction {
         index: &IndexId,
         interval: &Interval,
         persisted: Vec<(Vec<u8>, Option<Timestamp>, DocumentId, P)>,
-        staged: impl Fn(&str) -> P,
+        staged: impl Fn(&Value) -> P,
     ) -> Vec<ScannedRow<P>> {
         let mut rows = Vec::new();
         for (key, ts, id, payload) in persisted {
@@ -612,6 +624,51 @@ impl Transaction {
         entries.into_iter().map(revision_from_entry).collect()
     }
 
+    /// A page of `history`: `limit` revisions after the first `offset`, newest first.
+    pub fn history_page(
+        &mut self,
+        tablet: &TabletId,
+        id: &str,
+        by_id: &IndexId,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Vec<Revision>, PersistError> {
+        self.reads
+            .record(by_id.clone(), Interval::point(exact_key(id)));
+        let entries = self.reader.document_history_page(
+            &DocumentId::new(tablet.clone(), id.as_bytes()),
+            self.begin_ts,
+            offset,
+            limit,
+        )?;
+        count_documents(entries.len());
+        entries.into_iter().map(revision_from_entry).collect()
+    }
+
+    /// A page of the document log visible at this snapshot from `start` (inclusive), newest first:
+    /// the rows `filter` keeps, `limit` of them after the first `offset`. Callers record the read
+    /// set that should wake subscribers.
+    pub fn log_page(
+        &self,
+        start: Timestamp,
+        filter: LogFilter<'_>,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Vec<DocumentLogEntry>, PersistError> {
+        let end = self.begin_ts.succ().unwrap_or(Timestamp::MAX_PERSISTED);
+        let entries = self.reader.load_documents_page(
+            TimestampRange {
+                start_inclusive: start,
+                end_exclusive: end,
+            },
+            filter,
+            offset,
+            limit,
+        )?;
+        count_documents(entries.len());
+        Ok(entries)
+    }
+
     /// Document log rows visible at this snapshot, newest first.
     /// `start` is inclusive. Callers record the read set that should wake subscribers.
     pub fn log_since(&self, start: Timestamp) -> Result<Vec<DocumentLogEntry>, PersistError> {
@@ -654,8 +711,7 @@ impl Transaction {
     pub fn stage_put(&mut self, put: Put) -> Result<(), PersistError> {
         self.record_keys(&put.new_keys);
         self.record_keys(&put.old_keys);
-        let json = serde_json::to_string(&put.json)
-            .map_err(|err| PersistError::Definite(format!("json: {err}")))?;
+        let json = put.json;
         let map_key = (put.tablet.clone(), put.id.clone());
         if let Some(existing) = self.writes.get_mut(&map_key) {
             existing.index_only = false;
@@ -734,10 +790,7 @@ impl Transaction {
 
     /// The JSON of each document this transaction writes in `tablet`, to change before it
     /// commits. Index rows are not changed.
-    pub fn documents_mut<'a>(
-        &'a mut self,
-        tablet: &'a str,
-    ) -> impl Iterator<Item = &'a mut String> {
+    pub fn documents_mut<'a>(&'a mut self, tablet: &'a str) -> impl Iterator<Item = &'a mut Value> {
         self.writes
             .values_mut()
             .filter(move |write| !write.index_only && write.tablet.as_str() == tablet)
@@ -747,7 +800,7 @@ impl Transaction {
     pub(crate) fn stamp_new_json(
         &mut self,
         ts: Timestamp,
-        stamp: &mut dyn FnMut(&mut String, Timestamp),
+        stamp: &mut dyn FnMut(&mut Value, Timestamp),
     ) {
         for write in self.writes.values_mut() {
             if let Some(json) = write.new_json.as_mut() {
@@ -767,38 +820,40 @@ impl Transaction {
             .collect()
     }
 
-    pub(crate) fn occ_keys(&self) -> Vec<(IndexId, Vec<u8>)> {
-        let mut keys = Vec::new();
-        for write in self.writes.values() {
-            keys.extend(diff_keys(write).1);
-        }
-        keys
+    /// The index rows the writes add and remove, worked out once for the commit: their keys are
+    /// what it checks for conflicts, and the rows are what `log_entries` writes.
+    pub(crate) fn index_drafts(&self) -> Vec<IndexDraft> {
+        self.writes.values().flat_map(diff_keys).collect()
     }
 
     pub(crate) fn log_entries(
-        &self,
+        self,
         ts: Timestamp,
+        drafts: Vec<IndexDraft>,
     ) -> (Vec<DocumentLogEntry>, Vec<PersistenceIndexEntry>) {
-        let mut documents = Vec::new();
-        let mut indexes = Vec::new();
-        for write in self.writes.values() {
-            if !write.index_only {
-                documents.push(DocumentLogEntry {
-                    ts,
-                    id: DocumentId::new(write.tablet.clone(), write.id.as_bytes()),
-                    value: write.new_json.clone(),
-                    prev_ts: write.prev_ts,
-                });
-            }
-            for draft in diff_keys(write).0 {
-                indexes.push(PersistenceIndexEntry {
-                    ts,
-                    index_id: draft.index_id,
-                    key: draft.key,
-                    value: draft.value,
-                });
-            }
-        }
+        let documents = self
+            .writes
+            .into_values()
+            .filter(|write| !write.index_only)
+            .map(|write| DocumentLogEntry {
+                ts,
+                id: DocumentId {
+                    tablet: write.tablet,
+                    id: write.id.into_bytes(),
+                },
+                value: write.new_json.map(|json| json.to_string()),
+                prev_ts: write.prev_ts,
+            })
+            .collect();
+        let mut indexes: Vec<PersistenceIndexEntry> = drafts
+            .into_iter()
+            .map(|draft| PersistenceIndexEntry {
+                ts,
+                index_id: draft.index_id,
+                key: draft.key,
+                value: draft.value,
+            })
+            .collect();
         // In primary-key order, so the inserts walk each B-tree once instead of jumping between
         // its pages. Documents are in that order already: `writes` is keyed by (tablet, id).
         indexes.sort_unstable_by(|left, right| {
@@ -821,37 +876,34 @@ pub struct WrittenId {
     pub id: String,
 }
 
-struct IndexDraft {
-    index_id: IndexId,
-    key: Vec<u8>,
+pub(crate) struct IndexDraft {
+    pub(crate) index_id: IndexId,
+    pub(crate) key: Vec<u8>,
     value: Option<DocumentId>,
 }
 
-fn diff_keys(write: &BufferedWrite) -> (Vec<IndexDraft>, Vec<(IndexId, Vec<u8>)>) {
-    let new_set: BTreeSet<_> = write.new_keys.iter().cloned().collect();
-    let old_set: BTreeSet<_> = write.old_keys.iter().cloned().collect();
+fn diff_keys(write: &BufferedWrite) -> Vec<IndexDraft> {
+    let new_set: BTreeSet<_> = write.new_keys.iter().collect();
+    let old_set: BTreeSet<_> = write.old_keys.iter().collect();
     let mut drafts = Vec::new();
-    let mut occ = Vec::new();
     for (index_id, key) in old_set.difference(&new_set) {
         drafts.push(IndexDraft {
             index_id: index_id.clone(),
             key: key.clone(),
             value: None,
         });
-        occ.push((index_id.clone(), key.clone()));
     }
     if write.index_only || write.new_json.is_some() {
         let doc_id = DocumentId::new(write.tablet.clone(), write.id.as_bytes());
-        for (index_id, key) in &new_set {
+        for (index_id, key) in new_set {
             drafts.push(IndexDraft {
                 index_id: index_id.clone(),
                 key: key.clone(),
                 value: Some(doc_id.clone()),
             });
-            occ.push((index_id.clone(), key.clone()));
         }
     }
-    (drafts, occ)
+    drafts
 }
 
 /// One call to storage that read `rows` index rows.

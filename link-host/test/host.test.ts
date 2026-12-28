@@ -9,6 +9,7 @@ import {
   makeLink,
   manifest,
   open,
+  putFile,
   randomKey,
   using,
 } from './support.js';
@@ -150,6 +151,39 @@ describe('a link host', () => {
       const apart = (await ask(10)).json.files[0];
       expect(apart.location).toBeTruthy();
       expect(apart.embedded).toBeUndefined();
+    }));
+
+  it('embeds no more than its own caps, whatever the receiver asks for', () =>
+    using({ maxEmbeddedBytes: 2000, maxEmbeddedTotalBytes: 2000 }, async (host) => {
+      const big = await linkWithFile(host, {}, 'x'.repeat(3000));
+      const tooLarge = (await manifest(`${host.base}/shl/${big.id}`, { recipient: 'r', embeddedLengthMax: 100_000_000 })).json.files[0];
+      expect(tooLarge.embedded).toBeUndefined();
+      expect(tooLarge.location).toBeTruthy();
+      const two = await linkWithFile(host, {}, 'x'.repeat(800));
+      expect((await putFile(host, two, 'y'.repeat(800))).status).toBe(201);
+      const files = (await manifest(`${host.base}/shl/${two.id}`, { recipient: 'r', embeddedLengthMax: 100_000_000 })).json.files;
+      expect(files.map((file: { embedded?: string }) => Boolean(file.embedded))).toEqual([true, false]); // the second does not fit what is left
+      expect(files[1].location).toBeTruthy();
+    }));
+
+  it('stores only what has the shape of a direct A256GCM compact JWE', () =>
+    using(async (host) => {
+      const link = (await makeLink(host)).json;
+      const send = (body: string) =>
+        call(`${host.base}/shl/${link.id}/file`, { method: 'POST', token: link.manageToken, body, headers: { 'content-type': 'application/jose' } });
+      const good = await encryptFile(SUMMARY, randomKey());
+      const [, , iv, data, tag] = good.split('.');
+      const header = (value: unknown) => Buffer.from(JSON.stringify(value)).toString('base64url');
+      for (const bad of [
+        `${header({ alg: 'none', enc: 'A256GCM' })}..${iv}.${data}.${tag}`,
+        `${header({ alg: 'dir', enc: 'A128CBC-HS256' })}..${iv}.${data}.${tag}`,
+        `${header(null)}..${iv}.${data}.${tag}`,
+        `${header({ alg: 'dir', enc: 'A256GCM' })}..${Buffer.from('plain').toString('base64url')}.${data}.${tag}`, // not a 96-bit IV
+        `${header({ alg: 'dir', enc: 'A256GCM' })}..${iv}.${data}.${Buffer.from('short').toString('base64url')}`, // not a 128-bit tag
+      ]) {
+        expect((await send(bad)).status, bad).toBe(400);
+      }
+      expect((await send(good)).status).toBe(201);
     }));
 
   it('reaches nothing for a path that is not a link address, and lets any origin call what a receiver calls', () =>

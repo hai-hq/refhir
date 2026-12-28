@@ -28,10 +28,30 @@ pub struct Totals {
 }
 
 impl Totals {
-    fn add(&mut self, other: Totals) {
+    pub(super) fn add(&mut self, other: Totals) {
         self.requests = self.requests.saturating_add(other.requests);
         self.writes = self.writes.saturating_add(other.writes);
         self.bytes = self.bytes.saturating_add(other.bytes);
+    }
+
+    pub(super) fn less(self, other: Totals) -> Totals {
+        Totals {
+            requests: self.requests.saturating_sub(other.requests),
+            writes: self.writes.saturating_sub(other.writes),
+            bytes: self.bytes.saturating_sub(other.bytes),
+        }
+    }
+
+    /// What `units` requests of `class` add to a quota, before their bytes are known.
+    pub(super) fn requests_of(class: Class, units: u64) -> Totals {
+        if !class.counts_toward_quota() {
+            return Totals::default();
+        }
+        Totals {
+            requests: units,
+            writes: if class.is_write() { units } else { 0 },
+            bytes: 0,
+        }
     }
 
     /// What `counters` for one class add to a quota.
@@ -57,12 +77,18 @@ struct Window {
     today: Totals,
     month: Totals,
     loaded_at: Instant,
+    /// A background read of the database is under way.
+    refreshing: bool,
 }
 
 /// One request, as the meter sees it.
 pub struct Observation<'a> {
-    pub principal: &'a str,
+    pub principal: &'a Arc<str>,
     pub class: Class,
+    /// How many requests it counts as.
+    pub units: u64,
+    /// What was already added to the window when it was admitted.
+    pub reserved: Totals,
     pub status: u16,
     /// Turned away by a rate limit or a quota.
     pub throttled: bool,
@@ -81,189 +107,162 @@ pub struct Breach {
     pub resets_ms: u64,
 }
 
+type PendingKey = (u32, Class, Arc<str>);
+
+#[derive(Default)]
+struct State {
+    pending: HashMap<PendingKey, UsageCounters>,
+    windows: HashMap<Arc<str>, Window>,
+}
+
 #[derive(Default)]
 pub struct Meter {
-    pending: Mutex<HashMap<UsageKey, UsageCounters>>,
-    windows: Mutex<HashMap<String, Window>>,
+    state: Arc<Mutex<State>>,
 }
 
 impl Meter {
     pub fn record(&self, observation: &Observation<'_>, now_ms: u64) {
         let day = civil::day_of(now_ms);
+        let served = !observation.throttled;
         let counters = UsageCounters {
-            requests: u64::from(!observation.throttled),
-            client_errors: u64::from(
-                !observation.throttled && (400..500).contains(&observation.status),
-            ),
+            requests: if served { observation.units.max(1) } else { 0 },
+            client_errors: u64::from(served && (400..500).contains(&observation.status)),
             server_errors: u64::from(observation.status >= 500),
             throttled: u64::from(observation.throttled),
             // A request that was turned away moved no data that anyone was served: its declared
             // length is a claim, its body was never read, and a data quota is not spent on it.
-            bytes_in: if observation.throttled {
-                0
-            } else {
-                observation.bytes_in
-            },
-            bytes_out: if observation.throttled {
-                0
-            } else {
-                observation.bytes_out
-            },
+            bytes_in: if served { observation.bytes_in } else { 0 },
+            bytes_out: if served { observation.bytes_out } else { 0 },
             duration_ms: u64::try_from(observation.elapsed.as_millis()).unwrap_or(u64::MAX),
         };
-        self.pending
-            .lock()
-            .expect("meter")
-            .entry(UsageKey {
-                day,
-                principal: observation.principal.to_string(),
-                class: observation.class.name().to_string(),
-            })
-            .or_default()
-            .add(&counters);
-        if let Some(window) = self
-            .windows
-            .lock()
-            .expect("meter")
-            .get_mut(observation.principal)
-        {
+        let mut state = self.state.lock().expect("meter");
+        let key = (day, observation.class, observation.principal.clone());
+        match state.pending.get_mut(&key) {
+            Some(pending) => pending.add(&counters),
+            None => {
+                state.pending.insert(key, counters);
+            }
+        }
+        if let Some(window) = state.windows.get_mut(&**observation.principal) {
             roll(window, day);
-            window
-                .today
-                .add(Totals::of(Some(observation.class), &counters));
-            window
-                .month
-                .add(Totals::of(Some(observation.class), &counters));
+            let actual = Totals::of(Some(observation.class), &counters);
+            let added = actual.less(observation.reserved);
+            let over = observation.reserved.less(actual);
+            window.today = window.today.less(over);
+            window.month = window.month.less(over);
+            window.today.add(added);
+            window.month.add(added);
+        }
+    }
+
+    /// Add `totals` to `principal`'s window now, before the request is served, so that requests
+    /// running at once cannot all pass the same check.
+    pub fn reserve(&self, principal: &str, totals: Totals, now_ms: u64) {
+        let day = civil::day_of(now_ms);
+        let mut state = self.state.lock().expect("meter");
+        if let Some(window) = state.windows.get_mut(principal) {
+            roll(window, day);
+            window.today.add(totals);
+            window.month.add(totals);
         }
     }
 
     /// Take what has not been written yet.
     pub fn take_pending(&self) -> Vec<UsageRow> {
-        std::mem::take(&mut *self.pending.lock().expect("meter"))
+        std::mem::take(&mut self.state.lock().expect("meter").pending)
             .into_iter()
-            .map(|(key, counters)| UsageRow { key, counters })
+            .map(|((day, class, principal), counters)| UsageRow {
+                key: UsageKey {
+                    day,
+                    principal: principal.to_string(),
+                    class: class.name().to_string(),
+                },
+                counters,
+            })
             .collect()
     }
 
     /// Put back what could not be written, to be written with the next batch.
     pub fn restore(&self, rows: Vec<UsageRow>) {
-        let mut pending = self.pending.lock().expect("meter");
+        let mut state = self.state.lock().expect("meter");
         for row in rows {
-            pending.entry(row.key).or_default().add(&row.counters);
+            let Some(class) = Class::parse(&row.key.class) else {
+                continue;
+            };
+            state
+                .pending
+                .entry((row.key.day, class, row.key.principal.into()))
+                .or_default()
+                .add(&row.counters);
         }
     }
 
     /// Whether `principal`'s window must be read from the database now, and if so, claim the
     /// read: concurrent requests of a caller seen for the first time then do one read, not one
-    /// each.
-    fn claim_load(&self, principal: &str, now_ms: u64, refresh: Duration) -> bool {
+    /// each. `Some(true)` is a caller seen for the first time, whose request waits for the read.
+    fn claim_load(&self, principal: &str, now_ms: u64, refresh: Duration) -> Option<bool> {
         let day = civil::day_of(now_ms);
         let month_start = civil::month_start(day);
-        let mut windows = self.windows.lock().expect("meter");
-        match windows.get_mut(principal) {
+        let mut state = self.state.lock().expect("meter");
+        match state.windows.get_mut(principal) {
             Some(window)
-                if window.loaded_at.elapsed() < refresh
-                    && window.day == day
-                    && window.month_start == month_start =>
+                if window.refreshing
+                    || (window.loaded_at.elapsed() < refresh
+                        && window.day == day
+                        && window.month_start == month_start) =>
             {
-                false
+                roll(window, day);
+                None
             }
             Some(window) => {
                 roll(window, day);
                 window.loaded_at = Instant::now();
-                true
+                window.refreshing = true;
+                Some(false)
             }
             None => {
-                windows.insert(
-                    principal.to_string(),
+                state.windows.insert(
+                    principal.into(),
                     Window {
                         day,
                         month_start,
                         today: Totals::default(),
                         month: Totals::default(),
                         loaded_at: Instant::now(),
+                        refreshing: true,
                     },
                 );
-                true
+                Some(true)
             }
         }
     }
 
-    /// Replace a window's totals with what the database holds plus what is waiting to be
-    /// written here.
-    fn install(&self, principal: &str, rows: &[UsageRow], now_ms: u64) {
-        let day = civil::day_of(now_ms);
-        let month_start = civil::month_start(day);
-        let mut today = Totals::default();
-        let mut month = Totals::default();
-        let mut count = |key: &UsageKey, counters: &UsageCounters| {
-            if key.principal != principal || key.day < month_start || key.day > day {
-                return;
-            }
-            let totals = Totals::of(Class::parse(&key.class), counters);
-            month.add(totals);
-            if key.day == day {
-                today.add(totals);
-            }
-        };
-        for row in rows {
-            count(&row.key, &row.counters);
-        }
-        for (key, counters) in self.pending.lock().expect("meter").iter() {
-            count(key, counters);
-        }
-        let mut windows = self.windows.lock().expect("meter");
-        let window = windows
-            .entry(principal.to_string())
-            .or_insert_with(|| Window {
-                day,
-                month_start,
-                today,
-                month,
-                loaded_at: Instant::now(),
-            });
-        window.day = day;
-        window.month_start = month_start;
-        window.today = today;
-        window.month = month;
-        window.loaded_at = Instant::now();
-    }
-
-    /// Bring `principal`'s totals up to date if they are older than `refresh`. A database that
-    /// cannot be read leaves the quota enforced on what this server has counted itself, rather
-    /// than refusing everyone because of it.
+    /// Bring `principal`'s totals up to date if they are older than `refresh`. A caller seen for
+    /// the first time waits for the read; after that the read runs in the background and the
+    /// quota is enforced on what this server knows meanwhile. A database that cannot be read
+    /// leaves the quota enforced on what this server has counted itself, rather than refusing
+    /// everyone because of it.
     pub async fn ensure_loaded(
         &self,
         store: &Arc<dyn GovernanceStore>,
-        principal: &str,
+        principal: &Arc<str>,
         now_ms: u64,
         refresh: Duration,
     ) {
-        if !self.claim_load(principal, now_ms, refresh) {
+        let Some(first) = self.claim_load(principal, now_ms, refresh) else {
             return;
-        }
-        let day = civil::day_of(now_ms);
-        let filter = UsageFilter {
-            principal: Some(principal.to_string()),
-            from_day: Some(civil::month_start(day)),
-            to_day: Some(day),
-            limit: 10_000,
         };
-        let store = store.clone();
-        match tokio::task::spawn_blocking(move || store.usage_query(&filter)).await {
-            Ok(Ok(rows)) => self.install(principal, &rows, now_ms),
-            Ok(Err(err)) => tracing::warn!(
-                principal,
-                error = %err,
-                "could not read usage for a quota; enforcing it on what this server has counted"
-            ),
-            Err(_) => tracing::warn!(principal, "usage read for a quota stopped"),
+        let read = load(self.state.clone(), store.clone(), principal.clone(), now_ms);
+        if first {
+            read.await;
+        } else if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(read);
         }
     }
 
-    /// The quota that `class` of request by `principal` would run past, if any. Where several
-    /// are used up, the one that lasts longest is reported, since waiting for a sooner one
-    /// would not help.
+    /// The quota that one more request of `class` by `principal` would run past, if any.
+    /// Where several are used up, the one that lasts longest is reported, since waiting for a
+    /// sooner one would not help.
     pub fn check(
         &self,
         principal: &str,
@@ -271,64 +270,92 @@ impl Meter {
         class: Class,
         now_ms: u64,
     ) -> Option<Breach> {
-        let windows = self.windows.lock().expect("meter");
-        let window = windows.get(principal)?;
+        let one = Totals {
+            requests: 1,
+            writes: u64::from(class.is_write()),
+            bytes: 0,
+        };
+        self.check_more(principal, limits, class, one, now_ms)
+    }
+
+    /// The quota that `more` would run past, if any.
+    pub fn check_more(
+        &self,
+        principal: &str,
+        limits: &QuotaLimits,
+        class: Class,
+        more: Totals,
+        now_ms: u64,
+    ) -> Option<Breach> {
+        let state = self.state.lock().expect("meter");
+        let window = state.windows.get(principal)?;
         let day = civil::day_of(now_ms);
         let (today, month) = if window.day == day && window.month_start == civil::month_start(day) {
             (window.today, window.month)
         } else {
             (Totals::default(), Totals::default())
         };
+        drop(state);
         let day_end = civil::day_start_ms(day + 1);
         let month_end = civil::day_start_ms(civil::next_month_start(day));
         let mut breaches = Vec::new();
-        let mut test = |what: &'static str, limit: Option<u64>, used: u64, resets_ms: u64| {
-            if let Some(limit) = limit.filter(|limit| *limit > 0) {
-                if used >= limit {
-                    breaches.push(Breach {
-                        what,
-                        limit,
-                        used,
-                        resets_ms,
-                    });
+        let mut test =
+            |what: &'static str, limit: Option<u64>, used: u64, adding: u64, resets_ms: u64| {
+                if let Some(limit) = limit.filter(|limit| *limit > 0) {
+                    if used.saturating_add(adding.max(1)) > limit {
+                        breaches.push(Breach {
+                            what,
+                            limit,
+                            used,
+                            resets_ms,
+                        });
+                    }
                 }
-            }
-        };
-        test(
-            "daily request quota",
-            limits.requests_per_day,
-            today.requests,
-            day_end,
-        );
-        test(
-            "monthly request quota",
-            limits.requests_per_month,
-            month.requests,
-            month_end,
-        );
+            };
+        if more.requests > 0 {
+            test(
+                "daily request quota",
+                limits.requests_per_day,
+                today.requests,
+                more.requests,
+                day_end,
+            );
+            test(
+                "monthly request quota",
+                limits.requests_per_month,
+                month.requests,
+                more.requests,
+                month_end,
+            );
+        }
+        // Bytes are known only once the request is served: a quota used up refuses the next.
         test(
             "daily data quota",
             limits.bytes_per_day,
             today.bytes,
+            1,
             day_end,
         );
         test(
             "monthly data quota",
             limits.bytes_per_month,
             month.bytes,
+            1,
             month_end,
         );
-        if class.is_write() {
+        if class.is_write() && more.writes > 0 {
             test(
                 "daily write quota",
                 limits.writes_per_day,
                 today.writes,
+                more.writes,
                 day_end,
             );
             test(
                 "monthly write quota",
                 limits.writes_per_month,
                 month.writes,
+                more.writes,
                 month_end,
             );
         }
@@ -337,21 +364,96 @@ impl Meter {
 
     /// Forget windows that have not been looked at for a while.
     pub fn sweep(&self, idle: Duration) {
-        self.windows
+        self.state
             .lock()
             .expect("meter")
+            .windows
             .retain(|_, window| window.loaded_at.elapsed() < idle);
     }
 
     /// The totals this server holds for `principal`: today and this month.
     #[cfg(test)]
     fn totals(&self, principal: &str) -> Option<(Totals, Totals)> {
-        self.windows
+        self.state
             .lock()
             .expect("meter")
+            .windows
             .get(principal)
             .map(|window| (window.today, window.month))
     }
+}
+
+/// Read `principal`'s totals from the database and install them.
+async fn load(
+    state: Arc<Mutex<State>>,
+    store: Arc<dyn GovernanceStore>,
+    principal: Arc<str>,
+    now_ms: u64,
+) {
+    let day = civil::day_of(now_ms);
+    let filter = UsageFilter {
+        principal: Some(principal.to_string()),
+        from_day: Some(civil::month_start(day)),
+        to_day: Some(day),
+        limit: 10_000,
+    };
+    let read = tokio::task::spawn_blocking(move || store.usage_query(&filter)).await;
+    match read {
+        Ok(Ok(rows)) => install(&state, &principal, &rows, now_ms),
+        Ok(Err(err)) => tracing::warn!(
+            principal = &*principal,
+            error = %err,
+            "could not read usage for a quota; enforcing it on what this server has counted"
+        ),
+        Err(_) => tracing::warn!(principal = &*principal, "usage read for a quota stopped"),
+    }
+    if let Some(window) = state.lock().expect("meter").windows.get_mut(&*principal) {
+        window.refreshing = false;
+    }
+}
+
+/// Replace a window's totals with what the database holds plus what is waiting to be written
+/// here.
+fn install(state: &Mutex<State>, principal: &Arc<str>, rows: &[UsageRow], now_ms: u64) {
+    let day = civil::day_of(now_ms);
+    let month_start = civil::month_start(day);
+    let mut today = Totals::default();
+    let mut month = Totals::default();
+    let mut count = |key_day: u32, class: Option<Class>, counters: &UsageCounters| {
+        if key_day < month_start || key_day > day {
+            return;
+        }
+        let totals = Totals::of(class, counters);
+        month.add(totals);
+        if key_day == day {
+            today.add(totals);
+        }
+    };
+    for row in rows.iter().filter(|row| *row.key.principal == **principal) {
+        count(row.key.day, Class::parse(&row.key.class), &row.counters);
+    }
+    let mut state = state.lock().expect("meter");
+    for ((key_day, class, key_principal), counters) in state.pending.iter() {
+        if key_principal == principal {
+            count(*key_day, Some(*class), counters);
+        }
+    }
+    let window = state
+        .windows
+        .entry(principal.clone())
+        .or_insert_with(|| Window {
+            day,
+            month_start,
+            today,
+            month,
+            loaded_at: Instant::now(),
+            refreshing: false,
+        });
+    window.day = day;
+    window.month_start = month_start;
+    window.today = today;
+    window.month = month;
+    window.loaded_at = Instant::now();
 }
 
 /// Start a new day, and a new month where the day starts one, with nothing counted in it yet.
@@ -377,10 +479,13 @@ mod tests {
     /// 2026-10-12T00:00:00Z
     const OCT_12: u64 = 20_738 * DAY_MS;
 
-    fn served(principal: &str, class: Class, bytes: u64) -> Observation<'_> {
+    fn served(principal: &'static str, class: Class, bytes: u64) -> Observation<'static> {
+        let principal: &'static Arc<str> = Box::leak(Box::new(Arc::from(principal)));
         Observation {
             principal,
             class,
+            units: 1,
+            reserved: Totals::default(),
             status: 200,
             throttled: false,
             bytes_in: bytes,
@@ -546,7 +651,7 @@ mod tests {
         // Counted here but not written yet: it is part of the total too.
         meter.record(&served("client:a", Class::Read, 0), OCT_12);
         meter
-            .ensure_loaded(&backend, "client:a", OCT_12, refresh)
+            .ensure_loaded(&backend, &Arc::from("client:a"), OCT_12, refresh)
             .await;
         let (today, month) = meter.totals("client:a").unwrap();
         assert_eq!(
@@ -559,13 +664,13 @@ mod tests {
         backend.usage_add(&[]).unwrap();
         meter.record(&served("client:a", Class::Write, 0), OCT_12);
         meter
-            .ensure_loaded(&backend, "client:a", OCT_12, refresh)
+            .ensure_loaded(&backend, &Arc::from("client:a"), OCT_12, refresh)
             .await;
         let (today, _) = meter.totals("client:a").unwrap();
         assert_eq!((today.requests, today.writes), (46, 5));
         // The next day starts empty, and the month carries on.
         meter
-            .ensure_loaded(&backend, "client:a", OCT_12 + DAY_MS, refresh)
+            .ensure_loaded(&backend, &Arc::from("client:a"), OCT_12 + DAY_MS, refresh)
             .await;
         let (today, month) = meter.totals("client:a").unwrap();
         assert_eq!(today.requests, 0);
@@ -583,9 +688,13 @@ mod tests {
         };
         // A caller the meter has not read yet has nothing to be checked against.
         assert_eq!(meter.check("client:a", &limits, Class::Read, OCT_12), None);
-        assert!(meter.claim_load("client:a", OCT_12, Duration::from_secs(30)));
-        assert!(
-            !meter.claim_load("client:a", OCT_12, Duration::from_secs(30)),
+        assert_eq!(
+            meter.claim_load("client:a", OCT_12, Duration::from_secs(30)),
+            Some(true)
+        );
+        assert_eq!(
+            meter.claim_load("client:a", OCT_12, Duration::from_secs(30)),
+            None,
             "claimed once"
         );
         for _ in 0..2 {
@@ -620,7 +729,10 @@ mod tests {
             requests_per_month: Some(2),
             ..QuotaLimits::default()
         };
-        assert!(meter.claim_load("client:a", OCT_12, Duration::from_secs(30)));
+        assert_eq!(
+            meter.claim_load("client:a", OCT_12, Duration::from_secs(30)),
+            Some(true)
+        );
         meter.record(&served("client:a", Class::Write, 0), OCT_12);
         assert_eq!(
             meter.check("client:a", &limits, Class::Read, OCT_12),
@@ -650,7 +762,10 @@ mod tests {
             requests_per_day: Some(1),
             ..QuotaLimits::default()
         };
-        assert!(meter.claim_load("client:a", OCT_12, Duration::from_secs(30)));
+        assert_eq!(
+            meter.claim_load("client:a", OCT_12, Duration::from_secs(30)),
+            Some(true)
+        );
         for class in [Class::Discovery, Class::Auth, Class::Admin] {
             meter.record(&served("client:a", class, 0), OCT_12);
         }
