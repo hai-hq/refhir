@@ -39,7 +39,8 @@ bind = "0.0.0.0:8080"
 # max_assumptions = 16
 # The most entries one transaction or batch Bundle may hold. A larger Bundle is refused (400,
 # `too-costly`) before any entry runs. Each entry counts against the rate limit and the quotas.
-# A batch also stops running entries once its response is past 64 MiB.
+# A batch also stops running entries once its response is past 64 MiB. The fields of one GraphQL
+# request are held to the same.
 # max_bundle_entries = 10000
 # Without SMART, a bind other than loopback lets anyone who reaches the server read, change and
 # delete every resource, so the server refuses to start that way unless this says a gateway in

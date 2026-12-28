@@ -497,6 +497,29 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
     whose `_deceasedBoolean` or `_deceasedDateTime` has no value was found by `deceased=false`, and now
     by `deceased:missing=true`. The first start after an upgrade corrects the index entry of a Patient
     stored before, as schema migration 11 indexes it again.
+- **A quoted value in a GraphQL query is read whole.** The arguments of a field ended at the first
+  `)`, also inside quotes. So `{ PatientList(name: "Ann (Bee)") { id } }` searched for `Ann (Bee` and
+  returned whole resources, and a mutation whose `resource` held a `)` was a `400`. Now a `)`, a
+  brace, a comma or an escaped quote inside a quoted value reaches the search or the write as it is.
+  The escapes of a GraphQL string are read (`\"`, `\\`, `\n`, `\u00e9`), so a resource can be sent as
+  one, and arguments need no comma between them. A query with a quoted value or a parenthesis that is
+  not closed was answered as something else, and is now a `400`. Values in single quotes and values
+  with no quotes are read as before.
+- **GraphQL queries read their `variables`.** They were ignored, so `PatientList(name: $name)`
+  searched for the text `$name` and found nothing. Now a variable is the value the request sends for
+  it, or its default. One that is `null` or left out leaves its argument out, as GraphQL says, so
+  declare it `String!` where the search must not run without it: a request without a value for such a
+  variable is a `400`, as is a variable the query does not declare. A resource can be sent as the JSON
+  object it is.
+- **A GraphQL request answers every field it asks for.** Only the first field was answered, and the
+  rest were left out without a word: a mutation with two writes made one. Now each field is answered
+  under its name, or its alias (`old: PatientList(active: false)`), and mutations run in order. A field
+  that fails is `null` beside the others, with an entry in `errors` whose `path` names it, and what the
+  others wrote stays written: use a transaction Bundle where it must be all or nothing. When every
+  field fails, the status is the failure's, as for one field. A request that cannot be read as a whole
+  is a `400` that runs nothing: an argument that is missing, two fields with one name, a directive on a
+  field, or several operations with no `operationName`. The fields are capped by `max_bundle_entries`
+  and count against the rate limit and the quotas as the entries of a batch do.
 
 ### Security
 

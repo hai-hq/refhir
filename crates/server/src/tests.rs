@@ -799,6 +799,346 @@ async fn a_graphql_argument_cannot_ask_for_lenient() {
     assert_eq!(listed.status, StatusCode::OK, "{}", listed.body);
 }
 
+/// What splits a GraphQL document (`)`, a brace, a comma) splits nothing inside a quoted value.
+#[tokio::test]
+async fn a_graphql_value_ends_only_at_its_closing_quote() {
+    let (db, catalog, store) = memory();
+    let app = app(db, catalog, store);
+    let texts = [
+        ("bee", "Ann (Bee)"),
+        ("ann", "Ann"),
+        ("comma", "Bee, Ann"),
+        ("brace", "a}b{c"),
+        ("quote", "say \"hi\" (x)"),
+        ("word", "O'Brien"),
+    ];
+    for (id, text) in texts {
+        let mut body = patient(id);
+        body["active"] = json!(id != "word");
+        body["name"] = json!([{"family": text}]);
+        let made = send(&app, "PUT", &format!("/Patient/{id}"), Some(body), None).await;
+        assert_eq!(made.status, StatusCode::CREATED, "{}", made.body);
+    }
+    let ask = |query: String| {
+        let app = app.clone();
+        async move {
+            send(
+                &app,
+                "POST",
+                "/graphql",
+                Some(json!({"query": query})),
+                None,
+            )
+            .await
+        }
+    };
+
+    // The search gets the value whole, and the selection after it still holds.
+    for (args, want) in [
+        (r#"_filter: "(active eq false)""#, "word"),
+        (r#"name: "Ann (Bee)""#, "bee"),
+        (r#"name: "Ann (B", _count: "5""#, "bee"),
+        (r#"name: "a}b{c""#, "brace"),
+        // A comma is the search's own "or" unless it is escaped, as in a URL.
+        (r#"name: "Bee\, Ann""#, "comma"),
+        (r#"name: "Bee\\, Ann""#, "comma"),
+        (r#"name: "say \"hi\" (x)", _count: "5""#, "quote"),
+        (r#"_filter: "name eq \"O'Brien\"""#, "word"),
+        (r#"name: """Ann (Bee)""""#, "bee"),
+        (r#"name: """say "hi" (x)""""#, "quote"),
+        // GraphQL needs no comma between arguments.
+        (r#"name: "Ann (Bee)" _count: "5""#, "bee"),
+        // Not GraphQL, and taken all the same.
+        ("name: 'Ann (Bee)'", "bee"),
+        (r"name: 'O\'Brien', _count: 5", "word"),
+        ("name: 'O'Brien'", "word"),
+        ("name: O'Brien", "word"),
+    ] {
+        let found = ask(format!("{{ PatientList({args}) {{ id }} }}")).await;
+        assert_eq!(found.status, StatusCode::OK, "{args}: {}", found.body);
+        assert_eq!(
+            found.body["data"]["PatientList"],
+            json!([{"id": want}]),
+            "{args}"
+        );
+    }
+
+    // So does a write. The text needs an escape of JSON's own, inside GraphQL's.
+    let text = "Ann \"Bee\" (x), {y}: O'Brien\\";
+    let resource = json!({"resourceType": "Patient", "name": [{"text": text}]}).to_string();
+    for (quoted, want) in [
+        (Value::String(resource.clone()).to_string(), text),
+        (format!("\"\"\"{resource}\"\"\""), text),
+        (format!("'{resource}'"), text),
+        (resource, text),
+        // JSON with none of its own quotes escaped was read, so it still is.
+        (
+            r#""{"resourceType":"Patient","name":[{"text":"the boys' \"home\""}]}""#.into(),
+            "the boys' \"home\"",
+        ),
+        (
+            r#"'{"resourceType":"Patient","name":[{"text":"the boys' 'home' now"}]}'"#.into(),
+            "the boys' 'home' now",
+        ),
+    ] {
+        let made = ask(format!(
+            "mutation {{ PatientCreate(resource: {quoted}) {{ name }} }}"
+        ))
+        .await;
+        assert_eq!(made.status, StatusCode::OK, "{quoted}: {}", made.body);
+        assert_eq!(
+            made.body["data"]["PatientCreate"],
+            json!({"name": [{"text": want}]}),
+            "{quoted}"
+        );
+    }
+
+    // A quoted value in a selection names no field, and nor does a comment, which may hold a quote.
+    let query = "{ Patient(id: \"bee\") { id name(use: \"a active b\") # 5\" active\n } }";
+    let picked = ask(query.into()).await;
+    assert_eq!(picked.body["data"]["Patient"], json!({"id": "bee"}));
+
+    // What is not closed is refused, and is never read as something else.
+    for query in [
+        r#"{ PatientList(name: "Ann) { id } }"#,
+        "{ PatientList(name: 'Ann) { id } }",
+        r#"{ PatientList(name: """Ann") { id } }"#,
+        r#"{ PatientList(name: "Ann\") { id } }"#,
+        r#"{ PatientList(name: "Ann, _count: "5") { id } }"#,
+        r#"{ PatientList(name: "Ann" { id } }"#,
+        r#"{ PatientList(name: "Ann") { id name(use: "x) } }"#,
+        r#"{ PatientList(name: "Ann") { id name(use: x } }"#,
+    ] {
+        let refused = ask(query.into()).await;
+        assert_eq!(
+            refused.status,
+            StatusCode::BAD_REQUEST,
+            "{query}: {}",
+            refused.body
+        );
+        let said = refused.body["errors"][0]["message"].as_str().unwrap_or("");
+        assert!(said.ends_with("is not closed"), "{query}: {said}");
+    }
+}
+
+/// A variable is the value the request sent for it, or its default, and a request that leaves one
+/// out that the query needs is refused before anything is written.
+#[tokio::test]
+async fn a_graphql_query_reads_its_variables() {
+    let (db, catalog, store) = memory();
+    let app = app(db, catalog, store);
+    for (id, family, active) in [("ann", "Ann (Bee)", true), ("bee", "Bee", false)] {
+        let mut body = patient(id);
+        body["active"] = json!(active);
+        body["name"] = json!([{"family": family}]);
+        assert_eq!(put(&app, body).await.status, StatusCode::CREATED);
+    }
+    let ask = |query: &str, variables: Value| {
+        let app = app.clone();
+        let body = json!({"query": query, "variables": variables});
+        async move { send(&app, "POST", "/graphql", Some(body), None).await }
+    };
+
+    let ann = json!([{"id": "ann"}]);
+    let bee = json!([{"id": "bee"}]);
+    let both = json!([{"id": "ann"}, {"id": "bee"}]);
+    let by_name = "query Q($name: String) { PatientList(name: $name) { id } }";
+    // As a GraphQL client prints a long list of arguments, with no commas.
+    let long = "query Q($name: String!, $count: Int = 5, $active: Boolean) {
+        PatientList(
+            name: $name
+            _count: $count
+            active: $active
+        ) { id }
+    }";
+    let default =
+        r#"query Q($name: String = "Bee", $all: [ID!]) { PatientList(name: $name) { id } }"#;
+    for (query, variables, want) in [
+        (by_name, json!({"name": "Ann (Bee)", "other": 1}), &ann),
+        // No value and `null` leave the argument out, as GraphQL says.
+        (by_name, Value::Null, &both),
+        (by_name, json!({"name": null}), &both),
+        (long, json!({"name": "Ann", "active": true}), &ann),
+        (
+            long,
+            json!({"name": "Bee", "active": false, "count": 1}),
+            &bee,
+        ),
+        (default, json!({}), &bee),
+        (default, json!({"name": "Ann"}), &ann),
+        // In quotes it is text.
+        (
+            r#"{ PatientList(name: "$name") { id } }"#,
+            json!({"name": "Ann"}),
+            &json!([]),
+        ),
+    ] {
+        let found = ask(query, variables.clone()).await;
+        assert_eq!(found.status, StatusCode::OK, "{query}: {}", found.body);
+        let mut rows = found.body["data"]["PatientList"].clone();
+        rows.as_array_mut()
+            .unwrap()
+            .sort_by_key(|row| row["id"].to_string());
+        assert_eq!(&rows, want, "{query} {variables}");
+    }
+    let read = ask(
+        "query Q($id: ID!) { Patient(id: $id) { id } }",
+        json!({"id": "ann"}),
+    )
+    .await;
+    assert_eq!(read.body["data"]["Patient"], json!({"id": "ann"}));
+
+    // A resource is sent as the object it is, or as its text.
+    let create = "mutation M($p: Patient!) { PatientCreate(resource: $p) { name } }";
+    let resource = json!({"resourceType": "Patient", "name": [{"text": "$p (\"x\")"}]});
+    for sent in [resource.clone(), json!(resource.to_string())] {
+        let made = ask(create, json!({"p": sent})).await;
+        assert_eq!(made.status, StatusCode::OK, "{}", made.body);
+        assert_eq!(
+            made.body["data"]["PatientCreate"],
+            json!({"name": resource["name"]})
+        );
+    }
+
+    for (query, variables, why) in [
+        (create, Value::Null, "variable $p is required"),
+        (create, json!({"p": null}), "variable $p is required"),
+        (create, json!([resource]), "variables must be an object"),
+        (
+            "mutation { PatientCreate(resource: $p) { id } }",
+            json!({"p": resource}),
+            "the query does not declare $p",
+        ),
+        (
+            by_name,
+            json!({"name": ["Ann", "Bee"]}),
+            "name takes one value",
+        ),
+    ] {
+        let refused = ask(query, variables).await;
+        assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{}", refused.body);
+        assert_eq!(refused.body["errors"][0]["message"], why, "{query}");
+    }
+    let all = send(&app, "GET", "/Patient?_summary=count", None, None).await;
+    assert_eq!(
+        all.body["total"], 4,
+        "a refused mutation wrote: {}",
+        all.body
+    );
+}
+
+/// Every field of a query is answered, under its own name. One that fails says so beside the
+/// others, and a request that cannot be read as a whole runs none of them.
+#[tokio::test]
+async fn a_graphql_query_answers_every_field() {
+    let (db, catalog, store) = memory();
+    let app = app(db, catalog, store);
+    for (id, family) in [("ann", "Ann"), ("bee", "Bee")] {
+        let mut body = patient(id);
+        body["name"] = json!([{"family": family}]);
+        assert_eq!(put(&app, body).await.status, StatusCode::CREATED);
+    }
+    let ask = |body: Value| {
+        let app = app.clone();
+        async move { send(&app, "POST", "/graphql", Some(body), None).await }
+    };
+
+    // The selection of one field is not the next one's, and an alias names the answer.
+    let answered = ask(json!({
+        "query": "query Q($name: String!) {
+            a: PatientList(name: $name) { id }
+            PatientList(name: \"Bee\") { id active name { family } },
+            ObservationList { id }
+            one: Patient(id: \"ann\") { active }
+        }",
+        "variables": {"name": "Ann"}
+    }))
+    .await;
+    assert_eq!(answered.status, StatusCode::OK, "{}", answered.body);
+    assert_eq!(
+        answered.body,
+        json!({"data": {
+            "a": [{"id": "ann"}],
+            "PatientList": [{"id": "bee", "active": true, "name": [{"family": "Bee"}]}],
+            "ObservationList": [],
+            "one": {"active": true}
+        }})
+    );
+
+    // What was written stays written, so the answer holds it next to what was refused.
+    let mixed = ask(json!({"query": "mutation {
+        made: PatientCreate(resource: '{\"resourceType\":\"Patient\"}') { resourceType }
+        bad: PatientCreate(resource: '{\"resourceType\":\"Patient\",\"nope\":1}') { id }
+        gone: PatientDelete(id: \"bee\") { id }
+    }"}))
+    .await;
+    assert_eq!(mixed.status, StatusCode::OK, "{}", mixed.body);
+    assert_eq!(
+        mixed.body["data"],
+        json!({"made": {"resourceType": "Patient"}, "bad": null, "gone": {"id": "bee"}})
+    );
+    let errors = mixed.body["errors"].as_array().unwrap();
+    assert_eq!(errors.len(), 1, "{}", mixed.body);
+    assert_eq!(errors[0]["path"], json!(["bad"]));
+
+    // With no answer at all the status is the failure's own.
+    let failed =
+        ask(json!({"query": "{ a: Patient(id: \"x\") { id } b: Nope(id: \"y\") { id } }"})).await;
+    assert_eq!(failed.status, StatusCode::BAD_REQUEST, "{}", failed.body);
+    assert_eq!(failed.body["errors"].as_array().unwrap().len(), 2);
+
+    // Of several operations the request says which.
+    let two = "query A { PatientList { id } } mutation B { PatientDelete(id: \"ann\") { id } }";
+    let named = ask(json!({"query": two, "operationName": "A"})).await;
+    assert_eq!(
+        named.body["data"]["PatientList"].as_array().unwrap().len(),
+        2
+    );
+
+    let first = "a: PatientDelete(id: \"ann\") { id }";
+    for (body, why) in [
+        (
+            json!({"query": two}),
+            "operationName must say which operation to run",
+        ),
+        (
+            json!({"query": two, "operationName": "C"}),
+            "there is no operation C",
+        ),
+        (
+            json!({"query": format!("mutation {{ {first} b: PatientDelete {{ id }} }}")}),
+            "id is required",
+        ),
+        (
+            json!({"query": format!("mutation {{ {first} b: PatientCreate(resource: '{{') }}")}),
+            "EOF while parsing an object at line 1 column 1",
+        ),
+        (
+            json!({"query": format!("mutation {{ {first} a: PatientDelete(id: \"x\") {{ id }} }}")}),
+            "two fields are answered as a: give one another alias",
+        ),
+        (
+            json!({"query": format!("mutation {{ {first} b: PatientDelete(id: \"x\") @skip(if: true) }}")}),
+            "a directive on a field is not supported",
+        ),
+        (
+            json!({"query": format!("mutation {{ {first}")}),
+            "a selection is not closed",
+        ),
+    ] {
+        let refused = ask(body.clone()).await;
+        assert_eq!(
+            refused.status,
+            StatusCode::BAD_REQUEST,
+            "{body}: {}",
+            refused.body
+        );
+        assert_eq!(refused.body["errors"][0]["message"], why, "{body}");
+    }
+    let kept = send(&app, "GET", "/Patient/ann", None, None).await;
+    assert_eq!(kept.status, StatusCode::OK, "a refused request wrote");
+}
+
 #[tokio::test]
 async fn the_server_assigns_ids_and_put_to_a_new_id_is_off_by_default() {
     let (db, catalog, store) = strict();
