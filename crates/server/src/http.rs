@@ -2542,6 +2542,17 @@ async fn system_history(
     run_read(&app, "system/history", Value::Object(query_object(params))).await
 }
 
+/// The search of a conditional update or delete, as it was sent: the engine decodes it. A token in
+/// the URL says who asks and is no part of it, and what is searched for is kept in the audit trail.
+fn conditional_search(uri: &axum::http::Uri) -> String {
+    uri.query()
+        .unwrap_or("")
+        .split('&')
+        .filter(|pair| pair.split('=').next() != Some("access_token"))
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
 async fn conditional_update(
     State(app): State<AppState>,
     Path(resource_type): Path<String>,
@@ -2559,8 +2570,7 @@ async fn conditional_update(
         Ok(value) => value,
         Err(response) => return response,
     };
-    // As it was sent: the engine decodes it.
-    let query = uri.query().unwrap_or("");
+    let query = conditional_search(&uri);
     let mut args = json!({"resource": resource, "query": query});
     if let Err(err) = stamp_preconditions(&headers, &mut args) {
         return error_response(err);
@@ -2592,8 +2602,7 @@ async fn conditional_delete(
     headers: HeaderMap,
     uri: axum::http::Uri,
 ) -> Response {
-    // As it was sent: the engine decodes it.
-    let query = uri.query().unwrap_or("");
+    let query = conditional_search(&uri);
     let mut args = json!({"query": query});
     if let Err(err) = stamp_preconditions(&headers, &mut args) {
         return error_response(err);

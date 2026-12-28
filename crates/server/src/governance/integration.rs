@@ -944,6 +944,39 @@ async fn the_search_text_can_be_kept_out_of_the_audit_trail() {
     assert_eq!(rows[0].query, None);
 }
 
+/// A token in the URL says who asks. A conditional write does not search for it, and the trail does
+/// not keep it.
+#[tokio::test]
+async fn a_token_in_the_url_of_a_conditional_write_is_neither_searched_for_nor_kept() {
+    let rig = rig(observing(), true);
+    let token = rig.token("acme", &["system/*.cruds"]);
+    let patient = json!({"resourceType": "Patient",
+                         "identifier": [{"system": "http://example.org", "value": "1"}]});
+    let search = "identifier=http://example.org%7C1";
+    let mut statuses = Vec::new();
+    for (method, uri) in [
+        ("PUT", format!("/Patient?{search}&access_token={token}")),
+        ("PUT", format!("/Patient?access_token={token}&{search}")),
+        // A token is not a search, so this does not delete the one Patient there is.
+        ("DELETE", format!("/Patient?access_token={token}")),
+        ("DELETE", format!("/Patient?{search}&access_token={token}")),
+    ] {
+        let body = (method == "PUT").then(|| patient.clone());
+        let answer = rig.call(method, &uri, body, None).await;
+        statuses.push(answer.status.as_u16());
+    }
+    let rows = rig.audit().await;
+    let kept: Vec<_> = rows.iter().map(|row| row.query.as_deref()).collect();
+    assert_eq!(
+        (statuses, kept),
+        (
+            vec![201, 200, 400, 204],
+            vec![Some(search), Some(search), None, Some(search)]
+        )
+    );
+    assert!(!format!("{rows:?}").contains(&token));
+}
+
 #[tokio::test]
 async fn the_audit_trail_is_read_back_as_audit_events_by_whoever_may() {
     let rig = rig(observing(), true);

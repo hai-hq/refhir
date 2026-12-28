@@ -315,6 +315,12 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   `PUT [type]?...` and `DELETE [type]?...` was decoded twice, so a phone number sent as `%2B234...`
   was searched with a space for its `+` and found nobody, and the update made a second resource. An
   `&` in a value (`%26`) cut the search in two.
+- **A token in the URL of a conditional update or delete is not kept in the audit trail.** With
+  `?access_token=...`, `PUT [type]?...` and `DELETE [type]?...` took the token for a part of the
+  search: they answered `400`, and the audit trail kept the token with the rest of the search. Now
+  the token is left out of the search, as it is for a `GET`, and the write is made. Tokens kept by
+  such requests before are still in the trail until its rows are deleted: revoke any that can still
+  be used.
 - **A replica refuses an `X-Refhir-Assumptions` header that is not ASCII.** It sent the write to the
   primary without the header, and the primary wrote it with nothing checked. Now the replica answers
   `400`, as the primary does.
