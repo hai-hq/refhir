@@ -12,7 +12,7 @@ mod ucum;
 mod value;
 mod xhtml;
 
-pub use ast::Expr;
+pub use ast::{Expr, Func};
 pub use error::{Error, ErrorKind};
 pub use eval::{days_in_month, member_values};
 pub use host::{civil_from_days, days_from_civil, EmptyHost, Host};
@@ -541,5 +541,24 @@ mod context_tests {
         let empty_left = parse("{} in ('#1')").unwrap();
         let items = evaluate(&empty_left, &root, &Model::new(), &EmptyHost).unwrap();
         assert!(items.is_empty());
+    }
+
+    #[test]
+    fn an_unknown_function_parses_and_fails_when_evaluated_after_its_arguments() {
+        let root = json!({"resourceType": "Patient"});
+        let run = |text: &str| {
+            let expr = parse(text).unwrap();
+            evaluate(&expr, &root, &Model::new(), &EmptyHost).map_err(|error| error.message)
+        };
+        assert_eq!(
+            run("Patient.join(',')").unwrap_err(),
+            "unsupported function join"
+        );
+        assert_eq!(run("bogus()").unwrap_err(), "unsupported function bogus");
+        assert_eq!(
+            run("bogus((1 | 2).single())").unwrap_err(),
+            "single() expected one item"
+        );
+        assert!(run("{}.where(bogus())").unwrap().is_empty());
     }
 }
