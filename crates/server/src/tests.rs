@@ -7257,6 +7257,23 @@ mod cluster {
             .as_u64()
     }
 
+    /// What `/healthz` says of the replica once it has refreshed. The answer is healthy only within
+    /// `max_staleness` of a refresh, and a busy machine can take longer than that to ask, so it
+    /// refreshes and asks again.
+    async fn healthy_after_refresh(cluster: &Pair) -> Full {
+        for _ in 0..50 {
+            let db = cluster.replica_db.clone();
+            tokio::task::spawn_blocking(move || db.refresh().unwrap())
+                .await
+                .unwrap();
+            let health = call(&cluster.replica_app, "GET", "/healthz", None, &[]).await;
+            if health.status == StatusCode::OK {
+                return health;
+            }
+        }
+        panic!("a replica that has just refreshed is never healthy");
+    }
+
     #[tokio::test]
     async fn healthz_tells_a_balancer_which_processes_can_take_traffic() {
         let cluster = pair(|_| {}).await;
@@ -7276,8 +7293,7 @@ mod cluster {
         assert!(primary_health["pool"]["max"].as_u64().unwrap() >= 1);
         assert!(primary_health["time_ns"]["persist"].is_number());
 
-        let fresh = call(&cluster.replica_app, "GET", "/healthz", None, &[]).await;
-        assert_eq!(fresh.status, StatusCode::OK);
+        let fresh = healthy_after_refresh(&cluster).await;
         assert_eq!(fresh.body["role"], "replica");
         assert!(fresh.body["lag_ts"].is_number());
 
@@ -7287,12 +7303,7 @@ mod cluster {
         let stale = call(&cluster.replica_app, "GET", "/healthz", None, &[]).await;
         assert_eq!(stale.status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(stale.body["status"], "unhealthy");
-        let db = cluster.replica_db.clone();
-        tokio::task::spawn_blocking(move || db.refresh().unwrap())
-            .await
-            .unwrap();
-        let back = call(&cluster.replica_app, "GET", "/healthz", None, &[]).await;
-        assert_eq!(back.status, StatusCode::OK);
+        healthy_after_refresh(&cluster).await;
     }
 
     #[tokio::test]
