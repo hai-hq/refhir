@@ -276,7 +276,9 @@ A history of a resource, of a type, or of the server comes in pages, newest firs
 - The full R4 `SearchParameter` set is compiled into indexes. Parameters from other installed
   packages, and `SearchParameter` resources you write, are added and backfilled in the
   background. The components of a composite can be parameters of another package. It can be searched
-  once both packages are installed, whichever came first.
+  once both packages are installed, whichever came first. A package's parameter on `Resource` or
+  `DomainResource` is searched on every such type that is installed, except a type that already has a
+  parameter by that code, which keeps its own.
 - Chaining (`Observation?subject:Patient.name=ann`), reverse chaining (`_has`), `_include` and
   `_revinclude`, and compartment search (`GET /Patient/123/Observation`) all work.
 - **A chain that names no type searches each type that its reference parameter can refer to.**

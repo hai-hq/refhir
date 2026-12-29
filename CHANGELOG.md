@@ -480,6 +480,13 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   search works once both packages are installed, whichever came first. A database that has such a
   parameter builds its index the next time the server starts, before it answers requests. A composite
   that you write as a resource worked before, and does not change.
+- **A package's search parameter on `DomainResource` or `Resource` is searched.** A package that holds
+  such a `SearchParameter` and no resource types of its own installed without an error, and a search by
+  it answered `unsupported search parameter` on every type. Now it is searched on each type that is
+  installed, whichever package came first. A type that already has a parameter by that code keeps its
+  own. A database that has such a package builds the indexes the next time the server starts, before it
+  answers requests. A new version of the package builds them again. A parameter that you write as a
+  resource worked before, and does not change.
 - **`component-value-quantity` finds a blood pressure.** On an `Observation` with two or more
   components, the search found nothing. The expression `Observation.component.value as Quantity`
   failed on more than one value. A search expression now applies `as` to each value. This also

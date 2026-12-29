@@ -1002,6 +1002,11 @@ impl Catalog {
         self.core.types.contains_key(name)
     }
 
+    /// The resource types that resources can have: none of them is abstract.
+    pub(crate) fn resource_types(&self) -> Vec<String> {
+        self.core.types.keys().cloned().collect()
+    }
+
     pub fn fhir_version(&self) -> &str {
         self.core.fhir_version.as_deref().unwrap_or("4.0.1")
     }

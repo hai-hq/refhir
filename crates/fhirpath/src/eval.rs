@@ -1454,10 +1454,9 @@ impl<'c, 'a> Ctx<'c, 'a> {
             || self.abstract_resource(item, target)
     }
 
-    /// Whether `item` is a resource and `target` the abstract type every resource (`Resource`), or
-    /// every one but `Bundle`, `Binary` and `Parameters` (`DomainResource`), is a kind of. A
-    /// resource is typed by its own `resourceType`, so `ofType(Resource)` and `as(Resource)` ask
-    /// for this, not for the name.
+    /// Whether `item` is a resource and `target` an abstract type it is a kind of. A resource is
+    /// typed by its own `resourceType`, so `ofType(Resource)` and `as(Resource)` ask for this, not
+    /// for the name.
     fn abstract_resource(&self, item: &Value<'a>, target: &str) -> bool {
         let Value::Node { json, .. } = item else {
             return false;
@@ -1465,11 +1464,7 @@ impl<'c, 'a> Ctx<'c, 'a> {
         let Some(name) = json.get("resourceType").and_then(|value| value.as_str()) else {
             return false;
         };
-        match simple_name(target) {
-            "Resource" => true,
-            "DomainResource" => !matches!(name, "Bundle" | "Binary" | "Parameters"),
-            _ => false,
-        }
+        is_kind_of(name, simple_name(target))
     }
 
     fn resolve(&self, input: &Outcome<'a>) -> Result<Outcome<'a>, Error> {
@@ -2458,6 +2453,17 @@ fn date_math(op: BinOp, left: &Value, right: &Value) -> Result<Option<Value<'sta
         crate::value::TimeKind::Time => Value::Time(temporal),
         crate::value::TimeKind::DateTime => Value::DateTime(temporal),
     }))
+}
+
+/// Whether resources of type `name` are a kind of the abstract type `target`: every resource is a
+/// `Resource`, and every one but `Bundle`, `Binary` and `Parameters` is a `DomainResource`. Any
+/// other `target` is not an abstract type, and has no kinds.
+pub fn is_kind_of(name: &str, target: &str) -> bool {
+    match target {
+        "Resource" => true,
+        "DomainResource" => !matches!(name, "Bundle" | "Binary" | "Parameters"),
+        _ => false,
+    }
 }
 
 fn temporal_kind_of(value: &Value) -> crate::value::TimeKind {

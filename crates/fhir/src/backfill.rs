@@ -8,13 +8,13 @@
 //! are read in pages ([`DocumentIds`]) and the keys that are stored already in windows
 //! ([`StoredKeys`]). The build of text rows (`text.rs`) reads a type with the same two.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::sync::{Arc, RwLock};
 
 use refhir_database::{CommitError, Database, IndexPut};
 use refhir_persistence::{
-    ConformanceStore, IndexScanEntry, ParamStatus, PersistError, PersistenceReader, StoredBackfill,
-    StoredSearchParameter,
+    ConformanceStore, IndexScanEntry, NewSearchParameter, ParamStatus, PersistError,
+    PersistenceReader, StoredBackfill, StoredSearchParameter,
 };
 use refhir_types::{IndexId, Interval, Order, TabletId, Timestamp};
 
@@ -64,7 +64,7 @@ pub fn run_backfills_within(
     limits: Limits,
 ) -> Result<(), FhirError> {
     let mut parameters = store.load_search_parameters()?;
-    reopen_unsupported(store, db, catalog, &mut parameters)?;
+    complete_parameters(store, db, catalog, &mut parameters)?;
     let mut jobs = store.load_backfills()?;
     if requeue_stranded_backfills(store, db, &jobs, &parameters)? {
         jobs = store.load_backfills()?;
@@ -177,29 +177,41 @@ fn backfill_type(
     Ok(true)
 }
 
-/// Queue a backfill for each search parameter that is stored as unsupported and that the server can
-/// compile now, and change its status in `parameters` to match.
+/// Complete the search parameters of the packages with what is installed now, queue a backfill for
+/// what that adds, and change the statuses in `parameters` to match.
 ///
-/// A package is read alone, so that every tenant that shares it stores the same rows. A composite
-/// whose components are parameters of another package is unsupported by itself, and what makes it
-/// work is that the other package is there, whichever of the two came first. A parameter that an
-/// older release could not compile is found here too.
-fn reopen_unsupported(
+/// A package is read alone, so that every tenant that shares it stores the same rows. It cannot say
+/// then what depends on another package, which may come before it or after it:
+///
+/// - A composite whose components are parameters of another package is stored as unsupported. It
+///   waits for its index once the server can compile it, as does a parameter that an older release
+///   could not compile.
+/// - `Resource` and `DomainResource` as a base stand for resource types that the package does not
+///   have. The parameter is given a row for each type that is installed. A type that has a
+///   parameter by that code keeps the one it has.
+fn complete_parameters(
     store: &dyn ConformanceStore,
     db: &Database,
     catalog: &RwLock<Catalog>,
     parameters: &mut [StoredSearchParameter],
 ) -> Result<(), FhirError> {
-    let unsupported =
-        |parameter: &StoredSearchParameter| parameter.status == ParamStatus::Unsupported;
-    if !parameters.iter().any(unsupported) {
+    let incomplete = |parameter: &StoredSearchParameter| {
+        parameter.status == ParamStatus::Unsupported
+            || matches!(parameter.base.as_str(), "Resource" | "DomainResource")
+    };
+    if !parameters.iter().any(incomplete) {
         return Ok(());
     }
     let kinds = parameter_kinds(parameters);
-    let mut reopened: BTreeMap<(i64, String), Vec<String>> = BTreeMap::new();
+    let types = catalog.read().expect("catalog").resource_types();
+    let mut held: HashSet<(String, String)> = parameters
+        .iter()
+        .map(|parameter| (parameter.base.clone(), parameter.code.clone()))
+        .collect();
+    let mut added: BTreeMap<i64, BTreeSet<String>> = BTreeMap::new();
     for parameter in parameters
         .iter_mut()
-        .filter(|parameter| unsupported(parameter))
+        .filter(|parameter| incomplete(parameter))
     {
         let Ok(json) = serde_json::from_str(&parameter.json) else {
             continue;
@@ -207,32 +219,52 @@ fn reopen_unsupported(
         if extract::compile_parameter(&json, &kinds).is_none() {
             continue;
         }
-        store.set_search_parameter_status(
-            parameter.package_id,
-            &parameter.url,
-            &parameter.base,
-            ParamStatus::Pending,
-        )?;
-        parameter.status = ParamStatus::Pending;
-        reopened
-            .entry((parameter.package_id, parameter.base.clone()))
-            .or_default()
-            .push(parameter.url.clone());
+        let waits = added.entry(parameter.package_id).or_default();
+        if parameter.status == ParamStatus::Unsupported {
+            store.set_search_parameter_status(
+                parameter.package_id,
+                &parameter.url,
+                &parameter.base,
+                ParamStatus::Pending,
+            )?;
+            parameter.status = ParamStatus::Pending;
+            waits.insert(parameter.base.clone());
+        }
+        for base in &types {
+            if !refhir_fhirpath::is_kind_of(base, &parameter.base)
+                || !held.insert((base.clone(), parameter.code.clone()))
+            {
+                continue;
+            }
+            let row = NewSearchParameter {
+                url: parameter.url.clone(),
+                base: base.clone(),
+                code: parameter.code.clone(),
+                param_type: parameter.param_type.clone(),
+                expression: parameter.expression.clone(),
+                status: ParamStatus::Pending,
+                json: parameter.json.clone(),
+            };
+            store.upsert_search_parameter(parameter.package_id, &row)?;
+            waits.insert(base.clone());
+        }
     }
-    if reopened.is_empty() {
+    added.retain(|_, bases| !bases.is_empty());
+    if added.is_empty() {
         return Ok(());
     }
     // Writers index the parameters from here on, so the watermark is read after it.
     publish_parameters(store, catalog)?;
     let watermark = watermark(db)?;
-    for ((package_id, base), urls) in reopened {
+    for (package_id, bases) in added {
+        let bases: Vec<String> = bases.into_iter().collect();
         tracing::info!(
             target: "refhir_engine",
-            "{} on {base} was unsupported and can be searched with what is installed now; \
-             building its index",
-            urls.join(", ")
+            "what is installed now makes more search parameters of package {package_id} work, on \
+             {} resource type(s); building their indexes",
+            bases.len()
         );
-        store.insert_backfill(package_id, watermark, &base, &urls)?;
+        store.insert_backfills(package_id, watermark, &bases)?;
     }
     Ok(())
 }

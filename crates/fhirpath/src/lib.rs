@@ -14,7 +14,7 @@ mod xhtml;
 
 pub use ast::{Expr, Func};
 pub use error::{Error, ErrorKind};
-pub use eval::{days_in_month, member_values};
+pub use eval::{days_in_month, is_kind_of, member_values};
 pub use host::{civil_from_days, days_from_civil, EmptyHost, Host};
 pub use model::{Model, ModelBuilder};
 pub use parse::parse;
