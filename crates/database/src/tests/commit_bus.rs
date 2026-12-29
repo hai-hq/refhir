@@ -168,12 +168,23 @@ fn note(ts: Timestamp, prev_ts: Timestamp, id: &str) -> CommitNote {
     }
 }
 
-fn drain(receiver: &mut tokio::sync::mpsc::UnboundedReceiver<Invalidation>) -> Vec<Timestamp> {
+/// What a live query was told, up to the commit at `last`. A reader tells its live queries of a
+/// commit just after the commit becomes visible, so `wait_for_ts` can return first.
+fn told_up_to(
+    receiver: &mut tokio::sync::mpsc::UnboundedReceiver<Invalidation>,
+    last: Timestamp,
+) -> Vec<Timestamp> {
+    let deadline = Instant::now() + Duration::from_secs(5);
     let mut seen = Vec::new();
-    while let Ok(event) = receiver.try_recv() {
-        seen.push(event.write_ts);
+    loop {
+        while let Ok(event) = receiver.try_recv() {
+            seen.push(event.write_ts);
+        }
+        if seen.last() >= Some(&last) || Instant::now() >= deadline {
+            return seen;
+        }
+        std::thread::sleep(Duration::from_millis(1));
     }
-    seen
 }
 
 #[test]
@@ -189,12 +200,20 @@ fn notes_in_commit_order_move_a_reader_without_log_reads() {
     let last = pair.put("a", "two");
     assert!(pair.reader.wait_for_ts(last, Duration::from_secs(5)));
     assert_eq!(pair.reader.latest_ts(), last);
-    assert_eq!(drain(&mut watched), vec![first, last]);
+    assert_eq!(told_up_to(&mut watched, last), vec![first, last]);
     assert!(other > first);
     assert_eq!(pair.store.loads(), 0, "notes cover every commit");
-    let status = pair.reader.commit_stream_status().unwrap();
-    assert_eq!(status["notes_applied"], 3);
-    assert_eq!(status["notes_refused"], 0);
+    // The reader counts a note just after the commit it brings becomes visible.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        let status = pair.reader.commit_stream_status().unwrap();
+        if status["notes_applied"].as_u64() >= Some(3) || Instant::now() >= deadline {
+            break status;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    assert_eq!(status["notes_applied"], 3, "{status}");
+    assert_eq!(status["notes_refused"], 0, "{status}");
 }
 
 #[test]
@@ -233,7 +252,7 @@ fn a_gap_makes_the_reader_read_the_log() {
     bus.publish(note(third, second, "a"));
     assert!(pair.reader.wait_for_ts(third, Duration::from_secs(5)));
     assert_eq!(
-        drain(&mut watched),
+        told_up_to(&mut watched, second),
         vec![second],
         "the lost commit came from the log"
     );
@@ -270,7 +289,7 @@ fn a_repeated_or_reordered_note_changes_nothing() {
         "not after its predecessor"
     );
     assert_eq!(pair.reader.latest_ts(), first);
-    assert_eq!(drain(&mut watched), vec![first]);
+    assert_eq!(told_up_to(&mut watched, first), vec![first]);
 
     // The follower reads the log for each refused note, and so reaches the newest commit.
     let bus = InProcessBus::new();
@@ -279,7 +298,7 @@ fn a_repeated_or_reordered_note_changes_nothing() {
     bus.publish(note(third, second, "a"));
     bus.publish(note(second, first, "a"));
     assert!(pair.reader.wait_for_ts(third, Duration::from_secs(5)));
-    assert_eq!(drain(&mut watched), vec![second, third]);
+    assert_eq!(told_up_to(&mut watched, third), vec![second, third]);
 }
 
 #[test]
@@ -291,7 +310,7 @@ fn the_timer_finds_a_commit_whose_note_was_lost() {
     // No bus on the writer: no note comes.
     let ts = pair.put("a", "one");
     assert!(pair.reader.wait_for_ts(ts, Duration::from_secs(5)));
-    assert_eq!(drain(&mut watched), vec![ts]);
+    assert_eq!(told_up_to(&mut watched, ts), vec![ts]);
     assert!(pair.reader.commit_stream_status().unwrap()["timer_refreshes"].as_u64() >= Some(1));
 }
 
