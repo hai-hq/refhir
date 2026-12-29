@@ -10,6 +10,8 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-30
+
 ### Added
 
 - **A read answers `304` for a version the client has.** `GET [type]/[id]`, or a version of it, with
@@ -2105,7 +2107,8 @@ The first release. Everything below is new.
   Docker Compose cluster behind HAProxy, and an Inferno profile for SMART conformance runs.
 - `refhir --version`.
 
-[Unreleased]: https://github.com/hai-hq/refhir/compare/v0.2.1...HEAD
+[Unreleased]: https://github.com/hai-hq/refhir/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/hai-hq/refhir/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/hai-hq/refhir/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/hai-hq/refhir/compare/v0.1.2...v0.2.0
 [0.1.2]: https://github.com/hai-hq/refhir/compare/v0.1.1...v0.1.2
