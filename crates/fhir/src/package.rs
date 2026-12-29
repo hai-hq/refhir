@@ -10,7 +10,7 @@ use refhir_database::Database;
 use refhir_persistence::{
     compare_versions, same_expression, ConformanceStore, ExpansionChange, InstallError,
     InstallOutcome, NewExpansion, NewPackage, NewSearchParameter, NewStructureDefinition,
-    NewTerminology, PackageRows, ParamStatus, RetiredParam, StoredPackage,
+    NewTerminology, PackageRows, ParamStatus, RetiredParam, StoredPackage, StoredSearchParameter,
 };
 use refhir_types::{IndexId, Interval, Order};
 use refhir_validate::TerminologyBuilder;
@@ -286,11 +286,10 @@ fn stage_package(
 ) -> Result<Option<PendingBackfill>, FhirError> {
     let (name, version) = package_identity(path)?;
     let installed = store.load_packages().map_err(FhirError::from)?;
-    if let Some(package) = installed
+    if installed
         .iter()
-        .find(|package| package.name == name && package.version == version)
+        .any(|package| package.name == name && package.version == version)
     {
-        reopen_unsupported(store, db, package.id)?;
         if publish_now {
             publish(store, catalog)?;
         }
@@ -1313,44 +1312,16 @@ fn structure_row(definition: &Value) -> Result<NewStructureDefinition, FhirError
     })
 }
 
-fn reopen_unsupported(
-    store: &dyn ConformanceStore,
-    db: &Database,
-    package_id: i64,
-) -> Result<(), FhirError> {
-    let parameters = store.load_search_parameters().map_err(FhirError::from)?;
-    let scope = SearchScope::from_store(store)?;
-    let mut bases = BTreeSet::new();
-    for parameter in parameters.iter().filter(|parameter| {
-        parameter.package_id == package_id && parameter.status == ParamStatus::Unsupported
-    }) {
-        let json = serde_json::from_str(&parameter.json).unwrap_or(Value::Null);
-        if extract::compile_parameter(&json, &scope.kinds).is_none() {
-            continue;
-        }
-        store
-            .set_search_parameter_status(
-                package_id,
-                &parameter.url,
-                &parameter.base,
-                ParamStatus::Pending,
-            )
-            .map_err(FhirError::from)?;
-        bases.insert(parameter.base.clone());
+/// The kind of each search parameter in `parameters`, by its URL. A composite names its components
+/// by URL and says nothing of their kinds, so what it can be compiled with is what is installed.
+pub(crate) fn parameter_kinds(parameters: &[StoredSearchParameter]) -> BTreeMap<String, String> {
+    let mut kinds = BTreeMap::new();
+    for parameter in parameters {
+        kinds
+            .entry(parameter.url.clone())
+            .or_insert_with(|| parameter.param_type.clone());
     }
-    if bases.is_empty() {
-        return Ok(());
-    }
-    let watermark = db
-        .latest_ts()
-        .to_i64()
-        .map_err(|_| FhirError::Storage("watermark timestamp does not fit".into()))?;
-    for base in bases {
-        store
-            .insert_backfill(package_id, watermark, &base, &[])
-            .map_err(FhirError::from)?;
-    }
-    Ok(())
+    kinds
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1373,12 +1344,7 @@ impl SearchScope {
             let json = serde_json::from_str(&definition.json).unwrap_or(Value::Null);
             scope.note_definition(&json);
         }
-        for parameter in store.load_search_parameters().map_err(FhirError::from)? {
-            scope
-                .kinds
-                .entry(parameter.url)
-                .or_insert(parameter.param_type);
-        }
+        scope.kinds = parameter_kinds(&store.load_search_parameters()?);
         Ok(scope)
     }
 

@@ -473,6 +473,13 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   composite `SearchParameter` of your own, such as `quantity-code=gt5$72514-3`, found nothing when its
   first component was a number or a quantity: it read index rows that are never written. It now checks
   each resource instead. No re-index is needed. No R4 parameter is like this.
+- **A composite parameter in a package can be made of another package's parameters.** A package with a
+  composite `SearchParameter` whose components are parameters of R4, such as
+  `Observation-value-quantity` and `clinical-code`, installed without an error. A search by it then
+  answered `unsupported search parameter`, and installing the package again did not help. Now the
+  search works once both packages are installed, whichever came first. A database that has such a
+  parameter builds its index the next time the server starts, before it answers requests. A composite
+  that you write as a resource worked before, and does not change.
 - **`component-value-quantity` finds a blood pressure.** On an `Observation` with two or more
   components, the search found nothing. The expression `Observation.component.value as Quantity`
   failed on more than one value. A search expression now applies `as` to each value. This also

@@ -23,6 +23,7 @@ use crate::compartment::{self, Compartment};
 use crate::error::FhirError;
 use crate::extract::{self, Extractor, SearchKind};
 use crate::lazy::StoreSource;
+use crate::package::parameter_kinds;
 
 /// Parse `rows` into JSON values, in order, spread over the available cores.
 fn parse_all<T: Sync>(
@@ -1341,12 +1342,7 @@ fn add_parameters(
     types: &mut BTreeMap<String, ResourceModel>,
     parameters: &[StoredSearchParameter],
 ) {
-    let mut component_types = BTreeMap::new();
-    for parameter in parameters {
-        component_types
-            .entry(parameter.url.clone())
-            .or_insert_with(|| parameter.param_type.clone());
-    }
+    let component_types = parameter_kinds(parameters);
     let resource_types: HashSet<String> = types.keys().cloned().collect();
     for parameter in parameters {
         if parameter.status == ParamStatus::Unsupported {
