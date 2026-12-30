@@ -38,6 +38,13 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   or `:not-in` answers `400`. A binding to one gives a warning. HL7's R4 bindings to
   `v3-NullFlavor|4.0.1` and `v3-EntityNameUseR2|4.0.1` are such, because those value sets give
   themselves another version, so codes in them are no longer checked.
+- **A search with `:in` or `:not-in` answers `400` when the value set cannot answer it.** With a value
+  set that is not loaded, or that cannot be expanded, `:in` found nothing and `:not-in` found every
+  resource, and neither said so. The `OperationOutcome` now says why. This holds behind a chain or
+  `_has`, in a live query and in a conditional request too. A stored Subscription with such criteria
+  gets `status` `error` at the first start after the upgrade. With `Prefer: handling=lenient` the
+  parameter is left out, and the Bundle says so. See
+  [Search](docs/fhir-api.md#search).
 - **`ValueSet/$expand` says which version of its code system each code is from**, in
   `expansion.contains.version`, and names each version it used in a `version` parameter of
   `expansion.parameter`. A code that a value set includes in two versions of its system is two
@@ -54,6 +61,18 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
 
 ### Fixed
 
+- **An `include.valueSet` that names a version is that version.** `url|version` in an include or an
+  exclude was read as the version in use, unless its own package held the one named beside it. It is
+  now the version named, from any installed package. When none holds it, the value set cannot be
+  expanded: `$expand` answers `422`, and says which include failed and which versions are installed.
+  **A value set that includes a version you have not installed had an expansion of another version,
+  and has none after the upgrade.** Install that version to get it back. No value set in HL7's R4
+  package or in IPS 2.0.1 is such. A database that stores an expansion of a value set with a
+  versioned include has its expansions made again at the first start, once. The others are stored
+  exactly as they were. See [Terminology](docs/fhir-api.md#terminology).
+- **FHIRPath's `memberOf` reads a `CodeableConcept`.** It answered `false` for every one, so a
+  constraint that asks it of a `CodeableConcept` refused each resource that has one. It is now
+  `true` when any of the codings is in the value set, as R4 defines it.
 - **An include with several conditions lists only the codes that meet all of them.** An include that
   names a `system` and a `valueSet` listed codes of other systems that the value set holds, and
   listed the whole system when the value set held no codes. One that names several value sets

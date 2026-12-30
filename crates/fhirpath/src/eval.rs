@@ -1518,18 +1518,20 @@ impl<'c, 'a> Ctx<'c, 'a> {
                 ordered: true,
             });
         };
-        let (system, code) = code_of(item);
-        // A Coding that says which version its code is from is asked about at that version.
-        let version = item
-            .node_json()
-            .and_then(|json| json.get("version"))
-            .and_then(|version| version.as_str())
-            .filter(|version| !version.is_empty());
-        let system = system.map(|system| match version {
-            Some(version) if !system.contains('|') => format!("{system}|{version}"),
-            _ => system,
-        });
-        match self.host.member_of(system.as_deref(), &code, &value_set)? {
+        // A concept is a member when any of its codings is. One that is settles it; when none is,
+        // one that cannot be judged leaves it open.
+        let mut member = Some(false);
+        for (system, code) in codes_of(item) {
+            match self.host.member_of(system.as_deref(), &code, &value_set)? {
+                Some(true) => {
+                    member = Some(true);
+                    break;
+                }
+                Some(false) => {}
+                None => member = None,
+            }
+        }
+        match member {
             Some(value) => Ok(one(Value::system_bool(value))),
             None => Err(Error::unsupported(
                 "memberOf() requires a terminology service",
@@ -3424,21 +3426,34 @@ fn contained<'a>(root: &'a Json, id: &str) -> Option<&'a Json> {
         .find(|item| item.get("id").and_then(|value| value.as_str()) == Some(id))
 }
 
-fn code_of(value: &Value) -> (Option<String>, String) {
-    match value {
-        Value::Node { json, .. } => {
-            if let Some(code) = json.get("code").and_then(|item| item.as_str()) {
-                return (
-                    json.get("system")
-                        .and_then(|item| item.as_str())
-                        .map(|value| value.to_string()),
-                    code.to_string(),
-                );
-            }
-            (None, json.as_str().unwrap_or("").to_string())
-        }
-        other => (None, as_text(other).unwrap_or_default()),
+/// The codes `memberOf()` asks about, each with its system: the codings of a CodeableConcept that
+/// have a code (its `text` is none), or the one code of anything else.
+fn codes_of(value: &Value) -> Vec<(Option<String>, String)> {
+    let Value::Node {
+        json, fhir_type, ..
+    } = value
+    else {
+        return vec![(None, as_text(value).unwrap_or_default())];
+    };
+    let codings = json.get("coding").and_then(|codings| codings.as_array());
+    if codings.is_some() || fhir_type.as_deref() == Some("CodeableConcept") {
+        return codings.into_iter().flatten().filter_map(coded).collect();
     }
+    let text = || (None, json.as_str().unwrap_or("").to_string());
+    vec![coded(json).unwrap_or_else(text)]
+}
+
+/// The code of a Coding (or a Quantity) and its system, as `system|version` when it says which
+/// version the code is from.
+fn coded(json: &Json) -> Option<(Option<String>, String)> {
+    let text = |name: &str| json.get(name).and_then(|item| item.as_str());
+    let code = text("code")?.to_string();
+    let version = text("version").filter(|version| !version.is_empty());
+    let system = text("system").map(|system| match version {
+        Some(version) if !system.contains('|') => format!("{system}|{version}"),
+        _ => system.to_string(),
+    });
+    Some((system, code))
 }
 
 fn precision_of(value: &Value) -> Option<i64> {

@@ -623,15 +623,13 @@ mod tests {
                 "path": "Widget.code", "min": 0, "max": "1",
                 "binding": {"strength": "required", "valueSet": binding}
             });
-            if value.get("coding").is_some() {
-                element["type"] = json!([{"code": "CodeableConcept"}]);
-            } else {
-                element["type"] = json!([{"code": "Coding"}]);
-                element["constraint"] = json!([{
-                    "key": "in", "severity": "error", "human": "in the set",
-                    "expression": format!("memberOf('{binding}')")
-                }]);
-            }
+            let concept = value.get("coding").is_some();
+            let code = if concept { "CodeableConcept" } else { "Coding" };
+            element["type"] = json!([{"code": code}]);
+            element["constraint"] = json!([{
+                "key": "in", "severity": "error", "human": "in the set",
+                "expression": format!("memberOf('{binding}')")
+            }]);
             let schema = Schema::from_definitions(&[json!({
                 "resourceType": "StructureDefinition",
                 "url": "http://example.org/StructureDefinition/Widget",
@@ -700,7 +698,7 @@ mod tests {
             }
         }
         // A CodeableConcept needs one coding from the value set: that another says the same in a
-        // version that is not in it is told, and refuses nothing.
+        // version that is not in it is told, and refuses nothing. It is a member all the same.
         let both = json!({"coding": [coding(Some("1"), "both"), coding(Some("2"), "both")]});
         let issues = said(pinned, both);
         assert!(

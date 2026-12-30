@@ -18,6 +18,8 @@ use refhir_sqlite::SqlitePersistence;
 use serde_json::{json, Value};
 
 const CODES: &str = "http://example.org/procedures";
+/// A value set that is loaded and cannot be expanded: it includes a version that is not held.
+const BROKEN: &str = "http://example.org/ValueSet/broken";
 const OPEN: &str = "http://example.org/ValueSet/procedures";
 const PINNED: &str = "http://example.org/ValueSet/procedures-pinned";
 
@@ -80,6 +82,10 @@ fn package(dir: &Path, version: &str, more: &[Value]) -> PathBuf {
         "resourceType": "ValueSet", "url": OPEN, "status": "active",
         "compose": {"include": [{"system": CODES}]}
     });
+    let broken = json!({
+        "resourceType": "ValueSet", "url": BROKEN, "status": "active",
+        "compose": {"include": [{"system": CODES}, {"valueSet": [format!("{PINNED}|2027-01-01")]}]}
+    });
     // The newest is written first and last, so that no order of reading is what is relied on.
     let own = [
         second(),
@@ -87,6 +93,7 @@ fn package(dir: &Path, version: &str, more: &[Value]) -> PathBuf {
         pinned("2026-11-23"),
         pinned("2026-01-05"),
         open,
+        broken,
         definition(),
         json!({
             "resourceType": "SearchParameter", "name": "code", "code": "code", "type": "token",
@@ -306,7 +313,8 @@ impl<P: Persistence + ConformanceStore + Clone + 'static> Host<P> {
                 Err(RunError::Fhir(FhirError::Invalid(_)))
             ));
         }
-        // A search by a version that is not held is refused: `:not-in` would find every record.
+        // A search by a value set that cannot answer is refused, and says why: `:not-in` would find
+        // every record.
         let found = |modifier: &str, value_set: &str| {
             let mut args = json!({});
             args[format!("code:{modifier}")] = json!(value_set);
@@ -314,11 +322,34 @@ impl<P: Persistence + ConformanceStore + Clone + 'static> Host<P> {
                 .map(|bundle| bundle["total"].as_u64().unwrap())
         };
         assert!(found("in", &old).unwrap() > 0);
-        for modifier in ["in", "not-in"] {
-            assert!(matches!(
-                found(modifier, &format!("{PINNED}|2027-01-01")),
-                Err(RunError::Fhir(FhirError::Invalid(_)))
-            ));
+        let nowhere = "http://example.org/ValueSet/nowhere";
+        for (value_set, reason) in [
+            (format!("{PINNED}|2027-01-01"), why.clone()),
+            (
+                nowhere.to_string(),
+                format!("value set {nowhere} is not loaded"),
+            ),
+            // An alternative that can answer does not speak for one that cannot.
+            (
+                format!("{OPEN},{nowhere}"),
+                format!("value set {nowhere} is not loaded"),
+            ),
+            (
+                BROKEN.to_string(),
+                format!(
+                    "value set {BROKEN} cannot be expanded: included value set \
+                     {PINNED}|2027-01-01 cannot be expanded ({BROKEN} compose.include[1]): {why}"
+                ),
+            ),
+        ] {
+            for modifier in ["in", "not-in"] {
+                match found(modifier, &value_set) {
+                    Err(RunError::Fhir(FhirError::Invalid(said))) => {
+                        assert!(said.ends_with(&reason), "{modifier} {value_set}: {said}");
+                    }
+                    other => panic!("{modifier} {value_set}: {other:?}"),
+                }
+            }
         }
     }
 

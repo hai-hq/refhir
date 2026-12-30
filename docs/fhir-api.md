@@ -479,6 +479,14 @@ A history of a resource, of a type, or of the server comes in pages, newest firs
   Each alternative of a comma list is read on its own (`birthdate=1990,notadate` names
   `notadate`). So is each occurrence of a parameter given twice. Write a `+` in a time zone as
   `%2B` in a URL, or it reads as a space.
+- **A search with `:in` or `:not-in` by a value set that cannot answer is a `400`.** That is a value
+  set that is not loaded, one that is loaded but not at the version named (`url|version`), and one
+  that cannot be expanded. The `OperationOutcome` says which, and why. R4 has a search for an unknown
+  code find nothing, but there the question has an answer. Here it has none: `:in` would find
+  nothing, and `:not-in` would find every resource. Name the value set by its `url`. A reference to
+  where it is stored (`ValueSet/123`) and an implicit value set (`http://snomed.info/sct?fhir_vs=`)
+  are not read, so they are refused as not loaded. This too holds in a comma list, behind a chain or
+  `_has`, in a live query, in a conditional request and in Subscription criteria.
 - **`Prefer: handling=lenient`** on a search `GET` asks the server to leave such a parameter out
   and run the search on the rest, as FHIR allows. The Bundle then holds an `OperationOutcome` entry
   with a warning for each parameter set aside. Its `search.mode` is `outcome`, and `total` does not
@@ -1713,7 +1721,8 @@ A package may hold several versions of one code system. A new version of the pac
 
 - **`$expand`** answers `422`, and the `diagnostics` list the versions that are installed.
 - **`$validate-code`** answers an `OperationOutcome` whose issue is `not-found`, with the same list.
-- **A search with `:in` or `:not-in`** answers `400`.
+- **A search with `:in` or `:not-in`** answers `400`, as it does for a value set that is not loaded or cannot be expanded.
+- **An `include.valueSet` or `exclude.valueSet`** makes the value set it is in one that cannot be expanded. `$expand` of that one answers `422`, and says which include failed and which versions are installed. When the version is installed later, the value set is expanded then.
 - **A binding** is not checked, and the validator says so in a warning. HL7's own bindings name the FHIR release (`|4.0.1`), and two in R4 name a value set that gives itself another version: `v3-NullFlavor` and `v3-EntityNameUseR2`. Codes in those two are not checked.
 
 `ValueSet/$validate-code` judges a code at the version it comes with. That is the `systemVersion`, or the `version` of the `coding`:
@@ -1723,6 +1732,8 @@ A package may hold several versions of one code system. A new version of the pac
 - **The value set names no version for the system.** R4 leaves the version to the context of use, so the code is judged against that version of the system. A code that is only in an older version is valid when it comes with that version, and it is not in the plain `$expand`, which reads the newest. If the server does not hold the version, the answer is an `OperationOutcome` that lists the versions it holds. A value set that lists its codes one by one needs no code system, and answers for any version.
 
 With no version, a code is valid when the value set lists it from any version it includes.
+
+FHIRPath's `memberOf` takes a `code`, a `Coding` or a `CodeableConcept`, as R4 defines it. A `CodeableConcept` is a member when any of its codings is. When the value set is not loaded or cannot be expanded, `memberOf` is an error, not `false`. A constraint that uses it is then reported as a warning that it was not checked.
 
 `$validate`, and the check on every write, judge a `Coding` in a resource in the same way, by its `version` and by the version of the value set that the binding names. So a record coded with an older version of a code system stays valid when a newer version is installed beside it. A code from a version that the value set does not include is not valid. The error for a `required` binding names the versions it does include. In a `CodeableConcept` that also has a coding from the value set, it is a warning, because R4 asks for one coding from the value set and lets others stand beside it.
 

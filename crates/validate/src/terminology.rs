@@ -490,9 +490,9 @@ struct Expansion {
     /// The `status` of the value set definition it was expanded from, which R4 requires of the
     /// ValueSet an expansion is returned in.
     status: Option<String>,
-    /// Whether a definition of the value set combines conditions (see [`combines_conditions`]),
-    /// which says the rules its document is made under (see [`EXPANSION_RULES`]).
-    combined: bool,
+    /// The rules its document is made under, which the definitions of the value set say (see
+    /// [`rules_for`]).
+    rules: u32,
 }
 
 impl Expansion {
@@ -1205,8 +1205,8 @@ struct Held {
     version: Option<String>,
     /// The version its URL ends in, which is what a reference to it names.
     suffix: Option<String>,
-    /// See [`combines_conditions`].
-    combines: bool,
+    /// See [`rules_for`].
+    rules: u32,
     references: BTreeSet<String>,
     text: Text,
 }
@@ -1339,7 +1339,7 @@ impl TerminologyBuilder {
                 .and_then(|value| value.as_str())
                 .map(str::to_string),
             suffix: suffix.map(str::to_string),
-            combines: combines_conditions(value_set),
+            rules: rules_for(value_set),
             references: compose_references(value_set),
             text,
         };
@@ -1352,20 +1352,15 @@ impl TerminologyBuilder {
     /// now (see [`EXPANSION_RULES`]). The value sets are added first: the rules of one depend on
     /// its definition.
     pub fn expansion_is_current(&self, scope: Scope, document: &Json) -> bool {
-        let combines = || {
-            let url = document.get("url").and_then(|value| value.as_str());
-            url.and_then(|url| self.held.get(canonical(url)))
-                .is_some_and(|definitions| {
-                    definitions
-                        .iter()
-                        .any(|(owner, definition)| *owner == scope && definition.combines)
-                })
-        };
-        match document.get("rules").and_then(|rules| rules.as_u64()) {
-            Some(rules) if rules == u64::from(EXPANSION_RULES) => true,
-            Some(rules) if rules == u64::from(UNCOMBINED_RULES) => !combines(),
-            _ => false,
-        }
+        let url = document.get("url").and_then(|value| value.as_str());
+        let definitions = url.and_then(|url| self.held.get(canonical(url)));
+        let needed = definitions
+            .into_iter()
+            .flatten()
+            .filter(|(owner, _)| *owner == scope)
+            .map(|(_, definition)| definition.rules)
+            .max();
+        stored_rules(document).is_some_and(|rules| Some(rules) >= needed)
     }
 
     /// Add a stored expansion document of package `scope`. It is read now, so the caller can
@@ -1612,9 +1607,10 @@ impl MemoryTerminology {
                 // The document is stored for the package whose definition is in use, though the
                 // expansion can be of another's when that one cannot be expanded. It says the
                 // rules of either, or every start would find it out of date.
-                expansion.combined |= definitions
+                let rules = definitions
                     .iter()
-                    .any(|(_, definition)| combines_conditions(definition));
+                    .map(|(_, definition)| rules_for(definition));
+                expansion.rules = rules.fold(expansion.rules, u32::max);
                 expanded.push((url.clone(), expansion));
             }
         }
@@ -1782,9 +1778,23 @@ impl MemoryTerminology {
 
     /// Whether `reference` names a version of a value set that is loaded only in others, and what
     /// to say of it.
-    pub fn missing_version(&self, reference: &str) -> Option<String> {
+    fn missing_version(&self, reference: &str) -> Option<String> {
         (self.named(reference) == Named::NotLoaded)
             .then(|| self.version_not_loaded(reference).message())
+    }
+
+    /// Why the value set `reference` names answers nothing about any code: it is not loaded, or
+    /// not at the version named, or it cannot be expanded. `None` when it answers.
+    pub fn unanswerable(&self, reference: &str) -> Option<String> {
+        let failures = self.why_not_expanded(reference)?;
+        Some(match failures.as_slice() {
+            [ExpansionFailure::NotLoaded { .. }] => format!("value set {reference} is not loaded"),
+            [failure @ ExpansionFailure::VersionNotLoaded { .. }] => failure.message(),
+            _ => format!(
+                "value set {reference} cannot be expanded: {}",
+                messages_of(&failures)
+            ),
+        })
     }
 
     /// Why `url`, which is loaded and has no expansion, has none.
@@ -2757,17 +2767,10 @@ impl Terminology for MemoryTerminology {
                     standing.expansion.incompleteness().unwrap_or_default()
                 )),
             },
-            Err(Unjudged::NotExpanded) => {
-                Judgement::Unknown(match self.missing_version(value_set) {
-                    Some(why) => why,
-                    None => match self.expansion_problem(value_set) {
-                        Some(reason) => {
-                            format!("value set {value_set} cannot be expanded: {reason}")
-                        }
-                        None => format!("value set {value_set} is not loaded"),
-                    },
-                })
-            }
+            Err(Unjudged::NotExpanded) => Judgement::Unknown(
+                self.unanswerable(value_set)
+                    .unwrap_or_else(|| format!("value set {value_set} is not loaded")),
+            ),
             Err(refused) if refused.is_out() => Judgement::Out(match refused {
                 Unjudged::OtherVersion { why, .. } => Some(why),
                 _ => None,
@@ -3521,6 +3524,9 @@ trait Pool {
 
     /// `url` as package `owner` defines it, with only what expanding it reads.
     fn definition(&self, url: &str, owner: Scope) -> Option<Arc<Json>>;
+
+    /// The version of `url` that package `owner` defines, empty when it has none.
+    fn version(&self, url: &str, owner: Scope) -> Option<String>;
 }
 
 impl Pool for Definitions {
@@ -3535,6 +3541,11 @@ impl Pool for Definitions {
             .iter()
             .find(|(held, _)| *held == owner)
             .map(|(_, definition)| definition.clone())
+    }
+
+    fn version(&self, url: &str, owner: Scope) -> Option<String> {
+        let definition = self.definition(url, owner)?;
+        Some(value_set_version(&definition).to_string())
     }
 }
 
@@ -3559,6 +3570,10 @@ impl Pool for UnexpandedPool<'_> {
             .iter()
             .find(|(held, _)| *held == owner)?;
         self.0.definition_of(owner, definition)
+    }
+
+    fn version(&self, url: &str, owner: Scope) -> Option<String> {
+        DefinedPool(self.0).version(url, owner)
     }
 }
 
@@ -3585,6 +3600,14 @@ impl Pool for Layered<'_> {
             UnexpandedPool(self.terms).definition(url, owner)
         }
     }
+
+    fn version(&self, url: &str, owner: Scope) -> Option<String> {
+        if self.changed.contains_key(url) {
+            self.changed.version(url, owner)
+        } else {
+            UnexpandedPool(self.terms).version(url, owner)
+        }
+    }
 }
 
 /// Every definition of each value set, whether or not it has an expansion, the one that answers
@@ -3609,6 +3632,12 @@ impl Pool for DefinedPool<'_> {
             Some(definition) => self.0.definition_of(owner, definition),
             None => self.0.loader.as_ref()?.0.definition(owner, url),
         }
+    }
+
+    fn version(&self, url: &str, owner: Scope) -> Option<String> {
+        let mut defined = self.0.defined.get(url)?.iter();
+        let held = defined.find(|held| held.scope == owner)?;
+        Some(held.version.to_string())
     }
 }
 
@@ -3669,7 +3698,8 @@ struct Expander<'a> {
     /// Expansions that already exist. They are used as they are rather than recomputed.
     known: &'a dyn Known,
     cache: BTreeMap<(String, Scope, bool), Result<Expansion, Failures>>,
-    stack: Vec<String>,
+    /// The value sets being expanded, each with the package whose definition is read.
+    stack: Vec<(String, Scope)>,
 }
 
 impl Expander<'_> {
@@ -3732,9 +3762,50 @@ impl Expander<'_> {
         Err(first.unwrap_or_default())
     }
 
-    /// A value set as a reference names it. A package that carries several versions of one gives
-    /// the version named; any other reference is answered by the definition that answers for its
-    /// URL.
+    /// The definition of `url` at `version`, and its package: the package that is being read, when
+    /// it holds that version, or else another that does. A package read alone has only its own.
+    fn at_version(&self, url: &str, version: &str) -> Option<(Scope, Arc<Json>)> {
+        // What is being read comes before what is held: a change is in the first alone.
+        let defined = DefinedPool(self.terms);
+        let pools: [&dyn Pool; 2] = [self.value_sets, &defined];
+        let find = |wanted: &dyn Fn(Scope) -> bool| {
+            pools.iter().find_map(|pool| {
+                let owner = pool.owners(url).into_iter().rev().find(|owner| {
+                    wanted(*owner) && pool.version(url, *owner).as_deref() == Some(version)
+                })?;
+                Some((owner, pool.definition(url, owner)?))
+            })
+        };
+        let own = find(&|owner| self.scope == Some(owner));
+        if own.is_some() || (self.strict && self.scope.is_some()) {
+            return own;
+        }
+        find(&|_| true)
+    }
+
+    /// Why a reference to `url` at a version that [`Self::at_version`] does not find has no answer.
+    fn version_not_held(&self, url: &str, version: &str) -> ExpansionFailure {
+        let read = self.value_sets.owners(url).into_iter();
+        let mut installed: Vec<String> = read
+            .filter_map(|owner| self.value_sets.version(url, owner))
+            .chain(self.terms.value_set_versions(url))
+            .collect();
+        installed.sort_by(|left, right| version_order(left, right));
+        installed.dedup();
+        let value_set = url.to_string();
+        if installed.is_empty() {
+            return ExpansionFailure::NotLoaded { value_set };
+        }
+        ExpansionFailure::VersionNotLoaded {
+            value_set,
+            version: version.to_string(),
+            installed,
+        }
+    }
+
+    /// A value set as a reference names it: the version named, whichever package holds it, or,
+    /// with none named, the definition that answers for its URL. Another version than the one
+    /// named is not what was asked for, so one that is not held is a failure.
     fn expand(&mut self, reference: &str) -> Result<Expansion, Failures> {
         let named = self
             .terms
@@ -3748,11 +3819,18 @@ impl Expander<'_> {
                 self.terms.definition_of(*owner, definition),
             ),
             None => {
-                let url = canonical(reference).to_string();
-                if !self.strict {
+                let (url, version) = split_system(reference);
+                let url = url.to_string();
+                if !self.strict && self.terms.named(reference) == Named::InUse {
                     if let Some(known) = self.known.known(&url) {
                         return Ok(known);
                     }
+                }
+                if let Some(version) = version {
+                    let Some((owner, value_set)) = self.at_version(&url, version) else {
+                        return Err(vec![self.version_not_held(&url, version)]);
+                    };
+                    return self.expand_definition(url, owner, &value_set, true);
                 }
                 // The definition of a value set named from a package is that package's own, when
                 // it has one; otherwise the one in use, which is the last. A package read alone
@@ -3771,22 +3849,39 @@ impl Expander<'_> {
         let (Some(owner), Some(value_set)) = (owner, value_set) else {
             return Err(vec![ExpansionFailure::NotLoaded { value_set: url }]);
         };
+        self.expand_definition(url, owner, &value_set, false)
+    }
+
+    /// The expansion of the definition that package `owner` has of `url`. With `at_version` it was
+    /// asked for by its version, and so another version of `url` that is being expanded is not
+    /// this one again.
+    fn expand_definition(
+        &mut self,
+        url: String,
+        owner: Scope,
+        value_set: &Json,
+        at_version: bool,
+    ) -> Result<Expansion, Failures> {
         let key = (url.clone(), owner, self.strict);
         if let Some(cached) = self.cache.get(&key) {
             return cached.clone();
         }
-        if self.stack.iter().any(|item| item == &url) {
+        if self
+            .stack
+            .iter()
+            .any(|(item, by)| *item == url && (*by == owner || !at_version))
+        {
             return Err(vec![ExpansionFailure::Cycle { value_set: url }]);
         }
-        self.stack.push(url.clone());
+        self.stack.push((url.clone(), owner));
         // Its own includes are read as its own package reads them.
         let outer = self.scope.replace(owner);
-        let mut expansion = expand_value_set(self, &url, &value_set);
+        let mut expansion = expand_value_set(self, &url, value_set);
         self.scope = outer;
         self.stack.pop();
         if let Ok(expansion) = &mut expansion {
             expansion.scope = Some(owner);
-            expansion.combined = combines_conditions(&value_set);
+            expansion.rules = rules_for(value_set);
             expansion.status = value_set
                 .get("status")
                 .and_then(|value| value.as_str())
@@ -3971,7 +4066,7 @@ fn expand_nested(
             },
             Err(causes) => failures.push(ExpansionFailure::Dependency {
                 at: at.clone(),
-                value_set: canonical(url).to_string(),
+                value_set: url.to_string(),
                 causes,
             }),
         }
@@ -3992,21 +4087,34 @@ fn nested_value_sets(include: &Json) -> impl Iterator<Item = &str> {
         .filter_map(|item| item.as_str())
 }
 
-/// Whether an include or exclude of a value set names a value set beside another condition: a
-/// code system, or another value set. (One that comes with its expansion is not made from them.)
-fn combines_conditions(value_set: &Json) -> bool {
-    !value_set
+/// The includes and excludes a value set is expanded from: none, for one that comes with its
+/// expansion.
+fn conditions(value_set: &Json) -> impl Iterator<Item = &Json> {
+    let expanded = value_set
         .pointer("/expansion/contains")
-        .is_some_and(Json::is_array)
-        && ["/compose/include", "/compose/exclude"]
-            .into_iter()
-            .filter_map(|section| value_set.pointer(section)?.as_array())
-            .flatten()
-            .any(|include| {
-                let selects = include.get("system").is_some() || include.get("concept").is_some();
-                let nested = nested_value_sets(include).count();
-                nested > 1 || (nested == 1 && selects)
-            })
+        .is_some_and(Json::is_array);
+    ["/compose/include", "/compose/exclude"]
+        .into_iter()
+        .filter(move |_| !expanded)
+        .filter_map(|section| value_set.pointer(section)?.as_array())
+        .flatten()
+}
+
+/// Whether an include or exclude of a value set names a value set beside another condition: a
+/// code system, or another value set.
+fn combines_conditions(value_set: &Json) -> bool {
+    conditions(value_set).any(|include| {
+        let selects = include.get("system").is_some() || include.get("concept").is_some();
+        let nested = nested_value_sets(include).count();
+        nested > 1 || (nested == 1 && selects)
+    })
+}
+
+/// Whether an include or exclude of a value set names a value set at a version.
+fn names_a_version(value_set: &Json) -> bool {
+    conditions(value_set)
+        .flat_map(nested_value_sets)
+        .any(|reference| split_system(reference).1.is_some())
 }
 
 /// The codes an include (or exclude) with a system selects, and the value sets that each of them
@@ -4944,9 +5052,8 @@ fn collect_entries(contains: &[Json], several: &BTreeSet<String>, expansion: &mu
 
 fn expansion_from_document(document: &Json) -> Option<(String, Expansion)> {
     let url = document.get("url").and_then(|value| value.as_str())?;
-    let rules = document.get("rules").and_then(|rules| rules.as_u64());
     let mut expansion = Expansion {
-        combined: rules == Some(u64::from(EXPANSION_RULES)),
+        rules: stored_rules(document).unwrap_or_default(),
         status: document
             .get("status")
             .and_then(|value| value.as_str())
@@ -5007,13 +5114,37 @@ fn expansion_from_document(document: &Json) -> Option<(String, Expansion)> {
 /// and not all.)
 ///
 /// 5 reads an include or exclude that names a value set beside another condition as R4 does: a
-/// code meets all of them. No other value set is changed by it, and the document of one still says
-/// 4 ([`UNCOMBINED_RULES`]). A rebuild then gives it back exactly as it was, so tenants that share
-/// the expansions of a package go on sharing them, and each stores only the few that changed.
-pub const EXPANSION_RULES: u32 = 5;
+/// code meets all of them. 6 reads one that names a value set at a version as that version, where
+/// it was read as the one in use. No other value set is changed by either, and its document says
+/// the last rules that changed it ([`rules_for`]). A rebuild then gives it back exactly as it was,
+/// so tenants that share the expansions of a package go on sharing them, and each stores only the
+/// few that changed.
+pub const EXPANSION_RULES: u32 = 6;
 
-/// The rules that still hold for a value set that does not combine conditions.
-const UNCOMBINED_RULES: u32 = 4;
+/// The last rules that changed a value set that combines conditions, and names no version.
+const COMBINED_RULES: u32 = 5;
+
+/// The last rules that changed a value set that does neither.
+const PLAIN_RULES: u32 = 4;
+
+/// The last rules that changed what this value set expands to.
+fn rules_for(value_set: &Json) -> u32 {
+    if names_a_version(value_set) {
+        EXPANSION_RULES
+    } else if combines_conditions(value_set) {
+        COMBINED_RULES
+    } else {
+        PLAIN_RULES
+    }
+}
+
+/// The rules a stored document says it was made under, when any of them still hold.
+fn stored_rules(document: &Json) -> Option<u32> {
+    let rules = u32::try_from(document.get("rules")?.as_u64()?).ok()?;
+    (PLAIN_RULES..=EXPANSION_RULES)
+        .contains(&rules)
+        .then_some(rules)
+}
 
 fn expansion_document(url: &str, expansion: &Expansion) -> Json {
     let systems: Vec<Json> = expansion
@@ -5026,11 +5157,7 @@ fn expansion_document(url: &str, expansion: &Expansion) -> Json {
         .entries()
         .map(|entry| entry.json(entry.version))
         .collect();
-    let rules = if expansion.combined {
-        EXPANSION_RULES
-    } else {
-        UNCOMBINED_RULES
-    };
+    let rules = expansion.rules.max(PLAIN_RULES);
     let mut document =
         json!({"url": url, "systems": systems, "contains": contains, "rules": rules});
     if let Some(status) = &expansion.status {
@@ -7137,6 +7264,111 @@ mod tests {
     }
 
     #[test]
+    fn an_include_of_a_version_of_a_value_set_is_that_version_or_a_failure() {
+        // The R4 definition is in use. Another package includes each version, one that nothing
+        // holds, and that one again where codes are left out.
+        let (r4, r5) = r4_and_its_r5_style_copy();
+        let including = |name: &str, compose: serde_json::Value| {
+            value_set(&format!("http://example.org/{name}"), compose)
+        };
+        let one = |name: &str, version: &str| {
+            let reference = format!("{SET}|{version}");
+            including(name, json!({"include": [{"valueSet": [reference]}]}))
+        };
+        let absent = format!("{SET}|5.0.0");
+        let own = package(
+            3,
+            vec![
+                one("in-use", "4.0.1"),
+                one("other", "5.3.0-ballot-tc1"),
+                one("absent", "5.0.0"),
+                including(
+                    "left-out",
+                    json!({"include": [{"valueSet": [SET]}],
+                           "exclude": [{"valueSet": [absent]}]}),
+                ),
+                including(
+                    "above",
+                    json!({"include": [{"valueSet": ["http://example.org/absent"]}]}),
+                ),
+            ],
+        );
+        let why = |section: &str| {
+            format!(
+                "included value set {SET}|5.0.0 cannot be expanded (http://example.org/{} \
+                 compose.{section}[0]): value set {SET} version 5.0.0 is not loaded; \
+                 installed: 4.0.1, 5.3.0-ballot-tc1",
+                if section == "include" {
+                    "absent"
+                } else {
+                    "left-out"
+                }
+            )
+        };
+        let resources = together(&[&r4, &r5, &own]);
+        let stored = stored_expansions(&resources, Some("4.0.1"));
+        for mut terms in [
+            held(&resources, &stored, Some("4.0.1")),
+            scoped_for(&resources, Some("4.0.1")),
+            lazily(&resources, &stored, Some("4.0.1")).0,
+        ] {
+            let codes = |terms: &MemoryTerminology, name: &str| {
+                contains_codes(terms, &format!("http://example.org/{name}")).concat()
+            };
+            assert_eq!(codes(&terms, "in-use"), "ab");
+            assert_eq!(codes(&terms, "other"), "abc");
+            let reasons = |terms: &MemoryTerminology, name: &str| {
+                let failures = terms.why_not_expanded(&format!("http://example.org/{name}"));
+                messages(&failures.unwrap_or_default())
+            };
+            assert_eq!(reasons(&terms, "absent"), [why("include")]);
+            assert_eq!(reasons(&terms, "left-out"), [why("exclude")]);
+            assert!(reasons(&terms, "above")[0].ends_with(&why("include")));
+            // A value set written now reads the versions in the same way.
+            let change = |upserted: serde_json::Value| TerminologyChange {
+                upserted: vec![upserted],
+                removed: Vec::new(),
+            };
+            terms.apply_scoped(&change(one("written", "5.3.0-ballot-tc1")), 4, &[]);
+            assert_eq!(codes(&terms, "written"), "abc");
+            // The version arrives, and what waited for it is expanded.
+            let arrived = change(versioned_set(SET, "5.0.0", R5_SYSTEM));
+            let waiting: Vec<_> = own.iter().map(|(scope, json)| (*scope, json)).collect();
+            terms.apply_scoped(&arrived, 5, &waiting);
+            for name in ["absent", "above"] {
+                assert_eq!(codes(&terms, name), "abc", "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_version_of_a_value_set_that_includes_the_one_before_is_not_a_cycle() {
+        // The two are in packages of their own, so neither is beside the other.
+        let before = package(
+            1,
+            vec![
+                versioned_system(SYS, "1", &["a", "b"]),
+                versioned_set(SET, "1", SYS),
+            ],
+        );
+        let mut next = versioned_set(SET, "2", SYS);
+        next["compose"] = json!({"include": [
+            {"valueSet": [format!("{SET}|1")]},
+            {"system": "http://example.org/more", "concept": [{"code": "c"}]}
+        ]});
+        let mut circle = versioned_set("http://example.org/circle", "1", SYS);
+        circle["compose"] = json!({"include": [{"valueSet": ["http://example.org/circle|1"]}]});
+        let all = together(&[&before, &package(2, vec![next, circle])]);
+        for release in [None, Some("1")] {
+            let terms = scoped_for(&all, release);
+            assert_eq!(contains_codes(&terms, &format!("{SET}|2")), ["c", "a", "b"]);
+            assert_eq!(contains_codes(&terms, &format!("{SET}|1")), ["a", "b"]);
+            let failures = terms.why_not_expanded("http://example.org/circle").unwrap();
+            assert!(messages(&failures)[0].ends_with("http://example.org/circle includes itself"));
+        }
+    }
+
+    #[test]
     fn versions_that_do_not_name_the_release_are_not_compared() {
         // Core's `2018-08-12` and terminology's `1.0.0` do not order against each other (a text
         // comparison puts the date first), and `1.0.0` is the later publication. Neither names
@@ -7512,6 +7744,7 @@ mod tests {
     #[test]
     fn stored_expansions_say_which_rules_they_were_made_under() {
         const NARROWED: &str = "http://example.org/narrowed";
+        const VERSIONED: &str = "http://example.org/versioned";
         let system = versioned_system(SYS, "1", &["a"]);
         let set = versioned_set(SET, "1", SYS);
         let narrowed = |system: &str| {
@@ -7533,24 +7766,31 @@ mod tests {
             document
         };
 
-        let all = package(1, vec![system.clone(), set.clone(), narrowed(SYS)]);
+        let versioned = value_set(
+            VERSIONED,
+            json!({"include": [{"valueSet": [format!("{SET}|1")]}]}),
+        );
+        let resources = vec![system.clone(), set.clone(), narrowed(SYS), versioned];
+        let all = package(1, resources);
         let tagged: Vec<_> = all.iter().map(|(scope, json)| (*scope, json)).collect();
         let documents = MemoryTerminology::expansion_documents_scoped(&tagged, None);
-        // Rules 5 changed only a value set that names a value set beside another condition. The
-        // document of any other is what it was, or no tenant would share a package's expansions
-        // after an upgrade.
-        assert_eq!(documents[0]["url"], NARROWED);
-        assert_eq!(
-            (&documents[0]["rules"], &documents[1]["rules"]),
-            (&json!(5), &json!(4))
-        );
+        // Rules 5 changed only a value set that names a value set beside another condition, and 6
+        // one that names a value set at a version. The document of any other is what it was, or no
+        // tenant would share a package's expansions after an upgrade.
+        let rules = |url: &str| {
+            let document = documents.iter().find(|document| document["url"] == url);
+            document.unwrap()["rules"].as_u64().unwrap()
+        };
+        assert_eq!((rules(NARROWED), rules(VERSIONED), rules(SET)), (5, 6, 4));
         for document in &documents {
             assert!(current(&all, 1, document));
-            for old in [json!(null), json!(1), json!(3), json!(6)] {
-                assert!(!current(&all, 1, &at(document, old)));
+            let made = document["rules"].as_u64().unwrap();
+            for other in 0..8 {
+                let read = current(&all, 1, &at(document, json!(other)));
+                assert_eq!(read, (made..=6).contains(&other), "{other}: {document}");
             }
+            assert!(!current(&all, 1, &at(document, json!(null))));
         }
-        assert!(!current(&all, 1, &at(&documents[0], json!(4))));
 
         // The definition in use cannot be expanded, and an older one answers for it. What a
         // rebuild stores under the package in use is current, or every start would rebuild.

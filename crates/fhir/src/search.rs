@@ -1351,12 +1351,13 @@ fn check_clause(
     }
 }
 
-/// `:in` and `:not-in` name a value set. One that is loaded, but not at the version named, is
-/// refused: another version is not what was asked for, and to find nothing in it would have
-/// `:not-in` answer with every resource.
+/// `:in` and `:not-in` name a value set. One that cannot say of any code whether it is in it is
+/// refused: it is not loaded, or not at the version named, or it cannot be expanded. R4 has a search
+/// for an unknown code find nothing, but there the question is answered. Here it is not, and to
+/// find nothing in the value set would have `:not-in` answer with every resource.
 fn check_value_set(catalog: &Catalog, modifier: Option<&str>, value: &str) -> Result<(), String> {
     match modifier {
-        Some("in" | "not-in") => catalog.terms().missing_version(value).map_or(Ok(()), Err),
+        Some("in" | "not-in") => catalog.terms().unanswerable(value).map_or(Ok(()), Err),
         _ => Ok(()),
     }
 }

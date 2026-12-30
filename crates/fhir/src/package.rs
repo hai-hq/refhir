@@ -1060,8 +1060,8 @@ struct ResourceKind {
 /// a shared copy is matched by [`content_identity`], so a copy an older release read is not reused.
 /// 1: 0.1.1 and before. 2: keeps Questionnaires. 3: keeps every version of a CodeSystem and of a
 /// ValueSet. 4: expands an include that names a value set beside another condition to what meets
-/// both.
-pub(crate) const ROWS: u32 = 4;
+/// both. 5: expands an include that names a value set at a version to that version, or not at all.
+pub(crate) const ROWS: u32 = 5;
 
 /// What a store keeps one copy of a package by: the digest of its source, the prepared format, and
 /// [`ROWS`].
@@ -1609,6 +1609,10 @@ mod rows_tests {
         (
             4,
             "46d4dea43ecb2b7cf41a70d275732f81de0c96a6a64e7e1cb69b4e933b2a969f",
+        ),
+        (
+            5,
+            "2604b6d8ca294de19064fc0d537f332e188e872969529902b6fa77aba57fda3c",
         ),
     ];
 

@@ -7208,7 +7208,7 @@ mod unreadable_values {
             .collect()
     }
 
-    const UNREADABLE: [(&str, &str, &str); 10] = [
+    const UNREADABLE: [(&str, &str, &str); 13] = [
         ("Patient", "birthdate", "notadate"),
         ("Patient", "birthdate", "1990-02-30"),
         ("Observation", "date", "gtlater"),
@@ -7219,6 +7219,14 @@ mod unreadable_values {
         ("Patient", "identifier:of-type", "mrn|1"),
         ("Observation", "subject:Patient.birthdate", "bad"),
         ("Patient", "_has:Observation:patient:date", "bad"),
+        // A value set that is not loaded: `:not-in` would find everything.
+        ("Observation", "code:not-in", "http://example.org/nowhere"),
+        ("Observation", "subject:Patient.gender:not-in", "ValueSet/1"),
+        (
+            "Patient",
+            "_has:Observation:patient:code:in",
+            "http://a.org/b",
+        ),
     ];
 
     #[test]
