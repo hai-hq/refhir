@@ -7,6 +7,8 @@ mod feed;
 mod gateway;
 mod governance;
 mod graphql;
+#[cfg(test)]
+mod graphql_scope_tests;
 mod health;
 mod health_cards;
 mod http;
@@ -199,6 +201,8 @@ mod billing_tests;
 mod binary_tests;
 #[cfg(test)]
 mod booking_tests;
+#[cfg(test)]
+mod bundle_scope_tests;
 #[cfg(test)]
 mod deidentify_tests;
 #[cfg(test)]
