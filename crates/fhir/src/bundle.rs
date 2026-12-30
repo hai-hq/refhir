@@ -651,11 +651,18 @@ fn apply_entry(
                     "200 OK"
                 };
                 let id = created["id"].as_str().unwrap_or("").to_string();
+                // One that was found is at the version it is stored at, and not at that of this
+                // commit, unless this transaction wrote it.
+                let version = match status {
+                    201 => None,
+                    _ => ops::read_at(tx, model, &id)?.1,
+                }
+                .unwrap_or(Timestamp::ZERO);
                 let response = json!({
                     "response": {
                         "status": code,
-                        "location": format!("{}/{id}/_history/0", model.name),
-                        "etag": UNCOMMITTED
+                        "location": format!("{}/{id}/_history/{version}", model.name),
+                        "etag": format!("W/\"{version}\"")
                     },
                     "resource": created
                 });

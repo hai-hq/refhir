@@ -137,6 +137,60 @@ fn a_transaction_that_writes_a_resource_reads_its_old_version_as_it_was() {
     }
 }
 
+/// A conditional create that finds a resource writes nothing, so it says the version of the one it
+/// found, whatever else the transaction writes.
+#[test]
+fn a_conditional_create_says_the_version_of_what_it_finds() {
+    let (harness, _, current) = stored_twice();
+    let create = |id: &str| {
+        let mut resource = patient(id, true, "Sent");
+        resource.as_object_mut().unwrap().remove("id");
+        json!({"request": {"method": "POST", "url": "Patient",
+                           "ifNoneExist": format!("identifier=http://hospital.example|mrn-{id}")},
+               "resource": resource})
+    };
+    let plain = |id: &str| {
+        let mut entry = create(id);
+        entry["request"]
+            .as_object_mut()
+            .unwrap()
+            .remove("ifNoneExist");
+        entry
+    };
+    let changed = json!({"request": {"method": "PUT", "url": "Patient/p1"},
+                         "resource": patient("p1", true, "Newest")});
+    for (kind, entries) in [
+        ("batch", json!([create("p1")])),
+        ("transaction", json!([create("p1")])),
+        ("transaction", json!([create("p1"), plain("p2")])),
+        ("transaction", json!([create("p1"), changed])),
+    ] {
+        let answered = send(&harness, kind, entries.clone(), &json!({})).unwrap();
+        let (found, case) = (&answered[0], format!("{kind} {entries}: {answered}"));
+        assert_eq!(found["response"]["status"], "200 OK", "{case}");
+        assert_eq!(found["resource"]["name"][0]["family"], "New", "{case}");
+        assert_eq!(version(&found["resource"]), current, "{case}");
+        assert_eq!(
+            found["response"]["etag"],
+            format!("W/\"{current}\""),
+            "{case}"
+        );
+        if kind == "transaction" {
+            let location = format!("Patient/p1/_history/{current}");
+            assert_eq!(found["response"]["location"], location, "{case}");
+        }
+    }
+
+    // One that finds what the same transaction makes says the version of the commit.
+    let entries = json!([create("p3"), plain("p3")]);
+    let answered = send(&harness, "transaction", entries, &json!({})).unwrap();
+    assert_eq!(answered[0]["response"]["status"], "200 OK", "{answered}");
+    assert_eq!(answered[0]["resource"], answered[1]["resource"]);
+    for part in ["etag", "location"] {
+        assert_eq!(answered[0]["response"][part], answered[1]["response"][part]);
+    }
+}
+
 #[test]
 fn only_a_read_may_name_a_version_and_nothing_else_may_follow_an_id() {
     let (harness, old, new) = stored_twice();

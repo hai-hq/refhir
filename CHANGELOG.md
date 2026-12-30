@@ -31,6 +31,10 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
 - **A conditional reference finds what the same `transaction` writes.** `Patient?identifier=...` can
   name a Patient that another entry creates or updates, and no longer finds one that an entry deletes.
   Before, it saw only what was stored before the transaction, so the first was a `412`.
+- **A conditional create that finds a resource says the version of that resource.** In a
+  `transaction`, the `etag` and the `location` of such an entry had the version of the commit, which
+  the resource was never at, or version 0 when the transaction wrote nothing. A client that sent the
+  `etag` as `If-Match` got a `412`.
 - **A read in a `transaction` that also writes the resource says the right version.** When the
   body of the `PUT` had a `meta.versionId`, the `etag` of the read was the version before the write.
 
