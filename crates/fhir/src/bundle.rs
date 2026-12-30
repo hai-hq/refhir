@@ -1,5 +1,5 @@
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use refhir_database::Transaction;
 use refhir_types::{valid_id, Timestamp};
@@ -59,21 +59,28 @@ pub(crate) fn process(
         }
     }
     let mut resolved = HashMap::new();
-    let searched = resolve_settled_references(tx, catalog, args, &mut resolved, &mut entries)?;
+    let searching = resolve_settled_references(tx, catalog, args, &mut resolved, &mut entries)?;
     let references: Vec<Vec<(String, String)>> = entries
         .iter()
         .map(|entry| referenced_resources(catalog, entry))
         .collect();
     prefetch(tx, catalog, &entries, &references)?;
     let mut response_entries = vec![Value::Null; entries.len()];
-    for index in apply_order(&entries, &writers, &references, &searched) {
-        if !searched[index].is_empty() {
-            resolve_references(tx, catalog, args, &mut resolved, &mut entries[index])
-                .map_err(|err| annotate(index, err))?;
-        }
-        let (response, written) =
-            apply_entry(tx, catalog, args, &entries[index]).map_err(|err| annotate(index, err))?;
+    // What was stored before all that it refers to was, and the resources that conditional entries
+    // found in place of those they would have made.
+    let mut unsettled = Vec::new();
+    let mut moved = BTreeMap::new();
+    for (index, refers_ahead) in write_order(&entries, &writers, &references) {
+        let checks = match refers_ahead || searching[index] {
+            true => ops::Checks::Later,
+            false => ops::Checks::Now,
+        };
+        let (response, written) = apply_entry(tx, catalog, args, &entries[index], checks)
+            .map_err(|err| annotate(index, err))?;
         if let Some(resource) = written {
+            if checks == ops::Checks::Later {
+                unsettled.push((index, resource.clone()));
+            }
             writers.add(resource, index)?;
         }
         // A conditional entry that matched an existing resource did not create the id it was
@@ -82,7 +89,23 @@ pub(crate) fn process(
             for entry in entries.iter_mut() {
                 replace_urns(entry, &matched);
             }
+            moved.extend(matched);
         }
+        response_entries[index] = response;
+    }
+    settle(
+        tx,
+        catalog,
+        args,
+        &mut resolved,
+        &moved,
+        &unsettled,
+        &mut response_entries,
+    )?;
+    // The reads answer what the transaction leaves.
+    for (index, entry) in entries.iter().enumerate().filter(|(_, entry)| reads(entry)) {
+        let (response, _) = apply_entry(tx, catalog, args, entry, ops::Checks::Now)
+            .map_err(|err| annotate(index, err))?;
         response_entries[index] = response;
     }
     Ok(json!({
@@ -130,105 +153,134 @@ impl Writers {
     }
 }
 
+/// Finishes the resources that were stored before all that they refer to was: `unsettled` holds the
+/// entry that wrote each, with its type and id. Their conditional references are resolved, they are
+/// checked, and their search keys are worked out again, as those can depend on what they refer to.
+///
+/// `moved` holds the addresses that no resource has, as a conditional entry found another. The
+/// answers in `responses` get the resources as they are stored.
+fn settle(
+    tx: &mut Transaction,
+    catalog: &Catalog,
+    args: &Value,
+    resolved: &mut HashMap<String, String>,
+    moved: &BTreeMap<String, String>,
+    unsettled: &[(usize, (String, String))],
+    responses: &mut [Value],
+) -> Result<(), FhirError> {
+    // All the searches run before any resource changes, so that none depends on which is first.
+    let mut resources = Vec::with_capacity(unsettled.len());
+    for (index, (type_name, id)) in unsettled {
+        let model = catalog.get(type_name)?;
+        let mut resource = ops::read(tx, model, id)?;
+        replace_urns(&mut resource, moved);
+        resolve_in(tx, catalog, args, resolved, &mut resource)
+            .map_err(|err| annotate(*index, err))?;
+        resources.push((*index, model, resource));
+    }
+    for (_, model, resource) in &resources {
+        ops::store_again(tx, catalog, model, resource.clone(), ops::Checks::Later)?;
+    }
+    let scopes = crate::scopes::caller_scopes(args);
+    let mut settled = HashMap::new();
+    for (index, model, resource) in resources {
+        let stored = (|| {
+            if let Some(scopes) = &scopes {
+                crate::run::context_within_scopes(tx, catalog, scopes, &resource, "update")?;
+            }
+            let resource = crate::sdc::prepare_store(tx, catalog, args, resource)?;
+            ops::store_again(tx, catalog, model, resource, ops::Checks::Now)
+        })()
+        .map_err(|err| annotate(index, err))?;
+        settled.insert(address(&stored), stored);
+    }
+    for response in responses {
+        if let Some(resource) = response.get_mut("resource") {
+            if let Some(stored) = settled.get(&address(resource)) {
+                *resource = stored.clone();
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The type and the id in `resource` itself.
+fn address(resource: &Value) -> (String, String) {
+    let text = |name: &str| resource[name].as_str().unwrap_or_default().to_string();
+    (text("resourceType"), text("id"))
+}
+
 /// R4 resolves the conditional references (`Practitioner?identifier=...`) of a transaction after it
 /// has processed the entries, so their searches see what the transaction leaves: what it created or
 /// changed, and not what it deleted. A search that finds nothing, or more than one resource, fails
 /// the transaction.
 ///
-/// A resource is stored with the address the search found, so the search runs before the resource is
-/// written. Where no entry writes a type that it reads, it finds the same at any time, and it runs
-/// here. Any other entry waits for those that write what its references search (see
-/// [`apply_order`]): the types they write are what this returns for it, and its references are
-/// resolved when its turn comes.
+/// Where no entry writes a type that the search reads, it finds the same at any time, and it runs
+/// here. This says of each entry whether it has other conditional references, which [`settle`]
+/// resolves.
 fn resolve_settled_references(
     tx: &mut Transaction,
     catalog: &Catalog,
     args: &Value,
     resolved: &mut HashMap<String, String>,
     entries: &mut [Value],
-) -> Result<Vec<BTreeSet<String>>, FhirError> {
+) -> Result<Vec<bool>, FhirError> {
     let written: BTreeSet<String> = entries.iter().filter_map(written_type).collect();
     // Many entries name the same few resources.
     let mut known = HashMap::new();
-    let mut searched = Vec::with_capacity(entries.len());
+    let mut searching = Vec::with_capacity(entries.len());
     for (index, entry) in entries.iter_mut().enumerate() {
-        let mut types = BTreeSet::new();
-        if let Some(resource) = stored_resource(entry) {
-            searched_types(catalog, &written, &mut known, resource, &mut types);
-        }
-        if types.is_empty() {
-            resolve_references(tx, catalog, args, resolved, entry)
+        let waits = stored_resource(entry)
+            .is_some_and(|resource| searches_any(catalog, &written, &mut known, resource));
+        if !waits && stored_resource(entry).is_some() {
+            resolve_in(tx, catalog, args, resolved, &mut entry["resource"])
                 .map_err(|err| annotate(index, err))?;
         }
-        searched.push(types);
+        searching.push(waits);
     }
-    Ok(searched)
+    Ok(searching)
 }
 
-/// Adds to `types` those of `written` that the conditional references in `value` search, at each
-/// link of a chain and behind a `_has` too. `known` holds the answer for each reference seen.
-fn searched_types(
+/// Whether a conditional reference in `value` searches one of the types in `written`, at any link
+/// of a chain or behind a `_has` too. `known` holds the answer for each reference seen.
+fn searches_any(
     catalog: &Catalog,
     written: &BTreeSet<String>,
-    known: &mut HashMap<String, BTreeSet<String>>,
+    known: &mut HashMap<String, bool>,
     value: &Value,
-    types: &mut BTreeSet<String>,
-) {
+) -> bool {
     match value {
-        Value::Array(items) => {
-            for item in items {
-                searched_types(catalog, written, known, item, types);
-            }
-        }
-        Value::Object(map) => {
-            for (key, item) in map {
-                let Value::String(text) = item else {
-                    searched_types(catalog, written, known, item, types);
-                    continue;
-                };
-                let Some((type_name, query)) = conditional_reference(key, text) else {
-                    continue;
-                };
-                let found = known.entry(text.clone()).or_insert_with(|| {
-                    // A search that cannot be run is refused when it is.
-                    let mut read = catalog
-                        .get(type_name)
-                        .and_then(|model| {
-                            let params = crate::patch::parse_query(query);
-                            crate::search::reached_types(catalog, model, &params)
-                        })
-                        .unwrap_or_default();
-                    read.insert(type_name.to_string());
-                    read.retain(|type_name| written.contains(type_name));
-                    read
+        Value::Array(items) => items
+            .iter()
+            .any(|item| searches_any(catalog, written, known, item)),
+        Value::Object(map) => map.iter().any(|(key, item)| {
+            let Value::String(text) = item else {
+                return searches_any(catalog, written, known, item);
+            };
+            let Some((type_name, query)) = conditional_reference(key, text) else {
+                return false;
+            };
+            *known.entry(text.clone()).or_insert_with(|| {
+                // A search that cannot be run is refused when it is.
+                let read = catalog.get(type_name).and_then(|model| {
+                    let params = crate::patch::parse_query(query);
+                    crate::search::reached_types(catalog, model, &params)
                 });
-                types.extend(found.iter().cloned());
-            }
-        }
-        _ => {}
+                written.contains(type_name)
+                    || read.is_ok_and(|read| read.iter().any(|name| written.contains(name)))
+            })
+        }),
+        _ => false,
     }
 }
 
-/// Points every conditional reference in the resource that `entry` stores at the one resource its
-/// search finds, among what is stored and what the transaction has written so far. `resolved` holds
-/// what each search found: many entries name the same few resources, so each runs once.
+/// Points every conditional reference in `value` at the one resource its search finds, among what
+/// is stored and what the transaction has written so far. `resolved` holds what each search found:
+/// many entries name the same few resources, so each runs once.
 ///
 /// A reference tells the caller whether something matches, so it needs what the search itself
 /// would: a scope that reaches all of the type. A caller limited to one patient, or to the
 /// de-identified view, is refused, as it is for the other conditional requests of a transaction.
-fn resolve_references(
-    tx: &mut Transaction,
-    catalog: &Catalog,
-    args: &Value,
-    resolved: &mut HashMap<String, String>,
-    entry: &mut Value,
-) -> Result<(), FhirError> {
-    if stored_resource(entry).is_none() {
-        return Ok(());
-    }
-    resolve_in(tx, catalog, args, resolved, &mut entry["resource"])
-}
-
 fn resolve_in(
     tx: &mut Transaction,
     catalog: &Catalog,
@@ -350,8 +402,8 @@ fn prefetch(
     Ok(())
 }
 
-/// Where R4 has a transaction process an entry (http.html#trules): deletes, then creates, then
-/// updates and patches, then reads.
+/// Where R4 has a transaction process an entry that writes (http.html#trules): deletes, then
+/// creates, then updates and patches.
 ///
 /// Of one method, an entry whose search says what it writes is on its own side of those whose URL
 /// does, so that what it finds does not depend on which is listed first. A conditional delete comes
@@ -367,102 +419,53 @@ fn step(entry: &Value) -> u8 {
         (Some("DELETE"), false) => 1,
         (Some("POST"), false) => 2,
         (Some("POST"), true) => 3,
-        (Some("GET" | "HEAD"), _) => READS,
         (_, false) => 4,
         (_, true) => 5,
     }
 }
 
-/// The last [`step`]: reads answer what the transaction leaves.
-const READS: u8 = 6;
+/// Whether an entry reads: R4 processes those after all that write.
+fn reads(entry: &Value) -> bool {
+    matches!(request_method(entry), Some("GET" | "HEAD"))
+}
 
-/// The order in which the entries are applied: that of their [`step`], and in one step the order
-/// they are listed in.
+/// The order in which the entries that write are applied: that of their [`step`], and in one step
+/// the order they are listed in. But a resource is written before the entries that refer to it,
+/// whatever their methods. `references` holds what each entry refers to, as `referenced_resources`
+/// reads it.
 ///
-/// Among the writes, a resource is written before the entries that refer to it, whatever their
-/// methods. `references` holds what each entry refers to, as `referenced_resources` reads it. An
-/// entry with conditional references comes after those that write what they search: `searched` holds
-/// the types, as `resolve_settled_references` gives them.
-///
-/// Where entries wait for one another in a circle, the first of them goes ahead. One that waits only
-/// for a search goes before one that refers to a resource not yet written.
-fn apply_order(
+/// Entries may refer to one another in a circle, or to themselves. Where only those are left, the
+/// first of them goes ahead, and this says of it that it refers to what is not written yet.
+fn write_order(
     entries: &[Value],
     writers: &Writers,
     references: &[Vec<(String, String)>],
-    searched: &[BTreeSet<String>],
-) -> Vec<usize> {
-    let steps: Vec<u8> = entries.iter().map(step).collect();
-    let writes = || (0..entries.len()).filter(|&index| steps[index] != READS);
-    let types: Vec<Option<String>> = entries.iter().map(written_type).collect();
-
-    // How many writes each entry still refers to, and the entries that refer to each.
-    let mut referring = vec![0usize; entries.len()];
+) -> Vec<(usize, bool)> {
+    // How many references each entry has to what is not written yet, and which entries those that
+    // each writes are in.
+    let mut waiting = vec![0usize; entries.len()];
     let mut referrers: Vec<Vec<usize>> = vec![Vec::new(); entries.len()];
-    // How many types each entry searches that are still to be written, and for each type the
-    // entries that search it and how many are still to write it.
-    let mut searching: Vec<usize> = searched.iter().map(BTreeSet::len).collect();
-    let mut searchers: HashMap<&str, (usize, Vec<usize>)> = HashMap::new();
+    let writes = || (0..entries.len()).filter(|&index| !reads(&entries[index]));
     for index in writes() {
         for dependency in &references[index] {
-            match writers.entries.get(dependency) {
-                Some(&writer) if writer != index => {
-                    referrers[writer].push(index);
-                    referring[index] += 1;
-                }
-                _ => {}
+            if let Some(&writer) = writers.entries.get(dependency) {
+                referrers[writer].push(index);
+                waiting[index] += 1;
             }
         }
-        for type_name in &searched[index] {
-            searchers.entry(type_name).or_default().1.push(index);
-        }
     }
-    for type_name in types.iter().flatten() {
-        if let Some((unwritten, _)) = searchers.get_mut(type_name.as_str()) {
-            *unwritten += 1;
-        }
-    }
-
-    let place = |index: usize, referring: &[usize], searching: &[usize]| {
-        let waits = match (referring[index], searching[index]) {
-            (0, 0) => 0u8,
-            (0, _) => 1,
-            _ => 2,
-        };
-        (waits, steps[index], index)
-    };
-    let mut queue: BTreeSet<_> = writes()
-        .map(|index| place(index, &referring, &searching))
-        .collect();
+    let place = |index: usize, waiting: usize| (waiting > 0, step(&entries[index]), index);
+    let mut queue: BTreeSet<_> = writes().map(|index| place(index, waiting[index])).collect();
     let mut order = Vec::with_capacity(entries.len());
-    while let Some((_, _, index)) = queue.pop_first() {
-        order.push(index);
+    while let Some((refers_ahead, _, index)) = queue.pop_first() {
+        order.push((index, refers_ahead));
         for &referrer in &referrers[index] {
-            let queued = queue.remove(&place(referrer, &referring, &searching));
-            referring[referrer] -= 1;
-            if queued {
-                queue.insert(place(referrer, &referring, &searching));
-            }
-        }
-        let Some((unwritten, waiting)) = types[index]
-            .as_deref()
-            .and_then(|type_name| searchers.get_mut(type_name))
-        else {
-            continue;
-        };
-        *unwritten -= 1;
-        if *unwritten > 0 {
-            continue;
-        }
-        for &searcher in waiting.iter() {
-            let queued = queue.remove(&place(searcher, &referring, &searching));
-            searching[searcher] -= 1;
-            if queued {
-                queue.insert(place(searcher, &referring, &searching));
+            waiting[referrer] -= 1;
+            if waiting[referrer] == 0 && queue.remove(&place(referrer, 1)) {
+                queue.insert(place(referrer, 0));
             }
         }
     }
-    order.extend((0..entries.len()).filter(|&index| steps[index] == READS));
     order
 }
 
@@ -508,26 +511,24 @@ fn referenced_resources(catalog: &Catalog, entry: &Value) -> Vec<(String, String
     let Some(resource) = stored_resource(entry) else {
         return keys;
     };
-    let Some(type_name) = resource
-        .get("resourceType")
-        .and_then(|value| value.as_str())
-    else {
-        return keys;
-    };
-    let Ok(model) = catalog.get(type_name) else {
-        return keys;
-    };
-    for element in &model.references {
-        // The path may go through repeating elements (`participant.individual`), which is why
-        // it is followed rather than read as a single key.
-        for reference in ops::reference_strings(resource, &element.path) {
-            let Some((target_type, id)) = reference.split_once('/') else {
-                continue;
-            };
-            if reference.contains("://") || !valid_id(id) {
-                continue;
+    let contained = resource.get("contained").and_then(Value::as_array);
+    for holder in std::iter::once(resource).chain(contained.into_iter().flatten()) {
+        let type_name = holder.get("resourceType").and_then(Value::as_str);
+        let Some(model) = type_name.and_then(|name| catalog.get(name).ok()) else {
+            continue;
+        };
+        for element in &model.references {
+            // The path may go through repeating elements (`participant.individual`), which is why
+            // it is followed rather than read as a single key.
+            for reference in ops::reference_strings(holder, &element.path) {
+                let Some((target_type, id)) = reference.split_once('/') else {
+                    continue;
+                };
+                if reference.contains("://") || !valid_id(id) {
+                    continue;
+                }
+                keys.push((target_type.to_string(), id.to_string()));
             }
-            keys.push((target_type.to_string(), id.to_string()));
         }
     }
     keys
@@ -548,11 +549,14 @@ fn request_url(entry: &Value) -> Option<&str> {
 /// An entry of the response, and the type and id of the resource that was written or deleted.
 type Applied = (Value, Option<(String, String)>);
 
+/// Applies one entry. With [`ops::Checks::Later`], what it stores is held to nothing yet, as it
+/// refers to what is not there: [`settle`] does that.
 fn apply_entry(
     tx: &mut Transaction,
     catalog: &Catalog,
     args: &Value,
     entry: &Value,
+    checks: ops::Checks,
 ) -> Result<Applied, FhirError> {
     let request = entry
         .get("request")
@@ -613,7 +617,9 @@ fn apply_entry(
                     call["id"] = Value::String(id);
                 }
                 if let Some(resource) = entry.get("resource") {
-                    call["resource"] = resource.clone();
+                    if checks == ops::Checks::Now {
+                        call["resource"] = resource.clone();
+                    }
                 }
                 let model = catalog.get("Binary")?;
                 crate::run::binary_within_scopes(tx, catalog, model, &scopes, op, &call)?;
@@ -621,7 +627,7 @@ fn apply_entry(
         }
     }
     if let Some((path, query)) = url.split_once('?') {
-        return conditional_entry(tx, catalog, args, entry, method, path, query);
+        return conditional_entry(tx, catalog, args, entry, method, path, query, checks);
     }
     let (type_name, id) = parse_url(url)?;
     let model = catalog.get(&type_name)?;
@@ -636,7 +642,7 @@ fn apply_entry(
             if let Some(query) = if_none_exist(request)? {
                 let resource = entry.get("resource").cloned().unwrap_or(Value::Null);
                 let resource = with_assigned_id(resource, assigned);
-                let resource = crate::sdc::prepare_store(tx, catalog, args, resource)?;
+                let resource = prepare(tx, catalog, args, resource, checks)?;
                 let (created, status) = ops::conditional_create_with(
                     tx,
                     catalog,
@@ -644,6 +650,7 @@ fn apply_entry(
                     resource,
                     query,
                     ops::IdPolicy::Keep,
+                    checks,
                 )?;
                 let code = if status == 201 {
                     "201 Created"
@@ -674,8 +681,9 @@ fn apply_entry(
                 .ok_or_else(|| FhirError::Invalid("POST entry requires a resource".into()))?;
             // Whatever id the client put in the resource is not the id it gets.
             let resource = with_assigned_id(resource, assigned);
-            let resource = crate::sdc::prepare_store(tx, catalog, args, resource)?;
-            let created = ops::create_with(tx, catalog, model, resource, ops::IdPolicy::Keep)?;
+            let resource = prepare(tx, catalog, args, resource, checks)?;
+            let keep = ops::IdPolicy::Keep;
+            let created = ops::create_with(tx, catalog, model, resource, keep, checks)?;
             let id = created["id"].as_str().unwrap_or("").to_string();
             let response = json!({
                 "response": {
@@ -693,9 +701,10 @@ fn apply_entry(
                 .get("resource")
                 .cloned()
                 .ok_or_else(|| FhirError::Invalid("PUT entry requires a resource".into()))?;
-            let resource = crate::sdc::prepare_store(tx, catalog, args, resource)?;
+            let resource = prepare(tx, catalog, args, resource, checks)?;
             let when = ops::Preconditions::of(request)?;
-            let (updated, status) = ops::update_status(tx, catalog, model, &id, resource, &when)?;
+            let (updated, status) =
+                ops::update_with(tx, catalog, model, &id, resource, &when, checks)?;
             let response = json!({
                 "response": {
                     "status": if status == 201 { "201 Created" } else { "200 OK" },
@@ -730,6 +739,20 @@ fn apply_entry(
         other => Err(FhirError::Unsupported(format!(
             "bundle method {other} is not supported"
         ))),
+    }
+}
+
+/// What an entry stores of `resource`, when it can be judged (see [`crate::sdc::prepare_store`]).
+fn prepare(
+    tx: &mut Transaction,
+    catalog: &Catalog,
+    args: &Value,
+    resource: Value,
+    checks: ops::Checks,
+) -> Result<Value, FhirError> {
+    match checks {
+        ops::Checks::Now => crate::sdc::prepare_store(tx, catalog, args, resource),
+        ops::Checks::Later => Ok(resource),
     }
 }
 
@@ -839,6 +862,7 @@ fn parse_url(url: &str) -> Result<(String, Option<String>), FhirError> {
     Ok((type_name, id))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn conditional_entry(
     tx: &mut Transaction,
     catalog: &Catalog,
@@ -847,6 +871,7 @@ fn conditional_entry(
     method: &str,
     path: &str,
     query: &str,
+    checks: ops::Checks,
 ) -> Result<Applied, FhirError> {
     let (type_name, _) = parse_url(path)?;
     let model = catalog.get(&type_name)?;
@@ -855,9 +880,10 @@ fn conditional_entry(
         "POST" | "PUT" => {
             let when = ops::Preconditions::by_search(&entry["request"])?;
             let assigned = entry.get(ASSIGNED).and_then(|value| value.as_str());
-            let resource = crate::sdc::prepare_store(tx, catalog, args, resource)?;
-            let (updated, status) =
-                ops::conditional_update_with(tx, catalog, model, resource, query, &when, assigned)?;
+            let resource = prepare(tx, catalog, args, resource, checks)?;
+            let (updated, status) = ops::conditional_update_with(
+                tx, catalog, model, resource, query, &when, assigned, checks,
+            )?;
             let code = if status == 201 {
                 "201 Created"
             } else {
@@ -919,7 +945,7 @@ const ASSIGNED: &str = "_assignedId";
 /// use that. The id the server picks for the entry replaces the `urn:uuid:` wherever it appears,
 /// and the same id is what the create then uses, so the references resolve.
 fn assign_ids(entries: &mut [Value]) {
-    let mut assigned = std::collections::BTreeMap::new();
+    let mut assigned = BTreeMap::new();
     for entry in entries.iter_mut() {
         if let Some(object) = entry.as_object_mut() {
             object.remove(ASSIGNED);
@@ -976,15 +1002,12 @@ fn assign_ids(entries: &mut [Value]) {
 
 /// `Type/assigned` to `Type/actual`, when the entry's result is a resource other than the one
 /// whose id the server assigned to it.
-fn matched_instead(
-    entry: &Value,
-    response: &Value,
-) -> Option<std::collections::BTreeMap<String, String>> {
+fn matched_instead(entry: &Value, response: &Value) -> Option<BTreeMap<String, String>> {
     let assigned = entry.get(ASSIGNED).and_then(|value| value.as_str())?;
     let type_name = response.pointer("/resource/resourceType")?.as_str()?;
     let actual = response.pointer("/resource/id")?.as_str()?;
     (actual != assigned).then(|| {
-        std::collections::BTreeMap::from([(
+        BTreeMap::from([(
             format!("{type_name}/{assigned}"),
             format!("{type_name}/{actual}"),
         )])
@@ -998,7 +1021,7 @@ fn with_assigned_id(mut resource: Value, assigned: Option<&str>) -> Value {
     resource
 }
 
-fn replace_urns(value: &mut Value, assigned: &std::collections::BTreeMap<String, String>) {
+fn replace_urns(value: &mut Value, assigned: &BTreeMap<String, String>) {
     match value {
         Value::String(text) => {
             if let Some(resolved) = assigned.get(text) {

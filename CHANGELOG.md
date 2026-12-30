@@ -31,6 +31,11 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
 - **A conditional reference finds what the same `transaction` writes.** `Patient?identifier=...` can
   name a Patient that another entry creates or updates, and no longer finds one that an entry deletes.
   Before, it saw only what was stored before the transaction, so the first was a `412`.
+- **The entries of a `transaction` can refer to each other.** FHIR R4 allows two Observations that
+  each name the other in `hasMember`, or an entry that names itself. With the `strict` reference
+  policy, the entry stored first was refused as naming a resource that does not exist. Now the server
+  stores them all, and then checks and indexes each. A reference inside a `contained` resource can
+  also name an entry that is listed later.
 - **A conditional create that finds a resource says the version of that resource.** In a
   `transaction`, the `etag` and the `location` of such an entry had the version of the commit, which
   the resource was never at, or version 0 when the transaction wrote nothing. A client that sent the

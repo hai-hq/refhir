@@ -160,7 +160,14 @@ fn import_into(
         .and_then(|value| value.as_str())
         .unwrap_or("");
     let model = catalog.get(type_name)?;
-    ops::create_with(tx, catalog, model, resource.clone(), ops::IdPolicy::Keep)
+    ops::create_with(
+        tx,
+        catalog,
+        model,
+        resource.clone(),
+        ops::IdPolicy::Keep,
+        ops::Checks::Now,
+    )
 }
 
 /// Stages a transaction Bundle in `tx` as `Bundle/transaction` does, without committing it. A

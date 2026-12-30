@@ -77,6 +77,7 @@ fn unprocessable<T: std::fmt::Debug>(result: Result<T, RunError>) -> Value {
 mod assumptions;
 mod backfills;
 mod basis;
+mod bundle_circles;
 mod bundle_if_match;
 mod bundle_order;
 mod bundle_reads;

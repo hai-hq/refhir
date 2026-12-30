@@ -55,6 +55,9 @@ of the request:
 - **A resource is written before the entries that refer to it**, also when that changes the order
   above. A deleted resource is already gone. So with the `strict` [policy](#reference-checking), an
   entry that refers to a resource that the transaction deletes is a `400`.
+- **Entries can refer to each other**, or to themselves. Two Observations can each name the other in
+  `hasMember` by its `fullUrl`. The server stores all of them, and then checks and indexes each one
+  as if the others had been there first.
 - **A transaction writes a resource once.** Two entries that write or delete the same resource are a
   `400`, and nothing is written. This includes the resource that a conditional update or delete finds.
   A conditional create that finds a resource does not write it.
@@ -1491,7 +1494,7 @@ is written:
 
 | Policy | Rule |
 |--------|------|
-| `strict` (default) | The reference must be a relative `Type/id`, and its target must exist in the snapshot the write sees. Inside a transaction Bundle, an entry may refer to another entry by `fullUrl`. A `#id` reference to a resource in `contained` is allowed (see below) |
+| `strict` (default) | The reference must be a relative `Type/id`, and its target must exist in the snapshot the write sees. Inside a transaction Bundle, an entry may refer to another entry by `fullUrl`, also when that entry refers back to it. A `#id` reference to a resource in `contained` is allowed (see below) |
 | `fhir` | Absolute URLs and targets that are not on this server are allowed. A type outside the element's `targetProfile` is still rejected |
 
 Every element that can hold a reference is checked, including the ones that may hold something else instead. `ChargeItem.productReference`, `Invoice.lineItem.chargeItemReference`, and `MedicationRequest.medicationReference` are refused when what they name does not exist. An element that holds a `CodeableConcept` (`productCodeableConcept`) or nothing is not asked for a reference. This covers every such element of every resource, not only the billing ones. `Task.input.valueReference`, `Communication.payload.contentReference`, `QuestionnaireResponse.item.answer.valueReference`, and `Parameters.parameter.valueReference` must name something on this server too (or, under `fhir`, anything).
@@ -1693,7 +1696,7 @@ The server assigns the id of every resource it creates. `POST [type]` ignores an
 
 - **`PUT [type]/[id]`** updates a resource that exists. For an id that does not, it answers `405` with an `OperationOutcome`, because update-as-create is off. `GET /metadata` says so (`updateCreate: false` on every resource). It also reports the conditional interactions that are implemented (`conditionalCreate`, `conditionalUpdate`, `conditionalDelete: single`).
 - **Transactions** give entries that create resources their ids up front. Entries that refer to one another name each other by `fullUrl`, as FHIR defines. Give the creating entry `"fullUrl": "urn:uuid:..."`, and use that string in the references. A `Patient/p1` written in the bundle by hand does not name the resource the server creates.
-- **Conditional references.** In a transaction, a reference can be a search instead of an address: `"subject": {"reference": "Patient?identifier=http://hospital.example|123"}`. The server runs the search and stores the reference to the resource it finds. The search sees what the transaction leaves: it finds a resource that another entry creates or updates, and does not find one that an entry deletes. It must find exactly one resource. If not, the server stores nothing and answers `412`. Two entries that refer to each other cannot use one. With SMART, the token needs a scope that can search all resources of that type. A token limited to one patient cannot send one.
+- **Conditional references.** In a transaction, a reference can be a search instead of an address: `"subject": {"reference": "Patient?identifier=http://hospital.example|123"}`. The server runs the search and stores the reference to the resource it finds. The search sees what the transaction leaves: it finds a resource that another entry creates or updates, and does not find one that an entry deletes. It must find exactly one resource. If not, the server stores nothing and answers `412`. With SMART, the token needs a scope that can search all resources of that type. A token limited to one patient cannot send one.
 - **Update-as-create** is a deployment choice in FHIR. To let `PUT [type]/[id]` create the resource under that id (`201`), start with `--update-as-create` (or `update_as_create = true` under `[conformance]`). `/metadata` then reports `updateCreate: true`. A `PUT` to an id that is in use still replaces what is there, unless it carries [`If-None-Match: *`](#create-only-where-nothing-is-if-none-match). Data that has ids of its own, such as the demo data, is loaded this way. The environment variable `REFHIR_UPDATE_AS_CREATE=true` turns it on too. With SMART enabled, a `PUT` then needs the `create` permission as well as `update`, since it may create. An SDC `$extract` whose templates name a `resourceId` (or an `id`) returns those entries as `PUT [type]/[id]`. So a server needs this setting to accept the bundle it returns. A server without the setting answers each such entry with `405`.
 
 ## Terminology
