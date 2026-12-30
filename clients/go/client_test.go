@@ -15,7 +15,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -445,20 +444,22 @@ func issueTokenScoped(t *testing.T, base, scope string) string {
 	return parsed.AccessToken
 }
 
-func refhirBin() string {
-	_, file, _, _ := runtime.Caller(0)
-	dir := filepath.Dir(file)
+func refhirBin(t *testing.T) string {
+	t.Helper()
 	bin := os.Getenv("REFHIR_BIN")
 	if bin == "" {
-		bin = filepath.Join(dir, "..", "..", "target", "debug", "refhir")
-	} else if !filepath.IsAbs(bin) {
-		if _, err := os.Stat(bin); err != nil {
-			bin = filepath.Join(dir, bin)
-		}
+		bin = filepath.Join("..", "..", "target", "debug", "refhir")
 	}
-	abs, err := filepath.Abs(bin)
+	return absPath(t, bin)
+}
+
+// absPath makes a path relative to this package's folder absolute. go test runs the tests in that
+// folder. runtime.Caller does not give a real folder when the tests are built with -trimpath.
+func absPath(t *testing.T, path string) string {
+	t.Helper()
+	abs, err := filepath.Abs(path)
 	if err != nil {
-		return bin
+		t.Fatal(err)
 	}
 	return abs
 }
@@ -473,9 +474,8 @@ func startServer(t *testing.T, extra ...string) string {
 	ln.Close()
 
 	dir := t.TempDir()
-	bin := refhirBin()
-	_, testFile, _, _ := runtime.Caller(0)
-	minir4 := filepath.Join(filepath.Dir(testFile), "..", "..", "crates", "fhir", "fixtures", "minir4")
+	bin := refhirBin(t)
+	minir4 := absPath(t, filepath.Join("..", "..", "crates", "fhir", "fixtures", "minir4"))
 	args := []string{
 		"--sqlite", filepath.Join(dir, "refhir.sqlite"),
 		"--bind", fmt.Sprintf("127.0.0.1:%d", port),

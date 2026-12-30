@@ -3,13 +3,12 @@ package main
 import (
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 )
 
 func TestLoadLibrary(t *testing.T) {
-	dir := libraryDir(t)
+	dir := libraryDir()
 	resources, err := loadResources(dir)
 	if err != nil {
 		t.Fatal(err)
@@ -63,8 +62,8 @@ func TestFlattenBundle(t *testing.T) {
 	}
 }
 
-func libraryDir(t *testing.T) string {
-	_, file, _, _ := runtime.Caller(0)
-	dir := filepath.Join(filepath.Dir(file), "..", "..", "..", "..", "fixtures", "mock-fhir", "library")
-	return dir
+// libraryDir is relative to this package's folder, which is where go test runs the tests.
+// runtime.Caller does not give a real folder when the tests are built with -trimpath.
+func libraryDir() string {
+	return filepath.Join("..", "..", "..", "..", "fixtures", "mock-fhir", "library")
 }
