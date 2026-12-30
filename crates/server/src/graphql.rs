@@ -8,7 +8,8 @@ use std::iter::Peekable;
 use refhir_fhir::{FhirError, RunError, MAX_BATCH_RESPONSE};
 use serde_json::{json, Map, Value};
 
-use crate::http::{execute, fhir_json_public, AppState};
+use crate::auth::SyncSession;
+use crate::http::{execute, fhir_json_public, forbidden_response, AppState};
 use crate::tenancy::StorageLimit;
 
 enum GqlErr {
@@ -38,17 +39,34 @@ fn from_run(err: RunError) -> GqlErr {
     }
 }
 
-pub async fn handle(app: &AppState, headers: &HeaderMap, body: &[u8]) -> Response {
+/// Answer a request. `session` is its caller, for one that is held to scopes: the guard does not
+/// judge a GraphQL request, since its path says nothing of what it does, so it is judged here.
+pub async fn handle(
+    app: &AppState,
+    headers: &HeaderMap,
+    session: Option<&SyncSession>,
+    body: &[u8],
+) -> Response {
     let request = match serde_json::from_slice::<Value>(body) {
         Ok(request) => request,
         // The document on its own.
         Err(_) => json!({"query": String::from_utf8_lossy(body)}),
     };
+    let query = request.get("query").and_then(Value::as_str).unwrap_or("");
+    // One that asks for nothing has no fields to be judged by, and needs the scope for them all.
+    if query.trim().is_empty() && session.is_some_and(|session| !session.may("*", "create")) {
+        return forbidden_response("scope does not allow this request");
+    }
     // All of the request is read before any of it runs, so one that is refused writes nothing.
-    let steps = match plan(app, &request) {
+    let mut steps = match plan(app, &request) {
         Ok(steps) => steps,
         Err(message) => return refuse(&GqlErr::Bad(message.clone()), message),
     };
+    if let Some(session) = session {
+        if let Err(refusal) = judge(app, session, &mut steps) {
+            return refusal;
+        }
+    }
     let paths: Vec<&str> = steps.iter().map(|step| step.path.as_str()).collect();
     if let Err(err) = crate::governance::admit_fields(&paths) {
         let err = from_run(err);
@@ -118,6 +136,28 @@ struct Step {
     args: Value,
     writes: bool,
     selection: Vec<String>,
+}
+
+/// Judge each step as `/sync` judges an operation: by the caller's scopes, and by the patient they
+/// are limited to. The first one they do not allow refuses the request, before any of it runs. The
+/// engine judges each again as it runs it, by what it reads and writes.
+fn judge(app: &AppState, session: &SyncSession, steps: &mut [Step]) -> Result<(), Response> {
+    for step in steps {
+        let Step { path, args, .. } = &*step;
+        let judged =
+            crate::sync::authorize(Some(session), &app.db, &app.catalog, path, args, false);
+        match judged {
+            Ok(args) => step.args = args,
+            Err(why) => {
+                if let Some(scope) = crate::governance::current() {
+                    crate::governance::audit_denied(&scope, path, args, 403, &why);
+                }
+                let errors = vec![json!({"message": why, "path": [step.key]})];
+                return Err(refuse_with(&GqlErr::Forbidden(why), errors));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The steps of the operation that a request asks for.

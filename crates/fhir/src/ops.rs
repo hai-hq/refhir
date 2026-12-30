@@ -164,7 +164,19 @@ pub fn create(
     model: &ResourceModel,
     resource: Value,
 ) -> Result<Value, FhirError> {
-    create_with(tx, catalog, model, resource, IdPolicy::Assign)
+    create_with(tx, catalog, model, resource, IdPolicy::Assign, Checks::Now)
+}
+
+/// When a resource is held to what its content must be: that its references name resources that are
+/// there, and that it is valid.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Checks {
+    Now,
+    /// For an entry of a transaction that refers to what the transaction has not stored yet. The
+    /// caller stores the resource again with [`store_again`], which checks it, before the commit.
+    /// Its search keys can depend on what it refers to, so they are worked out then too, or when a
+    /// search needs them before (see [`index_waiting`]).
+    Later,
 }
 
 pub(crate) fn create_with(
@@ -173,6 +185,7 @@ pub(crate) fn create_with(
     model: &ResourceModel,
     mut resource: Value,
     policy: IdPolicy,
+    checks: Checks,
 ) -> Result<Value, FhirError> {
     expect_type(model, &resource)?;
     strip_server_meta(&mut resource);
@@ -196,21 +209,87 @@ pub(crate) fn create_with(
             model.name, id
         )));
     }
-    require_references(tx, catalog, model, &resource)?;
-    check_instance(tx, catalog, &resource)?;
-    let keys = {
-        let host = TxHost::new(tx, catalog);
-        document_keys(catalog, model, &resource, &host)?
-    };
-    tx.stage_put(Put {
+    check(tx, catalog, model, &resource, checks)?;
+    let put = Put {
         tablet: model.tablet(),
-        id: id.clone(),
+        id,
         json: resource.clone(),
-        new_keys: keys,
+        new_keys: Vec::new(),
         old_keys: Vec::new(),
         prev_ts: None,
-    })?;
+    };
+    stage(tx, catalog, model, put, checks)?;
     Ok(resource)
+}
+
+/// Stages `put` with the search keys of its resource, or without them yet for [`Checks::Later`].
+fn stage(
+    tx: &mut Transaction,
+    catalog: &Catalog,
+    model: &ResourceModel,
+    mut put: Put,
+    checks: Checks,
+) -> Result<(), FhirError> {
+    if checks == Checks::Later {
+        return Ok(tx.stage_unindexed(put)?);
+    }
+    put.new_keys = {
+        let host = TxHost::new(tx, catalog);
+        document_keys(catalog, model, &put.json, &host)?
+    };
+    Ok(tx.stage_put(put)?)
+}
+
+/// Works out the search keys of what was stored with [`Checks::Later`] and has none yet, so that a
+/// search of the transaction finds it.
+pub(crate) fn index_waiting(tx: &mut Transaction, catalog: &Catalog) -> Result<(), FhirError> {
+    for resource in tx.unindexed() {
+        let model = catalog.get(resource["resourceType"].as_str().unwrap_or_default())?;
+        stage(tx, catalog, model, put_again(model, resource), Checks::Now)?;
+    }
+    Ok(())
+}
+
+/// A write of `resource` in place of what this transaction has staged for it. The transaction keeps
+/// the search keys and the version from before its first write of a resource.
+fn put_again(model: &ResourceModel, resource: Value) -> Put {
+    Put {
+        tablet: model.tablet(),
+        id: resource["id"].as_str().unwrap_or_default().to_string(),
+        json: resource,
+        new_keys: Vec::new(),
+        old_keys: Vec::new(),
+        prev_ts: None,
+    }
+}
+
+/// Stores `resource` in place of what this transaction has stored for it so far, as one write: the
+/// same version, with the search keys that it has now that what it refers to is there.
+pub(crate) fn store_again(
+    tx: &mut Transaction,
+    catalog: &Catalog,
+    model: &ResourceModel,
+    resource: Value,
+    checks: Checks,
+) -> Result<Value, FhirError> {
+    check(tx, catalog, model, &resource, checks)?;
+    let put = put_again(model, resource.clone());
+    stage(tx, catalog, model, put, checks)?;
+    Ok(resource)
+}
+
+fn check(
+    tx: &mut Transaction,
+    catalog: &Catalog,
+    model: &ResourceModel,
+    resource: &Value,
+    checks: Checks,
+) -> Result<(), FhirError> {
+    if checks == Checks::Later {
+        return Ok(());
+    }
+    require_references(tx, catalog, model, resource)?;
+    check_instance(tx, catalog, resource)
 }
 
 /// `meta.lastUpdated` says when this version was written: the time the server saw the write, kept
@@ -245,8 +324,18 @@ fn strip_server_meta(resource: &mut Value) {
 }
 
 pub fn read(tx: &mut Transaction, model: &ResourceModel, id: &str) -> Result<Value, FhirError> {
+    read_at(tx, model, id).map(|(resource, _)| resource)
+}
+
+/// [`read`], and the version the resource was stored at: `None` for one this transaction wrote,
+/// whose version is its commit.
+pub(crate) fn read_at(
+    tx: &mut Transaction,
+    model: &ResourceModel,
+    id: &str,
+) -> Result<(Value, Option<Timestamp>), FhirError> {
     let stored = load(tx, model, id)?;
-    Ok(decorate(stored.json, id, stored.ts))
+    Ok((decorate(stored.json, id, stored.ts), stored.ts))
 }
 
 pub fn update(
@@ -267,8 +356,20 @@ pub fn update_status(
     catalog: &Catalog,
     model: &ResourceModel,
     id: &str,
+    resource: Value,
+    when: &Preconditions,
+) -> Result<(Value, u16), FhirError> {
+    update_with(tx, catalog, model, id, resource, when, Checks::Now)
+}
+
+pub(crate) fn update_with(
+    tx: &mut Transaction,
+    catalog: &Catalog,
+    model: &ResourceModel,
+    id: &str,
     mut resource: Value,
     when: &Preconditions,
+    checks: Checks,
 ) -> Result<(Value, u16), FhirError> {
     if !valid_id(id) {
         return Err(FhirError::Invalid(format!("invalid id {id}")));
@@ -286,7 +387,7 @@ pub fn update_status(
         // Nothing is there, or what was there is deleted: an If-None-Match holds.
         Err(FhirError::NotFound(_)) if catalog.update_create() => {
             when.check_absent(&format!("{}/{id} does not exist", model.name))?;
-            let created = create_with(tx, catalog, model, resource, IdPolicy::Keep)?;
+            let created = create_with(tx, catalog, model, resource, IdPolicy::Keep, checks)?;
             return Ok((created, 201));
         }
         Err(FhirError::NotFound(_)) => return Err(update_as_create(model, id)),
@@ -295,23 +396,20 @@ pub fn update_status(
     when.check_none_match(model, id, current.ts)?;
     check_version(current.ts, when.if_match.as_deref(), &resource)?;
     stamp_last_updated(&mut resource);
-    require_references(tx, catalog, model, &resource)?;
-    check_instance(tx, catalog, &resource)?;
-    let (old_keys, new_keys) = {
+    check(tx, catalog, model, &resource, checks)?;
+    let old_keys = {
         let host = TxHost::new(tx, catalog);
-        (
-            document_keys(catalog, model, &current.json, &host)?,
-            document_keys(catalog, model, &resource, &host)?,
-        )
+        document_keys(catalog, model, &current.json, &host)?
     };
-    tx.stage_put(Put {
+    let put = Put {
         tablet: model.tablet(),
         id: id.to_string(),
         json: resource.clone(),
-        new_keys,
+        new_keys: Vec::new(),
         old_keys,
         prev_ts: current.ts,
-    })?;
+    };
+    stage(tx, catalog, model, put, checks)?;
     Ok((resource, 200))
 }
 
@@ -720,25 +818,6 @@ fn update_as_create(model: &ResourceModel, id: &str) -> FhirError {
     ))
 }
 
-pub(crate) fn conditional_create_with(
-    tx: &mut Transaction,
-    catalog: &Catalog,
-    model: &ResourceModel,
-    resource: Value,
-    if_none_exist: &str,
-    policy: IdPolicy,
-) -> Result<(Value, u16), FhirError> {
-    conditional_create_in(
-        tx,
-        catalog,
-        model,
-        resource,
-        if_none_exist,
-        policy,
-        &Limits::default(),
-    )
-}
-
 /// What a conditional operation's search may find: what the caller's own search would.
 #[derive(Default)]
 pub(crate) struct Limits {
@@ -756,7 +835,7 @@ pub(crate) fn conditional_create_limited(
     if_none_exist: &str,
     limits: &Limits,
 ) -> Result<(Value, u16), FhirError> {
-    conditional_create_in(
+    conditional_create_with(
         tx,
         catalog,
         model,
@@ -764,10 +843,12 @@ pub(crate) fn conditional_create_limited(
         if_none_exist,
         IdPolicy::Assign,
         limits,
+        Checks::Now,
     )
 }
 
-fn conditional_create_in(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn conditional_create_with(
     tx: &mut Transaction,
     catalog: &Catalog,
     model: &ResourceModel,
@@ -775,10 +856,14 @@ fn conditional_create_in(
     if_none_exist: &str,
     policy: IdPolicy,
     limits: &Limits,
+    checks: Checks,
 ) -> Result<(Value, u16), FhirError> {
     let found = search_ids_limited(tx, catalog, model, if_none_exist, limits)?;
     match found.len() {
-        0 => Ok((create_with(tx, catalog, model, resource, policy)?, 201)),
+        0 => Ok((
+            create_with(tx, catalog, model, resource, policy, checks)?,
+            201,
+        )),
         1 => {
             let existing = read(tx, model, &found[0])?;
             Ok((existing, 200))
@@ -795,6 +880,7 @@ fn conditional_create_in(
 /// id is asking for update-as-create instead, which is not supported. `assigned` is the id a
 /// transaction already gave the entry, so that other entries can refer to it. With an
 /// `If-Match` in `when`, no match is a failed precondition instead, and creates nothing.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn conditional_update_with(
     tx: &mut Transaction,
     catalog: &Catalog,
@@ -803,6 +889,7 @@ pub(crate) fn conditional_update_with(
     query: &str,
     when: &Preconditions,
     assigned: Option<&str>,
+    checks: Checks,
 ) -> Result<(Value, u16), FhirError> {
     conditional_update_in(
         tx,
@@ -813,6 +900,7 @@ pub(crate) fn conditional_update_with(
         when,
         assigned,
         &Limits::default(),
+        checks,
     )
 }
 
@@ -825,7 +913,17 @@ pub(crate) fn conditional_update_limited(
     when: &Preconditions,
     limits: &Limits,
 ) -> Result<(Value, u16), FhirError> {
-    conditional_update_in(tx, catalog, model, resource, query, when, None, limits)
+    conditional_update_in(
+        tx,
+        catalog,
+        model,
+        resource,
+        query,
+        when,
+        None,
+        limits,
+        Checks::Now,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -838,6 +936,7 @@ fn conditional_update_in(
     when: &Preconditions,
     assigned: Option<&str>,
     limits: &Limits,
+    checks: Checks,
 ) -> Result<(Value, u16), FhirError> {
     let found = search_ids_limited(tx, catalog, model, query, limits)?;
     match found.len() {
@@ -859,20 +958,23 @@ fn conditional_update_in(
                         model.name
                     )));
                 }
-                return update_status(tx, catalog, model, &id, resource, when);
+                return update_with(tx, catalog, model, &id, resource, when, checks);
             }
             match assigned {
                 Some(id) => {
                     resource["id"] = json!(id);
                     Ok((
-                        create_with(tx, catalog, model, resource, IdPolicy::Keep)?,
+                        create_with(tx, catalog, model, resource, IdPolicy::Keep, checks)?,
                         201,
                     ))
                 }
-                None => Ok((create(tx, catalog, model, resource)?, 201)),
+                None => Ok((
+                    create_with(tx, catalog, model, resource, IdPolicy::Assign, checks)?,
+                    201,
+                )),
             }
         }
-        1 => Ok((update(tx, catalog, model, &found[0], resource, when)?, 200)),
+        1 => update_with(tx, catalog, model, &found[0], resource, when, checks),
         _ => Err(FhirError::Precondition(format!(
             "{} conditional update matched {} resources",
             model.name,
@@ -881,13 +983,14 @@ fn conditional_update_in(
     }
 }
 
-pub fn conditional_delete(
+/// Deletes the one resource that `query` finds, and says which it was.
+pub(crate) fn conditional_delete(
     tx: &mut Transaction,
     catalog: &Catalog,
     model: &ResourceModel,
     query: &str,
     when: &Preconditions,
-) -> Result<Value, FhirError> {
+) -> Result<String, FhirError> {
     conditional_delete_limited(tx, catalog, model, query, when, &Limits::default())
 }
 
@@ -898,15 +1001,19 @@ pub(crate) fn conditional_delete_limited(
     query: &str,
     when: &Preconditions,
     limits: &Limits,
-) -> Result<Value, FhirError> {
-    let found = search_ids_limited(tx, catalog, model, query, limits)?;
+) -> Result<String, FhirError> {
+    let mut found = search_ids_limited(tx, catalog, model, query, limits)?;
     match found.len() {
         0 => {
             let missing = format!("{} conditional delete matched nothing", model.name);
             when.check_absent(&format!("the {missing}"))?;
             Err(FhirError::NotFound(missing))
         }
-        1 => delete(tx, catalog, model, &found[0], when),
+        1 => {
+            let id = found.remove(0);
+            delete(tx, catalog, model, &id, when)?;
+            Ok(id)
+        }
         _ => Err(FhirError::Precondition(format!(
             "{} conditional delete matched {} resources",
             model.name,
