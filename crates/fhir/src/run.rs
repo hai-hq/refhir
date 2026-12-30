@@ -687,7 +687,8 @@ fn dispatch_inner(
                     .unwrap_or(""),
                 &when,
                 &caller_limits(args, &reach),
-            )
+            )?;
+            Ok(Value::Null)
         }
         "vread" => {
             catalog.deny_response_read(type_name)?;

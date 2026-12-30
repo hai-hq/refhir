@@ -37,6 +37,29 @@ same transaction writes the resource. A version that does not exist is a `404` f
 batch, and it fails a transaction. A Bundle does not take a history (`Patient/123/_history`), and
 a write to a `_history` URL is a `400`.
 
+The order of the entries of a `transaction` does not change what it does. The server processes them
+in the order that [R4 gives](https://hl7.org/fhir/R4/http.html#trules), and answers them in the order
+of the request:
+
+1. `DELETE`.
+2. `POST`.
+3. `PUT`.
+4. `GET`.
+
+- **A read sees every write of the transaction**, wherever it is listed. A search finds what a later
+  entry creates. A read of a resource that the transaction deletes is a `404`, which fails the
+  transaction.
+- **A write sees the writes before it.** A transaction can delete a resource and create its
+  replacement with `ifNoneExist`. For `POST` and `PUT`, the entries that name their resource come
+  before the entries that find it by a search.
+- **A resource is written before the entries that refer to it**, also when that changes the order
+  above. A deleted resource is already gone. So with the `strict` [policy](#reference-checking), an
+  entry that refers to a resource that the transaction deletes is a `400`.
+- **A transaction writes a resource once.** Two entries that write or delete the same resource are a
+  `400`, and nothing is written. This includes the resource that a conditional update or delete finds.
+  A conditional create that finds a resource does not write it.
+- **Conditional references are resolved last.** See [Resource ids](#resource-ids).
+
 On a conditional update or delete (`PUT [type]?...`, `DELETE [type]?...`), `If-Match` applies to
 the one resource that the search finds. The server checks it when the write commits, and answers
 `412` when that resource is at another version. When the search finds no resource, a write with
@@ -819,8 +842,9 @@ Bundle. So Bundles inside the Bundle may each use the same one for their own Pat
 gives them separate ones. The same `fullUrl` on two entries of one Bundle is a `400`. An entry with its own
 `request` (`POST` with `ifNoneExist`, or `PUT`) is stored as it says. This keeps a `Patient` from being
 made again each time. A request that `ifNoneExist` finds already stored is not a new one. The answer is
-the response it already has, and no second response is made for the adjudicator to decide. A submission
-holds at most 500 resources, and Bundles may be nested three deep.
+the response it already has, and no second response is made for the adjudicator to decide. Bundles inside
+the Bundle may each `PUT` the same resource, which a transaction may not, and the last one is stored. A
+submission holds at most 500 resources, and Bundles may be nested three deep.
 What comes back follows what went in. A Claim gets its `ClaimResponse`. A Bundle gets a `collection`
 Bundle with one response for each Claim, in the order they were submitted. A submission is one
 transaction. If anything in it is invalid, a reference names something that does not exist, or the
@@ -1669,7 +1693,7 @@ The server assigns the id of every resource it creates. `POST [type]` ignores an
 
 - **`PUT [type]/[id]`** updates a resource that exists. For an id that does not, it answers `405` with an `OperationOutcome`, because update-as-create is off. `GET /metadata` says so (`updateCreate: false` on every resource). It also reports the conditional interactions that are implemented (`conditionalCreate`, `conditionalUpdate`, `conditionalDelete: single`).
 - **Transactions** give entries that create resources their ids up front. Entries that refer to one another name each other by `fullUrl`, as FHIR defines. Give the creating entry `"fullUrl": "urn:uuid:..."`, and use that string in the references. A `Patient/p1` written in the bundle by hand does not name the resource the server creates.
-- **Conditional references.** In a transaction, a reference can be a search instead of an address: `"subject": {"reference": "Patient?identifier=http://hospital.example|123"}`. The server runs the search and stores the reference to the resource it finds. The search must find exactly one resource that was stored before the transaction. If not, the server stores nothing and answers `412`. With SMART, the token needs a scope that can search all resources of that type. A token limited to one patient cannot send one.
+- **Conditional references.** In a transaction, a reference can be a search instead of an address: `"subject": {"reference": "Patient?identifier=http://hospital.example|123"}`. The server runs the search and stores the reference to the resource it finds. The search sees what the transaction leaves: it finds a resource that another entry creates or updates, and does not find one that an entry deletes. It must find exactly one resource. If not, the server stores nothing and answers `412`. Two entries that refer to each other cannot use one. With SMART, the token needs a scope that can search all resources of that type. A token limited to one patient cannot send one.
 - **Update-as-create** is a deployment choice in FHIR. To let `PUT [type]/[id]` create the resource under that id (`201`), start with `--update-as-create` (or `update_as_create = true` under `[conformance]`). `/metadata` then reports `updateCreate: true`. A `PUT` to an id that is in use still replaces what is there, unless it carries [`If-None-Match: *`](#create-only-where-nothing-is-if-none-match). Data that has ids of its own, such as the demo data, is loaded this way. The environment variable `REFHIR_UPDATE_AS_CREATE=true` turns it on too. With SMART enabled, a `PUT` then needs the `create` permission as well as `update`, since it may create. An SDC `$extract` whose templates name a `resourceId` (or an `id`) returns those entries as `PUT [type]/[id]`. So a server needs this setting to accept the bundle it returns. A server without the setting answers each such entry with `405`.
 
 ## Terminology

@@ -1,4 +1,5 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use refhir_database::Transaction;
 use refhir_types::{valid_id, Timestamp};
@@ -10,8 +11,8 @@ use crate::ops;
 
 /// One FHIR transaction Bundle is one engine transaction: one begin timestamp, one commit.
 ///
-/// An Observation may name a Patient that another entry in this bundle writes.
-/// That Patient entry is applied first. The response entries stay in request order.
+/// What comes of it does not depend on the order its entries are listed in: they are processed in
+/// the order R4 gives (see [`apply_order`]). The response entries stay in request order.
 pub fn transaction(
     tx: &mut Transaction,
     catalog: &Catalog,
@@ -24,22 +25,57 @@ pub fn transaction(
     if bundle.get("type").and_then(|value| value.as_str()) != Some("transaction") {
         return Err(FhirError::Invalid("Bundle.type must be transaction".into()));
     }
+    process(tx, catalog, bundle, args, Repeats::Refused)
+}
+
+/// Whether two entries may write one resource.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Repeats {
+    /// R4's rule for a transaction: when the resources that its entries write overlap, it fails.
+    Refused,
+    /// For what is not one client's transaction but several Bundles stored as one, which may each
+    /// bring the same Patient. The one listed last is what is stored.
+    Allowed,
+}
+
+/// Processes the entries of `bundle` as those of a transaction.
+pub(crate) fn process(
+    tx: &mut Transaction,
+    catalog: &Catalog,
+    bundle: &Value,
+    args: &Value,
+    repeats: Repeats,
+) -> Result<Value, FhirError> {
     let mut entries = bundle
         .get("entry")
         .and_then(|value| value.as_array())
         .cloned()
         .unwrap_or_default();
     assign_ids(&mut entries);
-    resolve_conditional_references(tx, catalog, args, &mut entries)?;
+    let mut writers = Writers::new(repeats);
+    for (index, entry) in entries.iter().enumerate() {
+        if let Some(resource) = written_resource(entry) {
+            writers.add(resource, index)?;
+        }
+    }
+    let mut resolved = HashMap::new();
+    let searched = resolve_settled_references(tx, catalog, args, &mut resolved, &mut entries)?;
     let references: Vec<Vec<(String, String)>> = entries
         .iter()
         .map(|entry| referenced_resources(catalog, entry))
         .collect();
     prefetch(tx, catalog, &entries, &references)?;
     let mut response_entries = vec![Value::Null; entries.len()];
-    for index in apply_order(&entries, &references) {
-        let response =
+    for index in apply_order(&entries, &writers, &references, &searched) {
+        if !searched[index].is_empty() {
+            resolve_references(tx, catalog, args, &mut resolved, &mut entries[index])
+                .map_err(|err| annotate(index, err))?;
+        }
+        let (response, written) =
             apply_entry(tx, catalog, args, &entries[index]).map_err(|err| annotate(index, err))?;
+        if let Some(resource) = written {
+            writers.add(resource, index)?;
+        }
         // A conditional entry that matched an existing resource did not create the id it was
         // given up front; what refers to it must now refer to the one it matched.
         if let Some(matched) = matched_instead(&entries[index], &response) {
@@ -56,30 +92,141 @@ pub fn transaction(
     }))
 }
 
-/// Points every conditional reference (`Practitioner?identifier=...`) in the entries' resources at
-/// the one resource its search finds, as R4 defines for a transaction. The searches see what was
-/// stored before the transaction, not what its own entries write: those are named by `fullUrl`. A
-/// search that finds nothing, or more than one resource, fails the transaction.
+/// The entry that writes or deletes each resource, by type and id.
+struct Writers {
+    entries: HashMap<(String, String), usize>,
+    repeats: Repeats,
+}
+
+impl Writers {
+    fn new(repeats: Repeats) -> Self {
+        Self {
+            entries: HashMap::new(),
+            repeats,
+        }
+    }
+
+    /// Notes that the entry at `index` writes `resource`. What a URL names is known before anything
+    /// is applied, and what a conditional update or delete finds when it has.
+    fn add(&mut self, resource: (String, String), index: usize) -> Result<(), FhirError> {
+        match self.entries.entry(resource) {
+            Entry::Vacant(free) => {
+                free.insert(index);
+                Ok(())
+            }
+            Entry::Occupied(taken) if *taken.get() != index && self.repeats == Repeats::Refused => {
+                let (type_name, id) = taken.key();
+                let (first, second) = (index.min(*taken.get()), index.max(*taken.get()));
+                Err(annotate(
+                    second,
+                    FhirError::Invalid(format!(
+                        "{type_name}/{id} is what entry {first} writes or deletes too, and a \
+                         transaction may do that to a resource once"
+                    )),
+                ))
+            }
+            Entry::Occupied(_) => Ok(()),
+        }
+    }
+}
+
+/// R4 resolves the conditional references (`Practitioner?identifier=...`) of a transaction after it
+/// has processed the entries, so their searches see what the transaction leaves: what it created or
+/// changed, and not what it deleted. A search that finds nothing, or more than one resource, fails
+/// the transaction.
+///
+/// A resource is stored with the address the search found, so the search runs before the resource is
+/// written. Where no entry writes a type that it reads, it finds the same at any time, and it runs
+/// here. Any other entry waits for those that write what its references search (see
+/// [`apply_order`]): the types they write are what this returns for it, and its references are
+/// resolved when its turn comes.
+fn resolve_settled_references(
+    tx: &mut Transaction,
+    catalog: &Catalog,
+    args: &Value,
+    resolved: &mut HashMap<String, String>,
+    entries: &mut [Value],
+) -> Result<Vec<BTreeSet<String>>, FhirError> {
+    let written: BTreeSet<String> = entries.iter().filter_map(written_type).collect();
+    // Many entries name the same few resources.
+    let mut known = HashMap::new();
+    let mut searched = Vec::with_capacity(entries.len());
+    for (index, entry) in entries.iter_mut().enumerate() {
+        let mut types = BTreeSet::new();
+        if let Some(resource) = stored_resource(entry) {
+            searched_types(catalog, &written, &mut known, resource, &mut types);
+        }
+        if types.is_empty() {
+            resolve_references(tx, catalog, args, resolved, entry)
+                .map_err(|err| annotate(index, err))?;
+        }
+        searched.push(types);
+    }
+    Ok(searched)
+}
+
+/// Adds to `types` those of `written` that the conditional references in `value` search, at each
+/// link of a chain and behind a `_has` too. `known` holds the answer for each reference seen.
+fn searched_types(
+    catalog: &Catalog,
+    written: &BTreeSet<String>,
+    known: &mut HashMap<String, BTreeSet<String>>,
+    value: &Value,
+    types: &mut BTreeSet<String>,
+) {
+    match value {
+        Value::Array(items) => {
+            for item in items {
+                searched_types(catalog, written, known, item, types);
+            }
+        }
+        Value::Object(map) => {
+            for (key, item) in map {
+                let Value::String(text) = item else {
+                    searched_types(catalog, written, known, item, types);
+                    continue;
+                };
+                let Some((type_name, query)) = conditional_reference(key, text) else {
+                    continue;
+                };
+                let found = known.entry(text.clone()).or_insert_with(|| {
+                    // A search that cannot be run is refused when it is.
+                    let mut read = catalog
+                        .get(type_name)
+                        .and_then(|model| {
+                            let params = crate::patch::parse_query(query);
+                            crate::search::reached_types(catalog, model, &params)
+                        })
+                        .unwrap_or_default();
+                    read.insert(type_name.to_string());
+                    read.retain(|type_name| written.contains(type_name));
+                    read
+                });
+                types.extend(found.iter().cloned());
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Points every conditional reference in the resource that `entry` stores at the one resource its
+/// search finds, among what is stored and what the transaction has written so far. `resolved` holds
+/// what each search found: many entries name the same few resources, so each runs once.
 ///
 /// A reference tells the caller whether something matches, so it needs what the search itself
 /// would: a scope that reaches all of the type. A caller limited to one patient, or to the
 /// de-identified view, is refused, as it is for the other conditional requests of a transaction.
-fn resolve_conditional_references(
+fn resolve_references(
     tx: &mut Transaction,
     catalog: &Catalog,
     args: &Value,
-    entries: &mut [Value],
+    resolved: &mut HashMap<String, String>,
+    entry: &mut Value,
 ) -> Result<(), FhirError> {
-    // Many entries name the same few resources, so each search runs once.
-    let mut resolved = HashMap::new();
-    for (index, entry) in entries.iter_mut().enumerate() {
-        let Some(resource) = entry.get_mut("resource") else {
-            continue;
-        };
-        resolve_in(tx, catalog, args, &mut resolved, resource)
-            .map_err(|err| annotate(index, err))?;
+    if stored_resource(entry).is_none() {
+        return Ok(());
     }
-    Ok(())
+    resolve_in(tx, catalog, args, resolved, &mut entry["resource"])
 }
 
 fn resolve_in(
@@ -203,66 +350,143 @@ fn prefetch(
     Ok(())
 }
 
-/// Writes come before entries that reference them. Every other entry keeps its place.
-/// `references` holds what each entry refers to, as `referenced_resources` reads it.
-fn apply_order(entries: &[Value], references: &[Vec<(String, String)>]) -> Vec<usize> {
-    let writers = resource_writers(entries);
-    let mut waiting = vec![0usize; entries.len()];
-    let mut after: Vec<Vec<usize>> = vec![Vec::new(); entries.len()];
-    for (index, dependencies) in references.iter().enumerate() {
-        for dependency in dependencies {
-            let Some(&writer) = writers.get(dependency) else {
-                continue;
-            };
-            if writer == index {
-                continue;
+/// Where R4 has a transaction process an entry (http.html#trules): deletes, then creates, then
+/// updates and patches, then reads.
+///
+/// Of one method, an entry whose search says what it writes is on its own side of those whose URL
+/// does, so that what it finds does not depend on which is listed first. A conditional delete comes
+/// before the plain ones, as it would otherwise take the one match they leave of several. A
+/// conditional create or update comes after them, and finds what they wrote.
+fn step(entry: &Value) -> u8 {
+    let by_search = request_url(entry).is_some_and(|url| url.contains('?'))
+        || entry
+            .pointer("/request/ifNoneExist")
+            .is_some_and(|query| !query.is_null());
+    match (request_method(entry), by_search) {
+        (Some("DELETE"), true) => 0,
+        (Some("DELETE"), false) => 1,
+        (Some("POST"), false) => 2,
+        (Some("POST"), true) => 3,
+        (Some("GET" | "HEAD"), _) => READS,
+        (_, false) => 4,
+        (_, true) => 5,
+    }
+}
+
+/// The last [`step`]: reads answer what the transaction leaves.
+const READS: u8 = 6;
+
+/// The order in which the entries are applied: that of their [`step`], and in one step the order
+/// they are listed in.
+///
+/// Among the writes, a resource is written before the entries that refer to it, whatever their
+/// methods. `references` holds what each entry refers to, as `referenced_resources` reads it. An
+/// entry with conditional references comes after those that write what they search: `searched` holds
+/// the types, as `resolve_settled_references` gives them.
+///
+/// Where entries wait for one another in a circle, the first of them goes ahead. One that waits only
+/// for a search goes before one that refers to a resource not yet written.
+fn apply_order(
+    entries: &[Value],
+    writers: &Writers,
+    references: &[Vec<(String, String)>],
+    searched: &[BTreeSet<String>],
+) -> Vec<usize> {
+    let steps: Vec<u8> = entries.iter().map(step).collect();
+    let writes = || (0..entries.len()).filter(|&index| steps[index] != READS);
+    let types: Vec<Option<String>> = entries.iter().map(written_type).collect();
+
+    // How many writes each entry still refers to, and the entries that refer to each.
+    let mut referring = vec![0usize; entries.len()];
+    let mut referrers: Vec<Vec<usize>> = vec![Vec::new(); entries.len()];
+    // How many types each entry searches that are still to be written, and for each type the
+    // entries that search it and how many are still to write it.
+    let mut searching: Vec<usize> = searched.iter().map(BTreeSet::len).collect();
+    let mut searchers: HashMap<&str, (usize, Vec<usize>)> = HashMap::new();
+    for index in writes() {
+        for dependency in &references[index] {
+            match writers.entries.get(dependency) {
+                Some(&writer) if writer != index => {
+                    referrers[writer].push(index);
+                    referring[index] += 1;
+                }
+                _ => {}
             }
-            after[writer].push(index);
-            waiting[index] += 1;
+        }
+        for type_name in &searched[index] {
+            searchers.entry(type_name).or_default().1.push(index);
         }
     }
-    let mut ready: VecDeque<usize> = (0..entries.len())
-        .filter(|&index| waiting[index] == 0)
+    for type_name in types.iter().flatten() {
+        if let Some((unwritten, _)) = searchers.get_mut(type_name.as_str()) {
+            *unwritten += 1;
+        }
+    }
+
+    let place = |index: usize, referring: &[usize], searching: &[usize]| {
+        let waits = match (referring[index], searching[index]) {
+            (0, 0) => 0u8,
+            (0, _) => 1,
+            _ => 2,
+        };
+        (waits, steps[index], index)
+    };
+    let mut queue: BTreeSet<_> = writes()
+        .map(|index| place(index, &referring, &searching))
         .collect();
     let mut order = Vec::with_capacity(entries.len());
-    while let Some(index) = ready.pop_front() {
+    while let Some((_, _, index)) = queue.pop_first() {
         order.push(index);
-        let mut unlocked = Vec::new();
-        for &dependent in &after[index] {
-            waiting[dependent] -= 1;
-            if waiting[dependent] == 0 {
-                unlocked.push(dependent);
+        for &referrer in &referrers[index] {
+            let queued = queue.remove(&place(referrer, &referring, &searching));
+            referring[referrer] -= 1;
+            if queued {
+                queue.insert(place(referrer, &referring, &searching));
             }
         }
-        unlocked.sort_unstable();
-        ready.extend(unlocked);
+        let Some((unwritten, waiting)) = types[index]
+            .as_deref()
+            .and_then(|type_name| searchers.get_mut(type_name))
+        else {
+            continue;
+        };
+        *unwritten -= 1;
+        if *unwritten > 0 {
+            continue;
+        }
+        for &searcher in waiting.iter() {
+            let queued = queue.remove(&place(searcher, &referring, &searching));
+            searching[searcher] -= 1;
+            if queued {
+                queue.insert(place(searcher, &referring, &searching));
+            }
+        }
     }
-    // Entries in a cycle of references were never ready; they follow, in their own order.
-    let mut placed = vec![false; entries.len()];
-    for &index in &order {
-        placed[index] = true;
-    }
-    order.extend((0..entries.len()).filter(|&index| !placed[index]));
+    order.extend((0..entries.len()).filter(|&index| steps[index] == READS));
     order
 }
 
-fn resource_writers(entries: &[Value]) -> HashMap<(String, String), usize> {
-    let mut writers = HashMap::new();
-    for (index, entry) in entries.iter().enumerate() {
-        let Some(key) = written_resource(entry) else {
-            continue;
-        };
-        writers.entry(key).or_insert(index);
-    }
-    writers
-}
-
-fn written_resource(entry: &Value) -> Option<(String, String)> {
-    let method = request_method(entry)?;
-    if method != "POST" && method != "PUT" {
+/// The type an entry writes or deletes a resource of.
+fn written_type(entry: &Value) -> Option<String> {
+    if !matches!(request_method(entry)?, "POST" | "PUT" | "PATCH" | "DELETE") {
         return None;
     }
-    let (type_name, id) = parse_url(request_url(entry)?.split('?').next()?).ok()?;
+    let (type_name, _) = parse_url(request_url(entry)?.split('?').next()?).ok()?;
+    Some(type_name)
+}
+
+/// The resource that `entry` asks to be stored. The body of a read or a delete means nothing.
+fn stored_resource(entry: &Value) -> Option<&Value> {
+    if matches!(request_method(entry), Some("GET" | "HEAD" | "DELETE")) {
+        return None;
+    }
+    entry.get("resource")
+}
+
+/// The resource an entry writes or deletes, when its URL names it or it was assigned an id.
+fn written_resource(entry: &Value) -> Option<(String, String)> {
+    let type_name = written_type(entry)?;
+    let (_, id) = parse_url(request_url(entry)?.split('?').next()?).ok()?;
     if let Some(id) = id {
         return Some((type_name, id));
     }
@@ -281,7 +505,7 @@ fn referenced_resources(catalog: &Catalog, entry: &Value) -> Vec<(String, String
         }
         return keys;
     }
-    let Some(resource) = entry.get("resource") else {
+    let Some(resource) = stored_resource(entry) else {
         return keys;
     };
     let Some(type_name) = resource
@@ -321,12 +545,15 @@ fn request_url(entry: &Value) -> Option<&str> {
         .and_then(|value| value.as_str())
 }
 
+/// An entry of the response, and the type and id of the resource that was written or deleted.
+type Applied = (Value, Option<(String, String)>);
+
 fn apply_entry(
     tx: &mut Transaction,
     catalog: &Catalog,
     args: &Value,
     entry: &Value,
-) -> Result<Value, FhirError> {
+) -> Result<Applied, FhirError> {
     let request = entry
         .get("request")
         .ok_or_else(|| FhirError::Invalid("entry.request is required".into()))?;
@@ -344,10 +571,11 @@ fn apply_entry(
         let (path, mut call) = batch_call(method, url, entry)?;
         as_caller(&mut call, args);
         let resource = crate::run::dispatch(tx, catalog, &path, &call)?;
-        return Ok(json!({
+        let response = json!({
             "response": {"status": "200 OK", "etag": etag_of(&resource)},
             "resource": resource
-        }));
+        });
+        return Ok((response, None));
     }
     if let Some(scopes) = crate::scopes::caller_scopes(args) {
         authorize_entry(catalog, &scopes, entry, method, url)?;
@@ -422,15 +650,16 @@ fn apply_entry(
                 } else {
                     "200 OK"
                 };
-                let id = created["id"].as_str().unwrap_or("");
-                return Ok(json!({
+                let id = created["id"].as_str().unwrap_or("").to_string();
+                let response = json!({
                     "response": {
                         "status": code,
                         "location": format!("{}/{id}/_history/0", model.name),
                         "etag": UNCOMMITTED
                     },
                     "resource": created
-                }));
+                });
+                return Ok((response, (status == 201).then_some((type_name, id))));
             }
             let resource = entry
                 .get("resource")
@@ -441,14 +670,15 @@ fn apply_entry(
             let resource = crate::sdc::prepare_store(tx, catalog, args, resource)?;
             let created = ops::create_with(tx, catalog, model, resource, ops::IdPolicy::Keep)?;
             let id = created["id"].as_str().unwrap_or("").to_string();
-            Ok(json!({
+            let response = json!({
                 "response": {
                     "status": "201 Created",
                     "location": format!("{}/{id}/_history/0", model.name),
                     "etag": UNCOMMITTED
                 },
                 "resource": created
-            }))
+            });
+            Ok((response, Some((type_name, id))))
         }
         "PUT" => {
             let id = id.ok_or_else(|| FhirError::Invalid("PUT url requires an id".into()))?;
@@ -459,21 +689,20 @@ fn apply_entry(
             let resource = crate::sdc::prepare_store(tx, catalog, args, resource)?;
             let when = ops::Preconditions::of(request)?;
             let (updated, status) = ops::update_status(tx, catalog, model, &id, resource, &when)?;
-            Ok(json!({
+            let response = json!({
                 "response": {
                     "status": if status == 201 { "201 Created" } else { "200 OK" },
                     "location": format!("{}/{id}/_history/0", model.name),
                     "etag": UNCOMMITTED
                 },
                 "resource": updated
-            }))
+            });
+            Ok((response, Some((type_name, id))))
         }
         "DELETE" => {
             let id = id.ok_or_else(|| FhirError::Invalid("DELETE url requires an id".into()))?;
             ops::delete(tx, catalog, model, &id, &ops::Preconditions::of(request)?)?;
-            Ok(json!({
-                "response": {"status": "204 No Content"}
-            }))
+            Ok((deleted(), Some((type_name, id))))
         }
         "GET" => {
             let id = id.ok_or_else(|| FhirError::Invalid("GET url requires an id".into()))?;
@@ -482,18 +711,24 @@ fn apply_entry(
             crate::run::context_readable(tx, catalog, args, &resource)?;
             // What this transaction wrote gets its version when it commits (see `finalize`).
             let version = version.unwrap_or(Timestamp::ZERO);
-            Ok(json!({
+            let response = json!({
                 "response": {
                     "status": "200 OK",
                     "etag": format!("W/\"{version}\"")
                 },
                 "resource": resource
-            }))
+            });
+            Ok((response, None))
         }
         other => Err(FhirError::Unsupported(format!(
             "bundle method {other} is not supported"
         ))),
     }
+}
+
+/// The entry of the response for a resource that was deleted.
+fn deleted() -> Value {
+    json!({"response": {"status": "204 No Content"}})
 }
 
 /// Refuse a transaction entry the caller's scopes do not allow. The type is the one the URL
@@ -605,7 +840,7 @@ fn conditional_entry(
     method: &str,
     path: &str,
     query: &str,
-) -> Result<Value, FhirError> {
+) -> Result<Applied, FhirError> {
     let (type_name, _) = parse_url(path)?;
     let model = catalog.get(&type_name)?;
     let resource = entry.get("resource").cloned().unwrap_or(Value::Null);
@@ -621,20 +856,21 @@ fn conditional_entry(
             } else {
                 "200 OK"
             };
-            let id = updated["id"].as_str().unwrap_or("");
-            Ok(json!({
+            let id = updated["id"].as_str().unwrap_or("").to_string();
+            let response = json!({
                 "response": {
                     "status": code,
                     "location": format!("{type_name}/{id}/_history/0"),
                     "etag": UNCOMMITTED
                 },
                 "resource": updated
-            }))
+            });
+            Ok((response, Some((type_name, id))))
         }
         "DELETE" => {
             let when = ops::Preconditions::by_search(&entry["request"])?;
-            ops::conditional_delete(tx, catalog, model, query, &when)?;
-            Ok(json!({"response": {"status": "204 No Content"}}))
+            let id = ops::conditional_delete(tx, catalog, model, query, &when)?;
+            Ok((deleted(), Some((type_name, id))))
         }
         "GET" => {
             let mut params = crate::patch::parse_query(query);
@@ -652,10 +888,11 @@ fn conditional_entry(
                     &mut bundle,
                 )?;
             }
-            Ok(json!({
+            let response = json!({
                 "response": {"status": "200 OK"},
                 "resource": bundle
-            }))
+            });
+            Ok((response, None))
         }
         other => Err(FhirError::Unsupported(format!(
             "bundle method {other} is not supported"

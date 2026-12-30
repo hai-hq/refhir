@@ -891,13 +891,14 @@ fn conditional_update_in(
     }
 }
 
-pub fn conditional_delete(
+/// Deletes the one resource that `query` finds, and says which it was.
+pub(crate) fn conditional_delete(
     tx: &mut Transaction,
     catalog: &Catalog,
     model: &ResourceModel,
     query: &str,
     when: &Preconditions,
-) -> Result<Value, FhirError> {
+) -> Result<String, FhirError> {
     conditional_delete_limited(tx, catalog, model, query, when, &Limits::default())
 }
 
@@ -908,15 +909,19 @@ pub(crate) fn conditional_delete_limited(
     query: &str,
     when: &Preconditions,
     limits: &Limits,
-) -> Result<Value, FhirError> {
-    let found = search_ids_limited(tx, catalog, model, query, limits)?;
+) -> Result<String, FhirError> {
+    let mut found = search_ids_limited(tx, catalog, model, query, limits)?;
     match found.len() {
         0 => {
             let missing = format!("{} conditional delete matched nothing", model.name);
             when.check_absent(&format!("the {missing}"))?;
             Err(FhirError::NotFound(missing))
         }
-        1 => delete(tx, catalog, model, &found[0], when),
+        1 => {
+            let id = found.remove(0);
+            delete(tx, catalog, model, &id, when)?;
+            Ok(id)
+        }
         _ => Err(FhirError::Precondition(format!(
             "{} conditional delete matched {} resources",
             model.name,

@@ -22,13 +22,26 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
 
 ### Fixed
 
+- **A `transaction` does the same whatever the order of its entries.** It processes `DELETE`, then
+  `POST`, then `PUT`, then `GET`, then conditional references, as FHIR R4 says, and answers in the
+  order of the request. Before, most entries ran where they were listed. A search listed before a
+  create did not find what it created, a read listed before a conditional update had the old content,
+  and a read listed before a delete answered the resource. See
+  [Interactions](docs/fhir-api.md#interactions).
+- **A conditional reference finds what the same `transaction` writes.** `Patient?identifier=...` can
+  name a Patient that another entry creates or updates, and no longer finds one that an entry deletes.
+  Before, it saw only what was stored before the transaction, so the first was a `412`.
 - **A read in a `transaction` that also writes the resource says the right version.** When the
   body of the `PUT` had a `meta.versionId`, the `etag` of the read was the version before the write.
-  When the write was a conditional update, a read that ran before it had the new version on the old
-  content.
 
 ### Changed
 
+- **A `transaction` that writes one resource twice is a `400`**, and nothing is written, as FHIR R4
+  says. This holds for any two of `DELETE`, `POST` and `PUT`, and for the resource that a conditional
+  update or delete finds. Before, the entry that ran last won. Send one entry for each resource.
+  `$submit` still takes Bundles that each `PUT` the same resource.
+- **A `transaction` with a resource that refers to one it deletes is a `400`** with the `strict`
+  reference policy, in any order. Before, it was accepted when the delete was listed last.
 - **The benchmark data sets load with `refhir import` at every scale.** `prepare` in `bench/data`
   used the import only for scales M and L. It loaded S through the API, which took hours.
   `--import off` loads through the API.

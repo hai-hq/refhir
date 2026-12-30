@@ -1462,6 +1462,28 @@ async fn a_nested_bundle_that_reuses_a_full_url_keeps_its_own_resources() {
     }
     assert_eq!(families, [json!("Firstborn"), json!("Secondborn")]);
 
+    // Each may bring the same Patient by an update, which one transaction may not do twice.
+    let same = |claims: usize| {
+        let mut claim = claim("claim");
+        claim["patient"] = json!({"reference": shared});
+        let patient = json!({"resourceType": "Patient",
+            "identifier": [{"system": "http://example.org/submitted", "value": "patient-shared"}]});
+        let one = json!({"resource": {"resourceType": "Bundle", "type": "collection", "entry": [
+            {"fullUrl": shared, "resource": patient, "request": {"method": "PUT",
+                "url": "Patient?identifier=http://example.org/submitted|patient-shared"}},
+            {"resource": claim}
+        ]}});
+        json!({"resourceType": "Bundle", "type": "collection", "entry": vec![one; claims]})
+    };
+    let reply = post("/Claim/$submit", parameters(same(2))).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    let entries = reply.body["entry"].as_array().unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(
+        entries[0]["resource"]["patient"],
+        entries[1]["resource"]["patient"]
+    );
+
     // The same full URL on two entries of one Bundle does not say which is meant.
     let twice = json!({"resourceType": "Bundle", "type": "collection", "entry": [
         {"fullUrl": shared, "resource": {"resourceType": "Patient"}},

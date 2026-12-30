@@ -113,7 +113,7 @@ fn a_transaction_that_writes_a_resource_reads_its_old_version_as_it_was() {
         assert_eq!(entry["response"]["etag"], format!("W/\"{committed}\""));
     }
 
-    // A read that runs before the write has the content and the version of before.
+    // A read listed before a conditional update has what it wrote too: reads come last.
     let mut found = patient("p1", true, "Found");
     found.as_object_mut().unwrap().remove("id");
     let answered = send(
@@ -128,13 +128,13 @@ fn a_transaction_that_writes_a_resource_reads_its_old_version_as_it_was() {
         &json!({}),
     )
     .unwrap();
-    assert_eq!(answered[1]["resource"]["name"][0]["family"], "Found");
-    assert_eq!(answered[0]["resource"]["name"][0]["family"], "Newest");
-    assert_eq!(version(&answered[0]["resource"]), committed);
-    assert_eq!(
-        answered[0]["response"]["etag"],
-        format!("W/\"{committed}\"")
-    );
+    let found = version(&apply(&harness, "Patient/read", json!({"id": "p1"})));
+    assert_ne!(found, committed);
+    for entry in answered.as_array().unwrap() {
+        assert_eq!(entry["resource"]["name"][0]["family"], "Found");
+        assert_eq!(version(&entry["resource"]), found);
+        assert_eq!(entry["response"]["etag"], format!("W/\"{found}\""));
+    }
 }
 
 #[test]
