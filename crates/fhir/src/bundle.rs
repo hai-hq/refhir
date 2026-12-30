@@ -65,6 +65,7 @@ pub(crate) fn process(
         .map(|entry| referenced_resources(catalog, entry))
         .collect();
     prefetch(tx, catalog, &entries, &references)?;
+    hold_to_patient(tx, catalog, args, &entries, &writers)?;
     let mut response_entries = vec![Value::Null; entries.len()];
     // What was stored before all that it refers to was, and the resources that conditional entries
     // found in place of those they would have made.
@@ -189,7 +190,9 @@ fn settle(
                 crate::run::context_within_scopes(tx, catalog, scopes, &resource, "update")?;
             }
             let resource = crate::sdc::prepare_store(tx, catalog, args, resource)?;
-            ops::store_again(tx, catalog, model, resource, ops::Checks::Now)
+            let stored = ops::store_again(tx, catalog, model, resource, ops::Checks::Now)?;
+            answer_in_patient(tx, catalog, args, &stored, ops::Checks::Now)?;
+            Ok(stored)
         })()
         .map_err(|err| annotate(index, err))?;
         settled.insert(address(&stored), stored);
@@ -401,6 +404,83 @@ fn prefetch(
     }
     tx.prefetch(&ids)?;
     Ok(())
+}
+
+/// Refuses the transaction of a caller limited to one patient when an entry names, by its id, a
+/// resource that is not that patient's. The server judges this too before it runs the transaction,
+/// but in an earlier snapshot: a resource moved to another patient since then is caught only here,
+/// where it is read in the snapshot the entries run in.
+///
+/// Every entry is judged before any is applied. A Binary is the patient's while the resource that
+/// its `securityContext` names is, and one transaction may delete both.
+///
+/// An id with nothing under it is refused as another patient's resource is, in the words the server
+/// uses and with no entry number, so that the answer does not say which of the two it was. Left to
+/// the entry are an id that another entry writes, and one that a PUT may create: that it succeeds
+/// says the id was free, which nothing here can hide.
+fn hold_to_patient(
+    tx: &mut Transaction,
+    catalog: &Catalog,
+    args: &Value,
+    entries: &[Value],
+    writers: &Writers,
+) -> Result<(), FhirError> {
+    let Some(patient) = crate::run::caller_patient(args, None)? else {
+        return Ok(());
+    };
+    for entry in entries {
+        let (Some(method), Some(url)) = (request_method(entry), request_url(entry)) else {
+            continue;
+        };
+        // A search is held to the patient as it runs.
+        if url.contains('?') {
+            continue;
+        }
+        // A read of one version is judged on that version, when it is read. Any other URL that
+        // `parse_url` does not take is refused when its entry is applied.
+        let Ok((type_name, Some(id))) = parse_url(url) else {
+            continue;
+        };
+        let Ok(model) = catalog.get(&type_name) else {
+            continue;
+        };
+        match ops::read(tx, model, &id) {
+            Ok(stored) => crate::run::require_in_patient(tx, catalog, &stored, patient)?,
+            Err(FhirError::NotFound(_) | FhirError::Gone(_)) => {
+                let may_be_written = match answered_as(method) {
+                    "PUT" => catalog.update_create(),
+                    "GET" => writers.entries.contains_key(&(type_name, id)),
+                    _ => false,
+                };
+                if !may_be_written {
+                    return Err(crate::run::outside_patient());
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
+/// Refuses the transaction of a caller limited to one patient when what an entry stored, or found in
+/// place of it, is not that patient's. It is judged as it is stored, with the id the server gave it
+/// and the references to other entries resolved: the body may name the patient's own id, which a
+/// create does not keep. With [`ops::Checks::Later`] it is not yet what will be stored, and what it
+/// refers to may not be there: [`settle`] judges it.
+fn answer_in_patient(
+    tx: &mut Transaction,
+    catalog: &Catalog,
+    args: &Value,
+    resource: &Value,
+    checks: ops::Checks,
+) -> Result<(), FhirError> {
+    if checks == ops::Checks::Later {
+        return Ok(());
+    }
+    match crate::run::caller_patient(args, None)? {
+        Some(patient) => crate::run::require_in_patient(tx, catalog, resource, patient),
+        None => Ok(()),
+    }
 }
 
 /// Where R4 has a transaction process an entry that writes (http.html#trules): deletes, then
@@ -649,6 +729,8 @@ fn apply_entry(
                 let resource = entry.get("resource").cloned().unwrap_or(Value::Null);
                 let resource = with_assigned_id(resource, assigned);
                 let resource = prepare(tx, catalog, args, resource, checks)?;
+                // `authorize_entry` let the entry through, so its scopes reach all of the type.
+                let limits = crate::run::caller_limits(args, &crate::scopes::Reach::All);
                 let (created, status) = ops::conditional_create_with(
                     tx,
                     catalog,
@@ -656,8 +738,15 @@ fn apply_entry(
                     resource,
                     query,
                     ops::IdPolicy::Keep,
+                    &limits,
                     checks,
                 )?;
+                // `settle` does not see one that was found.
+                let judged = match status {
+                    201 => checks,
+                    _ => ops::Checks::Now,
+                };
+                answer_in_patient(tx, catalog, args, &created, judged)?;
                 let code = if status == 201 {
                     "201 Created"
                 } else {
@@ -690,6 +779,7 @@ fn apply_entry(
             let resource = prepare(tx, catalog, args, resource, checks)?;
             let keep = ops::IdPolicy::Keep;
             let created = ops::create_with(tx, catalog, model, resource, keep, checks)?;
+            answer_in_patient(tx, catalog, args, &created, checks)?;
             let id = created["id"].as_str().unwrap_or("").to_string();
             let response = json!({
                 "response": {
@@ -711,6 +801,7 @@ fn apply_entry(
             let when = ops::Preconditions::of(request)?;
             let (updated, status) =
                 ops::update_with(tx, catalog, model, &id, resource, &when, checks)?;
+            answer_in_patient(tx, catalog, args, &updated, checks)?;
             let response = json!({
                 "response": {
                     "status": if status == 201 { "201 Created" } else { "200 OK" },

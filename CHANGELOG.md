@@ -63,15 +63,6 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   every type but not read them all: a request with a field it may not run answered the others, and
   is now refused whole. See [GraphQL](docs/smart.md#graphql).
 
-### Security
-
-- **A Bundle does not tell a patient token which Patients there are.** A batch that read
-  `Patient/[id]` of another patient was a `403` if that Patient existed and a `404` for the entry if
-  not. Both are now a `403`, as they are when the read is sent by itself.
-- **A write refused inside a batch is in the audit trail.** The batch was recorded as answered, and
-  nothing said that the caller had tried a write and was refused it. The entry now leaves a row with
-  its own status, as an entry that reads did.
-
 ### Changed
 
 - **A `transaction` that writes one resource twice is a `400`**, and nothing is written, as FHIR R4
@@ -83,6 +74,26 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
 - **The benchmark data sets load with `refhir import` at every scale.** `prepare` in `bench/data`
   used the import only for scales M and L. It loaded S through the API, which took hours.
   `--import off` loads through the API.
+
+### Security
+
+- **A Bundle does not tell a patient token which Patients there are.** A batch that read
+  `Patient/[id]` of another patient was a `403` if that Patient existed and a `404` for the entry if
+  not. Both are now a `403`, as they are when the read is sent by itself.
+- **A write refused inside a batch is in the audit trail.** The batch was recorded as answered, and
+  nothing said that the caller had tried a write and was refused it. The entry now leaves a row with
+  its own status, as an entry that reads did.
+- **A `transaction` holds each entry to the patient that its token is limited to, while it runs.** An
+  entry that names a resource by id was checked just before the transaction, and not in it. A resource
+  that moved to another patient between the two could be read, changed or deleted. Now the check is
+  part of the transaction, which is a `403` as a whole when the resource is not the patient's. An id
+  with nothing under it is the same `403`. Before, it was a `404`, or a `405` for a `PUT`, which told
+  it from the id of another patient's resource. A `PUT` can still create a resource where the server
+  allows that.
+- **A `POST` in a `transaction` cannot create a second Patient for a token limited to one.** A token
+  that may create Patients could send its own patient's id in the body, and the server stored a new
+  Patient under another id. Now what a `POST` stores must be the patient's, as for a create sent by
+  itself, or the transaction is a `403`.
 
 ## [0.3.0] - 2026-12-30
 
