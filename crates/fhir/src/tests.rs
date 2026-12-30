@@ -2901,7 +2901,10 @@ fn write_terms_package(dir: &std::path::Path) {
             "group": [{
                 "source": "http://example.org/animals",
                 "target": "http://example.org/dst",
-                "element": [{"code": "dog", "target": [{"code": "canine", "equivalence": "equivalent"}]}]
+                "element": [
+                    {"code": "dog", "target": [{"code": "canine", "equivalence": "equivalent"}]},
+                    {"code": "mammal", "target": [{"code": "plant", "equivalence": "disjoint"}]}
+                ]
             }]
         }"#,
     )
@@ -3032,6 +3035,113 @@ fn terminology_operations_read_the_installed_expansion() {
         translated["parameter"][1]["part"][1]["valueCoding"]["code"],
         "canine"
     );
+    // A concept is translated by each of its codings, and says each match once. R4 has the result
+    // true only for a match that is one: a map may say that two codes have nothing in common.
+    let animal = |code: &str| json!({"system": "http://example.org/animals", "code": code});
+    let elsewhere = json!({"system": "http://example.org/plants", "code": "dog"});
+    let found = |equivalence: &str, code: &str| {
+        json!({"name": "match", "part": [
+            {"name": "equivalence", "valueCode": equivalence},
+            {"name": "concept",
+             "valueCoding": {"system": "http://example.org/dst", "code": code}}
+        ]})
+    };
+    let (canine, plant) = (found("equivalent", "canine"), found("disjoint", "plant"));
+    for (codings, result, matches) in [
+        (json!([animal("dog")]), true, vec![&canine]),
+        (json!([animal("mammal")]), false, vec![&plant]),
+        (
+            json!([elsewhere, animal("mammal"), animal("dog"), animal("dog")]),
+            true,
+            vec![&plant, &canine],
+        ),
+        (json!([elsewhere, {"code": "dog"}]), false, vec![]),
+    ] {
+        let concept = json!({"coding": codings, "text": "Dog"});
+        let answer = apply(
+            &harness,
+            "ConceptMap/$translate",
+            json!({"resourceType": "Parameters", "parameter": [
+                {"name": "url", "valueUri": "http://example.org/map"},
+                {"name": "codeableConcept", "valueCodeableConcept": concept}
+            ]}),
+        );
+        let mut expected = vec![json!({"name": "result", "valueBoolean": result})];
+        expected.extend(matches.into_iter().cloned());
+        assert_eq!(answer["parameter"], json!(expected), "{concept}");
+    }
+    let only_text = apply(
+        &harness,
+        "ConceptMap/$translate",
+        json!({"url": "http://example.org/map", "codeableConcept": {"text": "Dog"}}),
+    );
+    assert_eq!(only_text["parameter"][0]["valueBoolean"], false);
+    assert_eq!(only_text["parameter"][1]["name"], "message");
+    for args in [
+        json!({"code": "dog", "system": "http://example.org/animals", "coding": animal("dog")}),
+        json!({"coding": animal("dog"), "codeableConcept": {"coding": [animal("dog")]}}),
+        json!({"system": "http://example.org/animals",
+               "codeableConcept": {"coding": [animal("dog")]}}),
+        json!({"coding": {"code": "dog"}}),
+        json!({}),
+    ] {
+        let refused = run_op(&harness, "ConceptMap/$translate", &args).map(|result| result.value);
+        assert!(
+            matches!(refused, Err(RunError::Fhir(FhirError::Invalid(_)))),
+            "{args}: {refused:?}"
+        );
+    }
+
+    // Each of the two codes that `$subsumes` compares is a code or a coding. What it cannot tell is
+    // an error, as R4 has it, and not "not-subsumed".
+    let compare = |mut args: Value| {
+        args["system"] = json!("http://example.org/animals");
+        match run_op(&harness, "CodeSystem/$subsumes", &args) {
+            Ok(answer) => Ok(answer.value["parameter"][0]["valueCode"]
+                .as_str()
+                .unwrap()
+                .to_string()),
+            Err(RunError::Fhir(why)) => Err(why),
+            Err(other) => panic!("{args}: {other:?}"),
+        }
+    };
+    let (mammal, dog, fish) = (animal("mammal"), animal("dog"), animal("fish"));
+    for (args, outcome) in [
+        (json!({"codingA": mammal, "codingB": dog}), "subsumes"),
+        (json!({"codingA": dog, "codingB": mammal}), "subsumed-by"),
+        (json!({"codeA": "dog", "codingB": dog}), "equivalent"),
+    ] {
+        assert_eq!(compare(args.clone()).unwrap(), outcome, "{args}");
+    }
+    let mut unheld = dog.clone();
+    unheld["version"] = json!("9");
+    for args in [
+        json!({"codingA": fish, "codingB": dog}),
+        json!({"codingA": mammal, "codingB": unheld}),
+        json!({"codeA": "fish", "codeB": "fish"}),
+    ] {
+        let refused = compare(args.clone());
+        assert!(
+            matches!(refused, Err(FhirError::NotFound(_))),
+            "{args}: {refused:?}"
+        );
+    }
+    let refused = compare(json!({"codingA": mammal, "codingB": elsewhere}));
+    assert!(
+        matches!(refused, Err(FhirError::Unsupported(_))),
+        "{refused:?}"
+    );
+    for args in [
+        json!({"codeA": "mammal", "codingA": mammal, "codingB": dog}),
+        json!({"codingA": mammal}),
+        json!({"codingA": {"display": "Mammal"}, "codingB": dog}),
+    ] {
+        let refused = compare(args.clone());
+        assert!(
+            matches!(refused, Err(FhirError::Invalid(_))),
+            "{args}: {refused:?}"
+        );
+    }
     let unsupported = run_op(
         &harness,
         "Patient/$expand",

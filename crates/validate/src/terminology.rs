@@ -2560,6 +2560,8 @@ impl MemoryTerminology {
     ) -> Json {
         let key = (canonical(system).to_string(), code.to_string());
         let mut matches = Vec::new();
+        // R4: true only when a match is one. A map may list a code to say it is no translation.
+        let mut translated = false;
         // The maps in the order they were read, so the matches come in the order the targets of
         // the code were added.
         for map in &self.maps {
@@ -2576,6 +2578,7 @@ impl MemoryTerminology {
                 if target_system.is_some_and(|url| canonical(url) != target.system) {
                     continue;
                 }
+                translated |= usable_equivalence(&target.equivalence);
                 matches.push(json!({
                     "name": "match",
                     "part": [
@@ -2585,7 +2588,7 @@ impl MemoryTerminology {
                 }));
             }
         }
-        let mut parameter = vec![json!({"name": "result", "valueBoolean": !matches.is_empty()})];
+        let mut parameter = vec![json!({"name": "result", "valueBoolean": translated})];
         parameter.extend(matches);
         json!({"resourceType": "Parameters", "parameter": parameter})
     }

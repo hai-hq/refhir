@@ -1,5 +1,7 @@
 //! Terminology operations read the in-memory index. They do not write the document log.
 
+use std::collections::HashSet;
+
 use serde_json::{json, Value};
 
 use refhir_types::rfc3339;
@@ -77,7 +79,7 @@ pub fn operation(
         ("ValueSet", "$validate-code") => {
             let url = &value_set_named(args)?;
             let of_code = ["system", "systemVersion", "system-version", "display"];
-            let codings = codings_to_validate(args, &of_code)?;
+            let codings = codings_given(args, &of_code)?;
             let system = optional(args, &["system"]);
             let version = optional(args, &["systemVersion", "system-version"]);
             let display = optional(args, &["display"]);
@@ -94,7 +96,7 @@ pub fn operation(
             }))
         }
         ("CodeSystem", "$validate-code") => {
-            let codings = codings_to_validate(args, &["display"])?;
+            let codings = codings_given(args, &["display"])?;
             // One coding says which code system it is from. Several can each say another.
             let system = optional(args, &["system", "url"])
                 .or(match codings.as_slice() {
@@ -145,9 +147,33 @@ pub fn operation(
         ("CodeSystem", "$subsumes") => {
             let system = optional(args, &["system", "url"])
                 .ok_or_else(|| FhirError::Invalid("system is required".into()))?;
-            let code_a = required(args, &["codeA", "code"])?;
-            let code_b = required(args, &["codeB"])?;
-            let version = optional(args, &["version"]);
+            let (system, suffix) = match system.split_once('|') {
+                Some((system, version)) => (system, Some(version)),
+                None => (system, None),
+            };
+            let a = code_to_compare(args, system, &["codeA", "code"], "codingA")?;
+            let b = code_to_compare(args, system, &["codeB"], "codingB")?;
+            let suffix = suffix.filter(|version| !version.is_empty());
+            let named = optional(args, &["version"]).or(suffix);
+            let version = match (named, a.version.as_deref(), b.version.as_deref()) {
+                (Some(version), ..) => Some(version),
+                (None, Some(a), Some(b)) if a != b => {
+                    return Err(FhirError::Invalid(format!(
+                        "codingA is from version {a} of {system} and codingB from version {b}: \
+                         say in `version` which to compare them in"
+                    )));
+                }
+                (None, a, b) => a.or(b),
+            };
+            let (code_a, code_b) = (a.code.as_str(), b.code.as_str());
+            // R4: an error when the relationship cannot be determined, as for a code that is not
+            // in the code system, or a version that is not here. "Not subsumed" would be an answer.
+            for code in [code_a, code_b] {
+                if terms.lookup(system, version, code).is_none() {
+                    let why = terms.lookup_problem(system, version, code);
+                    return Err(FhirError::NotFound(why));
+                }
+            }
             let outcome = if terms.subsumes(system, version, code_a, code_b)
                 && terms.subsumes(system, version, code_b, code_a)
             {
@@ -165,14 +191,24 @@ pub fn operation(
             }))
         }
         ("ConceptMap", "$translate") => {
-            let (system, code, _) = code_parts(args)?;
-            let system = system.ok_or_else(|| FhirError::Invalid("system is required".into()))?;
-            Ok(terms.translate(
-                optional(args, &["url"]),
-                &system,
-                &code,
-                optional(args, &["targetsystem", "targetSystem"]),
-            ))
+            let codings = codings_given(args, &["system", "version"])?;
+            let system = optional(args, &["system"]);
+            let codes: Vec<(&str, &str)> = codings
+                .iter()
+                .filter_map(|coding| {
+                    Some((system.or(coding.system.as_deref())?, coding.code.as_str()))
+                })
+                .collect();
+            // A map is asked for a code of a system. A concept may have a coding that names none,
+            // which is then not translated.
+            if codes.is_empty() && concept_param(args).is_none() {
+                return Err(FhirError::Invalid("system is required".into()));
+            }
+            let map = optional(args, &["url"]);
+            let target = optional(args, &["targetsystem", "targetSystem"]);
+            Ok(every_translation(&codes, |system, code| {
+                terms.translate(map, system, code, target)
+            }))
         }
         (
             _,
@@ -384,7 +420,7 @@ fn all_urls(args: &Value) -> Vec<String> {
     urls
 }
 
-/// A code that `$validate-code` is asked of, with what its coding says of it.
+/// A code that an operation is asked of, with what its coding says of it.
 struct Coded {
     system: Option<String>,
     version: Option<String>,
@@ -393,6 +429,16 @@ struct Coded {
 }
 
 impl Coded {
+    /// A `code` parameter. What describes it is in parameters of their own.
+    fn plain(code: &str) -> Self {
+        Self {
+            system: None,
+            version: None,
+            code: code.to_string(),
+            display: None,
+        }
+    }
+
     /// None for a coding without a code, which there is nothing to ask of.
     fn read(coding: &Value) -> Option<Self> {
         Some(Self {
@@ -414,24 +460,18 @@ impl Coded {
     }
 }
 
-/// What `$validate-code` is asked of: the `code`, the `coding`, or the codings of the
-/// `codeableConcept` that have a code. R4 has a request give one of the three, and only one. Two
-/// are two questions, and the answer would not say which it is to.
+/// What `$validate-code` or `$translate` is asked of: the `code`, the `coding`, or the codings of
+/// the `codeableConcept` that have a code. R4 has a request give one of the three, and only one.
+/// Two are two questions, and the answer would not say which it is to.
 ///
 /// `of_code` names the parameters that describe a `code`. A concept says those things in each of
 /// its codings, so one beside it is refused and not left out: with it, another answer is expected.
-fn codings_to_validate(args: &Value, of_code: &[&str]) -> Result<Vec<Coded>, FhirError> {
+fn codings_given(args: &Value, of_code: &[&str]) -> Result<Vec<Coded>, FhirError> {
     let invalid = |why: String| Err(FhirError::Invalid(why));
     let code = optional(args, &["code"]);
     let coding = coding_param(args);
-    let concept = whole_param(args, "codeableConcept", "valueCodeableConcept");
-    match (code, coding, concept) {
-        (Some(code), None, None) => Ok(vec![Coded {
-            system: None,
-            version: None,
-            code: code.to_string(),
-            display: None,
-        }]),
+    match (code, coding, concept_param(args)) {
+        (Some(code), None, None) => Ok(vec![Coded::plain(code)]),
         (None, Some(coding), None) => match Coded::read(coding) {
             Some(coding) => Ok(vec![coding]),
             None => invalid("code is required".into()),
@@ -459,6 +499,70 @@ fn codings_to_validate(args: &Value, of_code: &[&str]) -> Result<Vec<Coded>, Fhi
     }
 }
 
+/// One of the two codes that `$subsumes` compares in `system`: a code, or a coding of that code
+/// system. R4 lets a coding be of another one where "the relationships between the code systems"
+/// are "well established", and this server knows of none.
+fn code_to_compare(
+    args: &Value,
+    system: &str,
+    code: &[&str],
+    coding: &str,
+) -> Result<Coded, FhirError> {
+    let given = whole_param(args, coding, "valueCoding");
+    let read = match (optional(args, code), given) {
+        (Some(code), None) => return Ok(Coded::plain(code)),
+        (None, Some(given)) => {
+            Coded::read(given).ok_or_else(|| FhirError::Invalid(format!("{coding} has no code")))?
+        }
+        (None, None) => {
+            let code = code[0];
+            return Err(FhirError::Invalid(format!(
+                "{code} or {coding} is required"
+            )));
+        }
+        (Some(_), Some(_)) => {
+            let code = code[0];
+            let why = format!("only one of {code} and {coding} can be given");
+            return Err(FhirError::Invalid(why));
+        }
+    };
+    match &read.system {
+        Some(own) if canonical_url(own) != system => Err(FhirError::Unsupported(format!(
+            "{coding} is from code system {own}, and no relationship is known between that and \
+             {system}"
+        ))),
+        _ => Ok(read),
+    }
+}
+
+/// The answer of `$translate` for these codes, each with its system: every match of each, once.
+/// R4 lets a server translate the codings of a `codeableConcept` "as it chooses", and all that is
+/// known is more use than a choice the client cannot see.
+fn every_translation(codes: &[(&str, &str)], translate: impl Fn(&str, &str) -> Value) -> Value {
+    if let [(system, code)] = codes {
+        return translate(system, code);
+    }
+    let mut translated = false;
+    let mut matches = Vec::new();
+    let mut seen = HashSet::new();
+    for (system, code) in codes {
+        let answer = translate(system, code);
+        translated |= optional_bool(&answer, &["result"]) == Some(true);
+        for part in parameters(&answer).into_iter().flatten() {
+            if part["name"] == "match" && seen.insert(part.to_string()) {
+                matches.push(part.clone());
+            }
+        }
+    }
+    let mut parameter = vec![json!({"name": "result", "valueBoolean": translated})];
+    if codes.is_empty() {
+        let why = "the codeableConcept has no coding with a system and a code";
+        parameter.push(json!({"name": "message", "valueString": why}));
+    }
+    parameter.extend(matches);
+    json!({"resourceType": "Parameters", "parameter": parameter})
+}
+
 /// The answer of `$validate-code` for these codings: true when one of them is valid, as R4 has it
 /// for a `codeableConcept`. `check` answers for one, and its answer for the only one is the answer.
 ///
@@ -476,7 +580,8 @@ fn one_is_valid(codings: &[Coded], check: impl Fn(&Coded) -> Value) -> Value {
     let mut display = None;
     let mut hints = Vec::new();
     let mut reasons = Vec::new();
-    let mut unjudged: Vec<Value> = Vec::new();
+    let mut unjudged = Vec::new();
+    let mut seen = HashSet::new();
     for coding in codings {
         let answer = check(coding);
         let about = |said: &str| format!("{}: {said}", coding.name());
@@ -484,7 +589,7 @@ fn one_is_valid(codings: &[Coded], check: impl Fn(&Coded) -> Value) -> Value {
             for issue in issues {
                 hints.extend(text(issue, "diagnostics").map(|why| about(&why)));
                 // Codings of one version that is not installed cannot be judged for one reason.
-                if !unjudged.contains(issue) {
+                if seen.insert(issue.to_string()) {
                     unjudged.push(issue.clone());
                 }
             }
@@ -541,6 +646,10 @@ fn code_parts(args: &Value) -> Result<(Option<String>, String, Option<String>), 
 
 fn coding_param(args: &Value) -> Option<&Value> {
     whole_param(args, "coding", "valueCoding")
+}
+
+fn concept_param(args: &Value) -> Option<&Value> {
+    whole_param(args, "codeableConcept", "valueCodeableConcept")
 }
 
 /// An argument that is not a plain value: `name` in a plain body, or what the parameter of that

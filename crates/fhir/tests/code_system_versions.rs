@@ -504,6 +504,33 @@ impl<P: Persistence + ConformanceStore + Clone + 'static> Host<P> {
                 assert_eq!(checked["parameter"][0]["valueBoolean"], expected.is_ok());
             }
         }
+        // Two codings are compared in the version they come with, and not in two at once.
+        let compared = |a: (Option<&str>, &str), b: (Option<&str>, &str)| {
+            let coding = |(version, code): (Option<&str>, &str)| {
+                let mut coding = json!({"system": CODES, "code": code});
+                if let Some(version) = version {
+                    coding["version"] = json!(version);
+                }
+                coding
+            };
+            let args = json!({"system": CODES, "codingA": coding(a), "codingB": coding(b)});
+            self.ask("CodeSystem/$subsumes", args)
+        };
+        let (old, new) = (Some("2026-01-05"), Some("2026-11-23"));
+        for (a, b) in [((old, "a"), (old, "gone")), ((old, "gone"), (None, "a"))] {
+            let answer = compared(a, b).unwrap();
+            assert_eq!(answer["parameter"][0]["valueCode"], "not-subsumed");
+        }
+        match compared((None, "a"), (None, "gone")) {
+            Err(RunError::Fhir(FhirError::NotFound(why))) => {
+                assert_eq!(why, format!("code gone is not in {CODES}|2026-11-23"));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(
+            compared((old, "a"), (new, "a")),
+            Err(RunError::Fhir(FhirError::Invalid(_)))
+        ));
         let valid = |display: &str| (true, display.to_string());
         let not_in = |why: &str| (false, why.to_string());
         for (value_set, version, code, expected) in [
