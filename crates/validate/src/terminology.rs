@@ -451,6 +451,9 @@ struct Expansion {
     /// The `status` of the value set definition it was expanded from, which R4 requires of the
     /// ValueSet an expansion is returned in.
     status: Option<String>,
+    /// Whether a definition of the value set combines conditions (see [`combines_conditions`]),
+    /// which says the rules its document is made under (see [`EXPANSION_RULES`]).
+    combined: bool,
 }
 
 impl Expansion {
@@ -505,6 +508,43 @@ impl Expansion {
                 .or_default()
                 .entry(version.clone())
                 .or_insert(listed);
+        }
+    }
+
+    /// What the expansion says of a code that it lists from `version` of `system`. None when the
+    /// versions it lists the code from are known, and that is not one of them.
+    fn listed_from(&self, system: &str, code: &str, version: &str) -> Option<Listed> {
+        let key = (system.to_string(), code.to_string());
+        if let Some(versions) = self.by_version.get(&key) {
+            return versions.get(version).cloned();
+        }
+        let known = self.versions_of(system, code);
+        (known.is_empty() || known.contains(&version)).then(|| Listed {
+            display: self.codes.get(&key).cloned().flatten(),
+            is_abstract: self.abstract_codes.contains(&key),
+            inactive: self.inactive_codes.contains(&key),
+        })
+    }
+
+    /// Keep the codes that are told apart by version only from the versions `other` lists them
+    /// from, where the two share one.
+    fn keep_shared_versions(&mut self, other: &Expansion) {
+        for (key, versions) in &mut self.by_version {
+            let shared = other.versions_of(&key.0, &key.1);
+            if !versions.keys().any(|kept| shared.contains(&kept.as_str())) {
+                continue;
+            }
+            versions.retain(|kept, _| shared.contains(&kept.as_str()));
+            // What is said of the code is what the versions that are left say.
+            if let Some(last) = versions.values().next_back() {
+                self.codes.insert(key.clone(), last.display.clone());
+            }
+            if !versions.values().any(|listed| listed.is_abstract) {
+                self.abstract_codes.remove(key);
+            }
+            if !versions.values().any(|listed| listed.inactive) {
+                self.inactive_codes.remove(key);
+            }
         }
     }
 
@@ -1086,6 +1126,8 @@ pub struct TerminologyBuilder {
 /// the definition is held as text, and only the few that cannot be expanded are parsed again.
 struct Held {
     version: Option<String>,
+    /// See [`combines_conditions`].
+    combines: bool,
     references: BTreeSet<String>,
     text: Text,
 }
@@ -1209,6 +1251,7 @@ impl TerminologyBuilder {
                 .get("version")
                 .and_then(|value| value.as_str())
                 .map(str::to_string),
+            combines: combines_conditions(&value_set),
             references: compose_references(&value_set),
             text: Text::Inline(value_set.to_string()),
         };
@@ -1229,6 +1272,7 @@ impl TerminologyBuilder {
                 .get("version")
                 .and_then(|value| value.as_str())
                 .map(str::to_string),
+            combines: combines_conditions(value_set),
             references: compose_references(value_set),
             text: Text::Stored(key.to_string()),
         };
@@ -1240,6 +1284,26 @@ impl TerminologyBuilder {
         let definitions = self.held.entry(url).or_default();
         definitions.retain(|(owner, _)| *owner != scope);
         definitions.push((scope, held));
+    }
+
+    /// Whether a stored expansion document of package `scope` was made under the rules that hold
+    /// now (see [`EXPANSION_RULES`]). The value sets are added first: the rules of one depend on
+    /// its definition.
+    pub fn expansion_is_current(&self, scope: Scope, document: &Json) -> bool {
+        let combines = || {
+            let url = document.get("url").and_then(|value| value.as_str());
+            url.and_then(|url| self.held.get(canonical(url)))
+                .is_some_and(|definitions| {
+                    definitions
+                        .iter()
+                        .any(|(owner, definition)| *owner == scope && definition.combines)
+                })
+        };
+        match document.get("rules").and_then(|rules| rules.as_u64()) {
+            Some(rules) if rules == u64::from(EXPANSION_RULES) => true,
+            Some(rules) if rules == u64::from(UNCOMBINED_RULES) => !combines(),
+            _ => false,
+        }
     }
 
     /// Add a stored expansion document of package `scope`. It is read now, so the caller can
@@ -1481,8 +1545,14 @@ impl MemoryTerminology {
             stack: Vec::new(),
         };
         let mut expanded = Vec::new();
-        for url in value_sets.keys() {
-            if let Ok(expansion) = expander.expand_in_use(url) {
+        for (url, definitions) in value_sets {
+            if let Ok(mut expansion) = expander.expand_in_use(url) {
+                // The document is stored for the package whose definition is in use, though the
+                // expansion can be of another's when that one cannot be expanded. It says the
+                // rules of either, or every start would find it out of date.
+                expansion.combined |= definitions
+                    .iter()
+                    .any(|(_, definition)| combines_conditions(definition));
                 expanded.push((url.clone(), expansion));
             }
         }
@@ -3427,6 +3497,7 @@ impl Expander<'_> {
         self.stack.pop();
         if let Ok(expansion) = &mut expansion {
             expansion.scope = Some(owner);
+            expansion.combined = combines_conditions(&value_set);
             expansion.status = value_set
                 .get("status")
                 .and_then(|value| value.as_str())
@@ -3547,168 +3618,281 @@ fn expand_include(
             return Err(unsupported);
         }
     }
-    let mut expansion = Expansion::default();
-    if let Some(nested) = include.get("valueSet").and_then(|value| value.as_array()) {
-        let mut failures = Vec::new();
-        for url in nested.iter().filter_map(|item| item.as_str()) {
-            match expander.expand(url) {
-                Ok(included) => merge_expansion(&mut expansion, included),
-                Err(causes) => failures.push(ExpansionFailure::Dependency {
-                    at: at.clone(),
-                    value_set: canonical(url).to_string(),
-                    causes,
-                }),
-            }
-        }
-        if !failures.is_empty() {
-            return Err(failures);
-        }
-    }
+    let nested = expand_nested(expander, at, include)?;
+    let concepts = include.get("concept").and_then(|value| value.as_array());
     let system = system_url.map(|url| canonical(url).to_string());
-    // The version an include names: `system|version`, or the include's own `version`. With
-    // neither, the value set leaves it open: it is the one the value set is asked for at, or else
-    // the latest installed.
-    let version = system_url
+    if system.is_none() && concepts.is_none() {
+        return Ok(nested.unwrap_or_default());
+    }
+    // The version an include names: `system|version`, or the include's own `version`.
+    let named = system_url
         .and_then(|url| split_system(url).1)
         .or_else(|| include.get("version").and_then(|value| value.as_str()))
-        .filter(|version| !version.is_empty())
-        .or_else(|| {
+        .filter(|version| !version.is_empty());
+    // With neither, the value set leaves it open. The value sets beside the system then say which
+    // it is, because the codes have to be in them: each version they list the system's codes from.
+    // With none of those it is the one the value set is asked for at, or else the latest installed.
+    let followed: Vec<String> = match (&system, &nested, named) {
+        (Some(system), Some(nested), None) => nested
+            .versions_read(system)
+            .into_iter()
+            .filter(|read| !read.is_empty() && expander.version_of(system, Some(read)).is_some())
+            .map(str::to_string)
+            .collect(),
+        _ => Vec::new(),
+    };
+    let choice = Choice {
+        at,
+        system: system.as_deref(),
+        concepts,
+        filters,
+        nested: nested.as_ref(),
+        follows: !followed.is_empty(),
+    };
+    if followed.is_empty() {
+        let version = named.or_else(|| {
             expander
                 .at
                 .filter(|(bound, _)| system.as_deref() == Some(*bound))
                 .map(|(_, version)| version)
-        })
-        .map(|value| value.to_string());
-    if let Some(concepts) = include.get("concept").and_then(|value| value.as_array()) {
-        let mut listed = Expansion::default();
-        let described = system.as_ref().and_then(|system| {
-            expander
-                .resolve(system, version.as_deref())
-                .map(|(_, index)| index)
         });
-        for concept in concepts {
-            let Some(code) = concept.get("code").and_then(|value| value.as_str()) else {
-                continue;
-            };
-            let display = concept
-                .get("display")
-                .and_then(|value| value.as_str())
-                .map(|value| value.to_string())
-                .or_else(|| {
-                    described.as_ref().and_then(|index| {
-                        index
-                            .codes
-                            .get(code)
-                            .and_then(|concept| concept.display.clone())
-                    })
-                });
-            let system_name = system.clone().unwrap_or_default();
-            if let Some(concept) = described.as_ref().and_then(|index| index.codes.get(code)) {
-                note_concept(&mut listed, &system_name, code, concept);
-            }
-            listed
-                .codes
-                .insert((system_name, code.to_string()), display);
-        }
-        if system.is_some() && !expansion.codes.is_empty() {
-            listed
-                .codes
-                .retain(|code, _| expansion.codes.contains_key(code));
-        }
-        if let Some(system) = &system {
-            note_system(&mut listed, expander, system, version.as_deref());
-        }
-        if nested_present(include) {
-            expansion.codes = listed.codes;
-            expansion.drop_unlisted_versions();
-        } else {
-            merge_expansion(&mut expansion, listed);
-        }
-        return Ok(expansion);
+        return choice.read_at(expander, version);
     }
-    let Some(system) = system else {
-        return Ok(expansion);
-    };
-    let Some((_, index)) = expander.resolve(&system, version.as_deref()) else {
-        // A version that is not installed is not the same as a system that is not: the others
-        // that are installed are named, because they are what a fix would add to or pick from.
-        let installed = expander.terms.systems.versions(&system);
-        return Err(vec![match &version {
-            Some(requested) if !installed.is_empty() => ExpansionFailure::SystemVersionNotLoaded {
-                at: at.clone(),
-                system,
-                version: requested.clone(),
-                installed,
+    let mut expansion = Expansion::default();
+    for version in &followed {
+        merge_expansion(&mut expansion, choice.read_at(expander, Some(version))?);
+    }
+    Ok(expansion)
+}
+
+/// What the value sets an include names have in common: R4 has a code be in all of them. `None`
+/// when it names none, which is not the same as naming one that holds nothing.
+fn expand_nested(
+    expander: &mut Expander<'_>,
+    at: &IncludeAt,
+    include: &Json,
+) -> Result<Option<Expansion>, Failures> {
+    let mut common: Option<Expansion> = None;
+    let mut failures = Vec::new();
+    for url in nested_value_sets(include) {
+        match expander.expand(url) {
+            Ok(expansion) => match &mut common {
+                Some(common) => intersect_expansion(common, &expansion),
+                None => common = Some(expansion),
             },
-            _ => ExpansionFailure::SystemNotLoaded {
+            Err(causes) => failures.push(ExpansionFailure::Dependency {
                 at: at.clone(),
-                system,
-                version,
-            },
-        }]);
-    };
-    let incomplete = |filter: Option<String>| {
-        vec![ExpansionFailure::SystemIncomplete {
-            at: at.clone(),
-            system: system.clone(),
-            version: version.clone(),
-            content: index.content.clone(),
-            concepts: index.codes.len(),
-            filter,
-        }]
-    };
-    note_system(&mut expansion, expander, &system, version.as_deref());
-    if let Some(filters) = filters {
-        if !index.closed {
-            return Err(incomplete(Some(describe_filters(filters))));
+                value_set: canonical(url).to_string(),
+                causes,
+            }),
         }
-        let matched = filter_codes(&index, filters);
-        if !expansion.codes.is_empty() {
-            expansion.codes.retain(|(item_system, code), _| {
-                item_system == &system && matched.iter().any(|candidate| candidate == code)
-            });
-            expansion.drop_unlisted_versions();
-        } else {
-            for code in matched {
-                let display = index
-                    .codes
-                    .get(&code)
-                    .and_then(|concept| concept.display.clone());
-                if let Some(concept) = index.codes.get(&code) {
-                    note_concept(&mut expansion, &system, &code, concept);
+    }
+    if failures.is_empty() {
+        Ok(common)
+    } else {
+        Err(failures)
+    }
+}
+
+fn nested_value_sets(include: &Json) -> impl Iterator<Item = &str> {
+    include
+        .get("valueSet")
+        .and_then(|value| value.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|item| item.as_str())
+}
+
+/// Whether an include or exclude of a value set names a value set beside another condition: a
+/// code system, or another value set. (One that comes with its expansion is not made from them.)
+fn combines_conditions(value_set: &Json) -> bool {
+    !value_set
+        .pointer("/expansion/contains")
+        .is_some_and(Json::is_array)
+        && ["/compose/include", "/compose/exclude"]
+            .into_iter()
+            .filter_map(|section| value_set.pointer(section)?.as_array())
+            .flatten()
+            .any(|include| {
+                let selects = include.get("system").is_some() || include.get("concept").is_some();
+                let nested = nested_value_sets(include).count();
+                nested > 1 || (nested == 1 && selects)
+            })
+}
+
+/// The codes an include (or exclude) with a system selects, and the value sets that each of them
+/// has to be in as well. R4: a code is selected if the code system selects it, after checking for
+/// `concept` and `filter`, and it is in all the value sets named.
+struct Choice<'a> {
+    at: &'a IncludeAt,
+    /// `None` for a list of concepts with no system, which R4 does not allow.
+    system: Option<&'a str>,
+    concepts: Option<&'a Vec<Json>>,
+    filters: Option<&'a Vec<Json>>,
+    /// What the value sets have in common, when any is named.
+    nested: Option<&'a Expansion>,
+    /// Whether the versions the system is read at are the ones the value sets list its codes
+    /// from. A code is then taken only from a version they list it from.
+    follows: bool,
+}
+
+impl Choice<'_> {
+    fn read_at(
+        &self,
+        expander: &Expander<'_>,
+        version: Option<&str>,
+    ) -> Result<Expansion, Failures> {
+        let system = self.system.unwrap_or_default();
+        let resolved = expander.resolve(system, version);
+        let read = resolved
+            .as_ref()
+            .map_or(version.unwrap_or_default(), |(read, _)| read);
+        let index = resolved.as_ref().map(|(_, index)| index.as_ref());
+        let mut expansion = Expansion::default();
+        if self.system.is_some() {
+            expansion
+                .systems
+                .insert((system.to_string(), read.to_string()));
+        }
+        // Whether a value set holds only some of a system it includes whole, and so cannot say
+        // that a code selected here is not in it.
+        let mut unsure = false;
+        for (code, display) in self.selected(expander, version, index)? {
+            let mut said = None;
+            if let Some(nested) = self.nested {
+                match nested.membership(self.system, code) {
+                    Membership::In => {}
+                    Membership::NotListed => {
+                        unsure = true;
+                        continue;
+                    }
+                    Membership::Out => continue,
                 }
-                expansion.codes.insert((system.clone(), code), display);
+                said = nested.listed_from(system, code, read);
+                if self.follows && said.is_none() {
+                    continue;
+                }
             }
+            let concept = index.and_then(|index| index.codes.get(code));
+            let display = display
+                .map(str::to_string)
+                .or_else(|| said.as_ref()?.display.clone())
+                .or_else(|| concept?.display.clone());
+            let key = (system.to_string(), code.to_string());
+            match (concept, said) {
+                (Some(concept), _) => note_concept(&mut expansion, system, code, concept),
+                (None, Some(said)) => {
+                    if said.is_abstract {
+                        expansion.abstract_codes.insert(key.clone());
+                    }
+                    if said.inactive {
+                        expansion.inactive_codes.insert(key.clone());
+                    }
+                }
+                (None, None) => {}
+            }
+            expansion.codes.insert(key, display);
         }
-        return Ok(expansion);
+        let partial = index.is_some_and(|index| !index.closed) && self.concepts.is_none();
+        match (self.nested, index) {
+            (Some(nested), _) if unsure || partial => {
+                expansion.incomplete = nested
+                    .incomplete
+                    .iter()
+                    .filter(|((incomplete, _), _)| incomplete == system)
+                    .map(|(key, content)| (key.clone(), content.clone()))
+                    .collect();
+            }
+            (None, Some(index)) if partial => {
+                expansion.incomplete.insert(
+                    (system.to_string(), read.to_string()),
+                    index.content.clone(),
+                );
+            }
+            _ => {}
+        }
+        Ok(expansion)
     }
-    if !expansion.codes.is_empty() {
-        return Ok(expansion);
-    }
-    if !index.closed {
+
+    /// The codes the system selects, before the value sets are asked, each with the display the
+    /// include gives it.
+    fn selected<'a>(
+        &'a self,
+        expander: &Expander<'_>,
+        version: Option<&str>,
+        index: Option<&'a SystemIndex>,
+    ) -> Result<Vec<(&'a str, Option<&'a str>)>, Failures> {
+        if let Some(concepts) = self.concepts {
+            let text = |concept: &'a Json, name: &str| concept.get(name).and_then(Json::as_str);
+            return Ok(concepts
+                .iter()
+                .filter_map(|concept| Some((text(concept, "code")?, text(concept, "display"))))
+                .collect());
+        }
+        let system = self.system.unwrap_or_default();
+        let version = version.map(str::to_string);
+        let Some(index) = index else {
+            // A version that is not installed is not the same as a system that is not: the others
+            // that are installed are named, because they are what a fix would add to or pick from.
+            let installed = expander.terms.systems.versions(system);
+            let (at, system) = (self.at.clone(), system.to_string());
+            return Err(vec![match version {
+                Some(version) if !installed.is_empty() => {
+                    ExpansionFailure::SystemVersionNotLoaded {
+                        at,
+                        system,
+                        version,
+                        installed,
+                    }
+                }
+                version => ExpansionFailure::SystemNotLoaded {
+                    at,
+                    system,
+                    version,
+                },
+            }]);
+        };
+        let incomplete = |filter: Option<String>| {
+            vec![ExpansionFailure::SystemIncomplete {
+                at: self.at.clone(),
+                system: system.to_string(),
+                version: version.clone(),
+                content: index.content.clone(),
+                concepts: index.codes.len(),
+                filter,
+            }]
+        };
+        let plain = |code: &'a String| (code.as_str(), None);
+        if let Some(filters) = self.filters {
+            if !index.closed {
+                return Err(incomplete(Some(describe_filters(filters))));
+            }
+            return Ok(filter_codes(index, filters).map(plain).collect());
+        }
+        if index.closed {
+            return Ok(index.codes.keys().map(plain).collect());
+        }
+        if let Some(nested) = self.nested {
+            // Every code of the system is one of its codes, installed or not, so what the value
+            // sets list from it is the whole answer.
+            let listed = nested.codes.keys().filter(|(listed, _)| listed == system);
+            let codes: BTreeSet<&String> = listed
+                .map(|(_, code)| code)
+                .chain(index.codes.keys())
+                .collect();
+            return Ok(codes.into_iter().map(plain).collect());
+        }
         // A whole `example` system lists the few concepts it holds, and says so: HL7 publishes
         // value sets (`service-category`, `service-type`) that are nothing but that include,
         // offered as choices. Only an include can be completed that way. A `fragment` has no
         // telling which concepts are missing, an exclusion of a sample would leave what it could
         // not name, and a system with no concepts would be an empty list that looks like an
         // answer.
-        if at.section != "include" || index.content != "example" || index.codes.is_empty() {
+        if self.at.section != "include" || index.content != "example" || index.codes.is_empty() {
             return Err(incomplete(None));
         }
-        let read = expander
-            .version_of(&system, version.as_deref())
-            .unwrap_or_else(|| version.clone().unwrap_or_default());
-        expansion
-            .incomplete
-            .insert((system.clone(), read), index.content.clone());
+        Ok(index.codes.keys().map(plain).collect())
     }
-    for (code, concept) in &index.codes {
-        note_concept(&mut expansion, &system, code, concept);
-        expansion
-            .codes
-            .insert((system.clone(), code.clone()), concept.display.clone());
-    }
-    Ok(expansion)
 }
 
 /// Record what the code system says about a code the expansion lists: that it is not to be
@@ -3771,33 +3955,6 @@ fn contains_ascii_folded(text: &str, needle: &str) -> bool {
             .any(|window| window.eq_ignore_ascii_case(needle))
 }
 
-fn nested_present(include: &Json) -> bool {
-    include
-        .get("valueSet")
-        .and_then(|value| value.as_array())
-        .is_some_and(|items| !items.is_empty())
-}
-
-/// Record the system an expansion drew on, with the version it was actually read at.
-fn note_system(
-    expansion: &mut Expansion,
-    expander: &Expander<'_>,
-    system: &str,
-    requested: Option<&str>,
-) {
-    let version = expander
-        .version_of(system, requested)
-        .unwrap_or_else(|| requested.unwrap_or("").to_string());
-    if expansion
-        .versions_read(system)
-        .iter()
-        .any(|read| *read != version)
-    {
-        expansion.tell_versions_apart(system);
-    }
-    expansion.systems.insert((system.to_string(), version));
-}
-
 fn filter_supported(filter: &Json) -> bool {
     matches!(
         filter.get("op").and_then(|value| value.as_str()),
@@ -3813,17 +3970,15 @@ fn filter_supported(filter: &Json) -> bool {
     )
 }
 
-fn filter_codes(index: &SystemIndex, filters: &[Json]) -> Vec<String> {
-    index
-        .codes
-        .keys()
-        .filter(|code| {
-            filters
-                .iter()
-                .all(|filter| code_matches(index, code, filter))
-        })
-        .cloned()
-        .collect()
+fn filter_codes<'a>(
+    index: &'a SystemIndex,
+    filters: &'a [Json],
+) -> impl Iterator<Item = &'a String> {
+    index.codes.keys().filter(|code| {
+        filters
+            .iter()
+            .all(|filter| code_matches(index, code, filter))
+    })
 }
 
 fn code_matches(index: &SystemIndex, code: &str, filter: &Json) -> bool {
@@ -3885,6 +4040,47 @@ fn is_a(index: &SystemIndex, code: &str, ancestor: &str) -> bool {
             .any(|parent| walk(index, parent, ancestor, depth + 1))
     }
     walk(index, code, ancestor, 0)
+}
+
+/// Leave in `into` only the codes that `other` lists too, from the same code system.
+///
+/// A code that both list from one version is kept from that version. Where they list it from
+/// different ones it is still in both, and it is kept as `into` has it: a value set that names no
+/// version is read at one that is chosen for it, so the versions say nothing against it.
+fn intersect_expansion(into: &mut Expansion, other: &Expansion) {
+    // The systems of codes that one lists and the other, which holds only some of the system,
+    // cannot rule out. They are not listed, and the answer for them stays open.
+    let mut unsure: BTreeSet<String> = other
+        .codes
+        .keys()
+        .filter(|(system, code)| into.membership(Some(system), code) == Membership::NotListed)
+        .map(|(system, _)| system.clone())
+        .collect();
+    into.codes.retain(|(system, code), _| {
+        let system = Some(system.as_str()).filter(|system| !system.is_empty());
+        let found = other.membership(system, code);
+        if found == Membership::NotListed {
+            unsure.extend(system.map(str::to_string));
+        }
+        found == Membership::In
+    });
+    let whole = |expansion: &Expansion| -> BTreeSet<String> {
+        let systems = expansion.incomplete.keys();
+        systems.map(|(system, _)| system.clone()).collect()
+    };
+    unsure.extend(whole(into).intersection(&whole(other)).cloned());
+    into.incomplete.extend(other.incomplete.clone());
+    into.incomplete
+        .retain(|(system, _), _| unsure.contains(system));
+    into.drop_unlisted_versions();
+    into.keep_shared_versions(other);
+    let codes = &into.codes;
+    into.abstract_codes.retain(|key| codes.contains_key(key));
+    into.inactive_codes.retain(|key| codes.contains_key(key));
+    let listed: BTreeSet<&str> = codes.keys().map(|(system, _)| system.as_str()).collect();
+    into.systems.retain(|(system, _)| {
+        listed.contains(system.as_str()) || !other.versions_read(system).is_empty()
+    });
 }
 
 fn merge_expansion(into: &mut Expansion, mut other: Expansion) {
@@ -4459,7 +4655,9 @@ fn collect_entries(contains: &[Json], several: &BTreeSet<String>, expansion: &mu
 
 fn expansion_from_document(document: &Json) -> Option<(String, Expansion)> {
     let url = document.get("url").and_then(|value| value.as_str())?;
+    let rules = document.get("rules").and_then(|rules| rules.as_u64());
     let mut expansion = Expansion {
+        combined: rules == Some(u64::from(EXPANSION_RULES)),
         status: document
             .get("status")
             .and_then(|value| value.as_str())
@@ -4518,12 +4716,15 @@ fn expansion_from_document(document: &Json) -> Option<(String, Expansion)> {
 /// marks `notSelectable` or inactive without saying so, or kept no `status`, so it is rebuilt once
 /// rather than read. (3 was only ever a build of this change in progress, which had some of that
 /// and not all.)
-pub const EXPANSION_RULES: u32 = 4;
+///
+/// 5 reads an include or exclude that names a value set beside another condition as R4 does: a
+/// code meets all of them. No other value set is changed by it, and the document of one still says
+/// 4 ([`UNCOMBINED_RULES`]). A rebuild then gives it back exactly as it was, so tenants that share
+/// the expansions of a package go on sharing them, and each stores only the few that changed.
+pub const EXPANSION_RULES: u32 = 5;
 
-/// Whether a stored expansion document was made under the current [`EXPANSION_RULES`].
-pub fn expansion_is_current(document: &Json) -> bool {
-    document.get("rules").and_then(|rules| rules.as_u64()) == Some(u64::from(EXPANSION_RULES))
-}
+/// The rules that still hold for a value set that does not combine conditions.
+const UNCOMBINED_RULES: u32 = 4;
 
 fn expansion_document(url: &str, expansion: &Expansion) -> Json {
     let systems: Vec<Json> = expansion
@@ -4536,8 +4737,13 @@ fn expansion_document(url: &str, expansion: &Expansion) -> Json {
         .entries()
         .map(|entry| entry.json(entry.version))
         .collect();
+    let rules = if expansion.combined {
+        EXPANSION_RULES
+    } else {
+        UNCOMBINED_RULES
+    };
     let mut document =
-        json!({"url": url, "systems": systems, "contains": contains, "rules": EXPANSION_RULES});
+        json!({"url": url, "systems": systems, "contains": contains, "rules": rules});
     if let Some(status) = &expansion.status {
         document["status"] = json!(status);
     }
@@ -6901,18 +7107,59 @@ mod tests {
 
     #[test]
     fn stored_expansions_say_which_rules_they_were_made_under() {
-        let resources = vec![
-            versioned_system(SYS, "1", &["a"]),
-            versioned_set(SET, "1", SYS),
-        ];
-        let documents = MemoryTerminology::expansion_documents(&resources);
-        assert!(!documents.is_empty());
-        assert!(documents.iter().all(super::expansion_is_current));
-        let mut old = documents[0].clone();
-        old.as_object_mut().unwrap().remove("rules");
-        assert!(!super::expansion_is_current(&old));
-        old["rules"] = json!(1);
-        assert!(!super::expansion_is_current(&old));
+        const NARROWED: &str = "http://example.org/narrowed";
+        let system = versioned_system(SYS, "1", &["a"]);
+        let set = versioned_set(SET, "1", SYS);
+        let narrowed = |system: &str| {
+            value_set(
+                NARROWED,
+                json!({"include": [{"system": system, "valueSet": [SET]}]}),
+            )
+        };
+        let current = |definitions: &Definitions, scope: super::Scope, document: &_| {
+            let mut builder = super::TerminologyBuilder::for_stored(None);
+            for (scope, resource) in definitions {
+                builder.add_resource_ref(*scope, resource);
+            }
+            builder.expansion_is_current(scope, document)
+        };
+        let at = |document: &serde_json::Value, rules: serde_json::Value| {
+            let mut document = document.clone();
+            document["rules"] = rules;
+            document
+        };
+
+        let all = package(1, vec![system.clone(), set.clone(), narrowed(SYS)]);
+        let tagged: Vec<_> = all.iter().map(|(scope, json)| (*scope, json)).collect();
+        let documents = MemoryTerminology::expansion_documents_scoped(&tagged, None);
+        // Rules 5 changed only a value set that names a value set beside another condition. The
+        // document of any other is what it was, or no tenant would share a package's expansions
+        // after an upgrade.
+        assert_eq!(documents[0]["url"], NARROWED);
+        assert_eq!(
+            (&documents[0]["rules"], &documents[1]["rules"]),
+            (&json!(5), &json!(4))
+        );
+        for document in &documents {
+            assert!(current(&all, 1, document));
+            for old in [json!(null), json!(1), json!(3), json!(6)] {
+                assert!(!current(&all, 1, &at(document, old)));
+            }
+        }
+        assert!(!current(&all, 1, &at(&documents[0], json!(4))));
+
+        // The definition in use cannot be expanded, and an older one answers for it. What a
+        // rebuild stores under the package in use is current, or every start would rebuild.
+        let older = package(1, vec![system, set, versioned_set(NARROWED, "1", SYS)]);
+        let newer = package(2, vec![narrowed("http://example.org/not-installed")]);
+        let all = together(&[&older, &newer]);
+        let tagged: Vec<_> = all.iter().map(|(scope, json)| (*scope, json)).collect();
+        let documents = MemoryTerminology::expansion_documents_scoped(&tagged, None);
+        assert_eq!(
+            documents[0]["contains"],
+            json!([{"system": SYS, "code": "a"}])
+        );
+        assert!(current(&all, 2, &documents[0]));
     }
 
     #[test]
@@ -7359,6 +7606,365 @@ mod tests {
                 TermAnswer::No
             );
         }
+    }
+
+    const ROLES: &str = "http://example.org/roles";
+    const TEAMS: &str = "http://example.org/teams";
+
+    /// Two code systems that share the code `nurse`, and value sets of them.
+    fn roles_and_teams() -> Vec<serde_json::Value> {
+        vec![
+            json!({"resourceType": "CodeSystem", "url": ROLES, "content": "complete", "concept": [
+                {"code": "clinical", "concept": [{"code": "doctor"}, {"code": "nurse"}]},
+                {"code": "clerk"}]}),
+            code_system(TEAMS, "complete", &["nurse", "ward"]),
+            value_set(
+                "http://example.org/clinicians",
+                json!({"include": [
+                    {"system": ROLES, "concept": [{"code": "doctor"}, {"code": "nurse"}]}]}),
+            ),
+            value_set(
+                "http://example.org/nurses",
+                json!({"include": [{"system": ROLES, "concept": [{"code": "nurse"}]},
+                                   {"system": TEAMS}]}),
+            ),
+            value_set(
+                "http://example.org/teams-only",
+                json!({"include": [{"system": TEAMS}]}),
+            ),
+            // It lists a code that its code system does not have.
+            value_set(
+                "http://example.org/made-up",
+                json!({"include": [
+                    {"system": ROLES, "concept": [{"code": "clerk"}, {"code": "wizard"}]}]}),
+            ),
+            value_set(
+                "http://example.org/nobody",
+                json!({"include": [{"system": ROLES, "concept": [{"code": "clerk"}]}],
+                       "exclude": [{"system": ROLES, "concept": [{"code": "clerk"}]}]}),
+            ),
+        ]
+    }
+
+    /// Every code an expansion lists, as `system#code` with the last part of the system's URL.
+    fn listed(terms: &MemoryTerminology, url: &str) -> Vec<String> {
+        let expanded = terms
+            .expand(url, None)
+            .unwrap_or_else(|| panic!("{:?}", terms.why_not_expanded(url)));
+        expanded["expansion"]["contains"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| {
+                let system = entry["system"].as_str().unwrap();
+                format!(
+                    "{}#{}",
+                    system.rsplit('/').next().unwrap(),
+                    entry["code"].as_str().unwrap()
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn an_include_lists_and_an_exclude_removes_only_what_meets_every_condition_it_has() {
+        // R4's composition rules: within an include all the criteria apply, a code is selected if
+        // it is in all the value sets named, and an exclude is read as an include is.
+        let is_a = json!([{"property": "concept", "op": "is-a", "value": "clinical"}]);
+        let named = |ids: &[&str]| -> Vec<String> {
+            ids.iter()
+                .map(|id| format!("http://example.org/{id}"))
+                .collect()
+        };
+        let concepts = json!([{"code": "clerk"}, {"code": "nurse"}]);
+        let cases: Vec<(serde_json::Value, &[&str])> = vec![
+            // Value sets that hold nothing leave nothing, whatever the system selects.
+            (
+                json!({"system": ROLES, "valueSet": named(&["nobody"])}),
+                &[],
+            ),
+            (
+                json!({"system": ROLES, "filter": is_a, "valueSet": named(&["nobody"])}),
+                &[],
+            ),
+            (
+                json!({"system": ROLES, "concept": concepts, "valueSet": named(&["nobody"])}),
+                &[],
+            ),
+            // Only the codes of the system that is named, though another has the same code.
+            (
+                json!({"system": ROLES, "valueSet": named(&["nurses"])}),
+                &["roles#nurse"],
+            ),
+            (
+                json!({"system": ROLES, "valueSet": named(&["teams-only"])}),
+                &[],
+            ),
+            (
+                json!({"system": ROLES, "filter": is_a, "valueSet": named(&["nurses"])}),
+                &["roles#nurse"],
+            ),
+            (
+                json!({"system": ROLES, "concept": concepts, "valueSet": named(&["nurses"])}),
+                &["roles#nurse"],
+            ),
+            // All the codes of a system are the ones it has.
+            (
+                json!({"system": ROLES, "valueSet": named(&["made-up"])}),
+                &["roles#clerk"],
+            ),
+            // Several value sets: what is in all of them, in any order, with a system or without.
+            (
+                json!({"valueSet": named(&["clinicians", "nurses"])}),
+                &["roles#nurse"],
+            ),
+            (
+                json!({"valueSet": named(&["nurses", "clinicians"])}),
+                &["roles#nurse"],
+            ),
+            (
+                json!({"valueSet": named(&["clinicians", "teams-only"])}),
+                &[],
+            ),
+            (json!({"valueSet": named(&["clinicians", "nobody"])}), &[]),
+            (
+                json!({"system": TEAMS, "valueSet": named(&["nurses", "teams-only"])}),
+                &["teams#nurse", "teams#ward"],
+            ),
+            (
+                json!({"system": TEAMS, "valueSet": named(&["nurses", "clinicians"])}),
+                &[],
+            ),
+            // One value set alone is all of it.
+            (
+                json!({"valueSet": named(&["nurses"])}),
+                &["roles#nurse", "teams#nurse", "teams#ward"],
+            ),
+        ];
+        let everything = [
+            "roles#clerk",
+            "roles#clinical",
+            "roles#doctor",
+            "roles#nurse",
+            "teams#nurse",
+            "teams#ward",
+        ];
+        let mut wrong = Vec::new();
+        for (condition, expected) in cases {
+            let mut resources = roles_and_teams();
+            resources.push(value_set(
+                "http://example.org/included",
+                json!({"include": [condition]}),
+            ));
+            resources.push(value_set(
+                "http://example.org/excluded",
+                json!({"include": [{"system": ROLES}, {"system": TEAMS}], "exclude": [condition]}),
+            ));
+            let terms = MemoryTerminology::from_resources(&resources);
+            let left: Vec<&str> = everything
+                .into_iter()
+                .filter(|code| !expected.contains(code))
+                .collect();
+            for (id, expected) in [("included", expected), ("excluded", &left)] {
+                let found = listed(&terms, &format!("http://example.org/{id}"));
+                if found != expected {
+                    wrong.push(format!("{id} {condition}: {found:?}, not {expected:?}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    #[test]
+    fn an_include_beside_value_sets_reads_the_version_it_names_or_the_one_they_list() {
+        const S: &str = "http://example.org/s";
+        let whole = |version: &str| json!({"system": S, "version": version});
+        let resources = vec![
+            versioned(S, "1", &["a", "old"]),
+            versioned(S, "2", &["a", "new"]),
+            value_set("http://example.org/v1", json!({"include": [whole("1")]})),
+            value_set("http://example.org/v2", json!({"include": [whole("2")]})),
+            value_set(
+                "http://example.org/open",
+                json!({"include": [{"system": S}]}),
+            ),
+            value_set(
+                "http://example.org/both",
+                json!({"include": [whole("1"), whole("2")]}),
+            ),
+            value_set(
+                "http://example.org/mixed",
+                json!({"include": [
+                    {"system": S, "version": "1", "concept": [{"code": "a"}]},
+                    {"system": S, "version": "2", "concept": [{"code": "new"}]}]}),
+            ),
+        ];
+        let named = |ids: &[&str]| -> Vec<String> {
+            ids.iter()
+                .map(|id| format!("http://example.org/{id}"))
+                .collect()
+        };
+        let every = json!([{"code": "a"}, {"code": "new"}, {"code": "old"}]);
+        let cases: Vec<(serde_json::Value, &[&str])> = vec![
+            // Left open, it is the version the value sets list the codes from.
+            (
+                json!({"system": S, "valueSet": named(&["v1"])}),
+                &["1 a", "1 old"],
+            ),
+            (
+                json!({"system": S, "concept": every, "valueSet": named(&["v1"])}),
+                &["1 a", "1 old"],
+            ),
+            (
+                json!({"system": S, "valueSet": named(&["open"])}),
+                &["2 a", "2 new"],
+            ),
+            (
+                json!({"system": S, "valueSet": named(&["mixed"])}),
+                &["1 a", "2 new"],
+            ),
+            // Named, it is that one, and the codes are the ones it has.
+            (
+                json!({"system": S, "version": "2", "valueSet": named(&["v1"])}),
+                &["2 a"],
+            ),
+            // Value sets alone share what they list, from a version they share if there is one.
+            (json!({"valueSet": named(&["v1", "v2"])}), &["1 a"]),
+            (
+                json!({"valueSet": named(&["both", "v2"])}),
+                &["2 a", "2 new"],
+            ),
+            (
+                json!({"valueSet": named(&["v2", "both"])}),
+                &["2 a", "2 new"],
+            ),
+        ];
+        for (include, expected) in cases {
+            let url = "http://example.org/included";
+            let mut resources = resources.clone();
+            resources.push(value_set(url, json!({"include": [include]})));
+            let terms = MemoryTerminology::from_resources(&resources);
+            let expanded = terms.expand(url, None).unwrap();
+            let found: Vec<String> = expanded["expansion"]["contains"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|entry| {
+                    format!(
+                        "{} {}",
+                        entry["version"].as_str().unwrap(),
+                        entry["code"].as_str().unwrap()
+                    )
+                })
+                .collect();
+            assert_eq!(found, expected, "{include}");
+            let written = terms.documents();
+            assert_eq!(
+                MemoryTerminology::from_stored(&[], &written).documents(),
+                written,
+                "{include}"
+            );
+        }
+        // So a code of the version that they do not include is not in the value set.
+        let mut resources = resources;
+        let url = "http://example.org/included";
+        resources.push(value_set(
+            url,
+            json!({"include": [{"system": S, "valueSet": named(&["v1"])}]}),
+        ));
+        let terms = MemoryTerminology::from_resources(&resources);
+        let valid = |version: &str| {
+            let answer = terms.validate_code(Some(url), Some(S), Some(version), "a", None);
+            answer["parameter"][0]["valueBoolean"].clone()
+        };
+        assert_eq!((valid("1"), valid("2")), (json!(true), json!(false)));
+    }
+
+    #[test]
+    fn a_system_that_is_only_partly_installed_is_judged_by_the_value_sets_beside_it() {
+        const S: &str = "http://example.org/s";
+        const PART: &str = "http://example.org/part";
+        let two =
+            |system: &str| json!([{"system": system, "concept": [{"code": "a"}, {"code": "z"}]}]);
+        let named = |ids: &[&str]| -> Vec<String> {
+            ids.iter()
+                .map(|id| format!("http://example.org/{id}"))
+                .collect()
+        };
+        let resources = vec![
+            code_system(S, "example", &["a", "b"]),
+            code_system(PART, "fragment", &["a", "b"]),
+            value_set("http://example.org/listed", json!({"include": two(S)})),
+            value_set(
+                "http://example.org/part-listed",
+                json!({"include": two(PART)}),
+            ),
+            value_set(
+                "http://example.org/whole",
+                json!({"include": [{"system": S}]}),
+            ),
+        ];
+        let filter = json!([{"property": "concept", "op": "is-a", "value": "a"}]);
+        // What is listed, and whether a code that is not is ruled out.
+        let cases: Vec<(serde_json::Value, &[&str], bool)> = vec![
+            // Each code a value set lists from the system is one of its codes, installed or not.
+            (
+                json!({"system": S, "valueSet": named(&["listed"])}),
+                &["a", "z"],
+                true,
+            ),
+            (
+                json!({"system": PART, "valueSet": named(&["part-listed"])}),
+                &["a", "z"],
+                true,
+            ),
+            // A sample is a sample still, and what it lacks is neither listed nor ruled out.
+            (
+                json!({"system": S, "valueSet": named(&["whole"])}),
+                &["a", "b"],
+                false,
+            ),
+            (
+                json!({"valueSet": named(&["listed", "whole"])}),
+                &["a"],
+                false,
+            ),
+            (
+                json!({"valueSet": named(&["whole", "listed"])}),
+                &["a"],
+                false,
+            ),
+            (
+                json!({"system": S, "concept": [{"code": "a"}], "valueSet": named(&["whole"])}),
+                &["a"],
+                true,
+            ),
+        ];
+        let url = "http://example.org/included";
+        for (include, expected, closed) in cases {
+            let mut resources = resources.clone();
+            resources.push(value_set(url, json!({"include": [include]})));
+            let terms = MemoryTerminology::from_resources(&resources);
+            assert_eq!(contains_codes(&terms, url), expected, "{include}");
+            assert_eq!(
+                terms.contains(url, include["system"].as_str(), "missing"),
+                if closed {
+                    TermAnswer::No
+                } else {
+                    TermAnswer::Unknown
+                },
+                "{include}"
+            );
+        }
+        let mut resources = resources;
+        resources.push(value_set(
+            url,
+            json!({"include": [{"system": S, "filter": filter, "valueSet": named(&["listed"])}]}),
+        ));
+        let failures = MemoryTerminology::from_resources(&resources)
+            .why_not_expanded(url)
+            .unwrap();
+        assert_eq!(failures[0].reason(), "code-system-incomplete");
     }
 
     #[test]

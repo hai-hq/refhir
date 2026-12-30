@@ -34,6 +34,17 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
 
 ### Fixed
 
+- **An include with several conditions lists only the codes that meet all of them.** An include that
+  names a `system` and a `valueSet` listed codes of other systems that the value set holds, and
+  listed the whole system when the value set held no codes. One that names several value sets
+  listed the codes of any of them, where R4 has a code be in all. So `$expand` offered, and
+  `$validate-code` and bindings accepted, codes that are not in the value set. An `exclude` was
+  read in the same way, and removed too much. A value set that relied on one include to join two
+  value sets now needs an include for each. In R4 itself only `action-participant-role` is composed
+  in this way, and it expands only where SNOMED CT is installed. A database that stores an
+  expansion of such a value set has its expansions made again at the first start after the upgrade,
+  once. The ones that do not depend on such a value set are stored exactly as they were, so tenants
+  that share a package go on sharing them. See [Terminology](docs/fhir-api.md#terminology).
 - **A package keeps every version of a code system it holds.** Two versions of one CodeSystem in a
   package were stored under the same key, so only the first one read was kept, and a request that
   named the other was refused. Each is now stored under `url|version`, as one written through the
