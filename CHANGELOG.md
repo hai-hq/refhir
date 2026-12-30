@@ -18,6 +18,56 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   request gets `503` at once, with `Retry-After: 1` and an `OperationOutcome` (`transient`). The
   probes are outside the limit, and an open `/sync` or `$websocket` connection does not count. See
   [Overload](deploy/production.md#overload).
+- **A `batch` or a `transaction` takes a read of one version.** An entry can be
+  `GET [type]/[id]/_history/[vid]`, as FHIR R4 allows, and answers the resource at that version with
+  its `etag`. Before, such an entry was a `400`. It needs what the same request needs by itself: the
+  scope, and the patient that a token is limited to, which is judged on the version and not on the
+  resource as it is now. The audit trail has it as a `vread`.
+- **A `transaction` takes `PATCH` and `HEAD`**, and a `batch` takes `HEAD`. A patch is a
+  `Parameters` of FHIRPath Patch operations or a JSON Patch array. It runs with the `PUT`s, and its
+  result is checked as an update is. A `HEAD` answers the status and the `etag` with no resource.
+- **An entry of a `batch` says its `etag`** when it answers a resource, as an entry of a
+  `transaction` did.
+
+### Fixed
+
+- **A `transaction` does the same whatever the order of its entries.** It processes `DELETE`, then
+  `POST`, then `PUT` and `PATCH`, then `GET`, then conditional references, as FHIR R4 says, and
+  answers in the order of the request. Before, most entries ran where they were listed. A search
+  listed before a create did not find what it created, a read listed before a conditional update had
+  the old content, and a read listed before a delete answered the resource. See
+  [Interactions](docs/fhir-api.md#interactions).
+- **A conditional reference finds what the same `transaction` writes.** `Patient?identifier=...` can
+  name a Patient that another entry creates or updates, and no longer finds one that an entry deletes.
+  Before, it saw only what was stored before the transaction, so the first was a `412`.
+- **The entries of a `transaction` can refer to each other.** FHIR R4 allows two Observations that
+  each name the other in `hasMember`, or an entry that names itself. With the `strict` reference
+  policy, the entry stored first was refused as naming a resource that does not exist. Now the server
+  stores them all, and then checks and indexes each. A reference inside a `contained` resource can
+  also name an entry that is listed later.
+- **A conditional create that finds a resource says the version of that resource.** In a
+  `transaction`, the `etag` and the `location` of such an entry had the version of the commit, which
+  the resource was never at, or version 0 when the transaction wrote nothing. A client that sent the
+  `etag` as `If-Match` got a `412`.
+- **A `batch` sent over `/sync` with a token takes FHIRPath Patch.** A `PATCH` entry with a
+  `Parameters` was refused, because its URL names another type. Over HTTP it was taken.
+- **A read in a `transaction` that also writes the resource says the right version.** When the
+  body of the `PUT` had a `meta.versionId`, the `etag` of the read was the version before the write.
+- **A token that may only read can send a batch of reads.** With SMART on, or with
+  `X-Refhir-Access`, `POST /` needed the scope to create every type, whatever the Bundle held. A
+  token with `patient/*.read` got a `403` for a batch of reads that it could send one by one, and
+  one with `system/Patient.cruds` could not send a Bundle of Patients. A batch or a transaction now
+  needs only what its entries need. If the scopes do not allow an entry, the whole Bundle is a
+  `403` that names the entry's method and type, and none of it runs, as over `/sync`. A token that
+  may create every type is let in as before, and a Bundle with no entries still needs that scope.
+  See [Bundles](docs/smart.md#bundles).
+- **A token that may only read can query GraphQL.** `POST /graphql` needed the scope to create every
+  type too, and refused a patient-scoped token whatever its scopes. It now needs what the fields of
+  the request need, each on its own type, and a patient-scoped token reaches its own patient's
+  records. If the scopes do not allow one field, the request is a `403` whose `errors` name it, and
+  none of it runs. This changes one thing for a token that was let in before, one that may create
+  every type but not read them all: a request with a field it may not run answered the others, and
+  is now refused whole. See [GraphQL](docs/smart.md#graphql).
 
 ### Changed
 
@@ -26,10 +76,35 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   `Retry-After: 1`.
 - **Work stops when its client goes away.** A request whose client closed the connection stops
   at its next wait for a database connection, or before its next retry of a conflicting write.
-
+- **A `transaction` that writes one resource twice is a `400`**, and nothing is written, as FHIR R4
+  says. This holds for any two of `DELETE`, `POST`, `PUT` and `PATCH`, and for the resource that a
+  conditional update or delete finds. Before, the entry that ran last won. Send one entry for each
+  resource. `$submit` still takes Bundles that each `PUT` the same resource.
+- **A `transaction` with a resource that refers to one it deletes is a `400`** with the `strict`
+  reference policy, in any order. Before, it was accepted when the delete was listed last.
 - **The benchmark data sets load with `refhir import` at every scale.** `prepare` in `bench/data`
   used the import only for scales M and L. It loaded S through the API, which took hours.
   `--import off` loads through the API.
+
+### Security
+
+- **A Bundle does not tell a patient token which Patients there are.** A batch that read
+  `Patient/[id]` of another patient was a `403` if that Patient existed and a `404` for the entry if
+  not. Both are now a `403`, as they are when the read is sent by itself.
+- **A write refused inside a batch is in the audit trail.** The batch was recorded as answered, and
+  nothing said that the caller had tried a write and was refused it. The entry now leaves a row with
+  its own status, as an entry that reads did.
+- **A `transaction` holds each entry to the patient that its token is limited to, while it runs.** An
+  entry that names a resource by id was checked just before the transaction, and not in it. A resource
+  that moved to another patient between the two could be read, changed or deleted. Now the check is
+  part of the transaction, which is a `403` as a whole when the resource is not the patient's. An id
+  with nothing under it is the same `403`. Before, it was a `404`, or a `405` for a `PUT`, which told
+  it from the id of another patient's resource. A `PUT` can still create a resource where the server
+  allows that.
+- **A `POST` in a `transaction` cannot create a second Patient for a token limited to one.** A token
+  that may create Patients could send its own patient's id in the body, and the server stored a new
+  Patient under another id. Now what a `POST` stores must be the patient's, as for a create sent by
+  itself, or the transaction is a `403`.
 
 ## [0.3.0] - 2026-12-30
 
