@@ -20,9 +20,12 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use refhir_persistence::{PersistError, Pool, PoolGuard, PoolStats};
+
+/// How often a wait for a place in the share looks whether its client went away.
+const CANCEL_POLL: Duration = Duration::from_millis(50);
 
 use crate::scope::Scope;
 use crate::tenant::{self, Layout};
@@ -204,11 +207,23 @@ impl Share {
     fn acquire(&self) -> Result<Permit<'_>, PersistError> {
         let started = Instant::now();
         let deadline = refhir_persistence::checkout_timeout().map(|limit| started + limit);
+        let watched = refhir_persistence::cancel::watched();
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         let mut waited = false;
         while state.in_use >= state.limit {
+            if watched && refhir_persistence::cancel::cancelled() {
+                return Err(PersistError::Unavailable(
+                    refhir_persistence::cancel::CANCELLED.into(),
+                ));
+            }
             waited = true;
             state = match deadline {
+                None if watched => {
+                    self.freed
+                        .wait_timeout(state, CANCEL_POLL)
+                        .unwrap_or_else(|p| p.into_inner())
+                        .0
+                }
                 None => self.freed.wait(state).unwrap_or_else(|p| p.into_inner()),
                 Some(deadline) => {
                     let now = Instant::now();
@@ -219,8 +234,10 @@ impl Share {
                             (deadline - started).as_millis()
                         )));
                     }
+                    let left = deadline - now;
+                    let slice = if watched { left.min(CANCEL_POLL) } else { left };
                     self.freed
-                        .wait_timeout(state, deadline - now)
+                        .wait_timeout(state, slice)
                         .unwrap_or_else(|p| p.into_inner())
                         .0
                 }

@@ -7,6 +7,7 @@
 mod pool;
 mod version;
 
+pub mod cancel;
 pub mod migrate;
 pub mod work;
 

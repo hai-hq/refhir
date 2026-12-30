@@ -12,6 +12,7 @@ mod health_cards;
 mod http;
 mod jobs;
 mod mcp;
+mod overload;
 mod search;
 mod sync;
 pub mod tenancy;
@@ -44,6 +45,7 @@ pub use http::{
 };
 pub use jobs::{export_everything, HookOrigin, HookRetry, SharedJobStore, EVENT_HEADER};
 pub use mcp::McpConfig;
+pub use overload::RequestLimit;
 pub use search::{tenant_dir as search_tenant_dir, SearchBackend, SearchConfig};
 
 /// How long the rows still buffered are given to reach the database once the server is told to
@@ -211,6 +213,8 @@ mod mcp_tests;
 mod near_tests;
 #[cfg(test)]
 mod objects_tests;
+#[cfg(test)]
+mod overload_tests;
 #[cfg(test)]
 mod related_person_match_tests;
 #[cfg(test)]

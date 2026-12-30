@@ -10,7 +10,22 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
 
 ## [Unreleased]
 
+### Added
+
+- **The server refuses requests above a limit instead of running out of memory.** It answers at
+  most `[server] max_requests_in_flight` requests at once (`REFHIR_MAX_REQUESTS_IN_FLIGHT`). The
+  default is 8 for each database connection, so 64 with the default pool. Above the limit, a
+  request gets `503` at once, with `Retry-After: 1` and an `OperationOutcome` (`transient`). The
+  probes are outside the limit, and an open `/sync` or `$websocket` connection does not count. See
+  [Overload](deploy/production.md#overload).
+
 ### Changed
+
+- **A request waits at most 5 seconds for a database connection.** The default of
+  `REFHIR_DB_CHECKOUT_TIMEOUT` was 30 seconds. After the wait, the request gets `503` with
+  `Retry-After: 1`.
+- **Work stops when its client goes away.** A request whose client closed the connection stops
+  at its next wait for a database connection, or before its next retry of a conflicting write.
 
 - **The benchmark data sets load with `refhir import` at every scale.** `prepare` in `bench/data`
   used the import only for scales M and L. It loaded S through the API, which took hours.

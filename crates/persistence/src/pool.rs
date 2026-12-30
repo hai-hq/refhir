@@ -16,7 +16,10 @@ use std::time::{Duration, Instant};
 use crate::PersistError;
 
 /// How long a request waits for a free connection unless `REFHIR_DB_CHECKOUT_TIMEOUT` says.
-pub const DEFAULT_CHECKOUT_TIMEOUT: Duration = Duration::from_secs(30);
+pub const DEFAULT_CHECKOUT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How often a wait for a connection looks whether its client went away.
+const CANCEL_POLL: Duration = Duration::from_millis(50);
 
 /// How long a statement on a Postgres pool connection may run unless
 /// `REFHIR_DB_STATEMENT_TIMEOUT` says. A package install and a migration have no limit.
@@ -182,8 +185,12 @@ impl<T> Pool<T> {
             ms => Some(started + Duration::from_millis(ms)),
         };
         let mut waited = false;
+        let watched = crate::cancel::watched();
         let mut state = self.state.lock().expect("pool");
         loop {
+            if watched && crate::cancel::cancelled() {
+                return Err(PersistError::Unavailable(crate::cancel::CANCELLED.into()));
+            }
             let free = state.in_use + reserved < self.max;
             if free {
                 let preferred = prefer.and_then(|prefer| state.idle.iter().rposition(prefer));
@@ -229,9 +236,15 @@ impl<T> Pool<T> {
                 }
             }
             waited = true;
-            state = match deadline {
-                None => self.available.wait(state).expect("pool wait"),
-                Some(deadline) => {
+            state = match (deadline, watched) {
+                (None, false) => self.available.wait(state).expect("pool wait"),
+                (None, true) => {
+                    self.available
+                        .wait_timeout(state, CANCEL_POLL)
+                        .expect("pool wait")
+                        .0
+                }
+                (Some(deadline), _) => {
                     let now = Instant::now();
                     if now >= deadline {
                         self.waits.fetch_add(1, Ordering::Relaxed);
@@ -242,8 +255,10 @@ impl<T> Pool<T> {
                             (deadline - started).as_millis()
                         )));
                     }
+                    let left = deadline - now;
+                    let slice = if watched { left.min(CANCEL_POLL) } else { left };
                     self.available
-                        .wait_timeout(state, deadline - now)
+                        .wait_timeout(state, slice)
                         .expect("pool wait")
                         .0
                 }
@@ -463,5 +478,32 @@ mod tests {
         assert!(pool.get().is_err());
         assert_eq!(pool.stats().open, 0);
         assert!(pool.get().is_err(), "the slot was released, not leaked");
+    }
+
+    #[test]
+    fn a_cancelled_wait_stops_before_its_timeout() {
+        let (pool, _) = counter_pool(1);
+        let held = pool.get().unwrap();
+        let cancel = crate::cancel::Cancel::new();
+        let waiter = {
+            let (pool, cancel) = (pool.clone(), cancel.clone());
+            std::thread::spawn(move || {
+                let started = Instant::now();
+                let result = cancel.within(|| pool.get().map(|_| ()));
+                (result, started.elapsed())
+            })
+        };
+        std::thread::sleep(Duration::from_millis(100));
+        cancel.cancel();
+        let (result, waited) = waiter.join().unwrap();
+        match result {
+            Err(PersistError::Unavailable(message)) => {
+                assert_eq!(message, crate::cancel::CANCELLED)
+            }
+            other => panic!("expected a cancelled wait, got {other:?}"),
+        }
+        assert!(waited < Duration::from_secs(5), "waited {waited:?}");
+        drop(held);
+        assert!(pool.get().is_ok(), "the pool still serves the next caller");
     }
 }

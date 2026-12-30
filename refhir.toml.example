@@ -60,6 +60,13 @@ bind = "0.0.0.0:8080"
 # REFHIR_BLOCKING_KEEP_ALIVE_SECONDS.
 # max_blocking_threads = 512
 # blocking_keep_alive_seconds = 60
+# The most requests the server answers at once. Above it, a request gets 503 at once, with
+# Retry-After: 1 and an OperationOutcome (`transient`), and holds no memory while it waits. The
+# default is 8 for each database connection ([cluster] db_pool): 64 with the default pool of 8.
+# 0 turns the limit off. /livez, /readyz and /healthz are outside it. A websocket counts only until
+# its upgrade is answered. A tenant host has one limit for every tenant.
+# REFHIR_MAX_REQUESTS_IN_FLIGHT.
+# max_requests_in_flight = 64
 
 [database]
 kind = "sqlite" # sqlite | memory | postgres

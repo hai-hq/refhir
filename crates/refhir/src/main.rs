@@ -536,6 +536,11 @@ fn serve(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
         return host::run(cfg, &runtime, listener, bootstrap);
     }
 
+    let request_limit = cfg.request_limit(pool_size(&cfg));
+    match &request_limit {
+        Some(limit) => tracing::info!("at most {} requests in flight", limit.max()),
+        None => tracing::info!("no limit on requests in flight"),
+    }
     let (persistence, store, auth_store, job_store, governance_store) = open_stores(
         &cfg,
         cfg.db_pool.unwrap_or(DEFAULT_DB_POOL),
@@ -719,6 +724,7 @@ fn serve(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
         mcp: cfg.mcp,
         events: cfg.events,
         search: cfg.search,
+        request_limit,
         smart_trust: None,
         // Export jobs are rows in the same database, so they outlive a restart.
         jobs: Some(refhir_server::SharedJobStore::new(job_store)),
@@ -759,6 +765,16 @@ fn check_commit_bus(cfg: &ResolvedConfig) -> Result<(), Box<dyn std::error::Erro
         return Err("a replica with commit_bus = \"primary\" needs --primary-url".into());
     }
     Ok(())
+}
+
+/// The connections of the pool that `open_stores` opens: Postgres's, or SQLite's readers.
+fn pool_size(cfg: &ResolvedConfig) -> usize {
+    match (&cfg.postgres, cfg.memory) {
+        (Some(_), _) | (None, true) => cfg.db_pool.unwrap_or(DEFAULT_DB_POOL),
+        (None, false) => cfg
+            .db_pool
+            .unwrap_or(SqliteOptions::default().read_connections),
+    }
 }
 
 /// Opens the database `cfg` names. `create_schema` is false for a replica, which waits for the
