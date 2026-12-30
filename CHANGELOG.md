@@ -16,6 +16,13 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   used the import only for scales M and L. It loaded S through the API, which took hours.
   `--import off` loads through the API.
 
+### Fixed
+
+- **A link host sweeps a Postgres schema without waiting for hosts on other schemas.** The lock that
+  lets one copy of the host sweep at a time held for the whole database. A host on another schema of
+  that database then skipped its sweep, and kept the files of expired links. The lock now names the
+  schema.
+
 ## [0.3.0] - 2026-12-30
 
 ### Added
