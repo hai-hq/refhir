@@ -9243,6 +9243,51 @@ fn a_database_made_under_the_previous_rules_gains_the_value_sets_that_now_expand
     assert!(!harness.catalog.read().unwrap().expansions_stale());
 }
 
+#[test]
+fn a_value_set_that_an_older_release_read_as_a_union_is_corrected_at_the_next_start_and_no_other() {
+    // `shared` names two value sets in one include, so its codes are the ones in both. Up to
+    // rules 4 it was stored with the codes of either.
+    let harness = empty();
+    let package = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/rows-format"));
+    install_package_dir(&harness.store, &harness.db, &harness.catalog, package).unwrap();
+    let url = "http://example.org/ValueSet/shared";
+    let rows = || -> BTreeMap<String, (i64, String)> {
+        let rows = harness.store.load_expansions().unwrap().into_iter();
+        rows.map(|row| (row.url, (row.package_id, row.json)))
+            .collect()
+    };
+    let installed = rows();
+    let (package_id, stored) = &installed[url];
+    let mut either: Value = serde_json::from_str(stored).unwrap();
+    // Only the older version of the code system, which one of the two names, has this code.
+    let system = either["contains"][0]["system"].clone();
+    let only_in_one = json!({"system": system, "code": "extractionExpressionLanguage"});
+    let listed = either["contains"].as_array_mut().unwrap();
+    assert_eq!(listed.len(), 2);
+    listed.push(only_in_one);
+    either["rules"] = json!(4);
+    harness
+        .store
+        .apply_expansions(&[refhir_persistence::ExpansionChange {
+            package_id: *package_id,
+            url: url.to_string(),
+            json: Some(either.to_string()),
+        }])
+        .unwrap();
+
+    publish(&harness.store, &harness.catalog).unwrap();
+    assert!(harness.catalog.read().unwrap().expansions_stale());
+    repair_conformance(&harness.store, &harness.db, &harness.catalog).unwrap();
+    // Every row is what installing the package gives, to the letter. Those of the other value sets
+    // still say rules 4: tenants that share the package's expansions go on sharing them, and
+    // store only what differs.
+    assert_eq!(rows(), installed);
+    // A second start finds nothing to do.
+    assert!(!harness.catalog.read().unwrap().expansions_stale());
+    publish(&harness.store, &harness.catalog).unwrap();
+    assert!(!harness.catalog.read().unwrap().expansions_stale());
+}
+
 /// A package of value sets that include a code system it does not carry (one of them through
 /// another value set), and a package of that code system.
 fn waiting_packages() -> (PathBuf, PathBuf) {

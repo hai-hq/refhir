@@ -14,8 +14,7 @@ use refhir_persistence::{
 };
 use refhir_types::{exact_key, valid_id, IndexId, TabletId};
 use refhir_validate::{
-    expansion_is_current, DefinitionSource, MemoryTerminology, Schema, SchemaBuilder, TermSource,
-    TerminologyBuilder,
+    DefinitionSource, MemoryTerminology, Schema, SchemaBuilder, TermSource, TerminologyBuilder,
 };
 use serde_json::{json, Value};
 
@@ -1481,7 +1480,8 @@ impl TerminologyCompiler {
         for batch in batches(rows, |row| row.json.len()) {
             let parsed = parse_all(batch, |row| &row.json, "value set expansion json")?;
             for (row, document) in batch.iter().zip(&parsed) {
-                self.stale_expansions |= !expansion_is_current(document);
+                self.stale_expansions |=
+                    !self.builder.expansion_is_current(row.package_id, document);
                 if self.stored {
                     self.builder
                         .add_stored_expansion(row.package_id, &row.url, document);
