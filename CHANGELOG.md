@@ -16,6 +16,16 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   used the import only for scales M and L. It loaded S through the API, which took hours.
   `--import off` loads through the API.
 
+### Fixed
+
+- **The benchmark harness writes a data set's manifests again when an older harness wrote them.**
+  `s3.sh dataset` used the `manifest.json` of the research bucket as it was. A manifest from before
+  quantity searches compared in UCUM units expected 36 matches for one search. The server gives
+  131,516, so `prepare` failed its check after a 1 h 42 min import. Each manifest now has a version
+  that changes when an expected count can change. `s3.sh dataset <scale> --put-manifest` replaces
+  the copy in the bucket. When only the check fails, `prepare` keeps the database, and
+  `prepare --check` checks it again without a new load.
+
 ## [0.3.0] - 2026-12-30
 
 ### Added
