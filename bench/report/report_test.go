@@ -58,6 +58,25 @@ func TestReport(t *testing.T) {
 	}
 }
 
+// A cell on a server that stopped is listed as a problem, and its numbers are left out of a draft.
+func TestDraftLeavesOutCellsWithAProblem(t *testing.T) {
+	r := sound()
+	h := run.NewHistogram()
+	h.Record(time.Second)
+	r.Cells = append(r.Cells, &run.Cell{Name: "mixed", Workload: "mixed", Repeat: 6, Params: map[string]any{"rate": 10}, Metrics: map[string]float64{"throughput_per_s": 0},
+		Ops: map[string]*run.Op{"read": {Count: 1, Errors: 1, Latency: h}}, Problem: "the server stopped: connection refused"})
+	out := t.TempDir()
+	if err := write(out, true, "", []string{save(t, r)}); err != nil {
+		t.Fatal(err)
+	}
+	page, _ := os.ReadFile(filepath.Join(out, "report.md"))
+	for _, want := range []string{"3.00 [1.00–5.00]", "cell mixed #6 is not a result: the server stopped"} {
+		if !strings.Contains(string(page), want) {
+			t.Errorf("the page does not hold %q:\n%s", want, page)
+		}
+	}
+}
+
 // The file's own list of problems does not decide: the rules are checked from the data.
 func TestReportRefusesRunsThatBreakARule(t *testing.T) {
 	for name, spoil := range map[string]func(*run.Run){
@@ -68,6 +87,8 @@ func TestReportRefusesRunsThatBreakARule(t *testing.T) {
 		"no clock":       func(r *run.Run) { r.Machines[0].ClockEnd = nil },
 		"dirty":          func(r *run.Run) { r.Harness.Dirty = true },
 		"no price":       func(r *run.Run) { r.Machines[0].PricePerHour = 0 },
+		"unfinished":     func(r *run.Run) { r.Unfinished = true },
+		"server stopped": func(r *run.Run) { r.Cells[0].Problem = "the server stopped" },
 	} {
 		r := sound()
 		spoil(r)

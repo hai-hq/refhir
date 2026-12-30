@@ -305,7 +305,9 @@ small tier and the sub-suites that finished at the medium tier.
 
 Run each command on the load machine, in the folder that `setup.sh` fills. `setup.sh` ends with the
 values for `targets.json`, `--reset`, and `--restart`. Each program writes one `run.json` for each
-arm. To make the report, give every result folder to `report`:
+arm, and writes it again after each cell. If the server stops during a cell, the program marks that
+cell, ends the arm's run, and goes on with the next arm. To make the report, give every result
+folder to `report`:
 
 ```bash
 go run ./report --prices infra/prices.tsv --out report-out results/*/

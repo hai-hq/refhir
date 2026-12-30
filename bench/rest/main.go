@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/hai-hq/refhir/bench/internal/dataset"
@@ -51,7 +52,7 @@ type options struct {
 }
 
 func main() {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if err := start(ctx); err != nil {
 		fmt.Fprintln(os.Stderr, "rest:", err)
@@ -220,7 +221,7 @@ func (o *options) with(ctx context.Context, t *target.Target) (*bench, error) {
 	fail := func(err error) (*bench, error) { t.Close(); return nil, err }
 	b.c = fhir.New(t.Primary, t.Reads(), t.Token, o.inFlight)
 	b.c.ReadYourWrites = o.readYourOwn && len(t.Replicas) > 0
-	b.r, b.dir, err = run.New(o.Results, "rest")
+	b.r, b.dir, err = run.New(o.Results, "rest", o.Tag(t, o.d.setup))
 	if err != nil {
 		return fail(err)
 	}
@@ -242,6 +243,20 @@ func (o *options) with(ctx context.Context, t *target.Target) (*bench, error) {
 	return b, nil
 }
 
+// add adds a finished cell to the run and writes run.json. It returns a target.DownError when the
+// server stopped during the cell.
+func (b *bench) add(ctx context.Context, c *run.Cell) error {
+	return target.Record(ctx, b.t, b.r, b.dir, c)
+}
+
+// stopped writes run.json as a run that err stopped, and returns err.
+func (b *bench) stopped(err error) error {
+	if err == nil {
+		return nil
+	}
+	return target.Stopped(b.r, b.dir, err)
+}
+
 func (b *bench) finish(ctx context.Context) error {
 	if err := b.t.Finish(ctx, b.r); err != nil {
 		return err
@@ -260,6 +275,11 @@ func (o *options) session(ctx context.Context, variant target.Variant, workloads
 		return err
 	}
 	defer b.t.Close()
+	return b.stopped(b.session(ctx, workloads))
+}
+
+func (b *bench) session(ctx context.Context, workloads []string) error {
+	o := b.options
 	n, err := dataset.Total(ctx, b.c, "/Patient?_summary=count")
 	if err != nil {
 		return err
@@ -343,7 +363,9 @@ func (b *bench) cell(ctx context.Context, name, workload string, rate float64, p
 	c.Metrics = target.Usage(c.Samples)
 	c.Metrics["throughput_per_s"] = float64(inWindow) / b.Window.Seconds()
 	c.Metrics["error_share"] = float64(errors) / float64(max(1, planned))
-	b.r.Cells = append(b.r.Cells, c)
+	if err := b.add(ctx, c); err != nil {
+		return nil, err
+	}
 	fmt.Printf("%-22s #%d  %7.0f/s asked  %7.0f/s right  p50 %7.2f  p99 %8.2f ms  errors %.2f%%\n", name, b.repeat, rate, c.Metrics["throughput_per_s"], all.Millis(50), all.Millis(99), 100*c.Metrics["error_share"])
 	for op, o := range c.Ops {
 		for i, sample := range o.ErrorSamples {
