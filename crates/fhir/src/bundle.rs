@@ -155,7 +155,7 @@ impl Writers {
 
 /// Finishes the resources that were stored before all that they refer to was: `unsettled` holds the
 /// entry that wrote each, with its type and id. Their conditional references are resolved, they are
-/// checked, and their search keys are worked out again, as those can depend on what they refer to.
+/// checked, and their search keys are worked out, as those can depend on what they refer to.
 ///
 /// `moved` holds the addresses that no resource has, as a conditional entry found another. The
 /// answers in `responses` get the resources as they are stored.

@@ -97,6 +97,7 @@ fn resources_of_a_transaction_may_refer_to_one_another() {
     all_are_stored_and_found(&harness);
     conditional_references_may_search_for_one_another(&harness);
     a_conditional_entry_in_a_circle_may_find_another(&harness);
+    a_conditional_entry_finds_what_is_not_settled_yet(&harness);
     a_contained_resource_may_refer_to_what_comes_with_it(&harness);
 }
 
@@ -193,6 +194,22 @@ fn a_conditional_entry_in_a_circle_may_find_another(harness: &Harness) {
         assert_eq!(found(harness, "Observation", params), 1);
         clear(harness);
     }
+}
+
+/// What is stored before all that it refers to gets its search keys when that is there, or when a
+/// search asks for them first: a conditional create that missed it would store it twice.
+fn a_conditional_entry_finds_what_is_not_settled_yet(harness: &Harness) {
+    let mut again = panel(SECOND, "o1", &[]);
+    again["request"]["ifNoneExist"] = json!("identifier=http://hospital.example|o1");
+    let entries = [panel(FIRST, "o1", &[]), again, new_patient()];
+    in_every_order(harness, &entries, |answered| {
+        let answered = answered.unwrap();
+        assert_eq!(answered[1]["response"]["status"], "200 OK");
+        assert_eq!(address(&answered[1]), address(&answered[0]));
+        let params = json!({"patient": address(&answered[2])});
+        assert_eq!(found(harness, "Observation", params), 1);
+        assert_eq!(found(harness, "Observation", json!({})), 1);
+    });
 }
 
 /// What is refused outside a circle is refused in one, and nothing is stored.

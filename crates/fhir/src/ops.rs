@@ -174,6 +174,8 @@ pub(crate) enum Checks {
     Now,
     /// For an entry of a transaction that refers to what the transaction has not stored yet. The
     /// caller stores the resource again with [`store_again`], which checks it, before the commit.
+    /// Its search keys can depend on what it refers to, so they are worked out then too, or when a
+    /// search needs them before (see [`index_waiting`]).
     Later,
 }
 
@@ -208,19 +210,57 @@ pub(crate) fn create_with(
         )));
     }
     check(tx, catalog, model, &resource, checks)?;
-    let keys = {
-        let host = TxHost::new(tx, catalog);
-        document_keys(catalog, model, &resource, &host)?
-    };
-    tx.stage_put(Put {
+    let put = Put {
         tablet: model.tablet(),
-        id: id.clone(),
+        id,
         json: resource.clone(),
-        new_keys: keys,
+        new_keys: Vec::new(),
         old_keys: Vec::new(),
         prev_ts: None,
-    })?;
+    };
+    stage(tx, catalog, model, put, checks)?;
     Ok(resource)
+}
+
+/// Stages `put` with the search keys of its resource, or without them yet for [`Checks::Later`].
+fn stage(
+    tx: &mut Transaction,
+    catalog: &Catalog,
+    model: &ResourceModel,
+    mut put: Put,
+    checks: Checks,
+) -> Result<(), FhirError> {
+    if checks == Checks::Later {
+        return Ok(tx.stage_unindexed(put)?);
+    }
+    put.new_keys = {
+        let host = TxHost::new(tx, catalog);
+        document_keys(catalog, model, &put.json, &host)?
+    };
+    Ok(tx.stage_put(put)?)
+}
+
+/// Works out the search keys of what was stored with [`Checks::Later`] and has none yet, so that a
+/// search of the transaction finds it.
+pub(crate) fn index_waiting(tx: &mut Transaction, catalog: &Catalog) -> Result<(), FhirError> {
+    for resource in tx.unindexed() {
+        let model = catalog.get(resource["resourceType"].as_str().unwrap_or_default())?;
+        stage(tx, catalog, model, put_again(model, resource), Checks::Now)?;
+    }
+    Ok(())
+}
+
+/// A write of `resource` in place of what this transaction has staged for it. The transaction keeps
+/// the search keys and the version from before its first write of a resource.
+fn put_again(model: &ResourceModel, resource: Value) -> Put {
+    Put {
+        tablet: model.tablet(),
+        id: resource["id"].as_str().unwrap_or_default().to_string(),
+        json: resource,
+        new_keys: Vec::new(),
+        old_keys: Vec::new(),
+        prev_ts: None,
+    }
 }
 
 /// Stores `resource` in place of what this transaction has stored for it so far, as one write: the
@@ -233,19 +273,8 @@ pub(crate) fn store_again(
     checks: Checks,
 ) -> Result<Value, FhirError> {
     check(tx, catalog, model, &resource, checks)?;
-    let new_keys = {
-        let host = TxHost::new(tx, catalog);
-        document_keys(catalog, model, &resource, &host)?
-    };
-    // The transaction keeps the keys and the version from before its first write of a resource.
-    tx.stage_put(Put {
-        tablet: model.tablet(),
-        id: resource["id"].as_str().unwrap_or_default().to_string(),
-        json: resource.clone(),
-        new_keys,
-        old_keys: Vec::new(),
-        prev_ts: None,
-    })?;
+    let put = put_again(model, resource.clone());
+    stage(tx, catalog, model, put, checks)?;
     Ok(resource)
 }
 
@@ -368,21 +397,19 @@ pub(crate) fn update_with(
     check_version(current.ts, when.if_match.as_deref(), &resource)?;
     stamp_last_updated(&mut resource);
     check(tx, catalog, model, &resource, checks)?;
-    let (old_keys, new_keys) = {
+    let old_keys = {
         let host = TxHost::new(tx, catalog);
-        (
-            document_keys(catalog, model, &current.json, &host)?,
-            document_keys(catalog, model, &resource, &host)?,
-        )
+        document_keys(catalog, model, &current.json, &host)?
     };
-    tx.stage_put(Put {
+    let put = Put {
         tablet: model.tablet(),
         id: id.to_string(),
         json: resource.clone(),
-        new_keys,
+        new_keys: Vec::new(),
         old_keys,
         prev_ts: current.ts,
-    })?;
+    };
+    stage(tx, catalog, model, put, checks)?;
     Ok((resource, 200))
 }
 
