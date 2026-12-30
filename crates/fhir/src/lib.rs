@@ -50,7 +50,7 @@ pub use assume::{fingerprint, ASSUMPTIONS};
 pub use backfill::{run_backfills, run_backfills_within, Limits as BackfillLimits};
 pub use basis::{basis_arg, token as basis_token, tokens as basis_tokens, BASIS};
 pub use builtin::{install_builtin_terminology, BUILTIN_PACKAGE};
-pub use bundle::{transaction, version_url, MAX_BATCH_RESPONSE};
+pub use bundle::{drop_bodies, head_entries, transaction, version_url, MAX_BATCH_RESPONSE};
 pub use catalog::{
     retain_shared_catalogs, shared_catalogs_compiled, Catalog, CatalogClock, CatalogStamp,
     ReferencePolicy,

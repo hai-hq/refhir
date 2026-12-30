@@ -4818,11 +4818,35 @@ async fn a_patient_token_cannot_change_another_patients_data_with_a_conditional_
         "subject": {"reference": "Patient/p1"},
         "code": {"coding": [{"code": "8462-4"}]}
     });
+    // The form R4 has for a patch in a Bundle.
+    let subject = |id: &str| {
+        json!({"resourceType": "Parameters", "parameter": [{"name": "operation", "part": [
+            {"name": "type", "valueCode": "replace"},
+            {"name": "path", "valueString": "Observation.subject.reference"},
+            {"name": "value", "valueString": format!("Patient/{id}")}]}]})
+    };
+    let mine = subject("p1");
     for kind in ["batch", "transaction"] {
+        // A token that may change every Observation may patch one, and `o1` stays `p1`'s.
+        let entry =
+            json!({"request": {"method": "PATCH", "url": "Observation/o1"}, "resource": mine});
+        let bundle = json!({"resourceType": "Bundle", "type": kind, "entry": [entry]});
+        let (status, body) = post_bundle_as(&app, "admin", &bundle).await;
+        assert_eq!(status, StatusCode::OK, "{kind}: {body}");
+        let answered = &body["entry"][0]["response"]["status"];
+        assert_eq!(answered, "200 OK", "{kind}: {body}");
+        // What a patient's token reads, a HEAD of it says the version of.
+        let entry = json!({"request": {"method": "HEAD", "url": "Observation?code=8480-6"}});
+        let bundle = json!({"resourceType": "Bundle", "type": kind, "entry": [entry]});
+        let (status, body) = post_bundle_as(&app, "p1-writer", &bundle).await;
+        assert_eq!(status, StatusCode::OK, "{kind}: {body}");
+        assert_eq!(body["entry"], json!([{"response": {"status": "200 OK"}}]));
         for entry in [
             json!({"request": {"method": "DELETE", "url": other}}),
             json!({"request": {"method": "PUT", "url": other}, "resource": rewrite}),
             json!({"request": {"method": "POST", "url": "Observation", "ifNoneExist": "code=8462-4"}, "resource": rewrite}),
+            json!({"request": {"method": "PATCH", "url": "Observation/o2"}, "resource": mine}),
+            json!({"request": {"method": "HEAD", "url": "Observation/o2"}}),
         ] {
             let (status, body) = post_bundle_as(
                 &app,

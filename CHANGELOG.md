@@ -17,16 +17,19 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   its `etag`. Before, such an entry was a `400`. It needs what the same request needs by itself: the
   scope, and the patient that a token is limited to, which is judged on the version and not on the
   resource as it is now. The audit trail has it as a `vread`.
+- **A `transaction` takes `PATCH` and `HEAD`**, and a `batch` takes `HEAD`. A patch is a
+  `Parameters` of FHIRPath Patch operations or a JSON Patch array. It runs with the `PUT`s, and its
+  result is checked as an update is. A `HEAD` answers the status and the `etag` with no resource.
 - **An entry of a `batch` says its `etag`** when it answers a resource, as an entry of a
   `transaction` did.
 
 ### Fixed
 
 - **A `transaction` does the same whatever the order of its entries.** It processes `DELETE`, then
-  `POST`, then `PUT`, then `GET`, then conditional references, as FHIR R4 says, and answers in the
-  order of the request. Before, most entries ran where they were listed. A search listed before a
-  create did not find what it created, a read listed before a conditional update had the old content,
-  and a read listed before a delete answered the resource. See
+  `POST`, then `PUT` and `PATCH`, then `GET`, then conditional references, as FHIR R4 says, and
+  answers in the order of the request. Before, most entries ran where they were listed. A search
+  listed before a create did not find what it created, a read listed before a conditional update had
+  the old content, and a read listed before a delete answered the resource. See
   [Interactions](docs/fhir-api.md#interactions).
 - **A conditional reference finds what the same `transaction` writes.** `Patient?identifier=...` can
   name a Patient that another entry creates or updates, and no longer finds one that an entry deletes.
@@ -40,15 +43,17 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   `transaction`, the `etag` and the `location` of such an entry had the version of the commit, which
   the resource was never at, or version 0 when the transaction wrote nothing. A client that sent the
   `etag` as `If-Match` got a `412`.
+- **A `batch` sent over `/sync` with a token takes FHIRPath Patch.** A `PATCH` entry with a
+  `Parameters` was refused, because its URL names another type. Over HTTP it was taken.
 - **A read in a `transaction` that also writes the resource says the right version.** When the
   body of the `PUT` had a `meta.versionId`, the `etag` of the read was the version before the write.
 
 ### Changed
 
 - **A `transaction` that writes one resource twice is a `400`**, and nothing is written, as FHIR R4
-  says. This holds for any two of `DELETE`, `POST` and `PUT`, and for the resource that a conditional
-  update or delete finds. Before, the entry that ran last won. Send one entry for each resource.
-  `$submit` still takes Bundles that each `PUT` the same resource.
+  says. This holds for any two of `DELETE`, `POST`, `PUT` and `PATCH`, and for the resource that a
+  conditional update or delete finds. Before, the entry that ran last won. Send one entry for each
+  resource. `$submit` still takes Bundles that each `PUT` the same resource.
 - **A `transaction` with a resource that refers to one it deletes is a `400`** with the `strict`
   reference policy, in any order. Before, it was accepted when the delete was listed last.
 - **The benchmark data sets load with `refhir import` at every scale.** `prepare` in `bench/data`

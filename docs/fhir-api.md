@@ -16,7 +16,7 @@ Every resource type gets the same set:
 
 | Level | Interactions |
 |-------|--------------|
-| Instance | `read`, `vread`, `update`, `patch` (JSON Patch), `delete`, `history` |
+| Instance | `read`, `vread`, `update`, `patch` (JSON Patch or FHIRPath Patch), `delete`, `history` |
 | Type | `create`, `search`, `history`. Conditional create, update, and delete (single match) |
 | System | `transaction` and `batch` (`POST /`), `history`, `search` |
 
@@ -35,7 +35,15 @@ and its `etag`. A read of a version needs what the same request needs by itself:
 the patient that a token is limited to. It answers the version as it was stored, also when the
 same transaction writes the resource. A version that does not exist is a `404` for that entry of a
 batch, and it fails a transaction. A Bundle does not take a history (`Patient/123/_history`), and
-a write to a `_history` URL is a `400`.
+a write to a `_history` URL is a `400`. A `HEAD` entry answers what the `GET` does without the
+`resource`.
+
+A `PATCH` entry of a `batch` or a `transaction` has the patch as its `resource`: a `Parameters` of
+[FHIRPath Patch](https://hl7.org/fhir/R4/fhirpatch.html) operations, as FHIR R4 says, or a JSON
+Patch array. It names its resource by id. A conditional `PATCH` (`Patient?name=Ann`) is a `400`. An
+entry needs the scope to update the type, takes `ifMatch`, and is checked as an update that sends the
+patched resource. A token limited to one patient cannot send one, as it cannot send a `PATCH` over
+HTTP.
 
 The order of the entries of a `transaction` does not change what it does. The server processes them
 in the order that [R4 gives](https://hl7.org/fhir/R4/http.html#trules), and answers them in the order
@@ -43,8 +51,8 @@ of the request:
 
 1. `DELETE`.
 2. `POST`.
-3. `PUT`.
-4. `GET`.
+3. `PUT` and `PATCH`.
+4. `GET` and `HEAD`.
 
 - **A read sees every write of the transaction**, wherever it is listed. A search finds what a later
   entry creates. A read of a resource that the transaction deletes is a `404`, which fails the

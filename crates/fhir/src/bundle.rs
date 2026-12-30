@@ -59,7 +59,7 @@ pub(crate) fn process(
         }
     }
     let mut resolved = HashMap::new();
-    let searching = resolve_settled_references(tx, catalog, args, &mut resolved, &mut entries)?;
+    let later = resolve_settled_references(tx, catalog, args, &mut resolved, &mut entries)?;
     let references: Vec<Vec<(String, String)>> = entries
         .iter()
         .map(|entry| referenced_resources(catalog, entry))
@@ -71,7 +71,7 @@ pub(crate) fn process(
     let mut unsettled = Vec::new();
     let mut moved = BTreeMap::new();
     for (index, refers_ahead) in write_order(&entries, &writers, &references) {
-        let checks = match refers_ahead || searching[index] {
+        let checks = match refers_ahead || later[index] {
             true => ops::Checks::Later,
             false => ops::Checks::Now,
         };
@@ -217,7 +217,7 @@ fn address(resource: &Value) -> (String, String) {
 ///
 /// Where no entry writes a type that the search reads, it finds the same at any time, and it runs
 /// here. This says of each entry whether it has other conditional references, which [`settle`]
-/// resolves.
+/// resolves. It says so of a PATCH too: what that stores is not known before it is applied.
 fn resolve_settled_references(
     tx: &mut Transaction,
     catalog: &Catalog,
@@ -228,17 +228,18 @@ fn resolve_settled_references(
     let written: BTreeSet<String> = entries.iter().filter_map(written_type).collect();
     // Many entries name the same few resources.
     let mut known = HashMap::new();
-    let mut searching = Vec::with_capacity(entries.len());
+    let mut later = Vec::with_capacity(entries.len());
     for (index, entry) in entries.iter_mut().enumerate() {
-        let waits = stored_resource(entry)
-            .is_some_and(|resource| searches_any(catalog, &written, &mut known, resource));
+        let waits = request_method(entry) == Some("PATCH")
+            || stored_resource(entry)
+                .is_some_and(|resource| searches_any(catalog, &written, &mut known, resource));
         if !waits && stored_resource(entry).is_some() {
             resolve_in(tx, catalog, args, resolved, &mut entry["resource"])
                 .map_err(|err| annotate(index, err))?;
         }
-        searching.push(waits);
+        later.push(waits);
     }
-    Ok(searching)
+    Ok(later)
 }
 
 /// Whether a conditional reference in `value` searches one of the types in `written`, at any link
@@ -478,9 +479,13 @@ fn written_type(entry: &Value) -> Option<String> {
     Some(type_name)
 }
 
-/// The resource that `entry` asks to be stored. The body of a read or a delete means nothing.
+/// The resource that `entry` asks to be stored. The body of a read or a delete means nothing, and
+/// that of a PATCH is what to change.
 fn stored_resource(entry: &Value) -> Option<&Value> {
-    if matches!(request_method(entry), Some("GET" | "HEAD" | "DELETE")) {
+    if matches!(
+        request_method(entry),
+        Some("GET" | "HEAD" | "DELETE" | "PATCH")
+    ) {
         return None;
     }
     entry.get("resource")
@@ -500,7 +505,7 @@ fn written_resource(entry: &Value) -> Option<(String, String)> {
 
 fn referenced_resources(catalog: &Catalog, entry: &Value) -> Vec<(String, String)> {
     let mut keys = Vec::new();
-    if request_method(entry) == Some("GET") {
+    if reads(entry) {
         if let Some(url) = request_url(entry) {
             if let Ok((type_name, Some(id))) = parse_url(url) {
                 keys.push((type_name, id));
@@ -565,6 +570,7 @@ fn apply_entry(
         .get("method")
         .and_then(|value| value.as_str())
         .ok_or_else(|| FhirError::Invalid("entry.request.method is required".into()))?;
+    let method = answered_as(method);
     let url = request
         .get("url")
         .and_then(|value| value.as_str())
@@ -715,6 +721,31 @@ fn apply_entry(
             });
             Ok((response, Some((type_name, id))))
         }
+        // `settle` holds what this stores to all that the same request by itself is held to.
+        "PATCH" => {
+            let id = id.ok_or_else(|| FhirError::Invalid("PATCH url requires an id".into()))?;
+            let patch = entry
+                .get("resource")
+                .ok_or_else(|| FhirError::Invalid("PATCH entry requires a resource".into()))?;
+            let scopes = crate::scopes::caller_scopes(args);
+            let patient = crate::run::caller_patient(args, scopes.as_deref())?;
+            let resource = crate::run::patched(tx, catalog, model, &id, patch, patient)?;
+            if let Some(patient) = patient {
+                crate::run::require_in_patient(tx, catalog, &resource, patient)?;
+            }
+            let when = ops::Preconditions::of(request)?;
+            let later = ops::Checks::Later;
+            let (updated, _) = ops::update_with(tx, catalog, model, &id, resource, &when, later)?;
+            let response = json!({
+                "response": {
+                    "status": "200 OK",
+                    "location": format!("{}/{id}/_history/0", model.name),
+                    "etag": UNCOMMITTED
+                },
+                "resource": updated
+            });
+            Ok((response, Some((type_name, id))))
+        }
         "DELETE" => {
             let id = id.ok_or_else(|| FhirError::Invalid("DELETE url requires an id".into()))?;
             ops::delete(tx, catalog, model, &id, &ops::Preconditions::of(request)?)?;
@@ -739,6 +770,41 @@ fn apply_entry(
         other => Err(FhirError::Unsupported(format!(
             "bundle method {other} is not supported"
         ))),
+    }
+}
+
+/// The method that says what an entry does. A HEAD is answered as the GET is (R4 http.html#head),
+/// and what serves the Bundle leaves out the body, as it does for a HEAD request by itself: it has
+/// first to record whose resource was read (see [`head_entries`]).
+fn answered_as(method: &str) -> &str {
+    match method {
+        "HEAD" => "GET",
+        other => other,
+    }
+}
+
+/// The entries of the Bundle that the operation at `path` takes in `args` which are a HEAD, by
+/// index. [`drop_bodies`] takes them out of the answer.
+pub fn head_entries(path: &str, args: &Value) -> Vec<usize> {
+    if !matches!(path, "Bundle/transaction" | "Bundle/batch") {
+        return Vec::new();
+    }
+    let bundle = args.get("resource").unwrap_or(args);
+    let entries = bundle.get("entry").and_then(Value::as_array);
+    let entries = entries.into_iter().flatten().enumerate();
+    entries
+        .filter(|(_, entry)| request_method(entry) == Some("HEAD"))
+        .map(|(index, _)| index)
+        .collect()
+}
+
+/// Takes the resources out of the `entries` of a response Bundle, and leaves the status and etag.
+pub fn drop_bodies(response: &mut Value, entries: &[usize]) {
+    for &index in entries {
+        let entry = response.pointer_mut(&format!("/entry/{index}"));
+        if let Some(entry) = entry.and_then(Value::as_object_mut) {
+            entry.remove("resource");
+        }
     }
 }
 
@@ -927,6 +993,7 @@ fn conditional_entry(
             });
             Ok((response, None))
         }
+        "PATCH" => Err(conditional_patch()),
         other => Err(FhirError::Unsupported(format!(
             "bundle method {other} is not supported"
         ))),
@@ -969,7 +1036,7 @@ fn assign_ids(entries: &mut [Value]) {
             let id = uuid::Uuid::new_v4().to_string();
             entry[ASSIGNED] = json!(id);
             Some(id)
-        } else if method == "PUT" {
+        } else if method == "PUT" || method == "PATCH" {
             url_id
         } else {
             None
@@ -985,10 +1052,13 @@ fn assign_ids(entries: &mut [Value]) {
         let Some(id) = id else {
             continue;
         };
-        if let Some(resource) = entry.get_mut("resource") {
-            if resource.get("resourceType").is_none() {
-                resource["resourceType"] = json!(type_name);
-            }
+        // The body of a PATCH is a patch, and not a resource of the type.
+        if let Some(Value::Object(resource)) =
+            entry.get_mut("resource").filter(|_| method != "PATCH")
+        {
+            resource
+                .entry("resourceType")
+                .or_insert_with(|| json!(type_name));
         }
         assigned.insert(full, format!("{type_name}/{id}"));
     }
@@ -1243,7 +1313,14 @@ fn etag_of(resource: &Value) -> Option<String> {
     Some(format!("W/\"{version}\""))
 }
 
+fn conditional_patch() -> FhirError {
+    FhirError::Unsupported(
+        "a PATCH names its resource by id, and a conditional PATCH is not supported".into(),
+    )
+}
+
 fn batch_call(method: &str, url: &str, entry: &Value) -> Result<(String, Value), FhirError> {
+    let method = answered_as(method);
     if let Some((type_name, id, version)) = version_url(url).filter(|_| method == "GET") {
         return Ok((
             format!("{type_name}/vread"),
@@ -1316,6 +1393,7 @@ fn batch_call(method: &str, url: &str, entry: &Value) -> Result<(String, Value),
             }
             Ok((format!("{type_name}/search"), Value::Object(args)))
         }
+        "PATCH" if id.is_none() => Err(conditional_patch()),
         "PATCH" => Ok((
             format!("{type_name}/patch"),
             json!({

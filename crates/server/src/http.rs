@@ -878,6 +878,7 @@ async fn run_engine(
     // The pseudonym key is the server's; see `crate::view`.
     crate::view::stamp(&mut args);
     let charge = crate::governance::admit_operation(path, &args)?;
+    let heads = refhir_fhir::head_entries(path, &args);
     // Whoever is running this is attributed in the audit trail by what the engine reports it
     // did, not by what the request said it would.
     let mut audit = crate::governance::begin_audit(path, &args);
@@ -936,7 +937,11 @@ async fn run_engine(
         audit.finish(&outcome);
     }
     charge.settle(&outcome);
-    outcome
+    // The audit has read whose the resources were, which a HEAD does not answer.
+    outcome.map(|mut result| {
+        refhir_fhir::drop_bodies(&mut result.value, &heads);
+        result
+    })
 }
 
 async fn metadata(State(app): State<AppState>, headers: HeaderMap) -> Response {

@@ -184,11 +184,16 @@ async fn each_read_in_a_batch_leaves_an_audit_row() {
                 ("GET", "Patient/p1"),
                 ("GET", "Patient?name=Ann"),
                 ("GET", &format!("Patient/p1/_history/{version}")),
+                ("HEAD", "Patient/p1"),
             ])),
             &token,
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    // A HEAD is answered without the resource, and says whose it was here all the same.
+    assert_eq!(body["entry"][0]["resource"]["id"], "p1", "{body}");
+    assert_eq!(body["entry"][3]["response"], body["entry"][0]["response"]);
+    assert!(body["entry"][3].get("resource").is_none(), "{body}");
     let rows = rig.audit().await;
     let entries: Vec<_> = rows
         .iter()
@@ -198,14 +203,17 @@ async fn each_read_in_a_batch_leaves_an_audit_row() {
                 .is_some_and(|detail| detail.starts_with("bundle entry"))
         })
         .collect();
-    assert_eq!(entries.len(), 3, "{rows:?}");
-    for subtype in ["read", "vread"] {
-        let read = entries
+    assert_eq!(entries.len(), 4, "{rows:?}");
+    for (subtype, count) in [("read", 2), ("vread", 1)] {
+        let reads: Vec<_> = entries
             .iter()
-            .find(|row| row.subtype == subtype)
-            .expect(subtype);
-        assert_eq!(read.resource_id.as_deref(), Some("p1"));
-        assert_eq!(read.patient.as_deref(), Some("p1"));
+            .filter(|row| row.subtype == subtype)
+            .collect();
+        assert_eq!(reads.len(), count, "{rows:?}");
+        for read in reads {
+            assert_eq!(read.resource_id.as_deref(), Some("p1"));
+            assert_eq!(read.patient.as_deref(), Some("p1"));
+        }
     }
     assert!(entries.iter().any(|row| row.subtype == "search-type"));
 }

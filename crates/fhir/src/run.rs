@@ -415,7 +415,11 @@ pub(crate) fn left_to_primary(path: &str, args: &Value) -> bool {
             request
                 .get("method")
                 .and_then(Value::as_str)
-                .is_none_or(|method| !method.eq_ignore_ascii_case("GET"))
+                .is_none_or(|method| {
+                    !["GET", "HEAD"]
+                        .iter()
+                        .any(|read| method.eq_ignore_ascii_case(read))
+                })
         });
     match path {
         "Bundle/batch" => writes.next().is_some(),
@@ -627,21 +631,12 @@ fn dispatch_inner(
             &ops::Preconditions::of(args)?,
         ),
         "patch" => {
-            catalog.deny_response_read(type_name)?;
             let when = ops::Preconditions::of(args)?;
             let id = id_arg(args)?;
             let patch = args
                 .get("patch")
-                .cloned()
                 .ok_or_else(|| FhirError::Invalid("patch is required".into()))?;
-            let mut resource = ops::read(tx, model, &id)?;
-            if let Some(patient) = patient {
-                require_in_patient(tx, catalog, &resource, patient)?;
-            }
-            crate::patch::apply(&mut resource, &patch)?;
-            if patient.is_some() {
-                crate::cards::mark_resource(&mut resource);
-            }
+            let resource = patched(tx, catalog, model, &id, patch, patient)?;
             // What the patch would store is judged as an update's body is.
             if let Some(scopes) = &scopes {
                 context_within_scopes(tx, catalog, scopes, &resource, "update")?;
@@ -872,8 +867,28 @@ fn dispatch_inner(
     Ok(value)
 }
 
-/// The patient the server limited the caller to (`_patientCompartment`), as an id. A token with a
-/// `patient/` scope must have one.
+/// The resource `id` as `patch` makes it, not stored yet. A caller limited to one patient may patch
+/// what is theirs.
+pub(crate) fn patched(
+    tx: &mut refhir_database::Transaction,
+    catalog: &Catalog,
+    model: &crate::catalog::ResourceModel,
+    id: &str,
+    patch: &Value,
+    patient: Option<&str>,
+) -> Result<Value, FhirError> {
+    catalog.deny_response_read(&model.name)?;
+    let mut resource = ops::read(tx, model, id)?;
+    if let Some(patient) = patient {
+        require_in_patient(tx, catalog, &resource, patient)?;
+    }
+    crate::patch::apply(&mut resource, patch)?;
+    if patient.is_some() {
+        crate::cards::mark_resource(&mut resource);
+    }
+    Ok(resource)
+}
+
 /// Whether `path` stores a resource the request sends.
 fn writes_resource(path: &str) -> bool {
     path == "Bundle/transaction"
@@ -885,7 +900,9 @@ fn writes_resource(path: &str) -> bool {
         })
 }
 
-fn caller_patient<'a>(
+/// The patient the server limited the caller to (`_patientCompartment`), as an id. A token with a
+/// `patient/` scope must have one.
+pub(crate) fn caller_patient<'a>(
     args: &'a Value,
     scopes: Option<&[String]>,
 ) -> Result<Option<&'a str>, FhirError> {
@@ -967,7 +984,7 @@ fn stored_in_patient(
     }
 }
 
-fn require_in_patient(
+pub(crate) fn require_in_patient(
     tx: &mut refhir_database::Transaction,
     catalog: &Catalog,
     resource: &Value,

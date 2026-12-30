@@ -731,6 +731,11 @@ fn guard_bundle(
             .pointer("/request/method")
             .and_then(|value| value.as_str())
             .unwrap_or("POST");
+        // Refused as a PATCH by itself is over HTTP (see [`patient_http_shape`]).
+        if method == "PATCH" {
+            return Err(OUTSIDE.into());
+        }
+        let reads = matches!(method, "GET" | "HEAD");
         // A request that finds its targets by query (a conditional create, update or delete) can
         // match what belongs to another patient, and the entry's own resource says nothing about
         // that. The direct routes refuse these for a patient-scoped token, and so does a Bundle.
@@ -746,11 +751,10 @@ fn guard_bundle(
             }
             continue;
         };
-        if method != "GET" && url.contains('?') {
+        if !reads && url.contains('?') {
             return Err(OUTSIDE.into());
         }
-        if let Some((type_name, id, _)) = refhir_fhir::version_url(url).filter(|_| method == "GET")
-        {
+        if let Some((type_name, id, _)) = refhir_fhir::version_url(url).filter(|_| reads) {
             // Another Patient is refused without reading it, as the read by itself is.
             if type_name == "Patient" && id != patient_id {
                 return Err(OUTSIDE.into());
@@ -851,7 +855,8 @@ fn in_patient(
 }
 
 /// The type a Bundle entry acts on: the one its URL names. A `resource` of another type does not
-/// change what the URL does, so it is refused rather than believed.
+/// change what the URL does, so it is refused rather than believed. That of a PATCH is the patch,
+/// which FHIRPath Patch has as a Parameters.
 fn entry_resource_type(entry: &Value) -> Result<&str, String> {
     let url = entry
         .pointer("/request/url")
@@ -862,9 +867,11 @@ fn entry_resource_type(entry: &Value) -> Result<&str, String> {
         .split(['/', '?'])
         .next()
         .unwrap_or("");
+    let method = entry.pointer("/request/method").and_then(Value::as_str);
     let from_resource = entry
         .pointer("/resource/resourceType")
         .and_then(|value| value.as_str())
+        .filter(|_| method != Some("PATCH"))
         .unwrap_or("");
     match (from_url.is_empty(), from_resource.is_empty()) {
         (true, true) => Err("bundle entry is missing a resource type".into()),
