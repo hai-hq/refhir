@@ -31,6 +31,14 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   refuses nothing that was accepted: it is a warning that the code cannot be checked. `memberOf` in
   a constraint, and `answerValueSet` in a form, read the `version` too. See
   [Terminology](docs/fhir-api.md#terminology).
+- **A `CodeableConcept` under a `required` binding needs one coding from the value set**, as R4 has
+  it. Every coding was checked by itself, so a write was refused for a local code beside a standard
+  one. It is now refused only when none of its codings is in the value set. Where one is, nothing is
+  said of the others, under an `extensible` binding too, which gave a warning for each. A coding
+  that cannot be checked refuses nothing. **This can refuse a write that was accepted:** a concept
+  with no code, only `text`, is an error under a `required` binding, because R4 does not take text
+  in place of the code. `Condition.clinicalStatus` is one such element. See
+  [Terminology](docs/fhir-api.md#terminology).
 - **A value set named by `url|version` is that version.** A binding, a constraint and a search lost
   the version, and a version that the server does not hold was answered by the one in use. Each
   version that an installed package holds now answers for itself. For one that none holds, `$expand`

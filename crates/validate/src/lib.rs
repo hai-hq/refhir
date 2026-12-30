@@ -598,7 +598,10 @@ mod tests {
         let codes = "http://example.org/codes";
         let set = "http://example.org/ValueSet/codes";
         let system = |version: &str, codes_of: &[&str]| {
-            let concept: Vec<_> = codes_of.iter().map(|code| json!({"code": code})).collect();
+            let concept: Vec<_> = codes_of
+                .iter()
+                .map(|code| json!({"code": code, "inactive": *code == "retired"}))
+                .collect();
             json!({"resourceType": "CodeSystem", "url": codes, "version": version,
                    "content": "complete", "concept": concept})
         };
@@ -614,17 +617,17 @@ mod tests {
         );
         let terms = MemoryTerminology::from_resources(&[
             system("1", &["both", "old"]),
-            system("2", &["both", "new"]),
+            system("2", &["both", "new", "retired"]),
             open,
             pinned,
         ]);
-        // What is said of `value` where `binding` is required: the severity and the end of it.
-        let said = |binding: &str, value: serde_json::Value| {
+        // What is said of `value` under a binding of this strength: the severity and the text.
+        let said = |strength: &str, binding: &str, value: serde_json::Value| {
             let mut element = json!({
                 "path": "Widget.code", "min": 0, "max": "1",
-                "binding": {"strength": "required", "valueSet": binding}
+                "binding": {"strength": strength, "valueSet": binding}
             });
-            if value.get("coding").is_some() {
+            if value.get("code").is_none() {
                 element["type"] = json!([{"code": "CodeableConcept"}]);
             } else {
                 element["type"] = json!([{"code": "Coding"}]);
@@ -689,7 +692,7 @@ mod tests {
                 Some(("error", "code zz is not in")),
             ),
         ] {
-            let issues = said(binding, coding(version, code));
+            let issues = said("required", binding, coding(version, code));
             let case = format!("{binding} {version:?} {code}: {issues:?}");
             match expected {
                 None => assert!(issues.is_empty(), "{case}"),
@@ -700,14 +703,88 @@ mod tests {
                 }
             }
         }
-        // A CodeableConcept needs one coding from the value set: that another says the same in a
-        // version that is not in it is told, and refuses nothing.
-        let both = json!({"coding": [coding(Some("1"), "both"), coding(Some("2"), "both")]});
-        let issues = said(pinned, both);
-        assert!(
-            matches!(issues.as_slice(), [("warning", why)] if why.contains("not version 1")),
-            "{issues:?}"
-        );
+        // A CodeableConcept needs one coding from the value set, and others may stand beside it.
+        let local = |code: &str| json!({"system": "http://example.org/local", "code": code});
+        let (at_1, at_2) = (coding(Some("1"), "both"), coding(Some("2"), "both"));
+        let at_9 = coding(Some("9"), "both");
+        let retired = coding(None, "retired");
+        let coded = |codings: &[&serde_json::Value]| json!({"coding": codings, "text": "both"});
+        let text = json!({"text": "both"});
+        let out_a = "code a is not in";
+        for (strength, binding, concept, expected) in [
+            // One in and one out, by its system or by its version, in either order.
+            ("required", pinned, coded(&[&at_2, &local("a")]), vec![]),
+            ("required", pinned, coded(&[&local("a"), &at_2]), vec![]),
+            ("required", pinned, coded(&[&at_1, &at_2]), vec![]),
+            ("extensible", pinned, coded(&[&at_2, &local("a")]), vec![]),
+            // All out.
+            (
+                "required",
+                pinned,
+                coded(&[&at_1, &local("a")]),
+                vec![("error", "includes version 2"), ("error", out_a)],
+            ),
+            (
+                "extensible",
+                pinned,
+                coded(&[&local("a")]),
+                vec![("warning", out_a)],
+            ),
+            // One that cannot be judged may be the one in the value set, so nothing is refused.
+            (
+                "required",
+                pinned,
+                coded(&[&local("a"), &at_9]),
+                vec![("warning", out_a), ("warning", "which is not loaded")],
+            ),
+            (
+                "required",
+                pinned,
+                coded(&[&at_2, &at_9]),
+                vec![("warning", "which is not loaded")],
+            ),
+            (
+                "required",
+                at_3.as_str(),
+                coded(&[&at_2, &local("a")]),
+                vec![("warning", "installed: 2")],
+            ),
+            // An inactive code does not meet a required binding, and refuses no concept that
+            // another one meets it for.
+            (
+                "required",
+                set,
+                coded(&[&retired, &local("a")]),
+                vec![("error", "code retired is inactive"), ("error", out_a)],
+            ),
+            (
+                "required",
+                set,
+                coded(&[&retired, &at_2]),
+                vec![("warning", "code retired is inactive")],
+            ),
+            // Text does not stand in for a required code, and may stand alone for an extensible one.
+            (
+                "required",
+                pinned,
+                text.clone(),
+                vec![("error", "requires a code from")],
+            ),
+            (
+                "required",
+                pinned,
+                coded(&[&json!({"display": "Both"})]),
+                vec![("error", "requires a code from")],
+            ),
+            ("extensible", pinned, text, vec![]),
+        ] {
+            let issues = said(strength, binding, concept.clone());
+            let case = format!("{strength} {binding} {concept}: {issues:?}");
+            assert_eq!(issues.len(), expected.len(), "{case}");
+            for (issue, (severity, text)) in issues.iter().zip(expected) {
+                assert!(issue.0 == severity && issue.1.contains(text), "{case}");
+            }
+        }
     }
 
     #[test]

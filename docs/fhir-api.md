@@ -1720,7 +1720,16 @@ A package may hold several versions of one code system. A new version of the pac
 
 With no version, a code is valid when the value set lists it from any version it includes.
 
-`$validate`, and the check on every write, judge a `Coding` in a resource in the same way, by its `version` and by the version of the value set that the binding names. So a record coded with an older version of a code system stays valid when a newer version is installed beside it. A code from a version that the value set does not include is not valid. The error for a `required` binding names the versions it does include. In a `CodeableConcept` that also has a coding from the value set, it is a warning, because R4 asks for one coding from the value set and lets others stand beside it.
+`$validate`, and the check on every write, judge a `Coding` in a resource in the same way, by its `version` and by the version of the value set that the binding names. So a record coded with an older version of a code system stays valid when a newer version is installed beside it. A code from a version that the value set does not include is not valid. The error for a `required` binding names the versions it does include.
+
+A `CodeableConcept` can hold several codings, for example a hospital's own code beside a standard one. R4 asks for one of them to be from the value set, and lets the others stand beside it:
+
+- **One coding is in the value set.** The binding is met. Nothing is said of a coding that is outside the value set, whether its system or its version is another one.
+- **None is.** Under a `required` binding, each coding is an error, and the write is refused. Under an `extensible` binding, each is a warning, because only a person can tell whether a code of the value set applies.
+- **None is, but one cannot be checked.** It may be the one that is asked for, so nothing is refused. That coding gives a `not-supported` warning, and the others give a warning.
+- **The concept has no code, only `text`.** Under a `required` binding this is an error, because R4 does not take text in place of the code. It is one even where the value set cannot be read, because no code can be in it. Under an `extensible` binding it is accepted.
+
+A code that its code system marks as inactive does not meet a `required` binding. It is an error, or a warning when another coding meets the binding. An element of type `Coding` or `code` holds one code, and that code is checked by itself.
 
 **A version that is not installed never refuses a write.** Where the value set names no version of the system, or lists the code from another one, the validator cannot say, and reports a `not-supported` warning with the versions that are installed. This is the one difference from `$validate-code`, which answers `result` false for a version that the value set does not include, installed or not. A code that is in none of the versions the value set does name is still an error. An answer to a question with an `answerValueSet` is judged by the same rule.
 
