@@ -7844,6 +7844,8 @@ fn a_value_set_over_a_whole_example_system_expands_and_says_it_is_not_complete()
     assert!(!found);
     assert_eq!(message.as_deref(), Some("code is not in the value set"));
 
+    a_search_by_a_sample_finds_what_it_can_tell_and_says_so(&harness);
+
     // The expansion was stored with its flag, so a server that reads it back says the same.
     let before = expansion_summary(&apply(
         &harness,
@@ -7858,6 +7860,128 @@ fn a_value_set_over_a_whole_example_system_expands_and_says_it_is_not_complete()
     ));
     assert_eq!(before, after);
     assert_eq!(after.1.len(), 1);
+}
+
+/// A code of a system that is only partly installed, and that is not among its codes, may be in a
+/// value set of it or not. A search by that value set finds it with neither `:in` nor `:not-in`, and
+/// the Bundle says that it leaves such codes out.
+fn a_search_by_a_sample_finds_what_it_can_tell_and_says_so(harness: &Harness) {
+    const SET: &str = "http://hl7.org/fhir/ValueSet/service-category";
+    let hl7 = "http://terminology.hl7.org/CodeSystem/service-category";
+    let own = "http://example.org/codes";
+    let coding = |system: &str, code: &str| json!({"system": system, "code": code});
+    for (id, codings) in [
+        ("listed", json!([coding(hl7, "17")])),
+        ("unlisted", json!([coding(hl7, "999")])),
+        // HL7 has a 17 too, and this is not it.
+        ("own", json!([coding(own, "17")])),
+        ("both", json!([coding(own, "x"), coding(hl7, "999")])),
+    ] {
+        let organization = json!({"resourceType": "Organization", "id": id, "name": id});
+        let service = json!({"resourceType": "HealthcareService", "id": id, "name": id,
+            "category": [{"coding": codings}],
+            "providedBy": {"reference": format!("Organization/{id}")}});
+        apply(
+            harness,
+            "Organization/create",
+            json!({"resource": organization}),
+        );
+        apply(
+            harness,
+            "HealthcareService/create",
+            json!({"resource": service}),
+        );
+    }
+    // The ids found, and what the Bundle says of the search.
+    let search = |type_name: &str, args: Value| {
+        let bundle = apply(harness, &format!("{type_name}/search"), args);
+        let (mut found, mut said) = (Vec::new(), Vec::new());
+        for entry in bundle["entry"].as_array().unwrap() {
+            if entry["search"]["mode"] == "outcome" {
+                said.extend(entry["resource"]["issue"].as_array().unwrap().clone());
+            } else {
+                found.push(entry["resource"]["id"].as_str().unwrap().to_string());
+            }
+        }
+        found.sort();
+        assert_eq!(bundle["total"], found.len(), "{bundle}");
+        (found, said)
+    };
+    let has = "_has:HealthcareService:organization:service-category";
+    for (type_name, key, expected) in [
+        (
+            "HealthcareService",
+            "service-category:in".to_string(),
+            "listed",
+        ),
+        (
+            "HealthcareService",
+            "service-category:not-in".to_string(),
+            "own",
+        ),
+        ("Organization", format!("{has}:in"), "listed"),
+        ("Organization", format!("{has}:not-in"), "own"),
+    ] {
+        let (found, said) = search(type_name, json!({&key: SET}));
+        assert_eq!(found, [expected], "{key}");
+        assert_eq!(said.len(), 1, "{key}: {said:?}");
+        assert_eq!(
+            (&said[0]["severity"], &said[0]["expression"]),
+            (&json!("warning"), &json!([key]))
+        );
+        let text = said[0]["diagnostics"].as_str().unwrap();
+        assert!(
+            text.contains(SET) && text.contains(&format!("code system {hl7}|4.0.1")),
+            "{text}"
+        );
+    }
+    // A value set that lists every code has nothing to say, nor has a search by none.
+    let complete = "http://hl7.org/fhir/ValueSet/organization-type";
+    for args in [json!({"type:not-in": complete}), json!({})] {
+        let (found, said) = search("Organization", args);
+        assert_eq!((found.len(), said.len()), (4, 0));
+    }
+
+    // What may be in the set is not taken for a match where no Bundle could say so: it is not read
+    // with a scope that leaves the set out, and not deleted.
+    let query = format!("service-category:not-in={SET}");
+    let read = |id: &str| {
+        let scopes = json!([format!("user/HealthcareService.rs?{query}")]);
+        let args = json!({"id": id, "_readScopes": scopes});
+        run_op(harness, "HealthcareService/read", &args).is_ok()
+    };
+    assert_eq!(
+        [read("own"), read("unlisted"), read("listed")],
+        [true, false, false]
+    );
+    let deleted = |id: &str| {
+        let delete = json!({"query": format!("name={id}&{query}")});
+        let _ = run_op(harness, "HealthcareService/conditional-delete", &delete);
+        run_op(harness, "HealthcareService/read", &json!({"id": id})).is_err()
+    };
+    assert!(!deleted("unlisted"));
+    // A page that is held to several such scopes still says it.
+    let scopes = json!([
+        "user/HealthcareService.rs?name=own",
+        "user/HealthcareService.rs?name=listed"
+    ]);
+    let args = json!({"service-category:not-in": SET, "_readScopes": scopes});
+    let (found, said) = search("HealthcareService", args);
+    assert_eq!((found, said.len()), (vec!["own".to_string()], 1));
+    assert!(deleted("own"));
+
+    // A code is below another in its own system, and not in one that has the same code.
+    let acts = "http://terminology.hl7.org/CodeSystem/v3-ActCode";
+    for (id, system) in [("hl7", acts), ("own", own)] {
+        let class = coding(system, "AMB");
+        let encounter =
+            json!({"resourceType": "Encounter", "id": id, "status": "finished", "class": class});
+        apply(harness, "Encounter/create", json!({"resource": encounter}));
+    }
+    for (key, code) in [("class:below", "_ActEncounterCode"), ("class:above", "AMB")] {
+        let (found, _) = search("Encounter", json!({key: format!("{acts}|{code}")}));
+        assert_eq!(found, ["hl7"], "{key}");
+    }
 }
 
 #[test]

@@ -1358,7 +1358,13 @@ pub(crate) fn keep_within_scopes(
     let mut kept = Vec::with_capacity(entries.len());
     let mut dropped_match = false;
     for entry in entries.drain(..) {
-        let included = entry.pointer("/search/mode").and_then(Value::as_str) == Some("include");
+        let mode = entry.pointer("/search/mode").and_then(Value::as_str);
+        // What the server says of the search is no record.
+        if mode == Some("outcome") {
+            kept.push(entry);
+            continue;
+        }
+        let included = mode == Some("include");
         let type_name = entry
             .pointer("/resource/resourceType")
             .and_then(Value::as_str)

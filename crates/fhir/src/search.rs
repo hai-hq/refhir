@@ -431,6 +431,18 @@ struct Ignored {
     message: String,
 }
 
+impl Ignored {
+    fn warning(&self) -> Value {
+        warning(
+            &self.key,
+            &format!(
+                "{}. The parameter was ignored because the request asked for handling=lenient",
+                self.message
+            ),
+        )
+    }
+}
+
 pub fn search(
     tx: &mut Transaction,
     catalog: &Catalog,
@@ -502,6 +514,8 @@ fn search_held(
     // The links, and the cursor in them, describe the search that ran, so a parameter that was set
     // aside is in neither, and a `_cursor` is checked against the same parameters it was made from.
     let ran = without_ignored(params, &ignored);
+    let mut warnings: Vec<Value> = ignored.iter().map(Ignored::warning).collect();
+    warnings.extend(partial_value_sets(catalog, &ran));
     let mut controls = controls_from(&ran)?;
     if let Some(limit) = limit {
         controls.hold_to(catalog, model, limit);
@@ -509,7 +523,7 @@ fn search_held(
     controls.near = near;
     if let Some(route) = index::take_route() {
         if let Some((bundle, work)) = index::answer(
-            &route, tx, catalog, model, &ran, &clauses, &controls, &ignored,
+            &route, tx, catalog, model, &ran, &clauses, &controls, &warnings,
         ) {
             let work = Work {
                 searches: 1,
@@ -526,7 +540,7 @@ fn search_held(
     let mut bundle = assemble(tx, catalog, model, &ran, &controls, page, total)?;
     // `_summary=count` has no entries to put the outcome in; its `self` link shows what ran.
     if controls.summary.as_deref() != Some("count") {
-        report_ignored(&mut bundle, &ignored);
+        report(&mut bundle, &warnings);
     }
     Ok((bundle, work))
 }
@@ -642,29 +656,48 @@ fn without_ignored<'a>(
     Cow::Owned(ran)
 }
 
-/// Add to a search bundle the `OperationOutcome` that says which parameters were set aside. FHIR
-/// gives an entry with mode `outcome` for this, and it is not a match, so it is never counted.
-fn report_ignored(bundle: &mut Value, ignored: &[Ignored]) {
-    if ignored.is_empty() {
+/// A warning for each value set that `:in` or `:not-in` names and that lists only some of the codes
+/// of a system. One that is not among them may be in it or not, so neither search finds a resource
+/// by it. It is said whatever is stored, as a value that cannot be read is refused whatever is.
+fn partial_value_sets(catalog: &Catalog, params: &BTreeMap<String, String>) -> Vec<Value> {
+    let mut warnings = Vec::new();
+    for (key, value) in params {
+        if !matches!(key.rsplit_once(':'), Some((_, "in" | "not-in"))) {
+            continue;
+        }
+        for value_set in value.split(AND).flat_map(or_values).flatten() {
+            if let Some(reason) = catalog.terms().expansion_problem(&value_set) {
+                let left_out = "The search leaves out a resource when such a code decides it";
+                warnings.push(warning(
+                    key,
+                    &format!("value set {value_set}: {reason}. {left_out}"),
+                ));
+            }
+        }
+    }
+    warnings
+}
+
+/// An issue of the `OperationOutcome` in a search bundle, on the parameter `key`.
+fn warning(key: &str, diagnostics: &str) -> Value {
+    json!({
+        "severity": "warning",
+        "code": "processing",
+        "diagnostics": diagnostics,
+        "expression": [key]
+    })
+}
+
+/// Add to a search bundle the `OperationOutcome` that holds what the server has to say of the
+/// search. FHIR gives an entry with mode `outcome` for this, and it is not a match, so it is never
+/// counted.
+fn report(bundle: &mut Value, warnings: &[Value]) {
+    if warnings.is_empty() {
         return;
     }
-    let issues: Vec<Value> = ignored
-        .iter()
-        .map(|item| {
-            json!({
-                "severity": "warning",
-                "code": "processing",
-                "diagnostics": format!(
-                    "{}. The parameter was ignored because the request asked for handling=lenient",
-                    item.message
-                ),
-                "expression": [item.key]
-            })
-        })
-        .collect();
     if let Some(entries) = bundle.get_mut("entry").and_then(Value::as_array_mut) {
         entries.push(json!({
-            "resource": {"resourceType": "OperationOutcome", "issue": issues},
+            "resource": {"resourceType": "OperationOutcome", "issue": warnings},
             "search": {"mode": "outcome"}
         }));
     }
@@ -3437,17 +3470,15 @@ fn param_matches(
             .extractor
             .matches_any(resource, values, catalog.path_model(), host),
         Some(modifier @ ("above" | "below" | "in" | "not-in")) => {
-            let tokens = param
-                .extractor
-                .indexed(resource, catalog.path_model(), host);
+            let codes = param.extractor.codes(resource, catalog.path_model(), host);
             if modifier == "not-in" {
                 values
                     .iter()
-                    .all(|value| hierarchy_match(catalog, &tokens, modifier, value))
+                    .all(|value| hierarchy_match(catalog, &codes, modifier, value))
             } else {
                 values
                     .iter()
-                    .any(|value| hierarchy_match(catalog, &tokens, modifier, value))
+                    .any(|value| hierarchy_match(catalog, &codes, modifier, value))
             }
         }
         Some(modifier) => param.extractor.matches_modifier_any(
@@ -3490,12 +3521,18 @@ fn text_matches(
     })
 }
 
-fn hierarchy_match(catalog: &Catalog, tokens: &[String], modifier: &str, expected: &str) -> bool {
+fn hierarchy_match(catalog: &Catalog, codes: &[String], modifier: &str, expected: &str) -> bool {
     let terms = catalog.terms();
     match modifier {
-        "in" => tokens.iter().any(|token| in_set(terms, token, expected)),
-        "not-in" => tokens.iter().all(|token| !in_set(terms, token, expected)),
-        "above" => tokens.iter().any(|token| {
+        "in" => codes
+            .iter()
+            .any(|token| in_set(terms, token, expected) == TermAnswer::Yes),
+        // Only what is known to be outside the set: the search of a conditional delete, or of a
+        // scope, has nowhere to say that it could not tell.
+        "not-in" => codes
+            .iter()
+            .all(|token| in_set(terms, token, expected) == TermAnswer::No),
+        "above" => codes.iter().any(|token| {
             let (system, code) = token_parts(token);
             let (query_system, query_code) = token_parts(expected);
             let system = system.or(query_system);
@@ -3506,7 +3543,7 @@ fn hierarchy_match(catalog: &Catalog, tokens: &[String], modifier: &str, expecte
                 _ => false,
             }
         }),
-        "below" => tokens.iter().any(|token| {
+        "below" => codes.iter().any(|token| {
             let (system, code) = token_parts(token);
             let (query_system, query_code) = token_parts(expected);
             let system = system.or(query_system);
@@ -3521,12 +3558,12 @@ fn hierarchy_match(catalog: &Catalog, tokens: &[String], modifier: &str, expecte
     }
 }
 
-fn in_set(terms: &refhir_validate::MemoryTerminology, token: &str, value_set: &str) -> bool {
-    let (system, code) = token_parts(token);
-    let Some(code) = code else {
-        return false;
-    };
-    matches!(terms.contains(value_set, system, code), TermAnswer::Yes)
+/// Whether the code of `token` is in the value set. No code is in none.
+fn in_set(terms: &refhir_validate::MemoryTerminology, token: &str, value_set: &str) -> TermAnswer {
+    match token_parts(token) {
+        (system, Some(code)) => terms.contains(value_set, system, code),
+        (_, None) => TermAnswer::No,
+    }
 }
 
 fn token_parts(token: &str) -> (Option<&str>, Option<&str>) {

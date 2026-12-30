@@ -45,6 +45,14 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   gets `status` `error` at the first start after the upgrade. With `Prefer: handling=lenient` the
   parameter is left out, and the Bundle says so. See
   [Search](docs/fhir-api.md#search).
+- **A search with `:not-in` finds only what is known not to be in the value set.** Some value sets
+  list only a sample of a code system, such as HL7's `service-type` and `service-category`. A code of
+  that system that is not in the sample may be in the value set or not. `:not-in` found such a
+  resource, and did not say that it could not tell. It no longer finds it, so a conditional delete
+  or a scope limited by such a search does not reach it either. A search by such a value set, with
+  `:in` too, now has an `OperationOutcome` entry (`search.mode` `outcome`) in its Bundle, with a
+  warning that says what is left out. A client that reads every entry as a match must skip it, as
+  it does with `handling=lenient`. See [Search](docs/fhir-api.md#search).
 - **`ValueSet/$expand` says which version of its code system each code is from**, in
   `expansion.contains.version`, and names each version it used in a `version` parameter of
   `expansion.parameter`. A code that a value set includes in two versions of its system is two
@@ -70,6 +78,13 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   package or in IPS 2.0.1 is such. A database that stores an expansion of a value set with a
   versioned include has its expansions made again at the first start, once. The others are stored
   exactly as they were. See [Terminology](docs/fhir-api.md#terminology).
+- **`:in`, `:not-in`, `:above` and `:below` read a code in its own system.** They also read it as a
+  code of any system. So `:in` found a resource with a code of your own that HL7 happens to use too,
+  `:not-in` did not find it, and `:above` and `:below` placed it in the hierarchy of the system in
+  the query.
+- **A search that carries a warning is answered for a caller with several scopes limited by a
+  search.** It was refused with `400` (`unsupported search parameter name on OperationOutcome`).
+  With `handling=lenient` such a caller got that too.
 - **FHIRPath's `memberOf` reads a `CodeableConcept`.** It answered `false` for every one, so a
   constraint that asks it of a `CodeableConcept` refused each resource that has one. It is now
   `true` when any of the codings is in the value set, as R4 defines it.

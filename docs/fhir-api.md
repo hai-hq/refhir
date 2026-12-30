@@ -487,6 +487,18 @@ A history of a resource, of a type, or of the server comes in pages, newest firs
   where it is stored (`ValueSet/123`) and an implicit value set (`http://snomed.info/sct?fhir_vs=`)
   are not read, so they are refused as not loaded. This too holds in a comma list, behind a chain or
   `_has`, in a live query, in a conditional request and in Subscription criteria.
+- **`:in` and `:not-in` find what the server can tell.** Some value sets list only a sample of a
+  code system (HL7's `service-type` and `service-category` are two; see [Terminology](#terminology)).
+  A code of that system that is not in the sample may be in the value set or not. `:in` does not
+  find a resource by such a code, and `:not-in` does not find a resource that has one. The Bundle
+  then holds an `OperationOutcome` entry (`search.mode` `outcome`) with a warning that names the
+  value set and the code system. `total` does not count it. It is there for every search by such a
+  value set, whatever is stored. A search with `_summary=count` has no entries, so it has no
+  warning. Nor has a conditional request, Subscription criteria or a scope limited by a search:
+  there, such a resource is not matched. So a conditional delete by `:not-in` leaves it in place.
+- **`:in`, `:not-in`, `:above` and `:below` read a code in its own system.** A coding of your own
+  system is not in a value set because HL7 has the same code. A coding with no `system` is read as
+  one of any system.
 - **`Prefer: handling=lenient`** on a search `GET` asks the server to leave such a parameter out
   and run the search on the rest, as FHIR allows. The Bundle then holds an `OperationOutcome` entry
   with a warning for each parameter set aside. Its `search.mode` is `outcome`, and `total` does not
@@ -1701,7 +1713,7 @@ One partial case is expanded, and says so. A code system whose `content` is `exa
 }
 ```
 
-A client that needs a closed list checks for such a parameter. Only an include of the whole system is expanded this way. A filter on a sample, an exclusion of one, a sample that holds no concepts, and a `fragment` are still refused. `$validate-code` against such a value set answers from the same list. For a code outside the list, it answers with `result` false and a `message` that says the list is only a sample. A resource whose binding is to one is not rejected for a code the sample lacks. The validator reports that the code cannot be checked.
+A client that needs a closed list checks for such a parameter. Only an include of the whole system is expanded this way. A filter on a sample, an exclusion of one, a sample that holds no concepts, and a `fragment` are still refused. `$validate-code` against such a value set answers from the same list. For a code outside the list, it answers with `result` false and a `message` that says the list is only a sample. A resource whose binding is to one is not rejected for a code the sample lacks. The validator reports that the code cannot be checked. A search with `:in` or `:not-in` finds no resource by such a code, and [says so](#search).
 
 The ValueSet that an expansion comes in has the `status` of the value set it was expanded from (`active` when that says nothing). The expansion carries the `timestamp` that R4 requires: the time the server produced it for the request. It also carries an `identifier`: a `urn:uuid` made from what the expansion says, so it is the same for two answers that say the same. What was asked that shaped it is listed in `expansion.parameter`: `filter`, `count`, `offset`, and `activeOnly`. After those comes a `version` parameter for each version of a code system that the expansion was made from, with `system|version` as its value. An entry says which version its code is from in `version`. A code that the value set includes in two versions of its system is two entries. Neither is given for a code system that has no version. An entry says `"inactive": true` when its code system says the concept is inactive (no longer to be used, but kept to make sense of old data). The entry is still listed, unless the request said `activeOnly=true`. That leaves such codes out, and the `total` counts what is left.
 

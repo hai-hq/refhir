@@ -771,6 +771,26 @@ impl Extractor {
         self.indexed_values(resource, path_model, host)
     }
 
+    /// The codes a token parameter reads, each once: as `system|code`, or as the code alone when it
+    /// comes with no system. `indexed` gives a code that has a system in both ways, so that a search
+    /// finds it by either. A value set or a hierarchy must not be asked about the second: it would
+    /// answer for that code in any system.
+    pub fn codes(&self, resource: &Value, path_model: &Model, host: &dyn Host) -> Vec<String> {
+        let (Source::Path(expr), SearchKind::Token) = (&self.source, self.kind) else {
+            return self.indexed_values(resource, path_model, host);
+        };
+        if let Some(found) = refhir_fhirpath::member_values(expr, resource, path_model) {
+            return found.into_iter().flat_map(element_codes).collect();
+        }
+        eval_items(expr, resource, path_model, host)
+            .iter()
+            .flat_map(|item| match item {
+                refhir_fhirpath::Value::Node { json, .. } => element_codes(json),
+                other => encode_value(self.kind, other),
+            })
+            .collect()
+    }
+
     pub fn matches_modifier(
         &self,
         resource: &Value,
@@ -1761,6 +1781,13 @@ fn token_elements(json: &Value) -> &[Value] {
         Some(codings) => codings,
         None => std::slice::from_ref(json),
     }
+}
+
+/// The code of each element that `json` holds, with its system when it has one: `token_json` gives
+/// an element the code alone first, and then that.
+fn element_codes(json: &Value) -> Vec<String> {
+    let elements = token_elements(json).iter();
+    elements.filter_map(|node| token_json(node).pop()).collect()
 }
 
 /// The text of an element's `name`, when it has one.
