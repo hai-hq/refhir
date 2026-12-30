@@ -14,12 +14,12 @@
 //! With `[objects] backend = "s3"`, large `Binary` content goes to the store before each commit,
 //! as it does for the server.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -27,9 +27,9 @@ use std::time::{Duration, Instant};
 use refhir_database::{Database, Transaction};
 use refhir_fhir::{Catalog, ConformanceStore};
 use refhir_persistence::{
-    ConflictStrategy, DocumentLogEntry, IndexScanEntry, IndexScanRow, Lease, PersistError,
-    Persistence, PersistenceGlobalKey, PersistenceIndexEntry, PersistenceReader, PoolStats,
-    TimestampRange,
+    ConflictStrategy, DocumentLogEntry, IndexScanEntry, IndexScanRow, Lease, LogFilter,
+    PersistError, Persistence, PersistenceGlobalKey, PersistenceIndexEntry, PersistenceReader,
+    PoolStats, TimestampRange,
 };
 use refhir_types::{DocumentId, IndexId, Interval, Order, Timestamp};
 use serde_json::{json, Value};
@@ -870,22 +870,55 @@ impl Progress {
 
 /// The backend as the import's engine sees it: each commit is written with `write_bulk`, and the
 /// published watermark stays where it was until the import ends.
+#[derive(Clone)]
 struct BulkLoad {
     inner: Arc<dyn Persistence>,
-    documents: AtomicU64,
+    documents: Arc<AtomicU64>,
+    /// The indexes whose rows the backend made readable, so later reads skip the call.
+    revealed: Arc<RwLock<HashSet<IndexId>>>,
+    all_revealed: Arc<AtomicBool>,
 }
 
 impl BulkLoad {
     fn new(inner: Arc<dyn Persistence>) -> Self {
         Self {
             inner,
-            documents: AtomicU64::new(0),
+            documents: Arc::new(AtomicU64::new(0)),
+            revealed: Arc::new(RwLock::new(HashSet::new())),
+            all_revealed: Arc::new(AtomicBool::new(false)),
         }
     }
 
     /// Documents written so far.
     fn documents(&self) -> u64 {
         self.documents.load(Ordering::Relaxed)
+    }
+
+    fn reveal<'a>(&self, ids: impl IntoIterator<Item = &'a IndexId>) -> Result<(), PersistError> {
+        if self.all_revealed.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let new: Vec<IndexId> = {
+            let revealed = self.revealed.read().expect("revealed");
+            ids.into_iter()
+                .filter(|id| !revealed.contains(*id))
+                .cloned()
+                .collect()
+        };
+        if new.is_empty() {
+            return Ok(());
+        }
+        self.inner.reveal_bulk_rows(Some(&new))?;
+        self.revealed.write().expect("revealed").extend(new);
+        Ok(())
+    }
+
+    fn reveal_all(&self) -> Result<(), PersistError> {
+        if !self.all_revealed.load(Ordering::Acquire) {
+            self.inner.reveal_bulk_rows(None)?;
+            self.all_revealed.store(true, Ordering::Release);
+        }
+        Ok(())
     }
 }
 
@@ -938,6 +971,27 @@ impl PersistenceReader for BulkLoad {
         self.inner.document_history(id, snapshot)
     }
 
+    fn document_history_page(
+        &self,
+        id: &DocumentId,
+        snapshot: Timestamp,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Vec<DocumentLogEntry>, PersistError> {
+        self.inner
+            .document_history_page(id, snapshot, offset, limit)
+    }
+
+    fn load_documents_page(
+        &self,
+        range: TimestampRange,
+        filter: LogFilter<'_>,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Vec<DocumentLogEntry>, PersistError> {
+        self.inner.load_documents_page(range, filter, offset, limit)
+    }
+
     fn index_scan(
         &self,
         index_id: &IndexId,
@@ -945,6 +999,7 @@ impl PersistenceReader for BulkLoad {
         interval: &Interval,
         order: Order,
     ) -> Result<Vec<IndexScanRow>, PersistError> {
+        self.reveal([index_id])?;
         self.inner
             .index_scan(index_id, read_timestamp, interval, order)
     }
@@ -955,6 +1010,7 @@ impl PersistenceReader for BulkLoad {
         read_timestamp: Timestamp,
         intervals: &[Interval],
     ) -> Result<Vec<Vec<IndexScanRow>>, PersistError> {
+        self.reveal([index_id])?;
         self.inner
             .index_scan_ranges(index_id, read_timestamp, intervals)
     }
@@ -969,6 +1025,7 @@ impl PersistenceReader for BulkLoad {
         ranges: &[(IndexId, Interval)],
         limit: usize,
     ) -> Result<Vec<usize>, PersistError> {
+        self.reveal(ranges.iter().map(|(id, _)| id))?;
         self.inner.index_sizes(read_timestamp, ranges, limit)
     }
 
@@ -980,6 +1037,7 @@ impl PersistenceReader for BulkLoad {
         order: Order,
         limit: Option<usize>,
     ) -> Result<Vec<IndexScanEntry>, PersistError> {
+        self.reveal([index_id])?;
         self.inner
             .index_scan_ids(index_id, read_timestamp, interval, order, limit)
     }
@@ -991,6 +1049,7 @@ impl PersistenceReader for BulkLoad {
         interval: &Interval,
         limit: usize,
     ) -> Result<Option<(Vec<IndexScanEntry>, usize)>, PersistError> {
+        self.reveal([index_id])?;
         self.inner
             .index_scan_ids_counted(index_id, read_timestamp, interval, limit)
     }
@@ -1010,6 +1069,7 @@ impl PersistenceReader for BulkLoad {
         &self,
         range: TimestampRange,
     ) -> Result<Vec<PersistenceIndexEntry>, PersistError> {
+        self.reveal_all()?;
         self.inner.load_index_writes(range)
     }
 }
@@ -1032,8 +1092,9 @@ impl Persistence for BulkLoad {
         self.inner.pool_stats()
     }
 
+    /// Itself, so that every index read makes the held rows readable first.
     fn reader(&self) -> Arc<dyn PersistenceReader> {
-        self.inner.reader()
+        Arc::new(self.clone())
     }
 
     fn write(

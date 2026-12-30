@@ -12,6 +12,12 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
 
 ### Changed
 
+- **`refhir import` into SQLite keeps its rate as the database grows.** The import holds the
+  search index rows in a file beside the database, `<database>-bulk`, in the order they arrive.
+  At the end, it sorts them and writes them to the index in key order, then removes the file. It
+  moves the rows of an index earlier if the import reads that index. Before, each commit wrote
+  pages all over the index, and a large import was limited by the write IOPS of the disk. During
+  the import, the disk needs room for the held rows, about the size of the index.
 - **The benchmark data sets load with `refhir import` at every scale.** `prepare` in `bench/data`
   used the import only for scales M and L. It loaded S through the API, which took hours.
   `--import off` loads through the API.
