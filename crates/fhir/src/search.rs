@@ -11,7 +11,8 @@ use serde_json::{json, Value};
 use crate::catalog::{Catalog, ReferencePolicy, ResourceModel, SearchParam};
 use crate::error::FhirError;
 use crate::extract::{
-    date_sort_key, names_a_system, present_operand, Bound, Probe, ReferenceId, SearchKind, Sorting,
+    date_sort_key, names_a_system, present_operand, Bound, ElementCode, Probe, ReferenceId,
+    SearchKind, Sorting,
 };
 use crate::ops::decorate;
 use crate::resolve::TxHost;
@@ -3521,48 +3522,37 @@ fn text_matches(
     })
 }
 
-fn hierarchy_match(catalog: &Catalog, codes: &[String], modifier: &str, expected: &str) -> bool {
+fn hierarchy_match(
+    catalog: &Catalog,
+    codes: &[ElementCode],
+    modifier: &str,
+    expected: &str,
+) -> bool {
     let terms = catalog.terms();
+    let in_set = |found: &ElementCode| {
+        let (system, version) = (found.system.as_deref(), found.version.as_deref());
+        terms.finds(expected, system, version, &found.code)
+    };
+    // The system a code is in, and the code the query asks about there.
+    let (query_system, query_code) = token_parts(expected);
+    let asked = |found: &ElementCode| {
+        let system = found.system.as_deref().or(query_system)?.to_string();
+        Some((system, query_code?))
+    };
     match modifier {
-        "in" => codes
-            .iter()
-            .any(|token| in_set(terms, token, expected) == TermAnswer::Yes),
+        "in" => codes.iter().any(|found| in_set(found) == TermAnswer::Yes),
         // Only what is known to be outside the set: the search of a conditional delete, or of a
         // scope, has nowhere to say that it could not tell.
-        "not-in" => codes
-            .iter()
-            .all(|token| in_set(terms, token, expected) == TermAnswer::No),
-        "above" => codes.iter().any(|token| {
-            let (system, code) = token_parts(token);
-            let (query_system, query_code) = token_parts(expected);
-            let system = system.or(query_system);
-            match (system, code, query_code) {
-                (Some(system), Some(code), Some(query)) => {
-                    terms.subsumes(system, None, code, query)
-                }
-                _ => false,
-            }
+        "not-in" => codes.iter().all(|found| in_set(found) == TermAnswer::No),
+        "above" => codes.iter().any(|found| {
+            asked(found)
+                .is_some_and(|(system, query)| terms.subsumes(&system, None, &found.code, query))
         }),
-        "below" => codes.iter().any(|token| {
-            let (system, code) = token_parts(token);
-            let (query_system, query_code) = token_parts(expected);
-            let system = system.or(query_system);
-            match (system, code, query_code) {
-                (Some(system), Some(code), Some(query)) => {
-                    terms.subsumes(system, None, query, code)
-                }
-                _ => false,
-            }
+        "below" => codes.iter().any(|found| {
+            asked(found)
+                .is_some_and(|(system, query)| terms.subsumes(&system, None, query, &found.code))
         }),
         _ => false,
-    }
-}
-
-/// Whether the code of `token` is in the value set. No code is in none.
-fn in_set(terms: &refhir_validate::MemoryTerminology, token: &str, value_set: &str) -> TermAnswer {
-    match token_parts(token) {
-        (system, Some(code)) => terms.contains(value_set, system, code),
-        (_, None) => TermAnswer::No,
     }
 }
 

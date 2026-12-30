@@ -353,6 +353,59 @@ impl<P: Persistence + ConformanceStore + Clone + 'static> Host<P> {
         }
     }
 
+    /// A search by a value set judges the code of a record at the version it comes with, as
+    /// `$validate-code` does. One whose version is not installed is judged as one that comes with
+    /// none, so that no record is lost from both searches for it.
+    fn searches_by_the_version_of_a_code(&self) {
+        let (old, new, absent) = (Some("2026-01-05"), Some("2026-11-23"), Some("2025-01-01"));
+        let codes = [
+            (None, "a"),
+            (new, "a"),
+            (old, "a"),
+            (old, "gone"),
+            (absent, "a"),
+            (absent, "gone"),
+        ];
+        let ids = codes.map(|(version, code)| {
+            let mut coding = json!({"system": CODES, "code": code});
+            if let Some(version) = version {
+                coding["version"] = json!(version);
+            }
+            let record = json!({"resourceType": "Basic", "code": coding});
+            let written = self.ask("Basic/create", json!({"resource": record}));
+            said_id(&written.unwrap())
+        });
+        let old_set = format!("{PINNED}|2026-01-05");
+        for (value_set, members) in [
+            (OPEN, [true, true, true, true, true, false]),
+            (PINNED, [true, true, false, false, true, false]),
+            (&old_set, [true, false, true, true, true, true]),
+        ] {
+            let found = |modifier: &str| {
+                let mut args = json!({"_count": "1000"});
+                args[format!("code:{modifier}")] = json!(value_set);
+                let bundle = self.ask("Basic/search", args).unwrap();
+                let entries = bundle["entry"].as_array().unwrap().clone();
+                let found: Vec<String> = entries
+                    .iter()
+                    .map(|entry| said_id(&entry["resource"]))
+                    .collect();
+                ids.each_ref().map(|id| found.contains(id))
+            };
+            assert_eq!(found("in"), members, "in {value_set}");
+            assert_eq!(
+                found("not-in"),
+                members.map(|member| !member),
+                "{value_set}"
+            );
+            for ((version, code), member) in codes.into_iter().zip(members) {
+                if version != absent {
+                    assert_eq!(self.check(value_set, version, code).0, member);
+                }
+            }
+        }
+    }
+
     /// Both versions answer, each for itself, and the newest for a request that names none.
     fn answers_for_both(&self) {
         let found = |display: &str, version: &str| Ok((display.to_string(), version.to_string()));
@@ -451,6 +504,10 @@ impl<P: Persistence + ConformanceStore + Clone + 'static> Host<P> {
     }
 }
 
+fn said_id(resource: &Value) -> String {
+    resource["id"].as_str().unwrap().to_string()
+}
+
 fn said(answer: &Value, name: &str) -> String {
     answer["parameter"]
         .as_array()
@@ -476,6 +533,7 @@ where
     host.answers_for_both();
     host.records_are_held_to_their_versions(true);
     host.answers_for_the_version_of_a_value_set();
+    host.searches_by_the_version_of_a_code();
     host.restart();
     host.answers_for_both();
     host.records_are_held_to_their_versions(true);

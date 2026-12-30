@@ -499,6 +499,12 @@ A history of a resource, of a type, or of the server comes in pages, newest firs
 - **`:in`, `:not-in`, `:above` and `:below` read a code in its own system.** A coding of your own
   system is not in a value set because HL7 has the same code. A coding with no `system` is read as
   one of any system.
+- **`:in` and `:not-in` judge a code at the version it comes with**, the `version` of its `Coding`,
+  as `ValueSet/$validate-code` does. A code that a newer version dropped is still found by a value
+  set that names no version, when the record says the older one and it is installed. A value set that
+  includes one version does not have the codes of another that is installed. When the version of a
+  code is not installed, the search judges it as a code that comes with none, so the record is in one
+  of the two answers. `$validate-code` answers `not-found` there, because it can say so of a code.
 - **`Prefer: handling=lenient`** on a search `GET` asks the server to leave such a parameter out
   and run the search on the rest, as FHIR allows. The Bundle then holds an `OperationOutcome` entry
   with a warning for each parameter set aside. Its `search.mode` is `outcome`, and `total` does not

@@ -1783,6 +1783,28 @@ impl MemoryTerminology {
             .then(|| self.version_not_loaded(reference).message())
     }
 
+    /// Whether a search by `value_set` takes `code`, which comes with `version` of its system, for
+    /// one of its codes. This is [`Terminology::contains`], but for a code whose version cannot be
+    /// read, because it is not installed: that one is judged as a code that comes with none. A
+    /// validator can say that it did not check a code. A search could only leave the record out,
+    /// and R4 has the codes of a well-maintained system mean the same in each version of it.
+    pub fn finds(
+        &self,
+        value_set: &str,
+        system: Option<&str>,
+        version: Option<&str>,
+        code: &str,
+    ) -> TermAnswer {
+        let version = version.or_else(|| system.and_then(|system| split_system(system).1));
+        let system = system.map(canonical);
+        match self.standing(value_set, system, version, code) {
+            Err(why) if !why.is_out() && version.is_some() => {
+                self.contains(value_set, system, code)
+            }
+            standing => answer_of(standing),
+        }
+    }
+
     /// Why the value set `reference` names answers nothing about any code: it is not loaded, or
     /// not at the version named, or it cannot be expanded. `None` when it answers.
     pub fn unanswerable(&self, reference: &str) -> Option<String> {
@@ -2727,17 +2749,7 @@ impl MemoryTerminology {
 impl Terminology for MemoryTerminology {
     fn contains(&self, value_set: &str, system: Option<&str>, code: &str) -> TermAnswer {
         let version = system.and_then(|system| split_system(system).1);
-        match self.standing(value_set, system.map(canonical), version, code) {
-            Ok(standing) => match standing.membership {
-                Membership::In => TermAnswer::Yes,
-                Membership::Out => TermAnswer::No,
-                // A code missing from a sample says nothing about the system it was taken from,
-                // and `No` would have a `required` binding reject real codes.
-                Membership::NotListed => TermAnswer::Unknown,
-            },
-            Err(why) if why.is_out() => TermAnswer::No,
-            Err(_) => TermAnswer::Unknown,
-        }
+        answer_of(self.standing(value_set, system.map(canonical), version, code))
     }
 
     fn judge(
@@ -2886,6 +2898,20 @@ struct Standing<'a> {
     /// The system and version it was looked for at, when it came with a version.
     at: Option<(String, &'a str)>,
     membership: Membership,
+}
+
+fn answer_of(standing: Result<Standing<'_>, Unjudged>) -> TermAnswer {
+    match standing {
+        Ok(standing) => match standing.membership {
+            Membership::In => TermAnswer::Yes,
+            Membership::Out => TermAnswer::No,
+            // A code missing from a sample says nothing about the system it was taken from, and
+            // `No` would have a `required` binding reject real codes.
+            Membership::NotListed => TermAnswer::Unknown,
+        },
+        Err(why) if why.is_out() => TermAnswer::No,
+        Err(_) => TermAnswer::Unknown,
+    }
 }
 
 /// Why a code has no standing in a value set at the version it came with.

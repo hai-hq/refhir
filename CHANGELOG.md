@@ -53,6 +53,11 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   `:in` too, now has an `OperationOutcome` entry (`search.mode` `outcome`) in its Bundle, with a
   warning that says what is left out. A client that reads every entry as a match must skip it, as
   it does with `handling=lenient`. See [Search](docs/fhir-api.md#search).
+- **A search with `:in` or `:not-in` judges a code at the version it comes with**, as
+  `ValueSet/$validate-code` does. It ignored the `version` of a `Coding`. So `:in` did not find a
+  record with a code that a newer version of its system dropped, and found one coded in a version
+  that the value set does not include. A code whose version is not installed is judged as before, as
+  one that comes with none. See [Search](docs/fhir-api.md#search).
 - **`ValueSet/$expand` says which version of its code system each code is from**, in
   `expansion.contains.version`, and names each version it used in a `version` parameter of
   `expansion.parameter`. A code that a value set includes in two versions of its system is two
