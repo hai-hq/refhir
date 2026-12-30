@@ -102,6 +102,8 @@ impl Held {
             return Ok(());
         }
         let mut tx = client.transaction().map_err(definite)?;
+        tx.batch_execute("SET LOCAL statement_timeout = 0")
+            .map_err(definite)?;
         tx.execute(
             &format!(
                 "INSERT INTO indexes ({cols}{COLUMNS}) SELECT {vals}{COLUMNS} FROM {table} \
@@ -131,7 +133,7 @@ impl Held {
         let table = self.table();
         let mut tx = client.transaction().map_err(definite)?;
         tx.batch_execute(&format!(
-            "SET LOCAL work_mem = '256MB'; \
+            "SET LOCAL statement_timeout = 0; SET LOCAL work_mem = '256MB'; \
              INSERT INTO indexes ({cols}{COLUMNS}) SELECT {vals}{COLUMNS} FROM {table} \
              ORDER BY index_id, key, ts; \
              DROP TABLE {table};",
