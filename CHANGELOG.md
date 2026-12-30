@@ -10,6 +10,14 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
 
 ## [Unreleased]
 
+### Changed
+
+- **The benchmark data sets load with `refhir import` at every scale.** `prepare` in `bench/data`
+  used the import only for scales M and L. It loaded S through the API, which took hours.
+  `--import off` loads through the API.
+
+## [0.3.0] - 2026-12-30
+
 ### Added
 
 - **A read answers `304` for a version the client has.** `GET [type]/[id]`, or a version of it, with
@@ -315,6 +323,12 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   matched, although the same `GET` found the Patients. The same was true of `/Patient?active=true`.
   The scopes of the token that writes a Subscription were checked for the decoded criteria, and are
   now checked for exactly what is matched.
+- **A search in a new tenant on Postgres no longer takes minutes.** Until Postgres next counts the rows
+  of a table (`ANALYZE`), a tenant made since the last count is not in its statistics. Postgres then
+  expected it to have no rows, and could read everything the tenant had for each key a search wanted, or
+  a type's whole log for each record that was read. The statements that requests run most now plan for a
+  tenant of the average size, and the one behind a search reads each index once and looks each record up
+  by its id. Tenants that are counted get faster answers too. No setting or stored data changes.
 - **A write with `If-None-Match: *` does not replace a resource that is there.** The header, and a
   Bundle entry's `request.ifNoneMatch`, were ignored, so a client that asked to create a resource
   only if nothing had its id wrote over the one that did. Now such a `PUT` answers `412` and writes
@@ -408,6 +422,12 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   system must write `owner:identifier=u1`.** It works wherever `[system]|` does. A conditional create
   or update with `identifier=|abc` now finds the resource that is there. The index rows do not change.
   See [Search](docs/fhir-api.md#search).
+- **A search for a phone number finds it however it is written.** `Patient?phone=08031234567` missed a
+  number stored as `0803 123 4567`. A token search on a `ContactPoint` that is dialled (`phone`, `fax`,
+  `pager`, `sms`) now ignores spaces and punctuation, as R4 allows, also in a live query, through a
+  chain and with `:not`. It adds two index rows for each such number, which the same first start adds
+  for the resources that are stored. `RelatedPerson/$match` finds a carer by a number stored with
+  spaces. See [Search](docs/fhir-api.md#search).
 - **A full tenant refuses writes over `/sync` too.** A tenant over its `storage_bytes` limit refused
   REST writes with `507`, but took every write a `/sync` socket sent. Now such a mutation fails with
   a `too-costly` outcome, also on a socket that was open before. Reads and deletes go on. See
@@ -2093,7 +2113,8 @@ The first release. Everything below is new.
   Docker Compose cluster behind HAProxy, and an Inferno profile for SMART conformance runs.
 - `refhir --version`.
 
-[Unreleased]: https://github.com/hai-hq/refhir/compare/v0.2.1...HEAD
+[Unreleased]: https://github.com/hai-hq/refhir/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/hai-hq/refhir/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/hai-hq/refhir/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/hai-hq/refhir/compare/v0.1.2...v0.2.0
 [0.1.2]: https://github.com/hai-hq/refhir/compare/v0.1.1...v0.1.2

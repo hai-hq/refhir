@@ -3,8 +3,8 @@
 //	go run ./data manifest --dir sets/S           write manifest.json, manifest-d.json, and tenants/
 //	go run ./data manifest-d --dir sets/S         write manifest-d.json and the tenants' manifests
 //	go run ./data load --dir sets/S --url http://…   load a running server, and list what it refuses
-//	go run ./data prepare --dir sets/S            make the database files the suites start from
-//	go run ./data prepare --dir sets/M --import on  the same, loaded with `refhir import`
+//	go run ./data prepare --dir sets/S            make the database files the suites start from, with `refhir import`
+//	go run ./data prepare --dir sets/S --import off  the same, loaded through the API
 package main
 
 import (
@@ -41,7 +41,7 @@ func run(ctx context.Context, args []string) error {
 	threads := fs.Int("threads", 8, "connections to load with")
 	url := fs.String("url", "http://127.0.0.1:8080", "load: the server")
 	backends := fs.String("backends", "sqlite,postgres", "prepare: which databases to make")
-	importMode := fs.String("import", "auto", "prepare: on loads with `refhir import`, off through the API, auto with import for scales that start with M or L")
+	importMode := fs.String("import", "on", "prepare: on loads with `refhir import`, off through the API, auto with import for scales that start with M or L")
 	shared := target.Flags(fs)
 	_ = fs.Parse(args[1:])
 	if *dir == "" {

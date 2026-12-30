@@ -62,7 +62,8 @@ pub enum Sorting {
 /// The version of what `Extractor::keys` makes of a resource. Bump it when the keys change: a search
 /// index on disk that an older release wrote is then built again. (The database's own index rows
 /// are written again by a schema migration.)
-/// 1: 0.2.1 and before. 2: a token by its system alone, and a reference by its identifier.
+/// 1: 0.2.1 and before. 2: a token by its system alone, a phone number by its digits, and a reference
+/// by its identifier.
 pub(crate) const KEYS: u32 = 2;
 
 /// A bare id stands for at most this many resource types. A reference parameter that can point at
@@ -135,6 +136,9 @@ pub struct Extractor {
     targets: Vec<String>,
     /// `reads_world`, decided on the expression as written, before `specialize` drops operands.
     world: bool,
+    /// Whether this token parameter reads phone numbers, which are compared by their digits too
+    /// (`phone_query`).
+    phones: bool,
 }
 
 impl Extractor {
@@ -349,8 +353,17 @@ impl Extractor {
                 Probe::Scan
             }
             Source::MultipleBirth => Probe::Token(query),
-            Source::Path(_) => probe_kind(Some(self.kind), query),
+            Source::Path(_) => match self.digits(query) {
+                Some(digits) => Probe::Tokens(vec![query.to_string(), digits]),
+                None => probe_kind(Some(self.kind), query),
+            },
         }
+    }
+
+    /// The key of the phone numbers that `query` asks for however they are written, for a parameter
+    /// that reads phone numbers and a value that can be one.
+    fn digits(&self, query: &str) -> Option<String> {
+        self.phones.then(|| phone_query(query)).flatten()
     }
 
     /// Whether `value` can be read as a query value for this parameter, and if not, why.
@@ -393,8 +406,9 @@ impl Extractor {
     /// written from `path_strings`, which is the list of values `path_match` compares; a token key
     /// holds the whole token behind its length, and a string key the lowercased value followed by
     /// a NUL; so the range holds exactly the resources with a value equal to the token, or starting
-    /// with the lowercased prefix. A system alone (`[system]|`) and the identifier of a reference
-    /// (`identifier_range`) are texts of their own (`path_tokens`), keyed and compared the same way.
+    /// with the lowercased prefix. A system alone (`[system]|`), the digits of a phone number
+    /// (`phone_query`) and the identifier of a reference (`identifier_range`) are texts of their own
+    /// (`path_tokens`), keyed and compared the same way.
     /// (A bare id for a reference parameter selects several token ranges, one for each type it can
     /// point at. That holds only because `matches_op` reads the id as the same set of `Type/id`
     /// references: the probe and the matcher must expand it alike.)
@@ -941,7 +955,13 @@ impl Extractor {
                     .any(|wanted| self.names_a_reference(&values, wanted))
             }
             Source::Path(expr) => {
+                let digits: Vec<String> = expected
+                    .iter()
+                    .filter_map(|wanted| self.digits(wanted))
+                    .collect();
                 path_match(self.kind, expr, "eq", resource, expected, path_model, host)
+                    || (!digits.is_empty()
+                        && path_match(self.kind, expr, "eq", resource, &digits, path_model, host))
             }
             _ => expected
                 .iter()
@@ -997,7 +1017,18 @@ impl Extractor {
                     let values = path_strings(self.kind, expr, resource, path_model, host);
                     return self.names_a_reference(&values, expected) == (op == "eq");
                 }
-                path_match(self.kind, expr, op, resource, &[expected], path_model, host)
+                let as_written =
+                    path_match(self.kind, expr, op, resource, &[expected], path_model, host);
+                let Some(digits) = self.digits(expected) else {
+                    return as_written;
+                };
+                let by_digits =
+                    || path_match(self.kind, expr, op, resource, &[&digits], path_model, host);
+                match op {
+                    "eq" | "sw" => as_written || by_digits(),
+                    "ne" => as_written && by_digits(),
+                    _ => as_written,
+                }
             }
         }
     }
@@ -1087,6 +1118,7 @@ pub fn compile_parameter(
             source: Source::Near,
             targets: Vec::new(),
             world: true,
+            phones: false,
         });
     }
     let expr = refhir_fhirpath::parse(expression?).ok()?;
@@ -1096,6 +1128,7 @@ pub fn compile_parameter(
     Some(Extractor {
         kind,
         world: expr.depends_on_host(),
+        phones: kind == SearchKind::Token && reads_contact_points(&expr),
         source: Source::Path(expr),
         targets: target_types(parameter),
     })
@@ -1134,6 +1167,7 @@ fn builtin(code: &str, kind: SearchKind) -> Option<Extractor> {
         source,
         targets: Vec::new(),
         world: true,
+        phones: false,
     })
 }
 
@@ -1175,6 +1209,7 @@ fn compile_composite(
         source: Source::Composite { focus, parts },
         targets: Vec::new(),
         world,
+        phones: false,
     })
 }
 
@@ -1762,6 +1797,62 @@ fn push_no_system(codes: &mut Vec<String>, json: &Value) {
     );
 }
 
+/// Starts the key of a phone number read by its digits alone, apart from every value as it is written.
+const DIGITS_MARK: char = '\u{1}';
+
+/// The systems of a `ContactPoint` whose value is a number to dial. R4 requires a system beside a
+/// value (`cpt-2`), so an element with none is compared as written.
+const DIALLED: &[&str] = &["phone", "fax", "pager", "sms"];
+
+/// The digits of a phone number, without the spaces and punctuation it is written with: the digits
+/// of `+234 803-123-4567` are `2348031234567`. `None` for a text that is not only a number. What the
+/// number dials is not worked out: `0803 123 4567` has other digits, and is another number here.
+fn phone_digits(text: &str) -> Option<String> {
+    if text.chars().any(char::is_alphabetic) {
+        return None;
+    }
+    let digits: String = text.chars().filter(char::is_ascii_digit).collect();
+    (!digits.is_empty()).then_some(digits)
+}
+
+/// The key that `push_phones` gives the phone numbers `query` asks for: `[value]` in any of the
+/// systems that are dialled, or `[system]|[value]` in one. FHIR R4 (search, token) lets a server
+/// ignore punctuation in a `ContactPoint`.
+fn phone_query(query: &str) -> Option<String> {
+    match query.split_once('|') {
+        Some((system, value)) if DIALLED.contains(&system) => {
+            Some(format!("{DIGITS_MARK}{system}|{}", phone_digits(value)?))
+        }
+        Some(_) => None,
+        None => Some(format!("{DIGITS_MARK}{}", phone_digits(query)?)),
+    }
+}
+
+/// Adds the digits of a `ContactPoint` that is dialled, in any system and in its own.
+fn push_phones(tokens: &mut Vec<String>, json: &Value) {
+    let text = |name: &str| json.get(name).and_then(|item| item.as_str());
+    let (Some(system), Some(value)) = (text("system"), text("value")) else {
+        return;
+    };
+    if !DIALLED.contains(&system) {
+        return;
+    }
+    if let Some(digits) = phone_digits(value) {
+        tokens.push(format!("{DIGITS_MARK}{digits}"));
+        tokens.push(format!("{DIGITS_MARK}{system}|{digits}"));
+    }
+}
+
+/// Whether `expr` reads a `ContactPoint`: a `telecom`, or an element cast to one.
+fn reads_contact_points(expr: &Expr) -> bool {
+    let mut chains = Vec::new();
+    member_chains(expr, &mut chains);
+    chains.iter().any(|(chain, cast)| {
+        cast.as_deref() == Some("ContactPoint")
+            || chain.last().is_some_and(|member| member == "telecom")
+    })
+}
+
 /// Adds what a search with `:identifier` can ask of a reference: the value of its identifier in any
 /// system (`|value`), the value in its own (`system|value`), and the system alone (`system|`).
 fn push_identifier(tokens: &mut Vec<String>, identifier: &Value) {
@@ -1793,8 +1884,8 @@ fn identifier_query(query: &str) -> Cow<'_, str> {
 struct PathTokens {
     /// Its values, as `path_strings` gives them.
     values: Vec<String>,
-    /// What else has a key: the system alone for a token (`push_systems`), and the identifier for a
-    /// reference (`push_identifier`).
+    /// What else has a key: the system alone (`push_systems`) and the digits of a phone number
+    /// (`push_phones`) for a token, and the identifier for a reference (`push_identifier`).
     others: Vec<String>,
     /// The codes with no system (`push_no_system`), of the identifiers for a reference. They have no
     /// key of their own: the keys of the code in any system hold them, and a search checks each row.
@@ -1814,6 +1905,7 @@ fn path_tokens(
     let read = |tokens: &mut PathTokens, json: &Value| match kind {
         SearchKind::Token => {
             push_systems(&mut tokens.others, json);
+            push_phones(&mut tokens.others, json);
             push_no_system(&mut tokens.no_system, json);
         }
         SearchKind::Reference => {
@@ -1900,10 +1992,11 @@ fn path_match<S: AsRef<str>>(
             let no_system = |wanted| code_with_no_system(wanted).filter(|_| token);
             // The value asks for more of an element than its own text.
             let others = token
-                && expected
-                    .iter()
-                    .map(AsRef::as_ref)
-                    .any(|wanted| names_a_system(wanted) || no_system(wanted).is_some());
+                && expected.iter().map(AsRef::as_ref).any(|wanted| {
+                    names_a_system(wanted)
+                        || wanted.starts_with(DIGITS_MARK)
+                        || no_system(wanted).is_some()
+                });
             let mut read = if others {
                 path_tokens(kind, expr, resource, path_model, host)
             } else {

@@ -14,7 +14,11 @@
 //!
 //! The statements a request runs most use the `_at` helpers instead: the id is bound as the last
 //! parameter ([`Scope::param`]), so every tenant runs the same text and a connection of a shared
-//! pool prepares it once, not once for each tenant.
+//! pool prepares it once, not once for each tenant. They compare with `(SELECT $n)` and not `$n`:
+//! Postgres then plans for a tenant of the average size, and not for the one it has. It would look the
+//! id up in its statistics, and a tenant made since the last `ANALYZE` is not there, so it would
+//! expect no rows, find every index as good as any other, and could read all the tenant has for each
+//! key a search wants.
 
 /// The tenant a [`PostgresPersistence`](crate::PostgresPersistence) reads and writes as.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -100,27 +104,29 @@ impl Scope {
         }
     }
 
-    /// [`Scope::and`] with the id bound as parameter `n`: `instance_id = $4 AND `.
+    /// [`Scope::and`] with the id bound as parameter `n`: `instance_id = (SELECT $4::int4) AND `.
     pub(crate) fn and_at(self, n: usize) -> String {
         match self {
             Scope::Classic => String::new(),
-            Scope::Tenant(_) => format!("instance_id = ${n} AND "),
+            Scope::Tenant(_) => format!("instance_id = (SELECT ${n}::int4) AND "),
         }
     }
 
-    /// [`Scope::and_in`] with the id bound as parameter `n`: `A.instance_id = $4 AND `.
+    /// [`Scope::and_in`] with the id bound as parameter `n`:
+    /// `A.instance_id = (SELECT $4::int4) AND `.
     pub(crate) fn and_in_at(self, alias: &str, n: usize) -> String {
         match self {
             Scope::Classic => String::new(),
-            Scope::Tenant(_) => format!("{alias}.instance_id = ${n} AND "),
+            Scope::Tenant(_) => format!("{alias}.instance_id = (SELECT ${n}::int4) AND "),
         }
     }
 
-    /// [`Scope::where_only`] with the id bound as parameter `n`: ` WHERE instance_id = $2`.
+    /// [`Scope::where_only`] with the id bound as parameter `n`:
+    /// ` WHERE instance_id = (SELECT $2::int4)`.
     pub(crate) fn where_at(self, n: usize) -> String {
         match self {
             Scope::Classic => String::new(),
-            Scope::Tenant(_) => format!(" WHERE instance_id = ${n}"),
+            Scope::Tenant(_) => format!(" WHERE instance_id = (SELECT ${n}::int4)"),
         }
     }
 
@@ -180,9 +186,12 @@ mod tests {
         let tenant = Scope::Tenant(7);
         assert_eq!(tenant.param(), Some(&7));
         assert_eq!(tenant.vals_at(7), "$7::int4, ");
-        assert_eq!(tenant.and_at(4), "instance_id = $4 AND ");
-        assert_eq!(tenant.and_in_at("B", 4), "B.instance_id = $4 AND ");
-        assert_eq!(tenant.where_at(2), " WHERE instance_id = $2");
+        assert_eq!(tenant.and_at(4), "instance_id = (SELECT $4::int4) AND ");
+        assert_eq!(
+            tenant.and_in_at("B", 4),
+            "B.instance_id = (SELECT $4::int4) AND "
+        );
+        assert_eq!(tenant.where_at(2), " WHERE instance_id = (SELECT $2::int4)");
         assert_eq!(Scope::Tenant(3).and_at(4), tenant.and_at(4));
         let classic = Scope::Classic;
         assert_eq!(classic.param(), None);

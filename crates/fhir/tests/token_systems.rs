@@ -1,11 +1,13 @@
 //! A token search that names a system and no code (`identifier=[system]|`) finds every element of
 //! that system, whatever its code, and one that names a code and no system (`identifier=|[code]`)
-//! finds the elements with that code that have no system, on SQLite and on Postgres.
+//! finds the elements with that code that have no system, on SQLite and on Postgres. A search for a
+//! phone number finds it however it is written.
 //!
 //! FHIR R4, search, token: "`[parameter]=[system]|`: any element where the value of `[system]`
-//! matches the system property of the Identifier or Coding", and "`[parameter]=|[code]`: any element
+//! matches the system property of the Identifier or Coding", "`[parameter]=|[code]`: any element
 //! where the value of `[code]` matches a Coding.code or Identifier.value, and the Coding/Identifier
-//! has no system property". Each expected answer is worked out by hand from the data below.
+//! has no system property", and a token search on a ContactPoint "may use special handling, such as
+//! ignoring punctuation". Each expected answer is worked out by hand from the data below.
 //!
 //! The Postgres test runs against the server named by `REFHIR_TEST_POSTGRES_URL`. It is skipped
 //! when that is not set, and fails when `REFHIR_REQUIRE_POSTGRES` is.
@@ -29,6 +31,11 @@ fn task(id: &str, owner: Value) -> Value {
 
 fn practitioner(id: &str, identifier: Value) -> Value {
     json!({"resourceType": "Practitioner", "id": id, "identifier": identifier})
+}
+
+fn relative(id: &str, telecom: Value) -> Value {
+    json!({"resourceType": "RelatedPerson", "id": id, "patient": {"reference": "Patient/p-phone"},
+        "telecom": telecom})
 }
 
 fn observation(id: &str, codes: Value, value: f64) -> Value {
@@ -75,6 +82,38 @@ fn fixture() -> Vec<Value> {
         json!({"resourceType": "Patient", "id": "p-plain", "gender": "female",
             "identifier": [{"value": "P9"}],
             "generalPractitioner": [{"reference": "Practitioner/plain"}]}),
+        // One phone number written four ways, another number, and what is not a phone number.
+        relative(
+            "r-spaces",
+            json!([{"system": "phone", "value": "0803 123 4567"}]),
+        ),
+        relative(
+            "r-marks",
+            json!([{"system": "email", "value": "a@example.org"},
+                {"system": "phone", "value": "(0803) 123-4567"}]),
+        ),
+        relative(
+            "r-plain",
+            json!([{"system": "sms", "value": "08031234567"}]),
+        ),
+        relative(
+            "r-code",
+            json!([{"system": "phone", "value": "+234 803 123 4567"}]),
+        ),
+        relative(
+            "r-other",
+            json!([{"system": "phone", "value": "0803 123 4568"}]),
+        ),
+        relative(
+            "r-words",
+            json!([{"system": "phone", "value": "0803 123 4567 after 5"}]),
+        ),
+        relative(
+            "r-url",
+            json!([{"system": "url", "value": "0803-123-4567"}]),
+        ),
+        json!({"resourceType": "Communication", "id": "c-spaces", "status": "completed",
+            "sender": {"reference": "RelatedPerson/r-spaces"}}),
         // Coding.
         json!({"resourceType": "Encounter", "id": "e-act", "status": "planned",
             "class": {"system": ACT, "code": "AMB"}}),
@@ -280,6 +319,56 @@ const CASES: &[Case] = &[
     ("Patient", &[("telecom", "|a@example.org")], &[]),
     // A `code` has the system of its value set, though the resource does not write it.
     ("Patient", &[("gender", "|female")], &[]),
+    // A phone number is its digits, and any other token is what is written.
+    (
+        "RelatedPerson",
+        &[("phone", "08031234567")],
+        &["r-marks", "r-spaces"],
+    ),
+    (
+        "RelatedPerson",
+        &[("telecom", "0803-123 4567")],
+        &["r-marks", "r-plain", "r-spaces"],
+    ),
+    (
+        "RelatedPerson",
+        &[("telecom", "phone|08031234567")],
+        &["r-marks", "r-spaces"],
+    ),
+    // A `+` that a query string turned into a space.
+    ("RelatedPerson", &[("phone", " 2348031234567")], &["r-code"]),
+    (
+        "RelatedPerson",
+        &[("phone", "+2348031234567,08031234568")],
+        &["r-code", "r-other"],
+    ),
+    (
+        "RelatedPerson",
+        &[("phone:not", "08031234567")],
+        &["r-code", "r-other", "r-plain", "r-url", "r-words"],
+    ),
+    (
+        "RelatedPerson",
+        &[("_filter", "phone ne 08031234567")],
+        &["r-code", "r-other", "r-plain", "r-url", "r-words"],
+    ),
+    ("RelatedPerson", &[("phone", "0803123456")], &[]),
+    (
+        "RelatedPerson",
+        &[("phone", "0803 123 4567 after 5")],
+        &["r-words"],
+    ),
+    ("RelatedPerson", &[("telecom", "url|08031234567")], &[]),
+    (
+        "RelatedPerson",
+        &[("telecom", "url|0803-123-4567")],
+        &["r-url"],
+    ),
+    (
+        "Communication",
+        &[("sender:RelatedPerson.phone", "08031234567")],
+        &["c-spaces"],
+    ),
     (
         "Encounter",
         &[("class", "http://terminology.hl7.org/CodeSystem/v3-ActCode|")],

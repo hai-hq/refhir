@@ -365,6 +365,12 @@ A history of a resource, of a type, or of the server comes in pages, newest firs
   `data-absent-reason`, has no value to search. `birthdate:missing=true` finds it, as R4 says, and
   no date does. In FHIRPath the element exists: `birthDate.exists()` is true, `birthDate.hasValue()`
   is false, and a comparison with it is empty.
+- **A phone number is found however it is written.** `Patient?phone=08031234567` finds
+  `0803 123 4567` and `(0803) 123-4567`: a token search on a `ContactPoint` whose system is `phone`,
+  `fax`, `pager` or `sms` ignores spaces and punctuation, the `+` too, in the query and in what is
+  stored. `telecom=phone|08031234567` keeps to one system. What a number dials is not worked out, so
+  `0803 123 4567` is not `+234 803 123 4567` here; [`$match`](#finding-a-patient-patientmatch) compares that. A value
+  with letters in it, an email address and a URL are compared as written.
 - Giving a parameter twice is AND (`date=ge2026-01-01&date=lt2026-02-01`) in a query string, in the
   URL of a Bundle entry, and in Subscription criteria. Each occurrence is judged against the
   resource on its own. So a resource that repeats an element can satisfy both with different
@@ -1120,14 +1126,12 @@ compares them. So `0803 123 4567` is `+234 803 123 4567`, and `Okafor Ada` is `a
 A RelatedPerson with `active` false is never returned. Nothing replaces a RelatedPerson, so there
 are no `replaced-record` entries. The audit trail records it as an operation on `RelatedPerson`.
 
-How candidates are found: by identifier, by name, and by the phone number and email address. The
-number and address are searched as the request wrote them. A number is also searched in the forms
-it is usually stored in (`+2348031234567`,
-`2348031234567`, `08031234567`, `8031234567`). A number stored with spaces or dashes is found
-through the name, which has to be the same anyway for a match. A name is looked for as written
-and word by word, by prefix. The search does not fold accents, but the comparison does. So a
-RelatedPerson whose name differs from the request only in accents, and whose number is stored with
-spaces, is not found. A word of fewer than 3 characters (an initial) is compared but not searched
+How candidates are found: by identifier, by name, by the email address as the request wrote it, and
+by the phone number in the forms a number is usually stored in (`2348031234567`, `08031234567`,
+`8031234567`, `23408031234567`), whatever spaces and punctuation it is stored with. A name is looked
+for as written and word by word, by prefix, and the search does not fold accents (the comparison
+does): a RelatedPerson whose name differs from the request only in accents is found by its number.
+A word of fewer than 3 characters (an initial) is compared but not searched
 for, because it would read every name that begins with it. An email address is searched for as
 written and in lower case. The search is case-sensitive, so an address stored in another case is
 found through the name. A request with more than 50 name strings and words is a `400`. More than

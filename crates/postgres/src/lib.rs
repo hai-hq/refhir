@@ -763,7 +763,12 @@ impl PersistenceReader for PostgresPersistence {
                 Some(_) => (" AND key < $4", 5),
                 None => ("", 4),
             };
-            let sql = self.scan_sql(&format!("key >= $3{upper}"), order_sql(order), tenant);
+            let sql = sql_index_scan(
+                self.scope,
+                &format!("key >= $3{upper}"),
+                order_sql(order),
+                tenant,
+            );
             let ts = i64_ts(read_timestamp)?;
             let id = index_id.as_bytes();
             let mut params: Vec<&(dyn ToSql + Sync)> = vec![&id, &ts, &interval.start];
@@ -827,8 +832,12 @@ impl PersistenceReader for PostgresPersistence {
                         None => arms.push(format!("key >= ${start}")),
                     }
                 }
-                let sql =
-                    self.scan_sql(&format!("({})", arms.join(" OR ")), "ASC", params.len() + 1);
+                let sql = sql_index_scan(
+                    self.scope,
+                    &format!("({})", arms.join(" OR ")),
+                    "ASC",
+                    params.len() + 1,
+                );
                 let params = with_tenant(params, &self.scope);
                 let mut guard = self.inner.lock()?;
                 let statement = match guard.ranges.get(&sql) {
@@ -1099,45 +1108,6 @@ impl PostgresPersistence {
                 start = resume;
             }
         })
-    }
-
-    /// The statement behind `index_scan`: the live document of each key of an index at a read
-    /// timestamp, the keys picked by `key_filter` (`$1` is the index, `$2` the read timestamp, and
-    /// the filter's own parameters follow, then the tenant as `$tenant`), in key order.
-    fn scan_sql(&self, key_filter: &str, ord: &str, tenant: usize) -> String {
-        // Every table the statement reads carries the tenant, so a join cannot pick up a row
-        // of another tenant that happens to share an index id, key, table id or document id.
-        let (on_a, on_b, on_c, on_d) = (
-            self.scope.and_at(tenant),
-            self.scope.and_in_at("B", tenant),
-            self.scope.and_in_at("C", tenant),
-            self.scope.and_in_at("D", tenant),
-        );
-        format!(
-            r#"
-SELECT B.key, C.ts, B.document_id, C.table_id, C.json_value, C.prev_ts
-FROM (
-    SELECT index_id, key, MAX(ts) as max_ts
-    FROM indexes
-    WHERE {on_a}index_id = $1 AND ts <= $2 AND {key_filter}
-    GROUP BY index_id, key
-) A
-JOIN indexes B
-  ON {on_b}B.deleted = 0
- AND A.index_id = B.index_id
- AND A.key = B.key
- AND A.max_ts = B.ts
-JOIN documents C
-  ON {on_c}C.table_id = B.table_id
- AND C.id = B.document_id
- AND C.deleted = 0
- AND C.ts = (
-    SELECT MAX(D.ts) FROM documents D
-    WHERE {on_d}D.table_id = B.table_id AND D.id = B.document_id AND D.ts <= $2
- )
-ORDER BY B.key {ord}
-"#
-        )
     }
 
     fn one(
@@ -2232,6 +2202,39 @@ fn insert_indexes(scope: Scope, overwrite: bool, first: usize, tenant: usize) ->
         ));
     }
     sql
+}
+
+/// The statement behind `index_scan` and `index_scan_ranges`: the live document of each key of an
+/// index at a read timestamp, the keys picked by `key_filter` (`$1` is the index, `$2` the read
+/// timestamp, and the filter's own parameters follow, then the tenant as `$tenant`), in key order.
+///
+/// It takes the latest row of each key in one read in key order, and looks up the latest revision
+/// of each document by its id. Nothing is joined on a timestamp, so no size that Postgres guesses
+/// wrong makes it read all that the tenant has for every key.
+fn sql_index_scan(scope: Scope, key_filter: &str, ord: &str, tenant: usize) -> String {
+    // Both tables carry the tenant, so a lookup cannot pick up a row of another tenant that
+    // happens to share an index id, key, table id or document id.
+    let (on_index, on_document) = (scope.and_at(tenant), scope.and_in_at("D", tenant));
+    format!(
+        r#"
+SELECT B.key, C.ts, B.document_id, C.table_id, C.json_value, C.prev_ts
+FROM (
+    SELECT DISTINCT ON (key) key, deleted, table_id, document_id
+    FROM indexes
+    WHERE {on_index}index_id = $1 AND ts <= $2 AND {key_filter}
+    ORDER BY key {ord}, ts DESC
+) B
+CROSS JOIN LATERAL (
+    SELECT D.ts, D.table_id, D.json_value, D.prev_ts, D.deleted
+    FROM documents D
+    WHERE {on_document}D.table_id = B.table_id AND D.id = B.document_id AND D.ts <= $2
+    ORDER BY D.ts DESC
+    LIMIT 1
+) C
+WHERE B.deleted = 0 AND C.deleted = 0
+ORDER BY B.key {ord}
+"#
+    )
 }
 
 /// The rows of index `$1` from key `$3` (to `$4` when `bounded`) at or before timestamp `$2`, in
