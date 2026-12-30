@@ -9274,6 +9274,70 @@ fn a_value_set_that_an_older_release_read_as_a_union_is_corrected_at_the_next_st
     assert!(!harness.catalog.read().unwrap().expansions_stale());
 }
 
+#[test]
+fn an_expansion_an_older_release_stored_is_dropped_at_the_next_start_where_it_is_now_refused() {
+    // `without` excludes a value set of a whole system of which the package holds only a sample,
+    // and lists a code that the sample lacks. Up to rules 4 that code was stored as if the
+    // exclude had been weighed.
+    let system = "http://example.org/sampled";
+    let url = |id: &str| format!("http://example.org/ValueSet/{id}");
+    let dir = dep_package("example.sampled", "1.0.0", &[]);
+    let write = |file: &str, resource: Value| {
+        std::fs::write(dir.join(file), resource.to_string()).unwrap();
+    };
+    write(
+        "CodeSystem-sampled.json",
+        json!({"resourceType": "CodeSystem", "url": system, "status": "active",
+               "content": "example", "concept": [{"code": "a"}]}),
+    );
+    write(
+        "ValueSet-whole.json",
+        json!({"resourceType": "ValueSet", "url": url("whole"), "status": "active",
+               "compose": {"include": [{"system": system}]}}),
+    );
+    write(
+        "ValueSet-without.json",
+        json!({"resourceType": "ValueSet", "url": url("without"), "status": "active",
+               "compose": {"include": [{"system": system,
+                                        "concept": [{"code": "a"}, {"code": "z"}]}],
+                           "exclude": [{"valueSet": [url("whole")]}]}}),
+    );
+    let harness = empty();
+    install_package_dir(&harness.store, &harness.db, &harness.catalog, &dir).unwrap();
+    let whole = stored_rows(&harness, &url("whole"));
+    assert_eq!(whole.len(), 1);
+    assert!(stored_rows(&harness, &url("without")).is_empty());
+    let older = json!({"url": url("without"), "systems": [{"url": system, "version": ""}],
+                       "contains": [{"system": system, "code": "z"}], "rules": 4,
+                       "status": "active"});
+    harness
+        .store
+        .apply_expansions(&[refhir_persistence::ExpansionChange {
+            package_id: whole[0].package_id,
+            url: url("without"),
+            json: Some(older.to_string()),
+        }])
+        .unwrap();
+
+    publish(&harness.store, &harness.catalog).unwrap();
+    assert!(harness.catalog.read().unwrap().expansions_stale());
+    repair_conformance(&harness.store, &harness.db, &harness.catalog).unwrap();
+    assert!(stored_rows(&harness, &url("without")).is_empty());
+    assert_eq!(
+        stored_rows(&harness, &url("whole"))[0].json,
+        whole[0].json,
+        "the sample itself is stored as it was"
+    );
+    unprocessable(run_op(
+        &harness,
+        "ValueSet/$expand",
+        &json!({"url": url("without")}),
+    ));
+    assert!(!harness.catalog.read().unwrap().expansions_stale());
+    publish(&harness.store, &harness.catalog).unwrap();
+    assert!(!harness.catalog.read().unwrap().expansions_stale());
+}
+
 /// A package of value sets that include a code system it does not carry (one of them through
 /// another value set), and a package of that code system.
 fn waiting_packages() -> (PathBuf, PathBuf) {

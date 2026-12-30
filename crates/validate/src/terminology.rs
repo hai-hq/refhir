@@ -451,9 +451,9 @@ struct Expansion {
     /// The `status` of the value set definition it was expanded from, which R4 requires of the
     /// ValueSet an expansion is returned in.
     status: Option<String>,
-    /// Whether a definition of the value set combines conditions (see [`combines_conditions`]),
-    /// which says the rules its document is made under (see [`EXPANSION_RULES`]).
-    combined: bool,
+    /// Whether a definition of the value set needs the latest rules (see [`needs_latest_rules`]),
+    /// which its document then says it was made under (see [`EXPANSION_RULES`]).
+    latest_rules: bool,
 }
 
 impl Expansion {
@@ -1126,8 +1126,8 @@ pub struct TerminologyBuilder {
 /// the definition is held as text, and only the few that cannot be expanded are parsed again.
 struct Held {
     version: Option<String>,
-    /// See [`combines_conditions`].
-    combines: bool,
+    /// See [`needs_latest_rules`].
+    latest_rules: bool,
     references: BTreeSet<String>,
     text: Text,
 }
@@ -1251,7 +1251,7 @@ impl TerminologyBuilder {
                 .get("version")
                 .and_then(|value| value.as_str())
                 .map(str::to_string),
-            combines: combines_conditions(&value_set),
+            latest_rules: needs_latest_rules(&value_set),
             references: compose_references(&value_set),
             text: Text::Inline(value_set.to_string()),
         };
@@ -1272,7 +1272,7 @@ impl TerminologyBuilder {
                 .get("version")
                 .and_then(|value| value.as_str())
                 .map(str::to_string),
-            combines: combines_conditions(value_set),
+            latest_rules: needs_latest_rules(value_set),
             references: compose_references(value_set),
             text: Text::Stored(key.to_string()),
         };
@@ -1290,18 +1290,18 @@ impl TerminologyBuilder {
     /// now (see [`EXPANSION_RULES`]). The value sets are added first: the rules of one depend on
     /// its definition.
     pub fn expansion_is_current(&self, scope: Scope, document: &Json) -> bool {
-        let combines = || {
+        let needs_latest = || {
             let url = document.get("url").and_then(|value| value.as_str());
             url.and_then(|url| self.held.get(canonical(url)))
                 .is_some_and(|definitions| {
                     definitions
                         .iter()
-                        .any(|(owner, definition)| *owner == scope && definition.combines)
+                        .any(|(owner, definition)| *owner == scope && definition.latest_rules)
                 })
         };
         match document.get("rules").and_then(|rules| rules.as_u64()) {
             Some(rules) if rules == u64::from(EXPANSION_RULES) => true,
-            Some(rules) if rules == u64::from(UNCOMBINED_RULES) => !combines(),
+            Some(rules) if rules == u64::from(EARLIER_RULES) => !needs_latest(),
             _ => false,
         }
     }
@@ -1550,9 +1550,9 @@ impl MemoryTerminology {
                 // The document is stored for the package whose definition is in use, though the
                 // expansion can be of another's when that one cannot be expanded. It says the
                 // rules of either, or every start would find it out of date.
-                expansion.combined |= definitions
+                expansion.latest_rules |= definitions
                     .iter()
-                    .any(|(_, definition)| combines_conditions(definition));
+                    .any(|(_, definition)| needs_latest_rules(definition));
                 expanded.push((url.clone(), expansion));
             }
         }
@@ -3497,7 +3497,7 @@ impl Expander<'_> {
         self.stack.pop();
         if let Ok(expansion) = &mut expansion {
             expansion.scope = Some(owner);
-            expansion.combined = combines_conditions(&value_set);
+            expansion.latest_rules = needs_latest_rules(&value_set);
             expansion.status = value_set
                 .get("status")
                 .and_then(|value| value.as_str())
@@ -3544,6 +3544,7 @@ fn expand_value_set(
         .pointer("/compose/exclude")
         .and_then(|value| value.as_array())
     {
+        let mut samples = Vec::new();
         for (index, item) in exclude.iter().enumerate() {
             let at = IncludeAt {
                 value_set: url.to_string(),
@@ -3558,8 +3559,18 @@ fn expand_value_set(
                         expansion.inactive_codes.remove(code);
                         expansion.by_version.remove(code);
                     }
+                    if !excluded.incomplete.is_empty() {
+                        samples.push((at, excluded.incomplete));
+                    }
                 }
                 Err(more) => failures.extend(more),
+            }
+        }
+        // Judged once every exclude has removed what it lists, so that their order says nothing,
+        // and only of an expansion that has all its includes.
+        if failures.is_empty() {
+            for (at, incomplete) in &samples {
+                failures.extend(left_undecided(expander, at, &expansion, incomplete));
             }
         }
     }
@@ -3568,6 +3579,43 @@ fn expand_value_set(
     } else {
         Err(failures)
     }
+}
+
+/// Why an exclude whose value set holds only a sample of a code system leaves an expansion that
+/// cannot be told: `expansion`, what is left after every exclude, still lists a code of the
+/// system, or holds only a sample of it itself, and the value set may have that code or not. The
+/// code would be offered though it is excluded, or be missing from a list that looks whole. Where
+/// nothing of the system is left there is nothing to tell, and the expansion is right as it is.
+fn left_undecided(
+    expander: &Expander<'_>,
+    at: &IncludeAt,
+    expansion: &Expansion,
+    incomplete: &BTreeMap<(String, String), String>,
+) -> Failures {
+    let undecided = |system: &str| {
+        let listed = expansion.codes.keys().map(|(listed, _)| listed);
+        let sampled = expansion.incomplete.keys().map(|(sampled, _)| sampled);
+        listed.chain(sampled).any(|left| left == system)
+    };
+    incomplete
+        .iter()
+        .filter(|((system, _), _)| undecided(system))
+        .map(|((system, version), content)| {
+            let version = Some(version.as_str()).filter(|version| !version.is_empty());
+            // A sample that a value set includes whole holds at least one concept.
+            let concepts = expander
+                .resolve(system, version)
+                .map_or(1, |(_, index)| index.codes.len());
+            ExpansionFailure::SystemIncomplete {
+                at: at.clone(),
+                system: system.clone(),
+                version: version.map(str::to_string),
+                content: content.clone(),
+                concepts,
+                filter: None,
+            }
+        })
+        .collect()
 }
 
 fn describe_filters(filters: &[Json]) -> String {
@@ -3703,21 +3751,21 @@ fn nested_value_sets(include: &Json) -> impl Iterator<Item = &str> {
         .filter_map(|item| item.as_str())
 }
 
-/// Whether an include or exclude of a value set names a value set beside another condition: a
-/// code system, or another value set. (One that comes with its expansion is not made from them.)
-fn combines_conditions(value_set: &Json) -> bool {
-    !value_set
-        .pointer("/expansion/contains")
-        .is_some_and(Json::is_array)
-        && ["/compose/include", "/compose/exclude"]
-            .into_iter()
-            .filter_map(|section| value_set.pointer(section)?.as_array())
-            .flatten()
-            .any(|include| {
-                let selects = include.get("system").is_some() || include.get("concept").is_some();
-                let nested = nested_value_sets(include).count();
-                nested > 1 || (nested == 1 && selects)
-            })
+/// Whether [`EXPANSION_RULES`] can read a value set differently from [`EARLIER_RULES`]: an include
+/// names a value set beside another condition (a code system, or another value set), or an exclude
+/// names any. (One that comes with its expansion is not made from them.)
+fn needs_latest_rules(value_set: &Json) -> bool {
+    let section = |name: &str| {
+        let entries = value_set.pointer(name).and_then(Json::as_array);
+        entries.into_iter().flatten()
+    };
+    let inline = value_set.pointer("/expansion/contains");
+    !inline.is_some_and(Json::is_array)
+        && (section("/compose/include").any(|include| {
+            let selects = include.get("system").is_some() || include.get("concept").is_some();
+            let nested = nested_value_sets(include).count();
+            nested > 1 || (nested == 1 && selects)
+        }) || section("/compose/exclude").any(|exclude| nested_value_sets(exclude).count() > 0))
 }
 
 /// The codes an include (or exclude) with a system selects, and the value sets that each of them
@@ -4657,7 +4705,7 @@ fn expansion_from_document(document: &Json) -> Option<(String, Expansion)> {
     let url = document.get("url").and_then(|value| value.as_str())?;
     let rules = document.get("rules").and_then(|rules| rules.as_u64());
     let mut expansion = Expansion {
-        combined: rules == Some(u64::from(EXPANSION_RULES)),
+        latest_rules: rules == Some(u64::from(EXPANSION_RULES)),
         status: document
             .get("status")
             .and_then(|value| value.as_str())
@@ -4718,13 +4766,15 @@ fn expansion_from_document(document: &Json) -> Option<(String, Expansion)> {
 /// and not all.)
 ///
 /// 5 reads an include or exclude that names a value set beside another condition as R4 does: a
-/// code meets all of them. No other value set is changed by it, and the document of one still says
-/// 4 ([`UNCOMBINED_RULES`]). A rebuild then gives it back exactly as it was, so tenants that share
-/// the expansions of a package go on sharing them, and each stores only the few that changed.
+/// code meets all of them. And it refuses a value set when an exclude names one that holds only a
+/// sample of a code system, and that leaves a code undecided. No other value set is changed by it
+/// (see [`needs_latest_rules`]), and the document of one still says 4 ([`EARLIER_RULES`]). A
+/// rebuild then gives it back exactly as it was, so tenants that share the expansions of a package
+/// go on sharing them, and each stores only the few that changed.
 pub const EXPANSION_RULES: u32 = 5;
 
-/// The rules that still hold for a value set that does not combine conditions.
-const UNCOMBINED_RULES: u32 = 4;
+/// The rules that still hold for a value set that the latest ones read as before.
+const EARLIER_RULES: u32 = 4;
 
 fn expansion_document(url: &str, expansion: &Expansion) -> Json {
     let systems: Vec<Json> = expansion
@@ -4737,10 +4787,10 @@ fn expansion_document(url: &str, expansion: &Expansion) -> Json {
         .entries()
         .map(|entry| entry.json(entry.version))
         .collect();
-    let rules = if expansion.combined {
+    let rules = if expansion.latest_rules {
         EXPANSION_RULES
     } else {
-        UNCOMBINED_RULES
+        EARLIER_RULES
     };
     let mut document =
         json!({"url": url, "systems": systems, "contains": contains, "rules": rules});
@@ -7108,6 +7158,7 @@ mod tests {
     #[test]
     fn stored_expansions_say_which_rules_they_were_made_under() {
         const NARROWED: &str = "http://example.org/narrowed";
+        const WITHOUT: &str = "http://example.org/without";
         let system = versioned_system(SYS, "1", &["a"]);
         let set = versioned_set(SET, "1", SYS);
         let narrowed = |system: &str| {
@@ -7147,6 +7198,13 @@ mod tests {
             }
         }
         assert!(!current(&all, 1, &at(&documents[0], json!(4))));
+        // Nor one whose exclude names a value set, which they may refuse.
+        let without = json!({"include": [{"system": SYS}], "exclude": [{"valueSet": [SET]}]});
+        let mut excluding = all.clone();
+        excluding.extend(package(1, vec![value_set(WITHOUT, without)]));
+        let document = json!({"url": WITHOUT, "contains": []});
+        assert!(current(&excluding, 1, &at(&document, json!(5))));
+        assert!(!current(&excluding, 1, &at(&document, json!(4))));
 
         // The definition in use cannot be expanded, and an older one answers for it. What a
         // rebuild stores under the package in use is current, or every start would rebuild.
@@ -7965,6 +8023,91 @@ mod tests {
             .why_not_expanded(url)
             .unwrap();
         assert_eq!(failures[0].reason(), "code-system-incomplete");
+    }
+
+    #[test]
+    fn an_exclude_that_holds_only_a_sample_of_a_system_is_refused_where_it_leaves_a_code_undecided()
+    {
+        const S: &str = "http://example.org/s";
+        const FULL: &str = "http://example.org/full";
+        let named = |id: &str| json!({"valueSet": [format!("http://example.org/{id}")]});
+        let codes = |codes: &[&str]| {
+            let concepts: Vec<_> = codes.iter().map(|code| json!({"code": code})).collect();
+            json!({"system": S, "concept": concepts})
+        };
+        let resources = vec![
+            code_system(S, "example", &["a", "b"]),
+            code_system(FULL, "complete", &["x"]),
+            value_set(
+                "http://example.org/whole",
+                json!({"include": [{"system": S}]}),
+            ),
+            value_set(
+                "http://example.org/outer",
+                json!({"include": [{"system": FULL}, named("whole")]}),
+            ),
+        ];
+        let mut beside = named("whole");
+        beside["system"] = json!(S);
+        // What is left, or `None` where that cannot be told. `z` is a code of the system that the
+        // sample lacks, so nothing here says whether the value set of the whole system has it.
+        let cases: Vec<(serde_json::Value, serde_json::Value, Option<&[&str]>)> = vec![
+            (codes(&["a", "z"]), json!([named("whole")]), None),
+            (codes(&["a", "z"]), json!([named("outer")]), None),
+            (codes(&["a", "z"]), json!([beside]), None),
+            (json!({"system": S}), json!([named("whole")]), None),
+            // Every code is decided: it is in the sample, another exclude removes it (whichever
+            // comes first), or it is of another system.
+            (codes(&["a"]), json!([named("whole")]), Some(&[])),
+            (
+                codes(&["a", "z"]),
+                json!([named("whole"), codes(&["z"])]),
+                Some(&[]),
+            ),
+            (
+                codes(&["a", "z"]),
+                json!([codes(&["z"]), named("whole")]),
+                Some(&[]),
+            ),
+            (
+                json!({"system": FULL}),
+                json!([named("whole")]),
+                Some(&["x"]),
+            ),
+            (json!({"system": S}), json!([codes(&["a"])]), Some(&["b"])),
+        ];
+        let url = "http://example.org/without";
+        let mut wrong = Vec::new();
+        for (include, exclude, expected) in cases {
+            let mut resources = resources.clone();
+            let compose = json!({"include": [include], "exclude": exclude});
+            resources.push(value_set(url, compose.clone()));
+            let terms = MemoryTerminology::from_resources(&resources);
+            let found = terms
+                .expand(url, None)
+                .is_some()
+                .then(|| contains_codes(&terms, url));
+            let expected = expected.map(|codes| {
+                codes
+                    .iter()
+                    .map(|code| code.to_string())
+                    .collect::<Vec<_>>()
+            });
+            if found != expected {
+                wrong.push(format!("{compose}: {found:?}, not {expected:?}"));
+            }
+            if let Some(failures) = terms.why_not_expanded(url) {
+                assert_eq!(failures.len(), 1, "{failures:?}");
+                assert_eq!(failures[0].reason(), "code-system-incomplete");
+                assert_eq!(
+                    failures[0].expression().unwrap(),
+                    "ValueSet.compose.exclude[0]"
+                );
+                let text = failures[0].message();
+                assert!(text.contains(S) && text.contains("'example'"), "{text}");
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     #[test]

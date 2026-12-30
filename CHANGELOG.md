@@ -45,6 +45,15 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   expansion of such a value set has its expansions made again at the first start after the upgrade,
   once. The ones that do not depend on such a value set are stored exactly as they were, so tenants
   that share a package go on sharing them. See [Terminology](docs/fhir-api.md#terminology).
+- **An `exclude` of a value set that holds only a sample of a code system is not passed off as
+  complete.** When the value set includes a whole system of which the server holds only a few
+  concepts (`content` is `example`), the exclude removed those few and said nothing of the rest. So
+  `$expand` could list, and `$validate-code` accept, a code that is excluded. Where that leaves a
+  code undecided, the value set is now refused with `422` and the reason `code-system-incomplete`,
+  as an exclude that names the system itself already was. Where nothing of the system is left, it is
+  expanded as before. No value set of R4 is composed in this way. A database that stores the
+  expansion of one that excludes a value set has its expansions made again at the first start after
+  the upgrade, once.
 - **A package keeps every version of a code system it holds.** Two versions of one CodeSystem in a
   package were stored under the same key, so only the first one read was kept, and a request that
   named the other was refused. Each is now stored under `url|version`, as one written through the
