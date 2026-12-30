@@ -46,6 +46,16 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   used the import only for scales M and L. It loaded S through the API, which took hours.
   `--import off` loads through the API.
 
+### Security
+
+- **A `transaction` holds each entry to the patient that its token is limited to, while it runs.** An
+  entry that names a resource by id was checked just before the transaction, and not in it. A resource
+  that moved to another patient between the two could be read, changed or deleted. Now the check is
+  part of the transaction, which is a `403` as a whole when the resource is not the patient's. An id
+  with nothing under it is the same `403`. Before, it was a `404`, or a `405` for a `PUT`, which told
+  it from the id of another patient's resource. A `PUT` can still create a resource where the server
+  allows that.
+
 ## [0.3.0] - 2026-12-30
 
 ### Added

@@ -79,6 +79,7 @@ mod backfills;
 mod basis;
 mod bundle_if_match;
 mod bundle_order;
+mod bundle_patient;
 mod bundle_reads;
 mod bundle_versions;
 mod cached_rows;

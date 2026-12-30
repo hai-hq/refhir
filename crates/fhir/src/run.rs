@@ -878,7 +878,7 @@ fn writes_resource(path: &str) -> bool {
         })
 }
 
-fn caller_patient<'a>(
+pub(crate) fn caller_patient<'a>(
     args: &'a Value,
     scopes: Option<&[String]>,
 ) -> Result<Option<&'a str>, FhirError> {
@@ -907,7 +907,7 @@ fn caller_patient<'a>(
     Ok(patient)
 }
 
-fn outside_patient() -> FhirError {
+pub(crate) fn outside_patient() -> FhirError {
     FhirError::Forbidden("token is limited to a different patient".into())
 }
 
@@ -960,7 +960,7 @@ fn stored_in_patient(
     }
 }
 
-fn require_in_patient(
+pub(crate) fn require_in_patient(
     tx: &mut refhir_database::Transaction,
     catalog: &Catalog,
     resource: &Value,

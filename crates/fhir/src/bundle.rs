@@ -65,6 +65,7 @@ pub(crate) fn process(
         .map(|entry| referenced_resources(catalog, entry))
         .collect();
     prefetch(tx, catalog, &entries, &references)?;
+    hold_to_patient(tx, catalog, args, &entries, &writers)?;
     let mut response_entries = vec![Value::Null; entries.len()];
     for index in apply_order(&entries, &writers, &references, &searched) {
         if !searched[index].is_empty() {
@@ -347,6 +348,62 @@ fn prefetch(
         }
     }
     tx.prefetch(&ids)?;
+    Ok(())
+}
+
+/// Refuses the transaction of a caller limited to one patient when an entry names, by its id, a
+/// resource that is not that patient's. The server judges this too before it runs the transaction,
+/// but in an earlier snapshot: a resource moved to another patient since then is caught only here,
+/// where it is read in the snapshot the entries run in.
+///
+/// Every entry is judged before any is applied. A Binary is the patient's while the resource that
+/// its `securityContext` names is, and one transaction may delete both.
+///
+/// An id with nothing under it is refused as another patient's resource is, in the words the server
+/// uses and with no entry number, so that the answer does not say which of the two it was. Left to
+/// the entry are an id that another entry writes, and one that a PUT may create: that it succeeds
+/// says the id was free, which nothing here can hide.
+fn hold_to_patient(
+    tx: &mut Transaction,
+    catalog: &Catalog,
+    args: &Value,
+    entries: &[Value],
+    writers: &Writers,
+) -> Result<(), FhirError> {
+    let Some(patient) = crate::run::caller_patient(args, None)? else {
+        return Ok(());
+    };
+    for entry in entries {
+        let (Some(method), Some(url)) = (request_method(entry), request_url(entry)) else {
+            continue;
+        };
+        // A search is held to the patient as it runs.
+        if url.contains('?') {
+            continue;
+        }
+        // A read of one version is judged on that version, when it is read. Any other URL that
+        // `parse_url` does not take is refused when its entry is applied.
+        let Ok((type_name, Some(id))) = parse_url(url) else {
+            continue;
+        };
+        let Ok(model) = catalog.get(&type_name) else {
+            continue;
+        };
+        match ops::read(tx, model, &id) {
+            Ok(stored) => crate::run::require_in_patient(tx, catalog, &stored, patient)?,
+            Err(FhirError::NotFound(_) | FhirError::Gone(_)) => {
+                let may_be_written = match method {
+                    "PUT" => catalog.update_create(),
+                    "GET" => writers.entries.contains_key(&(type_name, id)),
+                    _ => false,
+                };
+                if !may_be_written {
+                    return Err(crate::run::outside_patient());
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
     Ok(())
 }
 
@@ -689,6 +746,10 @@ fn apply_entry(
             let resource = crate::sdc::prepare_store(tx, catalog, args, resource)?;
             let when = ops::Preconditions::of(request)?;
             let (updated, status) = ops::update_status(tx, catalog, model, &id, resource, &when)?;
+            // What it stores must be the patient's too (see `hold_to_patient`).
+            if let Some(patient) = crate::run::caller_patient(args, None)? {
+                crate::run::require_in_patient(tx, catalog, &updated, patient)?;
+            }
             let response = json!({
                 "response": {
                     "status": if status == 201 { "201 Created" } else { "200 OK" },
