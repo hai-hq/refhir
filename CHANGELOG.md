@@ -16,6 +16,13 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   used the import only for scales M and L. It loaded S through the API, which took hours.
   `--import off` loads through the API.
 
+### Fixed
+
+- **A live search no longer keeps showing a resource that has left it.** When a resource left a
+  sorted live search while another write was on its way to storage, the server held the new result
+  back for a moment and could then forget to send it. The client kept the old result until the next
+  change to that search. The same could happen to a resource that was added or changed.
+
 ## [0.3.0] - 2026-12-30
 
 ### Added

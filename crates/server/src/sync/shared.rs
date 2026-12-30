@@ -356,6 +356,7 @@ impl Starting {
             plan,
             kept,
             told: told.ts,
+            held_back: false,
         };
         tokio::spawn(driver.drive());
         told
@@ -390,6 +391,8 @@ struct Driver {
     kept: Option<Kept>,
     /// The snapshot of the last result told.
     told: Timestamp,
+    /// The last run had news that was not told, because a commit overtook it.
+    held_back: bool,
 }
 
 impl Driver {
@@ -437,8 +440,8 @@ impl Driver {
         };
         let incremental = stepped.is_some();
         let result = match stepped {
-            Some(step) if !step.changed => {
-                // Nothing it reads changed: the watchers have this result.
+            Some(step) if !step.changed && !self.held_back => {
+                // Nothing it reads changed, and the watchers have this result.
                 self.standing = self.standing.renew(
                     &self.source.db,
                     step.reads,
@@ -507,7 +510,10 @@ impl Driver {
         );
         // At the same snapshot it is the result the watchers have: the commit that overtook the
         // last run is not in a snapshot yet, or failed.
-        if self.standing.tells(result.ts != self.told) {
+        let news = result.ts != self.told;
+        let tells = self.standing.tells(news);
+        self.held_back = news && !tells;
+        if tells {
             self.told = result.ts;
             let told = match self.kept.as_ref().filter(|_| incremental) {
                 Some(kept) => Told::searchset(kept.text(), result.ts, result.reads),

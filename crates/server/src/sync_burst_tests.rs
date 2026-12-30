@@ -7,7 +7,7 @@
 
 use std::cell::Cell;
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
@@ -270,6 +270,14 @@ fn admit(db: &Database, catalog: &RwLock<Catalog>, id: &str) {
     import_resource(db, &catalog.read().unwrap(), &patient(id)).unwrap();
 }
 
+/// Changes a patient to one that is not active.
+fn discharge(db: &Database, catalog: &RwLock<Catalog>, id: &str, family: &str) {
+    let patient =
+        json!({"resourceType": "Patient", "id": id, "active": false, "name": [{"family": family}]});
+    let args = json!({"id": id, "resource": patient});
+    refhir_fhir::run(db, &catalog.read().unwrap(), "Patient/update", &args).unwrap();
+}
+
 /// A connection to a server on `db`.
 async fn serve(store: &Contended, db: &Arc<Database>, catalog: &Arc<RwLock<Catalog>>) -> Socket {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -288,7 +296,10 @@ async fn send(socket: &mut Socket, message: Value) {
 
 /// Opens a live query on the patients that are active.
 async fn open(socket: &mut Socket) {
-    let args = json!({"active": "true", "_count": "100"});
+    open_with(socket, json!({"active": "true", "_count": "100"})).await;
+}
+
+async fn open_with(socket: &mut Socket, args: Value) {
     let add = json!({"type": "Add", "queryId": 1, "udfPath": "Patient/search", "args": args});
     send(
         socket,
@@ -428,6 +439,55 @@ async fn a_live_query_on_a_replica_survives_commits_that_overtake_every_run_of_i
     let (store, primary, catalog) = primary();
     let replica = Arc::new(Database::open_read_only(Arc::new(store.clone())).unwrap());
     survives_a_burst(store, replica, primary, catalog).await;
+}
+
+/// A patient leaves a kept search while one more write of the same patient is on its way. The result
+/// without them is held back, and the next run finds nothing newer. The client is still told: it has
+/// not had that result.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_result_that_was_held_back_is_told_when_the_next_run_finds_nothing_newer() {
+    let (store, db, catalog) = primary();
+    let mut socket = serve(&store, &db, &catalog).await;
+    admit(&db, &catalog, "p00");
+    admit(&db, &catalog, "p01");
+    let args = json!({"active": "true", "_sort": "name", "_count": "100"});
+    open_with(&mut socket, args).await;
+    assert_eq!(next_view(&mut socket).await, after(2));
+
+    // The first run that reads the commit below is overtaken by a write that stays in storage.
+    let before = db.latest_ts();
+    let slow = Arc::new(Mutex::new(None));
+    let hook = {
+        let (store, slow) = (store.clone(), slow.clone());
+        let (db, catalog) = (Arc::downgrade(&db), catalog.clone());
+        let armed = AtomicBool::new(true);
+        move |snapshot| {
+            let Some(db) = db.upgrade() else { return };
+            if snapshot <= before || !armed.swap(false, Ordering::SeqCst) {
+                return;
+            }
+            store.hold("p01");
+            let catalog = catalog.clone();
+            *slow.lock().unwrap() = Some(std::thread::spawn(move || {
+                discharge(&db, &catalog, "p01", "Hale");
+            }));
+            let (held, _) = &*store.held;
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !held.lock().unwrap().waiting.contains("p01") {
+                assert!(Instant::now() < deadline, "the write did not reach storage");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+    };
+    assert!(store.overtake.set(Box::new(hook)).is_ok());
+    discharge(&db, &catalog, "p01", "Moss");
+
+    let told = timeout(Duration::from_secs(5), next_view(&mut socket)).await;
+    let slow = slow.lock().unwrap().take();
+    store.release("p01");
+    slow.expect("no write overtook the run").join().unwrap();
+    assert_eq!(told.expect("the client still shows p01"), after(1));
+    store.quiet().await;
 }
 
 /// A commit that is still on its way to storage overtakes every run until it arrives, however
