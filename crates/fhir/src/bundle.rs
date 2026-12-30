@@ -407,6 +407,22 @@ fn hold_to_patient(
     Ok(())
 }
 
+/// Refuses the transaction of a caller limited to one patient when what an entry stored, or found in
+/// place of it, is not that patient's. It is judged as it is stored, with the id the server gave it
+/// and the references to other entries resolved: the body may name the patient's own id, which a
+/// create does not keep.
+fn answer_in_patient(
+    tx: &mut Transaction,
+    catalog: &Catalog,
+    args: &Value,
+    resource: &Value,
+) -> Result<(), FhirError> {
+    match crate::run::caller_patient(args, None)? {
+        Some(patient) => crate::run::require_in_patient(tx, catalog, resource, patient),
+        None => Ok(()),
+    }
+}
+
 /// Where R4 has a transaction process an entry (http.html#trules): deletes, then creates, then
 /// updates and patches, then reads.
 ///
@@ -694,6 +710,8 @@ fn apply_entry(
                 let resource = entry.get("resource").cloned().unwrap_or(Value::Null);
                 let resource = with_assigned_id(resource, assigned);
                 let resource = crate::sdc::prepare_store(tx, catalog, args, resource)?;
+                // `authorize_entry` let the entry through, so its scopes reach all of the type.
+                let limits = crate::run::caller_limits(args, &crate::scopes::Reach::All);
                 let (created, status) = ops::conditional_create_with(
                     tx,
                     catalog,
@@ -701,7 +719,9 @@ fn apply_entry(
                     resource,
                     query,
                     ops::IdPolicy::Keep,
+                    &limits,
                 )?;
+                answer_in_patient(tx, catalog, args, &created)?;
                 let code = if status == 201 {
                     "201 Created"
                 } else {
@@ -726,6 +746,7 @@ fn apply_entry(
             let resource = with_assigned_id(resource, assigned);
             let resource = crate::sdc::prepare_store(tx, catalog, args, resource)?;
             let created = ops::create_with(tx, catalog, model, resource, ops::IdPolicy::Keep)?;
+            answer_in_patient(tx, catalog, args, &created)?;
             let id = created["id"].as_str().unwrap_or("").to_string();
             let response = json!({
                 "response": {
@@ -746,10 +767,7 @@ fn apply_entry(
             let resource = crate::sdc::prepare_store(tx, catalog, args, resource)?;
             let when = ops::Preconditions::of(request)?;
             let (updated, status) = ops::update_status(tx, catalog, model, &id, resource, &when)?;
-            // What it stores must be the patient's too (see `hold_to_patient`).
-            if let Some(patient) = crate::run::caller_patient(args, None)? {
-                crate::run::require_in_patient(tx, catalog, &updated, patient)?;
-            }
+            answer_in_patient(tx, catalog, args, &updated)?;
             let response = json!({
                 "response": {
                     "status": if status == 201 { "201 Created" } else { "200 OK" },

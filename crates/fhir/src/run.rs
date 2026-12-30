@@ -1019,7 +1019,7 @@ pub(crate) fn belongs_to_patient(catalog: &Catalog, type_name: &str) -> bool {
 
 /// What a conditional operation's search is held to: the caller's compartment and the part of
 /// the type their scopes reach.
-fn caller_limits(args: &Value, reach: &crate::scopes::Reach) -> ops::Limits {
+pub(crate) fn caller_limits(args: &Value, reach: &crate::scopes::Reach) -> ops::Limits {
     ops::Limits {
         compartment: args
             .get(search::PATIENT_COMPARTMENT)

@@ -55,6 +55,10 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   with nothing under it is the same `403`. Before, it was a `404`, or a `405` for a `PUT`, which told
   it from the id of another patient's resource. A `PUT` can still create a resource where the server
   allows that.
+- **A `POST` in a `transaction` cannot create a second Patient for a token limited to one.** A token
+  that may create Patients could send its own patient's id in the body, and the server stored a new
+  Patient under another id. Now what a `POST` stores must be the patient's, as for a create sent by
+  itself, or the transaction is a `403`.
 
 ## [0.3.0] - 2026-12-30
 

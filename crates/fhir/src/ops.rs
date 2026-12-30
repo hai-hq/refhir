@@ -730,25 +730,6 @@ fn update_as_create(model: &ResourceModel, id: &str) -> FhirError {
     ))
 }
 
-pub(crate) fn conditional_create_with(
-    tx: &mut Transaction,
-    catalog: &Catalog,
-    model: &ResourceModel,
-    resource: Value,
-    if_none_exist: &str,
-    policy: IdPolicy,
-) -> Result<(Value, u16), FhirError> {
-    conditional_create_in(
-        tx,
-        catalog,
-        model,
-        resource,
-        if_none_exist,
-        policy,
-        &Limits::default(),
-    )
-}
-
 /// What a conditional operation's search may find: what the caller's own search would.
 #[derive(Default)]
 pub(crate) struct Limits {
@@ -766,7 +747,7 @@ pub(crate) fn conditional_create_limited(
     if_none_exist: &str,
     limits: &Limits,
 ) -> Result<(Value, u16), FhirError> {
-    conditional_create_in(
+    conditional_create_with(
         tx,
         catalog,
         model,
@@ -777,7 +758,7 @@ pub(crate) fn conditional_create_limited(
     )
 }
 
-fn conditional_create_in(
+pub(crate) fn conditional_create_with(
     tx: &mut Transaction,
     catalog: &Catalog,
     model: &ResourceModel,

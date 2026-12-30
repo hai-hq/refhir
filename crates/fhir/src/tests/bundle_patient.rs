@@ -4,7 +4,7 @@
 
 use serde_json::{json, Value};
 
-use super::{apply, patient, ready, run_op, Harness};
+use super::{apply, patient, patient_count, ready, run_op, Harness};
 use crate::error::FhirError;
 use crate::run::RunError;
 
@@ -14,6 +14,17 @@ fn entry(method: &str, url: &str) -> Value {
 
 fn put(url: &str, resource: Value) -> Value {
     json!({"request": {"method": "PUT", "url": url}, "resource": resource})
+}
+
+fn post(resource: Value) -> Value {
+    let url = resource["resourceType"].clone();
+    json!({"request": {"method": "POST", "url": url}, "resource": resource})
+}
+
+fn post_if_none(query: &str, resource: Value) -> Value {
+    let mut entry = post(resource);
+    entry["request"]["ifNoneExist"] = json!(query);
+    entry
 }
 
 fn observation(subject: &str, text: &str) -> Value {
@@ -139,4 +150,58 @@ fn a_write_by_id_is_held_to_the_callers_patient() {
     assert_eq!(answered[0]["resource"]["code"]["text"], "new");
     assert_eq!(answered[2]["response"]["status"], "204 No Content");
     assert_eq!(text(&harness, "o2"), "stored");
+}
+
+/// A create is judged on what it stores: the id that the body names is not the one it gets.
+#[test]
+fn a_create_is_held_to_the_callers_patient() {
+    let harness = two_records();
+    let own = put("Observation/o1", observation("p1", "changed"));
+    let by_mrn = |id: &str| format!("identifier=http://hospital.example|mrn-{id}");
+    for create in [
+        post(patient("p1", true, "Second")),
+        post(observation("p2", "given")),
+        post_if_none(&by_mrn("nobody"), patient("p1", true, "Second")),
+        // The search finds p2, whom the answer must not hold.
+        post_if_none(&by_mrn("p2"), patient("p1", true, "Second")),
+    ] {
+        let answered = send(&harness, &[own.clone(), create.clone()]);
+        assert!(
+            matches!(answered, Err(RunError::Fhir(FhirError::Forbidden(_)))),
+            "{create}: {answered:?}"
+        );
+    }
+    assert_eq!(patient_count(&harness), 2);
+    assert_eq!(text(&harness, "o1"), "stored");
+}
+
+#[test]
+fn a_create_of_the_callers_own_is_stored() {
+    let harness = two_records();
+    // The Observation is the patient's once what it refers to, another entry, has its address.
+    let urn = "urn:uuid:5b1f6e0c-5a3c-4a57-9d5e-0d3a4b8c1f11";
+    let mut subject = put("Patient/p1", patient("p1", true, "Changed"));
+    subject["fullUrl"] = json!(urn);
+    let mut referring = observation("p1", "referring");
+    referring["subject"]["reference"] = json!(urn);
+    let answered = send(&harness, &[post(referring), subject]).unwrap();
+    assert_eq!(answered[0]["response"]["status"], "201 Created");
+    assert_eq!(
+        answered[0]["resource"]["subject"]["reference"],
+        "Patient/p1"
+    );
+
+    // A conditional create finds the caller's own, and not another patient's.
+    let harness = two_records();
+    for (query, status, stored) in [
+        ("subject=Patient/p1", "200 OK", "stored"),
+        ("subject=Patient/p2", "201 Created", "mine"),
+    ] {
+        let create = post_if_none(query, observation("p1", "mine"));
+        let answered = send(&harness, &[create]).unwrap();
+        assert_eq!(answered[0]["response"]["status"], status, "{query}");
+        let resource = &answered[0]["resource"];
+        assert_eq!(resource["code"]["text"], stored, "{query}");
+        assert_eq!(resource["subject"]["reference"], "Patient/p1", "{query}");
+    }
 }
