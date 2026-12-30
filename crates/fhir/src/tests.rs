@@ -2966,6 +2966,44 @@ fn terminology_operations_read_the_installed_expansion() {
         json!({"url": "http://example.org/animals", "code": "fish"}),
     );
     assert_eq!(invalid["parameter"][0]["valueBoolean"], false);
+    // A concept is valid by one of its codings, and `text` is not a code.
+    let (dog, fish) = (
+        json!({"system": "http://example.org/animals", "code": "dog", "display": "Dog"}),
+        json!({"system": "http://example.org/animals", "code": "fish"}),
+    );
+    for (operation, url) in [
+        ("ValueSet/$validate-code", "http://example.org/pets"),
+        ("CodeSystem/$validate-code", "http://example.org/animals"),
+    ] {
+        for (concept, valid) in [
+            (json!({"coding": [fish, dog]}), true),
+            (json!({"coding": [fish, {"display": "Dog"}]}), false),
+            (json!({"text": "Dog"}), false),
+        ] {
+            let args = json!({"url": url, "codeableConcept": concept});
+            let checked = apply(&harness, operation, args);
+            assert_eq!(checked["parameter"][0]["valueBoolean"], valid, "{checked}");
+            let says_why = checked["parameter"][1]["name"] == "message";
+            assert_eq!(says_why, !valid, "{checked}");
+        }
+        // R4 takes one of the three, and what describes a `code` does not describe a concept.
+        let concept = json!({"coding": [dog]});
+        for args in [
+            json!({"url": url, "code": "dog", "codeableConcept": concept}),
+            json!({"url": url, "coding": dog, "codeableConcept": concept}),
+            json!({"url": url, "code": "dog", "coding": dog}),
+            json!({"url": url, "display": "Dog", "codeableConcept": concept}),
+            json!({"url": url, "codeableConcept": "dog"}),
+            json!({"url": url, "codeableConcept": {"coding": dog}}),
+            json!({"url": url}),
+        ] {
+            let refused = run_op(&harness, operation, &args).map(|result| result.value);
+            assert!(
+                matches!(refused, Err(RunError::Fhir(FhirError::Invalid(_)))),
+                "{operation} {args}: {refused:?}"
+            );
+        }
+    }
 
     let looked = apply(
         &harness,

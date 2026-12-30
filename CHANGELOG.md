@@ -23,6 +23,12 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   versions it does include. A value set that names no version is read at the version of the code, as
   R4 has it. A client that sends a `coding` with a version that this server does not hold can now
   get an `OperationOutcome` where it got `result` true. See [Terminology](docs/fhir-api.md#terminology).
+- **`$validate-code` refuses a request with more than one of `code`, `coding` and
+  `codeableConcept`**, with `400`. R4 allows only one. The `code` was used, and the others were
+  ignored.
+- **`CodeSystem/$validate-code` reads the `system` of a `coding`.** When the request also named the
+  code system, a `coding` from another one was answered as if it were from the one named, so
+  `result` was true for a code that both have. It is now false, with a `message` that names the two.
 - **`$validate` and the check on a write judge a code at the version it comes with**, as
   `ValueSet/$validate-code` does. The `version` of a `Coding` was ignored. A record coded with an
   older version of a code system is now valid beside a newer one, where it was refused for a code
@@ -62,6 +68,11 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
 
 ### Fixed
 
+- **`ValueSet/$validate-code` and `CodeSystem/$validate-code` take a `codeableConcept`.** The
+  documentation said so, and the request was refused with "code is required". The concept is valid
+  when one of its codings is, each judged at its own `version`. When none is, the `message` says why
+  for each. When none is and one cannot be judged, the answer is an `OperationOutcome`, as it is for
+  that `coding` by itself. See [Terminology](docs/fhir-api.md#terminology).
 - **A package keeps every version of a code system it holds.** Two versions of one CodeSystem in a
   package were stored under the same key, so only the first one read was kept, and a request that
   named the other was refused. Each is now stored under `url|version`, as one written through the

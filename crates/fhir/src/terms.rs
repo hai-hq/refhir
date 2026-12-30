@@ -6,6 +6,7 @@ use refhir_types::rfc3339;
 use refhir_validate::{ExpansionFailure, MemoryTerminology};
 
 use crate::catalog::Catalog;
+use crate::conform::canonical_url;
 use crate::error::FhirError;
 
 pub fn operation(
@@ -75,35 +76,56 @@ pub fn operation(
         ("ValueSet", "$expandability") => Ok(expandability(terms, &all_urls(args))),
         ("ValueSet", "$validate-code") => {
             let url = &value_set_named(args)?;
-            let (system, code, display) = code_parts(args)?;
-            let version = optional(args, &["systemVersion", "system-version"])
-                .map(str::to_string)
-                .or_else(|| coding_param(args).and_then(|coding| text(coding, "version")));
-            Ok(terms.validate_code_as(
-                Some(url),
-                system.as_deref(),
-                version.as_deref(),
-                &code,
-                display.as_deref(),
-                optional_bool(args, &["abstract"]),
-            ))
+            let of_code = ["system", "systemVersion", "system-version", "display"];
+            let codings = codings_to_validate(args, &of_code)?;
+            let system = optional(args, &["system"]);
+            let version = optional(args, &["systemVersion", "system-version"]);
+            let display = optional(args, &["display"]);
+            let abstract_allowed = optional_bool(args, &["abstract"]);
+            Ok(one_is_valid(&codings, |coding| {
+                terms.validate_code_as(
+                    Some(url),
+                    system.or(coding.system.as_deref()),
+                    version.or(coding.version.as_deref()),
+                    &coding.code,
+                    display.or(coding.display.as_deref()),
+                    abstract_allowed,
+                )
+            }))
         }
         ("CodeSystem", "$validate-code") => {
-            let (system, code, display) = code_parts(args)?;
-            let system = optional(args, &["system"])
-                .or_else(|| optional(args, &["url"]))
-                .map(str::to_string)
-                .or(system)
+            let codings = codings_to_validate(args, &["display"])?;
+            // One coding says which code system it is from. Several can each say another.
+            let system = optional(args, &["system", "url"])
+                .or(match codings.as_slice() {
+                    [only] => only.system.as_deref(),
+                    _ => None,
+                })
                 .ok_or_else(|| FhirError::Invalid("system is required".into()))?;
-            let version = code_system_version(args);
-            Ok(terms.validate_code_as(
-                None,
-                Some(&system),
-                version.as_deref(),
-                &code,
-                display.as_deref(),
-                optional_bool(args, &["abstract"]),
-            ))
+            let version = optional(args, &["version"]);
+            let display = optional(args, &["display"]);
+            let abstract_allowed = optional_bool(args, &["abstract"]);
+            Ok(one_is_valid(&codings, |coding| {
+                // R4: "The system must match the specified code system".
+                if let Some(own) = &coding.system {
+                    if canonical_url(own) != canonical_url(system) {
+                        return json!({"resourceType": "Parameters", "parameter": [
+                            {"name": "result", "valueBoolean": false},
+                            {"name": "message", "valueString": format!(
+                                "the coding is from code system {own}, not {system}"
+                            )}
+                        ]});
+                    }
+                }
+                terms.validate_code_as(
+                    None,
+                    Some(system),
+                    version.or(coding.version.as_deref()),
+                    &coding.code,
+                    display.or(coding.display.as_deref()),
+                    abstract_allowed,
+                )
+            }))
         }
         ("CodeSystem", "$lookup") => {
             let (system, code, _) = code_parts(args)?;
@@ -362,6 +384,138 @@ fn all_urls(args: &Value) -> Vec<String> {
     urls
 }
 
+/// A code that `$validate-code` is asked of, with what its coding says of it.
+struct Coded {
+    system: Option<String>,
+    version: Option<String>,
+    code: String,
+    display: Option<String>,
+}
+
+impl Coded {
+    /// None for a coding without a code, which there is nothing to ask of.
+    fn read(coding: &Value) -> Option<Self> {
+        Some(Self {
+            system: text(coding, "system"),
+            version: text(coding, "version"),
+            code: text(coding, "code")?,
+            display: text(coding, "display"),
+        })
+    }
+
+    /// `system|version#code`: which of several codings a message is about.
+    fn name(&self) -> String {
+        let code = &self.code;
+        match (&self.system, &self.version) {
+            (Some(system), Some(version)) => format!("{system}|{version}#{code}"),
+            (Some(system), None) => format!("{system}#{code}"),
+            (None, _) => code.clone(),
+        }
+    }
+}
+
+/// What `$validate-code` is asked of: the `code`, the `coding`, or the codings of the
+/// `codeableConcept` that have a code. R4 has a request give one of the three, and only one. Two
+/// are two questions, and the answer would not say which it is to.
+///
+/// `of_code` names the parameters that describe a `code`. A concept says those things in each of
+/// its codings, so one beside it is refused and not left out: with it, another answer is expected.
+fn codings_to_validate(args: &Value, of_code: &[&str]) -> Result<Vec<Coded>, FhirError> {
+    let invalid = |why: String| Err(FhirError::Invalid(why));
+    let code = optional(args, &["code"]);
+    let coding = coding_param(args);
+    let concept = whole_param(args, "codeableConcept", "valueCodeableConcept");
+    match (code, coding, concept) {
+        (Some(code), None, None) => Ok(vec![Coded {
+            system: None,
+            version: None,
+            code: code.to_string(),
+            display: None,
+        }]),
+        (None, Some(coding), None) => match Coded::read(coding) {
+            Some(coding) => Ok(vec![coding]),
+            None => invalid("code is required".into()),
+        },
+        (None, None, Some(concept)) => {
+            if let Some(name) = of_code
+                .iter()
+                .find(|name| optional(args, &[**name]).is_some())
+            {
+                return invalid(format!(
+                    "{name} describes a code: a codeableConcept says it in each coding"
+                ));
+            }
+            let codings = concept.get("coding");
+            if !concept.is_object() || codings.is_some_and(|codings| !codings.is_array()) {
+                return invalid(
+                    "codeableConcept must be a CodeableConcept, in the body of a POST".into(),
+                );
+            }
+            let codings = codings.and_then(Value::as_array).into_iter().flatten();
+            Ok(codings.filter_map(Coded::read).collect())
+        }
+        (None, None, None) => invalid("one of code, coding and codeableConcept is required".into()),
+        _ => invalid("only one of code, coding and codeableConcept can be given".into()),
+    }
+}
+
+/// The answer of `$validate-code` for these codings: true when one of them is valid, as R4 has it
+/// for a `codeableConcept`. `check` answers for one, and its answer for the only one is the answer.
+///
+/// The `display` is that of the first valid coding that has one. The `message` says why each is not
+/// valid, when none is. When one is, it holds the hints: what is said of the valid ones, and why
+/// another could not be judged. Nothing is said of one that is not valid, which may stand there.
+///
+/// When none is valid and one cannot be judged, that may be the valid one. So there is no result,
+/// and the answer is the outcome that says why, as it is for that coding by itself.
+fn one_is_valid(codings: &[Coded], check: impl Fn(&Coded) -> Value) -> Value {
+    if let [only] = codings {
+        return check(only);
+    }
+    let mut valid = false;
+    let mut display = None;
+    let mut hints = Vec::new();
+    let mut reasons = Vec::new();
+    let mut unjudged: Vec<Value> = Vec::new();
+    for coding in codings {
+        let answer = check(coding);
+        let about = |said: &str| format!("{}: {said}", coding.name());
+        if let Some(issues) = answer.get("issue").and_then(Value::as_array) {
+            for issue in issues {
+                hints.extend(text(issue, "diagnostics").map(|why| about(&why)));
+                // Codings of one version that is not installed cannot be judged for one reason.
+                if !unjudged.contains(issue) {
+                    unjudged.push(issue.clone());
+                }
+            }
+            continue;
+        }
+        let message = optional(&answer, &["message"]).map(about);
+        if optional_bool(&answer, &["result"]) == Some(true) {
+            valid = true;
+            display = display.or_else(|| optional(&answer, &["display"]).map(str::to_string));
+            hints.extend(message);
+        } else {
+            reasons.extend(message);
+        }
+    }
+    if !valid && !unjudged.is_empty() {
+        return json!({"resourceType": "OperationOutcome", "issue": unjudged});
+    }
+    if codings.is_empty() {
+        reasons.push("the codeableConcept has no coding with a code".into());
+    }
+    let mut parameter = vec![json!({"name": "result", "valueBoolean": valid})];
+    if let Some(display) = display {
+        parameter.push(json!({"name": "display", "valueString": display}));
+    }
+    let said = if valid { hints } else { reasons };
+    if !said.is_empty() {
+        parameter.push(json!({"name": "message", "valueString": said.join("; ")}));
+    }
+    json!({"resourceType": "Parameters", "parameter": parameter})
+}
+
 /// The version of the code system a CodeSystem operation is asked of, which this server keeps side
 /// by side: its `version`, or that of the `coding`.
 fn code_system_version(args: &Value) -> Option<String> {
@@ -386,14 +540,21 @@ fn code_parts(args: &Value) -> Result<(Option<String>, String, Option<String>), 
 }
 
 fn coding_param(args: &Value) -> Option<&Value> {
-    args.get("coding").or_else(|| {
+    whole_param(args, "coding", "valueCoding")
+}
+
+/// An argument that is not a plain value: `name` in a plain body, or what the parameter of that
+/// name in a Parameters resource has under `key`.
+fn whole_param<'a>(args: &'a Value, name: &str, key: &str) -> Option<&'a Value> {
+    let plain = args.get(name).filter(|value| !value.is_null());
+    plain.or_else(|| {
         parameters(args)
             .and_then(|items| {
                 items.iter().find(|parameter| {
-                    parameter.get("name").and_then(|value| value.as_str()) == Some("coding")
+                    parameter.get("name").and_then(|value| value.as_str()) == Some(name)
                 })
             })
-            .and_then(|parameter| parameter.get("valueCoding"))
+            .and_then(|parameter| parameter.get(key))
     })
 }
 

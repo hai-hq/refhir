@@ -1273,7 +1273,7 @@ fn merge_jobs(
     }
 }
 
-fn canonical_url(url: &str) -> &str {
+pub(crate) fn canonical_url(url: &str) -> &str {
     url.split('|').next().unwrap_or(url)
 }
 

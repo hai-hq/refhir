@@ -2433,6 +2433,17 @@ async fn terminology_operations_answer_at_the_instance_too() {
     )
     .await;
     assert_eq!(unknown.body["parameter"][0]["valueBoolean"], false);
+    let coding = |code: &str| json!({"system": system, "code": code});
+    let concept = json!({"resourceType": "Parameters", "parameter": [
+        {"name": "codeableConcept",
+         "valueCodeableConcept": {"coding": [coding("unicorn"), coding("dog")]}}
+    ]});
+    for (type_name, id) in [("ValueSet", &value_set), ("CodeSystem", &code_system)] {
+        let path = instance(type_name, id, "$validate-code");
+        let checked = send(&app, "POST", &path, Some(concept.clone()), None).await;
+        assert_eq!(checked.status, StatusCode::OK, "{}", checked.body);
+        assert_eq!(checked.body["parameter"][0]["valueBoolean"], true);
+    }
     let in_system = send(
         &app,
         "GET",
