@@ -338,6 +338,17 @@ fn apply_entry(
         .get("url")
         .and_then(|value| value.as_str())
         .ok_or_else(|| FhirError::Invalid("entry.request.url is required".into()))?;
+    if method == "GET" && version_url(url).is_some() {
+        // Nothing the other entries write changes a stored version, so this is the read a client
+        // would send by itself, run as that one is and held to all that it is held to.
+        let (path, mut call) = batch_call(method, url, entry)?;
+        as_caller(&mut call, args);
+        let resource = crate::run::dispatch(tx, catalog, &path, &call)?;
+        return Ok(json!({
+            "response": {"status": "200 OK", "etag": etag_of(&resource)},
+            "resource": resource
+        }));
+    }
     if let Some(scopes) = crate::scopes::caller_scopes(args) {
         authorize_entry(catalog, &scopes, entry, method, url)?;
         let (path, query) = match url.split_once('?') {
@@ -416,7 +427,7 @@ fn apply_entry(
                     "response": {
                         "status": code,
                         "location": format!("{}/{id}/_history/0", model.name),
-                        "etag": "W/\"0\""
+                        "etag": UNCOMMITTED
                     },
                     "resource": created
                 }));
@@ -434,7 +445,7 @@ fn apply_entry(
                 "response": {
                     "status": "201 Created",
                     "location": format!("{}/{id}/_history/0", model.name),
-                    "etag": "W/\"0\""
+                    "etag": UNCOMMITTED
                 },
                 "resource": created
             }))
@@ -452,7 +463,7 @@ fn apply_entry(
                 "response": {
                     "status": if status == 201 { "201 Created" } else { "200 OK" },
                     "location": format!("{}/{id}/_history/0", model.name),
-                    "etag": "W/\"0\""
+                    "etag": UNCOMMITTED
                 },
                 "resource": updated
             }))
@@ -467,12 +478,10 @@ fn apply_entry(
         "GET" => {
             let id = id.ok_or_else(|| FhirError::Invalid("GET url requires an id".into()))?;
             catalog.deny_response_read(&model.name)?;
-            let resource = ops::read(tx, model, &id)?;
+            let (resource, version) = ops::read_at(tx, model, &id)?;
             crate::run::context_readable(tx, catalog, args, &resource)?;
-            let version = resource
-                .pointer("/meta/versionId")
-                .and_then(|value| value.as_str())
-                .unwrap_or("0");
+            // What this transaction wrote gets its version when it commits (see `finalize`).
+            let version = version.unwrap_or(Timestamp::ZERO);
             Ok(json!({
                 "response": {
                     "status": "200 OK",
@@ -542,6 +551,24 @@ fn if_none_exist(request: &Value) -> Result<Option<&str>, FhirError> {
     }
 }
 
+/// The type, the id and the version that `Type/id/_history/version` names, for a `GET` entry that
+/// reads one version (FHIR R4 http.html#vread). `None` for any other URL. A query is left aside, as
+/// it is when the read is sent by itself.
+///
+/// Only a read may name a version. A write is left to [`parse_url`], which refuses the URL.
+pub fn version_url(url: &str) -> Option<(&str, &str, &str)> {
+    let path = url.split_once('?').map_or(url, |(path, _)| path);
+    let mut parts = path.trim_start_matches('/').split('/');
+    let (type_name, id) = (parts.next()?, parts.next()?);
+    let (history, version) = (parts.next()?, parts.next()?);
+    let named = history == "_history"
+        && !type_name.is_empty()
+        && valid_id(id)
+        && !version.is_empty()
+        && parts.next().is_none();
+    named.then_some((type_name, id, version))
+}
+
 fn parse_url(url: &str) -> Result<(String, Option<String>), FhirError> {
     let url = url.trim_start_matches('/');
     let mut parts = url.split('/');
@@ -599,7 +626,7 @@ fn conditional_entry(
                 "response": {
                     "status": code,
                     "location": format!("{type_name}/{id}/_history/0"),
-                    "etag": "W/\"0\""
+                    "etag": UNCOMMITTED
                 },
                 "resource": updated
             }))
@@ -834,26 +861,33 @@ fn batch_entry(
     let method = request_method(entry).unwrap_or("");
     let url = request_url(entry).unwrap_or("");
     let (path, mut args) = batch_call(method, url, entry).map_err(crate::run::RunError::Fhir)?;
-    if let Some(object) = args.as_object_mut() {
-        // What the URL put under a control argument's name is not the server's word, so it is
-        // dropped before the server's own are copied in.
-        for name in crate::run::CONTROL_ARGS {
-            object.remove(name);
-        }
-        for name in [
-            "_readScopes",
-            crate::search::PATIENT_COMPARTMENT,
-            crate::deidentify::DEIDENTIFY,
-            crate::deidentify::PSEUDONYM_KEY,
-        ] {
-            if let Some(value) = controls.get(name) {
-                object.insert(name.into(), value.clone());
-            }
-        }
-    }
+    as_caller(&mut args, controls);
     let result = crate::run::run(db, catalog, &path, &args)?;
     let value = bundle_response(&result);
     Ok(crate::run::RunResult { value, ..result })
+}
+
+/// Makes the operation of an entry the caller's: what the server said of who asks for the Bundle
+/// (`controls`) is said of the entry too.
+fn as_caller(args: &mut Value, controls: &Value) {
+    let Some(object) = args.as_object_mut() else {
+        return;
+    };
+    // What the URL put under a control argument's name is not the server's word, so it is
+    // dropped before the server's own are copied in.
+    for name in crate::run::CONTROL_ARGS {
+        object.remove(name);
+    }
+    for name in [
+        "_readScopes",
+        crate::search::PATIENT_COMPARTMENT,
+        crate::deidentify::DEIDENTIFY,
+        crate::deidentify::PSEUDONYM_KEY,
+    ] {
+        if let Some(value) = controls.get(name) {
+            object.insert(name.into(), value.clone());
+        }
+    }
 }
 
 fn batch_failure(err: &crate::run::RunError) -> Value {
@@ -927,13 +961,28 @@ fn bundle_response(result: &crate::run::RunResult) -> Value {
         "200 OK"
     };
     let mut entry = json!({"response": {"status": status}});
+    if let Some(etag) = etag_of(&result.value) {
+        entry["response"]["etag"] = json!(etag);
+    }
     if !result.value.is_null() {
         entry["resource"] = result.value.clone();
     }
     entry
 }
 
+/// The ETag of a resource at a version. What has no version, such as the page of a search, has none.
+fn etag_of(resource: &Value) -> Option<String> {
+    let version = resource.pointer("/meta/versionId")?.as_str()?;
+    Some(format!("W/\"{version}\""))
+}
+
 fn batch_call(method: &str, url: &str, entry: &Value) -> Result<(String, Value), FhirError> {
+    if let Some((type_name, id, version)) = version_url(url).filter(|_| method == "GET") {
+        return Ok((
+            format!("{type_name}/vread"),
+            json!({"id": id, "versionId": version}),
+        ));
+    }
     let (path, query) = url.split_once('?').unwrap_or((url, ""));
     let (type_name, id) = parse_url(path)?;
     let resource = entry.get("resource").cloned();
@@ -1015,6 +1064,9 @@ fn batch_call(method: &str, url: &str, entry: &Value) -> Result<(String, Value),
     }
 }
 
+/// The ETag of what a transaction wrote, until its commit gives the version.
+const UNCOMMITTED: &str = "W/\"0\"";
+
 pub fn finalize(value: &mut Value, written: &[refhir_database::WrittenId], ts: Timestamp) {
     let written: HashSet<(&str, &str)> = written
         .iter()
@@ -1043,6 +1095,12 @@ fn stamp_tree(value: &mut Value, written: &HashSet<(&str, &str)>, ts: Timestamp)
         .and_then(|entry| entry.as_array_mut())
     {
         for entry in entries {
+            // An entry that already says which version it holds read it from what was stored
+            // before: the version this commit made of that resource is another.
+            let etag = entry.pointer("/response/etag").and_then(Value::as_str);
+            if etag.is_some_and(|etag| etag != UNCOMMITTED) {
+                continue;
+            }
             if let Some(resource) = entry.get_mut("resource") {
                 stamp_tree(resource, written, ts);
             }
@@ -1065,7 +1123,7 @@ fn rewrite_placeholders(value: &mut Value, ts: Timestamp) {
                 }
             }
             if let Some(Value::String(etag)) = map.get_mut("etag") {
-                if etag == "W/\"0\"" {
+                if etag == UNCOMMITTED {
                     *etag = format!("W/\"{ts}\"");
                 }
             }

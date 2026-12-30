@@ -29,6 +29,14 @@ that is not ASCII, not the ETag of a version, or not a string in a Bundle. A sta
 `meta.versionId` in the body is a `409`. A `transaction` Bundle is one atomic commit. This lets
 [live queries](sync-protocol.md) move from one consistent snapshot to the next.
 
+A `GET` entry of a `batch` or a `transaction` is a read (`Patient/123`), a read of one version
+(`Patient/123/_history/7`), or a search (`Patient?name=Ann`). The entry of a read has the resource
+and its `etag`. A read of a version needs what the same request needs by itself: the scope, and
+the patient that a token is limited to. It answers the version as it was stored, also when the
+same transaction writes the resource. A version that does not exist is a `404` for that entry of a
+batch, and it fails a transaction. A Bundle does not take a history (`Patient/123/_history`), and
+a write to a `_history` URL is a `400`.
+
 On a conditional update or delete (`PUT [type]?...`, `DELETE [type]?...`), `If-Match` applies to
 the one resource that the search finds. The server checks it when the write commits, and answers
 `412` when that resource is at another version. When the search finds no resource, a write with

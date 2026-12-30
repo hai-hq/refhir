@@ -4727,6 +4727,68 @@ async fn a_patient_token_cannot_search_outside_its_compartment_inside_a_bundle()
     }
 }
 
+/// A version is judged by whose it was, not by whose the resource is now, and in a Bundle as when
+/// it is read by itself.
+#[tokio::test]
+async fn a_patient_token_reads_only_its_own_patients_versions_inside_a_bundle() {
+    let app = two_patients_app();
+    let version = |stored: &Value| stored["meta"]["versionId"].as_str().unwrap().to_string();
+    let read = |uri: &'static str| get_as(&app, "admin", uri);
+    let (own, other) = (
+        version(&read("/Observation/o1").await.1),
+        version(&read("/Observation/o2").await.1),
+    );
+    let other_patient = version(&read("/Patient/p2").await.1);
+    // Each Observation is given to the other patient, so that `o1` was p1's and `o2` is.
+    let entries: Vec<Value> = [("o1", "p2"), ("o2", "p1")]
+        .into_iter()
+        .map(|(id, subject)| {
+            json!({
+                "request": {"method": "PUT", "url": format!("Observation/{id}")},
+                "resource": {"resourceType": "Observation", "id": id,
+                             "subject": {"reference": format!("Patient/{subject}")},
+                             "code": {"coding": [{"code": "8480-6"}]}}
+            })
+        })
+        .collect();
+    let moved = json!({"resourceType": "Bundle", "type": "transaction", "entry": entries});
+    let (status, body) = post_bundle_as(&app, "admin", &moved).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    for (url, allowed) in [
+        (format!("Observation/o1/_history/{own}"), true),
+        (format!("Observation/o2/_history/{other}"), false),
+        (format!("Patient/p2/_history/{other_patient}"), false),
+        // Whether another Patient has a version is not said either.
+        ("Patient/p2/_history/9999".to_string(), false),
+    ] {
+        let (direct, resource) = get_as(&app, "p1-writer", &format!("/{url}")).await;
+        let expected = if allowed {
+            StatusCode::OK
+        } else {
+            StatusCode::FORBIDDEN
+        };
+        assert_eq!(direct, expected, "{url}: {resource}");
+        for kind in ["batch", "transaction"] {
+            let bundle = json!({"resourceType": "Bundle", "type": kind, "entry": [
+                {"request": {"method": "GET", "url": url}}
+            ]});
+            let (status, body) = post_bundle_as(&app, "p1-writer", &bundle).await;
+            if allowed {
+                assert_eq!(status, StatusCode::OK, "{kind} {url}: {body}");
+                assert_eq!(body["entry"][0]["resource"], resource, "{kind} {url}");
+                continue;
+            }
+            let answered = body["entry"][0]["response"]["status"].as_str();
+            assert!(
+                status == StatusCode::FORBIDDEN || answered == Some("403 Forbidden"),
+                "{kind} {url}: {status} {body}"
+            );
+            assert!(!leaks_p2(&body), "{kind} {url}: {body}");
+        }
+    }
+}
+
 /// A conditional reference answers whether a search finds something, so a token limited to one
 /// patient may not send one, about its own patient or another.
 #[tokio::test]

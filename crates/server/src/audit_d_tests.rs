@@ -171,15 +171,20 @@ fn add(query_id: u64, base: u64, id: &str) -> Message {
 async fn each_read_in_a_batch_leaves_an_audit_row() {
     let rig = rig(observing());
     let token = rig.token("acme");
-    let (status, _) = rig
+    let (status, stored) = rig
         .call("PUT", "/Patient/p1", Some(patient("p1")), &token)
         .await;
     assert!(status.is_success());
+    let version = stored["meta"]["versionId"].as_str().unwrap();
     let (status, body) = rig
         .call(
             "POST",
             "/",
-            Some(batch(&[("GET", "Patient/p1"), ("GET", "Patient?name=Ann")])),
+            Some(batch(&[
+                ("GET", "Patient/p1"),
+                ("GET", "Patient?name=Ann"),
+                ("GET", &format!("Patient/p1/_history/{version}")),
+            ])),
             &token,
         )
         .await;
@@ -193,13 +198,15 @@ async fn each_read_in_a_batch_leaves_an_audit_row() {
                 .is_some_and(|detail| detail.starts_with("bundle entry"))
         })
         .collect();
-    assert_eq!(entries.len(), 2, "{rows:?}");
-    let read = entries
-        .iter()
-        .find(|row| row.subtype == "read")
-        .expect("read row");
-    assert_eq!(read.resource_id.as_deref(), Some("p1"));
-    assert_eq!(read.patient.as_deref(), Some("p1"));
+    assert_eq!(entries.len(), 3, "{rows:?}");
+    for subtype in ["read", "vread"] {
+        let read = entries
+            .iter()
+            .find(|row| row.subtype == subtype)
+            .expect(subtype);
+        assert_eq!(read.resource_id.as_deref(), Some("p1"));
+        assert_eq!(read.patient.as_deref(), Some("p1"));
+    }
     assert!(entries.iter().any(|row| row.subtype == "search-type"));
 }
 

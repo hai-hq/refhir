@@ -10,6 +10,23 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
 
 ## [Unreleased]
 
+### Added
+
+- **A `batch` or a `transaction` takes a read of one version.** An entry can be
+  `GET [type]/[id]/_history/[vid]`, as FHIR R4 allows, and answers the resource at that version with
+  its `etag`. Before, such an entry was a `400`. It needs what the same request needs by itself: the
+  scope, and the patient that a token is limited to, which is judged on the version and not on the
+  resource as it is now. The audit trail has it as a `vread`.
+- **An entry of a `batch` says its `etag`** when it answers a resource, as an entry of a
+  `transaction` did.
+
+### Fixed
+
+- **A read in a `transaction` that also writes the resource says the right version.** When the
+  body of the `PUT` had a `meta.versionId`, the `etag` of the read was the version before the write.
+  When the write was a conditional update, a read that ran before it had the new version on the old
+  content.
+
 ### Changed
 
 - **The benchmark data sets load with `refhir import` at every scale.** `prepare` in `bench/data`

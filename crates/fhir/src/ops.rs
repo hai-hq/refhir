@@ -245,8 +245,18 @@ fn strip_server_meta(resource: &mut Value) {
 }
 
 pub fn read(tx: &mut Transaction, model: &ResourceModel, id: &str) -> Result<Value, FhirError> {
+    read_at(tx, model, id).map(|(resource, _)| resource)
+}
+
+/// [`read`], and the version the resource was stored at: `None` for one this transaction wrote,
+/// whose version is its commit.
+pub(crate) fn read_at(
+    tx: &mut Transaction,
+    model: &ResourceModel,
+    id: &str,
+) -> Result<(Value, Option<Timestamp>), FhirError> {
     let stored = load(tx, model, id)?;
-    Ok(decorate(stored.json, id, stored.ts))
+    Ok((decorate(stored.json, id, stored.ts), stored.ts))
 }
 
 pub fn update(

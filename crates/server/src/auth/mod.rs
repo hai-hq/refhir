@@ -749,6 +749,16 @@ fn guard_bundle(
         if method != "GET" && url.contains('?') {
             return Err(OUTSIDE.into());
         }
+        if let Some((type_name, id, _)) = refhir_fhir::version_url(url).filter(|_| method == "GET")
+        {
+            // Another Patient is refused without reading it, as the read by itself is.
+            if type_name == "Patient" && id != patient_id {
+                return Err(OUTSIDE.into());
+            }
+            // Whose the resource is now says nothing of whose a version was. The engine reads the
+            // version as it does for a request of its own, and holds that version to the patient.
+            continue;
+        }
         let (type_name, id) = split_request_url(url);
         if method == "POST" && id.is_none() && entry.get("resource").is_none() {
             return Err("bundle entry is missing a resource".into());

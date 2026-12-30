@@ -348,6 +348,9 @@ fn bundle_reads(args: &Value, include_query: bool) -> Vec<(usize, Facts)> {
             let mut parts = path.trim_matches('/').split('/');
             let kind = parts.next().filter(|kind| !kind.is_empty())?;
             let (op, args) = match parts.next() {
+                Some(id) if refhir_fhir::version_url(url).is_some() => {
+                    ("vread", json!({ "id": id }))
+                }
                 Some(id) if !id.is_empty() => ("read", json!({ "id": id })),
                 _ => {
                     let mut params = Map::new();
@@ -502,7 +505,7 @@ fn entry_rows(
             );
             let mut row = base_row(scope, ts_ms, action, &subtype, status);
             fill_from_facts(&mut row, facts);
-            if row.patient.is_none() && facts.op == "read" {
+            if row.patient.is_none() && matches!(facts.op.as_str(), "read" | "vread") {
                 row.patient = entry
                     .and_then(|entry| entry.get("resource"))
                     .and_then(patient_of_resource);
