@@ -1068,7 +1068,9 @@ fn throttled_outcome(message: &str) -> Value {
     http::outcome_json("throttled", message)
 }
 
-fn authorize(
+/// Judge one operation of a caller, and give its args the controls that say who asks. A `session`
+/// is held to its scopes and its patient; with none, there is no caller to hold.
+pub(crate) fn authorize(
     session: Option<&SyncSession>,
     db: &Database,
     catalog: &Arc<RwLock<Catalog>>,

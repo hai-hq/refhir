@@ -1102,7 +1102,8 @@ Beyond REST:
   declare it `String!` where it must have a value. A request may ask for several fields, each
   answered under its name or alias. Mutations run in order, and one that fails undoes none of the
   others: it is `null`, with an entry in `errors` whose `path` names it. `operationName` picks one of
-  several operations. In a tenant over its
+  several operations. A token needs [the scopes that the fields need](smart.md#graphql). In a tenant
+  over its
   [`storage_bytes` limit](clustering.md#connections-and-limits-per-tenant), a mutation other than a
   delete is a `507`.
 - **Subscriptions.** `Subscription` resources with a `rest-hook` or `websocket` channel are

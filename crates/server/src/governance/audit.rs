@@ -280,8 +280,9 @@ pub struct Pending {
     facts: Facts,
     /// The searches and reads the operation's assumptions run, each with its own facts.
     assumed: Vec<Facts>,
-    /// The reads and searches a Bundle's entries ask for, by entry index.
-    entry_reads: Vec<(usize, Facts)>,
+    /// What a Bundle's entries ask for, by entry index: the reads and searches, and the writes of
+    /// a batch.
+    entries: Vec<(usize, Facts)>,
     /// Which path answered a search, when the server has a search index.
     search_path: Option<&'static str>,
 }
@@ -312,22 +313,24 @@ pub fn begin(path: &str, args: &Value) -> Option<Pending> {
             Some(Facts::from_call(path, &query, config.include_query))
         })
         .collect();
-    let entry_reads = if matches!(facts.op.as_str(), "transaction" | "batch") {
-        bundle_reads(args, config.include_query)
-    } else {
-        Vec::new()
+    let entries = match facts.op.as_str() {
+        // The writes of a transaction are all made or none is, and its own row says which.
+        "transaction" => bundle_entries(args, config.include_query, false),
+        "batch" => bundle_entries(args, config.include_query, true),
+        _ => Vec::new(),
     };
     Some(Pending {
         scope,
         facts,
         assumed,
-        entry_reads,
+        entries,
         search_path: None,
     })
 }
 
-/// The entries of the Bundle in `args` that read or search, each as the operation it stands for.
-fn bundle_reads(args: &Value, include_query: bool) -> Vec<(usize, Facts)> {
+/// The entries of the Bundle in `args` that read or search, and with `writes` those that write,
+/// each as the operation it stands for.
+fn bundle_entries(args: &Value, include_query: bool, writes: bool) -> Vec<(usize, Facts)> {
     let bundle = match args.get("resource") {
         Some(resource) if resource.get("entry").is_some() => resource,
         _ => args,
@@ -340,13 +343,30 @@ fn bundle_reads(args: &Value, include_query: bool) -> Vec<(usize, Facts)> {
         .enumerate()
         .filter_map(|(index, entry)| {
             let method = entry.pointer("/request/method").and_then(Value::as_str)?;
-            if !matches!(method, "GET" | "HEAD") {
+            let write = match method {
+                "GET" | "HEAD" => None,
+                "POST" => Some("create"),
+                "PUT" => Some("update"),
+                "PATCH" => Some("patch"),
+                "DELETE" => Some("delete"),
+                _ => return None,
+            };
+            if write.is_some() && !writes {
                 return None;
             }
             let url = entry.pointer("/request/url").and_then(Value::as_str)?;
             let (path, query) = url.split_once('?').unwrap_or((url, ""));
             let mut parts = path.trim_matches('/').split('/');
             let kind = parts.next().filter(|kind| !kind.is_empty())?;
+            if let Some(op) = write {
+                let id = parts.next().unwrap_or("");
+                let mut facts =
+                    Facts::from_call(&format!("{kind}/{op}"), &json!({ "id": id }), include_query);
+                facts.patient = facts
+                    .patient
+                    .or_else(|| entry.get("resource").and_then(patient_of_resource));
+                return Some((index, facts));
+            }
             let (op, args) = match parts.next() {
                 Some(id) if refhir_fhir::version_url(url).is_some() => {
                     ("vread", json!({ "id": id }))
@@ -413,7 +433,7 @@ impl Pending {
         rows.extend(assumed);
         rows.extend(entry_rows(
             &self.scope,
-            &self.entry_reads,
+            &self.entries,
             outcome,
             now,
             config.reads,
@@ -463,15 +483,17 @@ fn assumed_rows(
 }
 
 /// One row for each entry of a Bundle that read or searched, as the same read or search over REST
-/// leaves. Its status is the entry's own, or the Bundle's where the Bundle failed as a whole.
+/// leaves. Its status is the entry's own, or the Bundle's where the Bundle failed as a whole. A
+/// write that was made has a row for what it wrote, so an entry that writes has one here only where
+/// it was refused or failed while the batch it is in was answered.
 fn entry_rows(
     scope: &RequestScope,
-    reads: &[(usize, Facts)],
+    asked: &[(usize, Facts)],
     outcome: &Result<RunResult, RunError>,
     ts_ms: u64,
     record_reads: bool,
 ) -> Vec<AuditRow> {
-    if reads.is_empty() {
+    if asked.is_empty() {
         return Vec::new();
     }
     let entries = outcome
@@ -483,7 +505,7 @@ fn entry_rows(
         Ok(_) => None,
         Err(err) => Some(crate::http::run_error_status(err).as_u16()),
     };
-    reads
+    asked
         .iter()
         .filter_map(|(index, facts)| {
             let entry = entries.and_then(|entries| entries.get(*index));
@@ -495,7 +517,11 @@ fn entry_rows(
                     .and_then(|code| code.parse().ok())
                     .unwrap_or(200)
             });
-            if !record_reads && outcome_of(status) == 0 {
+            let write = is_write(&facts.op);
+            if write && failed_status.is_some() {
+                return None;
+            }
+            if (write || !record_reads) && outcome_of(status) == 0 {
                 return None;
             }
             let (action, subtype) = interaction_of(

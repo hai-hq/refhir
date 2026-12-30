@@ -411,7 +411,8 @@ impl SyncSession {
             if subscribe {
                 return Err("bundle cannot be subscribed".into());
             }
-            self.authorize_bundle(args)?;
+            let bundle = args.get("resource").unwrap_or(args);
+            authorize_bundle(&self.scopes, self.update_create, bundle)?;
             let mut args = args.clone();
             self.stamp_controls(&mut args);
             return Ok(args);
@@ -466,38 +467,58 @@ impl SyncSession {
     }
 
     fn allows(&self, resource_type: &str, interaction: &str) -> bool {
-        self.scopes
-            .iter()
-            .any(|scope| scope_allows(scope, resource_type, interaction))
+        allows(&self.scopes, resource_type, interaction)
     }
+}
 
-    fn authorize_bundle(&self, args: &Value) -> Result<(), String> {
-        let bundle = args.get("resource").unwrap_or(args);
-        let Some(entries) = bundle.get("entry").and_then(|value| value.as_array()) else {
-            return Ok(());
-        };
-        for entry in entries {
-            let resource_type = entry_resource_type(entry)?;
-            let method = entry
-                .pointer("/request/method")
-                .and_then(|value| value.as_str())
-                .unwrap_or("POST");
-            let url = entry
-                .pointer("/request/url")
-                .and_then(|value| value.as_str())
-                .unwrap_or("");
-            let interaction = http_interaction(method, url);
-            let creates = method == "PUT" && self.update_create;
-            if !self.allows(resource_type, interaction)
-                || (creates && !self.allows(resource_type, "create"))
-            {
-                return Err(format!(
-                    "scope does not allow {method} {resource_type} in bundle"
-                ));
-            }
+fn allows(scopes: &[String], resource_type: &str, interaction: &str) -> bool {
+    scopes
+        .iter()
+        .any(|scope| scope_allows(scope, resource_type, interaction))
+}
+
+/// Refuse a Bundle unless `scopes` allow what each of its entries asks for, by its method and its
+/// type. One entry they do not allow refuses the Bundle, so none of it runs.
+///
+/// `bundle` is the Bundle the engine will run, found as the engine finds it. The engine judges
+/// each entry again as it runs it, by all that this does not look at: the query of a scope, what a
+/// search reaches, whose a resource is.
+pub(crate) fn authorize_bundle(
+    scopes: &[String],
+    update_create: bool,
+    bundle: &Value,
+) -> Result<(), String> {
+    let Some(entries) = bundle.get("entry").and_then(|value| value.as_array()) else {
+        return Ok(());
+    };
+    for entry in entries {
+        let resource_type = entry_resource_type(entry)?;
+        let method = entry_method(entry);
+        let url = entry
+            .pointer("/request/url")
+            .and_then(|value| value.as_str())
+            .unwrap_or("");
+        // An operation is named in the path. The same text in a query is what a search looks for.
+        let path = url.split('?').next().unwrap_or(url);
+        let interaction = http_interaction(method, path);
+        let creates = method == "PUT" && update_create;
+        if !allows(scopes, resource_type, interaction)
+            || (creates && !allows(scopes, resource_type, "create"))
+        {
+            return Err(format!(
+                "scope does not allow {method} {resource_type} in bundle"
+            ));
         }
-        Ok(())
     }
+    Ok(())
+}
+
+/// The method of a Bundle entry. One that names none is judged as a write.
+fn entry_method(entry: &Value) -> &str {
+    entry
+        .pointer("/request/method")
+        .and_then(|value| value.as_str())
+        .unwrap_or("POST")
 }
 
 fn patient_args_match(patient: &str, args: &Value) -> bool {
@@ -727,10 +748,7 @@ fn guard_bundle(
                 return Err(OUTSIDE.into());
             }
         }
-        let method = entry
-            .pointer("/request/method")
-            .and_then(|value| value.as_str())
-            .unwrap_or("POST");
+        let method = entry_method(entry);
         // Refused as a PATCH by itself is over HTTP (see [`patient_http_shape`]).
         if method == "PATCH" {
             return Err(OUTSIDE.into());
@@ -768,6 +786,11 @@ fn guard_bundle(
             return Err("bundle entry is missing a resource".into());
         }
         if let Some(id) = id {
+            // Another Patient is refused without reading it, as the request by itself is, so a
+            // refusal does not say it exists.
+            if type_name == "Patient" && id != patient_id {
+                return Err(OUTSIDE.into());
+            }
             match stored_in_patient(db, catalog, type_name, id, patient_id)? {
                 Some(true) => {}
                 Some(false) => return Err(OUTSIDE.into()),
@@ -855,8 +878,8 @@ fn in_patient(
 }
 
 /// The type a Bundle entry acts on: the one its URL names. A `resource` of another type does not
-/// change what the URL does, so it is refused rather than believed. That of a PATCH is the patch,
-/// which FHIRPath Patch has as a Parameters.
+/// change what the URL does, so it is refused rather than believed. That of a `PATCH` is the patch,
+/// whose type is not the one it changes.
 fn entry_resource_type(entry: &Value) -> Result<&str, String> {
     let url = entry
         .pointer("/request/url")
@@ -867,11 +890,10 @@ fn entry_resource_type(entry: &Value) -> Result<&str, String> {
         .split(['/', '?'])
         .next()
         .unwrap_or("");
-    let method = entry.pointer("/request/method").and_then(Value::as_str);
     let from_resource = entry
         .pointer("/resource/resourceType")
         .and_then(|value| value.as_str())
-        .filter(|_| method != Some("PATCH"))
+        .filter(|_| entry_method(entry) != "PATCH")
         .unwrap_or("");
     match (from_url.is_empty(), from_resource.is_empty()) {
         (true, true) => Err("bundle entry is missing a resource type".into()),
