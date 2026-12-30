@@ -19,7 +19,14 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   needs only what its entries need. If the scopes do not allow an entry, the whole Bundle is a
   `403` that names the entry's method and type, and none of it runs, as over `/sync`. A token that
   may create every type is let in as before, and a Bundle with no entries still needs that scope.
-  `POST /graphql` has not changed. See [Bundles](docs/smart.md#bundles).
+  See [Bundles](docs/smart.md#bundles).
+- **A token that may only read can query GraphQL.** `POST /graphql` needed the scope to create every
+  type too, and refused a patient-scoped token whatever its scopes. It now needs what the fields of
+  the request need, each on its own type, and a patient-scoped token reaches its own patient's
+  records. If the scopes do not allow one field, the request is a `403` whose `errors` name it, and
+  none of it runs. This changes one thing for a token that was let in before, one that may create
+  every type but not read them all: a request with a field it may not run answered the others, and
+  is now refused whole. See [GraphQL](docs/smart.md#graphql).
 - **A patch of a FHIRPath `Parameters` is let through in a Bundle.** A caller held to scopes was
   refused a `PATCH` entry over `/sync`, because its `resource` is not of the type in its URL.
 

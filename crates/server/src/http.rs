@@ -1303,7 +1303,17 @@ async fn smart_guard(
     }
     let resource = fhir_type_from_path(&path);
     let mut bundle = None;
-    if let Some(refusal) =
+    // The path of a GraphQL request says nothing of what it does, so its handler judges each
+    // field before any runs, as an operation over `/sync` is judged, by the session put here.
+    let by_fields = method == "POST" && path == "/graphql";
+    if by_fields {
+        match crate::auth::open_sync_session_for(&app, request.headers(), caller.caller.clone()) {
+            Ok(session) => {
+                request.extensions_mut().insert(session);
+            }
+            Err(response) => return response,
+        }
+    } else if let Some(refusal) =
         crate::auth::check_caller(&app, &caller.caller, &method, &resource, &path)
     {
         // The path of a Bundle says nothing of what it does, so it is not refused by that alone.
@@ -1324,7 +1334,7 @@ async fn smart_guard(
             ));
         }
     }
-    if let Some(patient) = caller.patient.clone() {
+    if let Some(patient) = caller.patient.clone().filter(|_| !by_fields) {
         if let Some(response) =
             reject_patient_http(&app, &patient, &method, &path, bundle, &mut request).await
         {
@@ -3397,8 +3407,19 @@ async fn oauth_style() -> Response {
     crate::auth::style()
 }
 
-async fn graphql_route(State(app): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
-    crate::graphql::handle(&app, &headers, &body).await
+async fn graphql_route(
+    State(app): State<AppState>,
+    session: Option<axum::Extension<crate::auth::SyncSession>>,
+    headers: HeaderMap,
+    uri: axum::http::Uri,
+    body: Bytes,
+) -> Response {
+    let session = session.map(|axum::Extension(session)| session);
+    // The guard gives one to every request that is held to scopes.
+    if session.is_none() && crate::auth::enforced(&app, &headers, uri.query()) {
+        return crate::auth::unauthorized("a bearer token is required");
+    }
+    crate::graphql::handle(&app, &headers, session.as_ref(), &body).await
 }
 
 async fn export_system(

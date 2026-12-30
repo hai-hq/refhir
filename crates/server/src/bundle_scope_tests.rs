@@ -13,14 +13,14 @@ use crate::tests::{memory, patient, send_text};
 use crate::{ServerConfig, SharedGovernanceStore};
 
 /// A server with SMART on that holds the Patients `p1` and `p2` and an Observation of each.
-struct Rig {
+pub(crate) struct Rig {
     app: axum::Router,
     governance: Arc<Governance>,
     rows: Arc<MemoryGovernanceStore>,
 }
 
 /// Each token is named for what it may do.
-fn rig() -> Rig {
+pub(crate) fn rig() -> Rig {
     let (db, catalog, store) = memory();
     {
         let loaded = catalog.read().unwrap();
@@ -35,6 +35,7 @@ fn rig() -> Rig {
         ("all", &["system/*.cruds"][..], None),
         ("reader", &["system/*.rs"], None),
         ("patients", &["system/Patient.cruds"], None),
+        ("creator", &["system/*.c"], None),
         ("hidden", &["system/*.rs", "deidentified"], None),
         // May create only what a search finds, which no write is checked against.
         (
@@ -70,7 +71,7 @@ fn rig() -> Rig {
     }
 }
 
-fn observation(id: &str, subject: &str) -> Value {
+pub(crate) fn observation(id: &str, subject: &str) -> Value {
     json!({"resourceType": "Observation", "id": id, "status": "final",
            "code": {"text": "pulse"}, "subject": {"reference": format!("Patient/{subject}")}})
 }
@@ -90,7 +91,7 @@ fn bundle(kind: &str, entries: &[Value]) -> Value {
 const KINDS: [&str; 2] = ["batch", "transaction"];
 
 impl Rig {
-    async fn call(
+    pub(crate) async fn call(
         &self,
         method: &str,
         uri: &str,
@@ -114,7 +115,7 @@ impl Rig {
     }
 
     /// Every version the server holds, whoever wrote it.
-    async fn versions(&self) -> Value {
+    pub(crate) async fn versions(&self) -> Value {
         let (status, history) = self.call("GET", "/_history", "", "all", None).await;
         assert_eq!(status, StatusCode::OK, "{history}");
         history["entry"].clone()
@@ -126,7 +127,7 @@ impl Rig {
         assert_eq!(answer.1["issue"][0]["code"], "forbidden", "{what}");
     }
 
-    async fn audit(&self) -> Vec<AuditRow> {
+    pub(crate) async fn audit(&self) -> Vec<AuditRow> {
         self.governance.flush().await;
         self.rows
             .audit_query(&AuditFilter {

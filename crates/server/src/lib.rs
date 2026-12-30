@@ -7,6 +7,8 @@ mod feed;
 mod gateway;
 mod governance;
 mod graphql;
+#[cfg(test)]
+mod graphql_scope_tests;
 mod health;
 mod health_cards;
 mod http;

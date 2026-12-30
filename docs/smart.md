@@ -38,3 +38,12 @@ A batch or a transaction sent to `POST /` needs the scopes that its entries need
 - **A token that may create every type** (`system/*.c`, `user/*.write`) is let in without this check. The entries of its batch that the scopes do not allow are answered `403` one by one, and the others run. A transaction is refused whole.
 - **Each entry is checked again as it runs**, as the same request sent by itself is. That check covers what the method and the type do not show: a scope with a query, `_has`, a chain, an `_include`, a conditional request, a Binary's `securityContext`, and the patient of a patient-scoped token. In a batch, an entry refused here is a `403` for that entry.
 - **Anything else sent to `POST /`**, such as a Bundle with no entries or of another `type`, needs the scope to create every type.
+
+## GraphQL
+
+A request to `POST /graphql` needs the scopes that its fields need, and no others. `{ PatientList { id } }` needs a scope to search Patients. `PatientCreate` needs a scope to create them.
+
+- **Every field must be allowed, or none of them runs.** The server answers `403`. The `path` in `errors` names the field that it refused. Only the operation that `operationName` picks is checked, because only that operation runs.
+- **A patient-scoped token may use GraphQL** for the records of its patient. As over REST, it may not patch.
+- **Each field is checked again as it runs**, as the same request over REST is. A field refused here is `null`, with an entry in `errors`, and the other fields are answered.
+- **A request with no query** needs the scope to create every type.
