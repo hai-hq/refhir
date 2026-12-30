@@ -611,7 +611,7 @@ describe.skipIf(!databaseUrl)('postgres store, as several processes would use it
       let release!: () => void;
       const holding = new Promise<void>((resolve) => (release = resolve));
       const held = raw.begin(async (tx) => {
-        await tx`SELECT pg_advisory_xact_lock(hashtext('refhir-link-host-sweep'))`;
+        await tx`SELECT pg_advisory_xact_lock(hashtext(${`refhir-link-host-sweep:${schema.schema}`}))`;
         await holding;
       });
       await new Promise((resolve) => setTimeout(resolve, 200));
