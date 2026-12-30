@@ -10,6 +10,12 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
 
 ## [Unreleased]
 
+### Changed
+
+- **The benchmark data sets load with `refhir import` at every scale.** `prepare` in `bench/data`
+  used the import only for scales M and L. It loaded S through the API, which took hours.
+  `--import off` loads through the API.
+
 ## [0.3.0] - 2026-12-30
 
 ### Added
