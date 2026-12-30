@@ -1302,10 +1302,18 @@ async fn smart_guard(
             .await;
     }
     let resource = fhir_type_from_path(&path);
-    if let Some(response) =
+    let mut bundle = None;
+    if let Some(refusal) =
         crate::auth::check_caller(&app, &caller.caller, &method, &resource, &path)
     {
-        return response;
+        // The path of a Bundle says nothing of what it does, so it is not refused by that alone.
+        if method != "POST" || path != "/" {
+            return refusal;
+        }
+        match bundle_within_scopes(&app, &scopes, refusal, &mut request).await {
+            Ok(body) => bundle = Some(body),
+            Err(refusal) => return refusal,
+        }
     }
     // What is not answered by the engine is not de-identified, so a token held to that view may
     // not ask for it.
@@ -1318,7 +1326,7 @@ async fn smart_guard(
     }
     if let Some(patient) = caller.patient.clone() {
         if let Some(response) =
-            reject_patient_http(&app, &patient, &method, &path, &mut request).await
+            reject_patient_http(&app, &patient, &method, &path, bundle, &mut request).await
         {
             return response;
         }
@@ -1331,14 +1339,67 @@ async fn smart_guard(
         .await
 }
 
+/// Judge what was sent to `POST /` by its entries, as `/sync` judges a Bundle, for a caller whose
+/// scopes do not let them create every type. The body comes back parsed, when each of its entries
+/// may run; the engine checks each again as it runs it. What has no entries to be judged by, as a
+/// batch or a transaction has, gets the `refusal` its path was given.
+async fn bundle_within_scopes(
+    app: &AppState,
+    scopes: &[String],
+    refusal: Response,
+    request: &mut Request<Body>,
+) -> Result<Value, Response> {
+    admit_before_reading(app, "POST", "/").await?;
+    let Some(body) = buffered_body(app, request).await? else {
+        return Err(refusal);
+    };
+    let entries = body.get("entry").and_then(Value::as_array);
+    let kind = match body.get("type").and_then(Value::as_str) {
+        Some(kind @ ("batch" | "transaction"))
+            if body["resourceType"] == "Bundle"
+                && entries.is_some_and(|entries| !entries.is_empty()) =>
+        {
+            kind
+        }
+        _ => return Err(refusal),
+    };
+    let update_create = app.catalog.read().expect("catalog").update_create();
+    match crate::auth::authorize_bundle(scopes, update_create, &body) {
+        Ok(()) => Ok(body),
+        Err(reason) => {
+            // Recorded as a refusal over `/sync` is, with the entry that was refused.
+            if let Some(scope) = crate::governance::current() {
+                let path = format!("Bundle/{kind}");
+                crate::governance::audit_denied(&scope, &path, &Value::Null, 403, &reason);
+            }
+            Err(forbidden_response(&reason))
+        }
+    }
+}
+
+/// Apply the caller's limits before the guard reads and parses a body: a refusal must not cost the
+/// work it is meant to spare. The limiting layer does not charge the request again.
+async fn admit_before_reading(app: &AppState, method: &str, path: &str) -> Result<(), Response> {
+    let Some(scope) = crate::governance::current() else {
+        return Ok(());
+    };
+    let class = crate::governance::classify(method, path);
+    app.governance
+        .admit_once(&scope, class)
+        .await
+        .map_err(|rejection| rejection.into_response())
+}
+
 /// Refuse what a patient-scoped token may not send. The engine holds every resource the request
 /// reads or writes to the patient; this refuses the request shapes that reach across patients, and
-/// checks the entries of a Bundle, which a transaction runs outside the engine's checks.
+/// checks the entries of a Bundle, which a transaction runs outside the engine's checks. `sent` is
+/// the Bundle, where the guard has read it already.
 async fn reject_patient_http(
     app: &AppState,
     patient: &str,
     method: &str,
     path: &str,
+    sent: Option<Value>,
     request: &mut Request<Body>,
 ) -> Option<Response> {
     let if_none_exist = request.headers().contains_key("if-none-exist");
@@ -1349,18 +1410,18 @@ async fn reject_patient_http(
     if !bundle {
         return None;
     }
-    // The body is read and parsed below, so the caller's limits come first: a refusal must not
-    // cost the work it is meant to spare.
-    if let Some(scope) = crate::governance::current() {
-        let class = crate::governance::classify(method, path);
-        if let Err(rejection) = app.governance.admit_once(&scope, class).await {
-            return Some(rejection.into_response());
+    let body = match sent {
+        Some(body) => body,
+        None => {
+            if let Err(refusal) = admit_before_reading(app, method, path).await {
+                return Some(refusal);
+            }
+            match buffered_body(app, request).await {
+                Ok(Some(body)) => body,
+                Ok(None) => return Some(forbidden_response("request body is required")),
+                Err(response) => return Some(response),
+            }
         }
-    }
-    let body = match buffered_body(app, request).await {
-        Ok(Some(body)) => body,
-        Ok(None) => return Some(forbidden_response("request body is required")),
-        Err(response) => return Some(response),
     };
     let operation = if body.get("type").and_then(Value::as_str) == Some("batch") {
         "Bundle/batch"

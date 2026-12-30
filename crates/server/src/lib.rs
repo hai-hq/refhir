@@ -200,6 +200,8 @@ mod binary_tests;
 #[cfg(test)]
 mod booking_tests;
 #[cfg(test)]
+mod bundle_scope_tests;
+#[cfg(test)]
 mod deidentify_tests;
 #[cfg(test)]
 mod feed_tests;

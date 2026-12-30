@@ -29,3 +29,12 @@ A gateway in front of ReFHIR can ask `POST /oauth/introspect` (confidential or b
 `POST /oauth/register` requires `--smart-dcr-token`. If you omit either flag, the server generates a value. When the process has a terminal, the server prints that value once to stderr. The server never writes secrets to logs. Redirect URIs must be `https` or loopback `http`. Backend clients register with `private_key_jwt`, inline `jwks`, and `system/` scopes. EHR launch context comes from `--smart-patient` / `--smart-encounter`, not from query parameters. When you combine `--smart` with a non-loopback `--bind`, `--public-url` is required.
 
 **A trusted authorization server.** A tenant can accept access tokens that another authorization server issues (RFC 9068 JWTs), and enforce them as its own tokens. Set `smart_trust` with the admin API. For the settings and the checks, see [A trusted authorization server](clustering.md#a-trusted-authorization-server).
+
+## Bundles
+
+A batch or a transaction sent to `POST /` needs the scopes that its entries need, and no others. A token that may only read can send a batch of reads. A token for one type can send entries of that type.
+
+- **Every entry must be allowed, or none of it runs.** The server answers `403`, and the `OperationOutcome` names the method and the type of the entry that it refused. `/sync` does the same with `Bundle/batch` and `Bundle/transaction`.
+- **A token that may create every type** (`system/*.c`, `user/*.write`) is let in without this check. The entries of its batch that the scopes do not allow are answered `403` one by one, and the others run. A transaction is refused whole.
+- **Each entry is checked again as it runs**, as the same request sent by itself is. That check covers what the method and the type do not show: a scope with a query, `_has`, a chain, an `_include`, a conditional request, a Binary's `securityContext`, and the patient of a patient-scoped token. In a batch, an entry refused here is a `403` for that entry.
+- **Anything else sent to `POST /`**, such as a Bundle with no entries or of another `type`, needs the scope to create every type.

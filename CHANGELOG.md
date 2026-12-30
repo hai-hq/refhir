@@ -10,6 +10,28 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
 
 ## [Unreleased]
 
+### Fixed
+
+- **A token that may only read can send a batch of reads.** With SMART on, or with
+  `X-Refhir-Access`, `POST /` needed the scope to create every type, whatever the Bundle held. A
+  token with `patient/*.read` got a `403` for a batch of reads that it could send one by one, and
+  one with `system/Patient.cruds` could not send a Bundle of Patients. A batch or a transaction now
+  needs only what its entries need. If the scopes do not allow an entry, the whole Bundle is a
+  `403` that names the entry's method and type, and none of it runs, as over `/sync`. A token that
+  may create every type is let in as before, and a Bundle with no entries still needs that scope.
+  `POST /graphql` has not changed. See [Bundles](docs/smart.md#bundles).
+- **A patch of a FHIRPath `Parameters` is let through in a Bundle.** A caller held to scopes was
+  refused a `PATCH` entry over `/sync`, because its `resource` is not of the type in its URL.
+
+### Security
+
+- **A Bundle does not tell a patient token which Patients there are.** A batch that read
+  `Patient/[id]` of another patient was a `403` if that Patient existed and a `404` for the entry if
+  not. Both are now a `403`, as they are when the read is sent by itself.
+- **A write refused inside a batch is in the audit trail.** The batch was recorded as answered, and
+  nothing said that the caller had tried a write and was refused it. The entry now leaves a row with
+  its own status, as an entry that reads did.
+
 ### Changed
 
 - **The benchmark data sets load with `refhir import` at every scale.** `prepare` in `bench/data`
