@@ -948,7 +948,8 @@ async fn changing_a_binary_follows_leave_to_change_its_security_context() {
 /// Sent over `/sync`, where a Bundle meets only the checks on its entries.
 #[tokio::test]
 async fn bundle_entries_follow_a_binarys_security_context() {
-    let mut socket = sync_as(with_contexts(ServerConfig::default()).await, "reader").await;
+    let app = with_contexts(ServerConfig::default()).await;
+    let mut socket = sync_as(app.clone(), "reader").await;
     let bundle = |id: u64, kind: &str, entries: Value| {
         json!({"type": "Mutation", "requestId": id, "udfPath": format!("Bundle/{kind}"),
                "args": {"resource": {"resourceType": "Bundle", "type": kind, "entry": entries}}})
@@ -964,6 +965,7 @@ async fn bundle_entries_follow_a_binarys_security_context() {
     assert_eq!(read["result"]["entry"][0]["resource"]["id"], "x", "{read}");
     for (n, entry) in [
         get("Binary/y"),
+        json!({"request": {"method": "HEAD", "url": "Binary/y"}}),
         json!({"request": {"method": "DELETE", "url": "Binary/y"}}),
         json!({"request": {"method": "DELETE", "url": "Binary?_id=y"}}),
         json!({"request": {"method": "PUT", "url": "Binary?_id=y"},
@@ -1012,6 +1014,28 @@ async fn bundle_entries_follow_a_binarys_security_context() {
             .is_some_and(|status| status.starts_with("403")),
         "{batch}"
     );
+
+    // A patch is judged by what it would store: the writer changes what `a` guards, and not `b`.
+    let mut writer = sync_as(app, "writer").await;
+    // It is sent as FHIR R4 has a patch in a Bundle, a Parameters.
+    for (id, kind, context, allowed) in [
+        (30, "transaction", "b", false),
+        (31, "transaction", "a", true),
+        (32, "batch", "a", true),
+    ] {
+        let to = json!({"reference": format!("DocumentReference/{context}")});
+        let entry = json!({"request": {"method": "PATCH", "url": "Binary/w"}, "resource":
+            {"resourceType": "Parameters", "parameter": [{"name": "operation", "part": [
+                {"name": "type", "valueCode": "add"},
+                {"name": "path", "valueString": "Binary"},
+                {"name": "name", "valueString": "securityContext"},
+                {"name": "value", "valueReference": to}]}]}});
+        let patched = exchange(&mut writer, bundle(id, kind, json!([entry]))).await;
+        assert_eq!(patched["success"], allowed, "{context}: {patched}");
+        if !allowed {
+            assert_eq!(patched["result"]["issue"][0]["code"], "forbidden");
+        }
+    }
 }
 
 /// A `/sync` socket on `app` with `token`.

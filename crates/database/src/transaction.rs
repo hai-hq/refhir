@@ -116,6 +116,8 @@ pub(crate) struct BufferedWrite {
     pub old_keys: Vec<(IndexId, Vec<u8>)>,
     /// `new_json: None` is a delete. This flag writes index rows and leaves the document alone.
     pub index_only: bool,
+    /// Whether `new_keys` are worked out (see [`Transaction::stage_unindexed`]).
+    pub indexed: bool,
 }
 
 pub struct Transaction {
@@ -309,6 +311,7 @@ impl Transaction {
         index: &IndexId,
         interval: Interval,
     ) -> Result<Vec<ScannedText>, PersistError> {
+        self.require_indexed()?;
         self.reads.record(index.clone(), interval.clone());
         let scanned = self
             .reader
@@ -370,6 +373,7 @@ impl Transaction {
         index: &IndexId,
         intervals: &[Interval],
     ) -> Result<Vec<Vec<ScannedText>>, PersistError> {
+        self.require_indexed()?;
         for interval in intervals {
             self.reads.record(index.clone(), interval.clone());
         }
@@ -414,6 +418,7 @@ impl Transaction {
         index: &IndexId,
         interval: Interval,
     ) -> Result<Vec<ScannedEntry>, PersistError> {
+        self.require_indexed()?;
         self.reads.record(index.clone(), interval.clone());
         let scanned =
             self.reader
@@ -709,6 +714,38 @@ impl Transaction {
     }
 
     pub fn stage_put(&mut self, put: Put) -> Result<(), PersistError> {
+        self.stage(put, true)
+    }
+
+    /// Stages `put` before its search keys are worked out, for a document that is to be staged
+    /// again: `new_keys` is empty. Until [`Transaction::stage_put`] stages it with them, reading an
+    /// index is an error, as the document would be missing from it, and so is the commit.
+    pub fn stage_unindexed(&mut self, put: Put) -> Result<(), PersistError> {
+        self.stage(put, false)
+    }
+
+    /// The JSON of each document that waits for its search keys.
+    pub fn unindexed(&self) -> Vec<Value> {
+        self.writes
+            .values()
+            .filter(|write| !write.indexed)
+            .filter_map(|write| write.new_json.clone())
+            .collect()
+    }
+
+    /// Refuses to go on while a document waits for its search keys.
+    pub(crate) fn require_indexed(&self) -> Result<(), PersistError> {
+        match self.writes.values().find(|write| !write.indexed) {
+            None => Ok(()),
+            Some(write) => Err(PersistError::Definite(format!(
+                "the search keys of {}/{} are not worked out yet",
+                write.tablet.as_str(),
+                write.id
+            ))),
+        }
+    }
+
+    fn stage(&mut self, put: Put, indexed: bool) -> Result<(), PersistError> {
         self.record_keys(&put.new_keys);
         self.record_keys(&put.old_keys);
         let json = put.json;
@@ -717,6 +754,7 @@ impl Transaction {
             existing.index_only = false;
             existing.new_json = Some(json);
             existing.new_keys = put.new_keys;
+            existing.indexed = indexed;
             return Ok(());
         }
         self.writes.insert(
@@ -729,6 +767,7 @@ impl Transaction {
                 new_keys: put.new_keys,
                 old_keys: put.old_keys,
                 index_only: false,
+                indexed,
             },
         );
         Ok(())
@@ -745,6 +784,7 @@ impl Transaction {
             existing.index_only = false;
             existing.new_json = None;
             existing.new_keys.clear();
+            existing.indexed = true;
             return Ok(());
         }
         self.writes.insert(
@@ -757,6 +797,7 @@ impl Transaction {
                 new_keys: Vec::new(),
                 old_keys: delete.old_keys,
                 index_only: false,
+                indexed: true,
             },
         );
         Ok(())
@@ -783,6 +824,7 @@ impl Transaction {
                 new_keys: put.keys,
                 old_keys: put.old_keys,
                 index_only: true,
+                indexed: true,
             },
         );
         Ok(())
