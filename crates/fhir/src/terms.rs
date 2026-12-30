@@ -17,7 +17,7 @@ pub fn operation(
     let terms = catalog.terms();
     match (type_name, op) {
         ("ValueSet", "$expand") => {
-            let url = required(args, &["url"])?;
+            let url = &value_set_named(args)?;
             let filter = optional(args, &["filter"]);
             let offset = optional_usize(args, &["offset"]);
             let count = optional_usize(args, &["count"]);
@@ -74,7 +74,7 @@ pub fn operation(
         }
         ("ValueSet", "$expandability") => Ok(expandability(terms, &all_urls(args))),
         ("ValueSet", "$validate-code") => {
-            let url = required(args, &["url"])?;
+            let url = &value_set_named(args)?;
             let (system, code, display) = code_parts(args)?;
             let version = optional(args, &["systemVersion", "system-version"])
                 .map(str::to_string)
@@ -162,6 +162,22 @@ pub fn operation(
         _ => Err(FhirError::Unsupported(format!(
             "unsupported operation {type_name}/{op}"
         ))),
+    }
+}
+
+/// The value set an operation is asked of, as `url` or `url|version`: R4 has the version in the
+/// canonical `url`, or beside it as `valueSetVersion`. Two that differ name no value set.
+fn value_set_named(args: &Value) -> Result<String, FhirError> {
+    let url = required(args, &["url"])?;
+    let Some(version) = optional(args, &["valueSetVersion"]) else {
+        return Ok(url.to_string());
+    };
+    match url.split_once('|') {
+        Some((_, named)) if named != version && !named.is_empty() => Err(FhirError::Invalid(
+            format!("url names version {named} of the value set, and valueSetVersion is {version}"),
+        )),
+        Some((url, _)) => Ok(format!("{url}|{version}")),
+        None => Ok(format!("{url}|{version}")),
     }
 }
 

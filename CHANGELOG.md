@@ -23,6 +23,21 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   versions it does include. A value set that names no version is read at the version of the code, as
   R4 has it. A client that sends a `coding` with a version that this server does not hold can now
   get an `OperationOutcome` where it got `result` true. See [Terminology](docs/fhir-api.md#terminology).
+- **`$validate` and the check on a write judge a code at the version it comes with**, as
+  `ValueSet/$validate-code` does. The `version` of a `Coding` was ignored. A record coded with an
+  older version of a code system is now valid beside a newer one, where it was refused for a code
+  the newer one dropped. **This can refuse a write that was accepted:** a `Coding` at an installed
+  version that a `required` binding does not include is an error. A version that is not installed
+  refuses nothing that was accepted: it is a warning that the code cannot be checked. `memberOf` in
+  a constraint, and `answerValueSet` in a form, read the `version` too. See
+  [Terminology](docs/fhir-api.md#terminology).
+- **A value set named by `url|version` is that version.** A binding, a constraint and a search lost
+  the version, and a version that the server does not hold was answered by the one in use. Each
+  version that an installed package holds now answers for itself. For one that none holds, `$expand`
+  answers `422`, `ValueSet/$validate-code` a `not-found` `OperationOutcome`, and a search with `:in`
+  or `:not-in` answers `400`. A binding to one gives a warning. HL7's R4 bindings to
+  `v3-NullFlavor|4.0.1` and `v3-EntityNameUseR2|4.0.1` are such, because those value sets give
+  themselves another version, so codes in them are no longer checked.
 - **`ValueSet/$expand` says which version of its code system each code is from**, in
   `expansion.contains.version`, and names each version it used in a `version` parameter of
   `expansion.parameter`. A code that a value set includes in two versions of its system is two
@@ -31,6 +46,11 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
 - **The benchmark data sets load with `refhir import` at every scale.** `prepare` in `bench/data`
   used the import only for scales M and L. It loaded S through the API, which took hours.
   `--import off` loads through the API.
+
+### Added
+
+- **`ValueSet/$expand` and `ValueSet/$validate-code` take `valueSetVersion`.** It was ignored. It
+  means the same as `url|version`, and a `url` that names another version is refused.
 
 ### Fixed
 

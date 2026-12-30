@@ -9,7 +9,8 @@ pub trait Host {
         Ok(None)
     }
 
-    /// `None` means no terminology service is configured.
+    /// `None` means no terminology service is configured, or that it cannot say. `system` is
+    /// `system|version` for a Coding that has a version.
     fn member_of(
         &self,
         system: Option<&str>,

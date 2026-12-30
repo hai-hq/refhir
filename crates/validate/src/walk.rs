@@ -9,7 +9,7 @@ use crate::outcome::{Issue, Outcome, Severity};
 use crate::primitive::{check_primitive, is_primitive, type_suffix};
 use crate::schema::{Cardinality, DiscriminatorKind, ElementDef, Native, Schema, Structure};
 use crate::slice::{self, pattern_match};
-use crate::terminology::{TermAnswer, Terminology};
+use crate::terminology::{CodeDescription, Judgement, TermAnswer, Terminology};
 
 const INFRASTRUCTURE: &[&str] = &[
     "resourceType",
@@ -757,53 +757,52 @@ impl State<'_> {
         if !binding.is_checked() {
             return;
         }
-        for bound in bound_codes(value, type_code.unwrap_or("")) {
-            match self
-                .terms
-                .contains(&binding.value_set, bound.system.as_deref(), &bound.code)
-            {
-                TermAnswer::Yes => self.bound_concept(
-                    element,
+        let judged: Vec<(BoundCode, Judgement)> = bound_codes(value, type_code.unwrap_or(""))
+            .into_iter()
+            .map(|bound| {
+                let judgement = self.terms.judge(
                     &binding.value_set,
-                    binding.strength.as_str(),
-                    &bound,
-                ),
-                TermAnswer::No if binding.strength == "required" => self.issue(
-                    Severity::Error,
-                    "code-invalid",
-                    format!(
-                        "{} code {} is not in {}",
-                        element.path, bound.code, binding.value_set
-                    ),
-                    &element.path,
-                ),
-                TermAnswer::No => self.issue(
-                    Severity::Warning,
-                    "code-invalid",
-                    format!(
-                        "{} code {} is not in {}",
-                        element.path, bound.code, binding.value_set
-                    ),
-                    &element.path,
-                ),
-                TermAnswer::Unknown => {
-                    let diagnostics = match self.terms.expansion_problem(&binding.value_set) {
-                        Some(reason) => format!(
-                            "{} value set {} cannot be expanded: {reason}",
-                            element.path, binding.value_set
-                        ),
-                        None => format!(
-                            "{} value set {} is not loaded",
-                            element.path, binding.value_set
-                        ),
+                    bound.system.as_deref(),
+                    bound.version.as_deref(),
+                    &bound.code,
+                );
+                (bound, judgement)
+            })
+            .collect();
+        let one_is_in = judged
+            .iter()
+            .any(|(_, judgement)| matches!(judgement, Judgement::In(_)));
+        for (bound, judgement) in &judged {
+            match judgement {
+                Judgement::In(described) => {
+                    self.bound_concept(element, &binding.strength, bound, described.as_ref());
+                }
+                Judgement::Out(why) => {
+                    // A CodeableConcept needs one coding from the value set. A second one that
+                    // says the same in another version of the system is no reason to refuse it.
+                    let severity = if binding.strength != "required" || (why.is_some() && one_is_in)
+                    {
+                        Severity::Warning
+                    } else {
+                        Severity::Error
                     };
+                    let why = why.as_ref().map_or(String::new(), |why| format!(": {why}"));
                     self.issue(
-                        Severity::Warning,
-                        "not-supported",
-                        diagnostics,
+                        severity,
+                        "code-invalid",
+                        format!(
+                            "{} code {} is not in {}{why}",
+                            element.path, bound.code, binding.value_set
+                        ),
                         &element.path,
                     );
                 }
+                Judgement::Unknown(why) => self.issue(
+                    Severity::Warning,
+                    "not-supported",
+                    format!("{} {why}", element.path),
+                    &element.path,
+                ),
             }
         }
     }
@@ -811,14 +810,11 @@ impl State<'_> {
     fn bound_concept(
         &self,
         element: &ElementDef,
-        value_set: &str,
         strength: &str,
         bound: &BoundCode,
+        described: Option<&CodeDescription>,
     ) {
-        let Some(described) =
-            self.terms
-                .describe_bound(value_set, bound.system.as_deref(), &bound.code)
-        else {
+        let Some(described) = described else {
             return;
         };
         if described.inactive && strength == "required" {
@@ -1162,6 +1158,8 @@ fn bare_contained(path: &str) -> ElementDef {
 
 struct BoundCode {
     system: Option<String>,
+    /// The version of the system that a Coding says its code is from.
+    version: Option<String>,
     code: String,
     display: Option<String>,
 }
@@ -1171,6 +1169,7 @@ fn bound_codes(value: &Json, type_code: &str) -> Vec<BoundCode> {
         if type_code == "code" || type_code.is_empty() || is_primitive(type_code) {
             return vec![BoundCode {
                 system: None,
+                version: None,
                 code: text.to_string(),
                 display: None,
             }];
@@ -1189,17 +1188,15 @@ fn bound_codes(value: &Json, type_code: &str) -> Vec<BoundCode> {
 }
 
 fn coding(value: &Json) -> Option<BoundCode> {
-    let code = value.get("code").and_then(|item| item.as_str())?;
+    let text = |name: &str| {
+        let text = value.get(name).and_then(|item| item.as_str());
+        text.map(str::to_string)
+    };
     Some(BoundCode {
-        system: value
-            .get("system")
-            .and_then(|item| item.as_str())
-            .map(|system| system.to_string()),
-        code: code.to_string(),
-        display: value
-            .get("display")
-            .and_then(|item| item.as_str())
-            .map(|display| display.to_string()),
+        code: text("code")?,
+        system: text("system"),
+        version: text("version"),
+        display: text("display"),
     })
 }
 

@@ -1519,6 +1519,16 @@ impl<'c, 'a> Ctx<'c, 'a> {
             });
         };
         let (system, code) = code_of(item);
+        // A Coding that says which version its code is from is asked about at that version.
+        let version = item
+            .node_json()
+            .and_then(|json| json.get("version"))
+            .and_then(|version| version.as_str())
+            .filter(|version| !version.is_empty());
+        let system = system.map(|system| match version {
+            Some(version) if !system.contains('|') => format!("{system}|{version}"),
+            _ => system,
+        });
         match self.host.member_of(system.as_deref(), &code, &value_set)? {
             Some(value) => Ok(one(Value::system_bool(value))),
             None => Err(Error::unsupported(

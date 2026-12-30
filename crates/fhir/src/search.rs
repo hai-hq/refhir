@@ -1317,6 +1317,7 @@ fn check_clause(
                 param
                     .extractor
                     .check_value(modifier.as_deref(), value)
+                    .and_then(|()| check_value_set(catalog, modifier.as_deref(), value))
                     .map_err(|reason| (value.clone(), reason))?;
             }
             Ok(())
@@ -1350,6 +1351,16 @@ fn check_clause(
     }
 }
 
+/// `:in` and `:not-in` name a value set. One that is loaded, but not at the version named, is
+/// refused: another version is not what was asked for, and to find nothing in it would have
+/// `:not-in` answer with every resource.
+fn check_value_set(catalog: &Catalog, modifier: Option<&str>, value: &str) -> Result<(), String> {
+    match modifier {
+        Some("in" | "not-in") => catalog.terms().missing_version(value).map_or(Ok(()), Err),
+        _ => Ok(()),
+    }
+}
+
 /// Whether the parameter `code` of every one of `types` can read each alternative of `value`. A
 /// type with no such parameter says nothing: the search over it refuses the name, as it does for
 /// any parameter.
@@ -1378,6 +1389,7 @@ fn reads_on<'a>(
             param
                 .extractor
                 .check_value(modifier, alternative)
+                .and_then(|()| check_value_set(catalog, modifier, alternative))
                 .map_err(|reason| (alternative.clone(), reason))?;
         }
     }

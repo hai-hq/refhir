@@ -232,8 +232,15 @@ fn check_item(
                 .and_then(|item| item.as_str())
             {
                 if let Some(code) = value.get("code").and_then(|item| item.as_str()) {
-                    let system = value.get("system").and_then(|item| item.as_str());
-                    if chart.in_valueset(system, code, url) == Some(false) {
+                    let text = |name: &str| value.get(name).and_then(|item| item.as_str());
+                    // An answer is of the version of the code system it was chosen from.
+                    let system = text("system").map(|system| match text("version") {
+                        Some(version) if !version.is_empty() && !system.contains('|') => {
+                            format!("{system}|{version}")
+                        }
+                        _ => system.to_string(),
+                    });
+                    if chart.in_valueset(system.as_deref(), code, url) == Some(false) {
                         issues.push(issue("error", "answer is not in the value set", link_id));
                     }
                 }

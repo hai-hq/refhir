@@ -40,8 +40,33 @@ fn second() -> Value {
     code_system("2026-11-23", &[("a", "New a"), ("b", "New b")])
 }
 
+/// A type whose codes are bound, all `required`: `code` to the value set that names no version of
+/// the code system, and the others to a version of the one that does. The package holds the one
+/// `old` names and not the one `absent` names.
+fn definition() -> Value {
+    let bound = |name: &str, value_set: &str| {
+        json!({
+            "path": format!("Basic.{name}"), "min": 0, "max": "1", "type": [{"code": "Coding"}],
+            "binding": {"strength": "required", "valueSet": value_set}
+        })
+    };
+    json!({
+        "resourceType": "StructureDefinition", "name": "Basic", "type": "Basic",
+        "url": "http://hl7.org/fhir/StructureDefinition/Basic", "status": "active",
+        "kind": "resource", "abstract": false, "fhirVersion": "4.0.1",
+        "derivation": "specialization",
+        "snapshot": {"element": [
+            {"path": "Basic", "min": 0, "max": "*"},
+            bound("code", OPEN),
+            bound("old", &format!("{PINNED}|2026-01-05")),
+            bound("absent", &format!("{PINNED}|2027-01-01")),
+        ]}
+    })
+}
+
 /// `example.versions@version`, with both versions of the code system and of a value set that names
-/// the version it includes, a value set that names none, and what else is given.
+/// the version it includes, a value set that names none, a type bound to them, and what else is
+/// given.
 fn package(dir: &Path, version: &str, more: &[Value]) -> PathBuf {
     let dir = dir.join(version);
     std::fs::create_dir_all(&dir).unwrap();
@@ -62,6 +87,12 @@ fn package(dir: &Path, version: &str, more: &[Value]) -> PathBuf {
         pinned("2026-11-23"),
         pinned("2026-01-05"),
         open,
+        definition(),
+        json!({
+            "resourceType": "SearchParameter", "name": "code", "code": "code", "type": "token",
+            "url": "http://hl7.org/fhir/SearchParameter/Basic-code", "status": "active",
+            "base": ["Basic"], "expression": "Basic.code"
+        }),
     ];
     for (position, resource) in own.iter().chain(more).enumerate() {
         let name = format!(
@@ -148,6 +179,147 @@ impl<P: Persistence + ConformanceStore + Clone + 'static> Host<P> {
             result.unwrap_or_else(|| panic!("{value_set} {version:?} {code}: {plain}")),
             said(&plain, what),
         )
+    }
+
+    /// Write a record with this code, and say what the server says of the code: nothing, a warning,
+    /// or the error it was refused for. `$validate` has to say the same.
+    fn write(&self, element: &str, version: Option<&str>, code: &str) -> Option<(bool, String)> {
+        let mut coding = json!({"system": CODES, "code": code});
+        if let Some(version) = version {
+            coding["version"] = json!(version);
+        }
+        let mut record = json!({"resourceType": "Basic"});
+        record[element] = coding;
+        let args = json!({"resource": record});
+        let outcome = self.ask("Basic/$validate", args.clone()).unwrap();
+        let said = outcome["issue"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|issue| issue["severity"] != "information")
+            .map(|issue| {
+                assert_eq!(issue["expression"][0], format!("Basic.{element}"));
+                let why = issue["diagnostics"].as_str().unwrap().to_string();
+                (issue["severity"] == "error", why)
+            });
+        let refused = said.as_ref().is_some_and(|(refused, _)| *refused);
+        let written = self.ask("Basic/create", args);
+        assert_eq!(written.is_err(), refused, "{element} {version:?}: {said:?}");
+        said
+    }
+
+    /// A record is held to the version its code comes with and to the version its type names, and
+    /// is not refused for one that is not installed. `both` is whether the older one is.
+    fn records_are_held_to_their_versions(&self, both: bool) {
+        let old = Some("2026-01-05");
+        let new = Some("2026-11-23");
+        for (element, version, code, expected) in [
+            ("code", None, "b", None),
+            ("code", new, "a", None),
+            ("code", None, "gone", Some((true, "code gone is not in"))),
+            ("code", new, "gone", Some((true, "code gone is not in"))),
+            (
+                "code",
+                Some("2025-01-01"),
+                "gone",
+                Some((false, "version 2025-01-01 is not loaded; installed: ")),
+            ),
+            (
+                "absent",
+                new,
+                "a",
+                Some((false, "version 2027-01-01 is not loaded; installed: ")),
+            ),
+        ]
+        .into_iter()
+        .chain(if both {
+            vec![
+                // Coded with the version before, which stays right beside the newer one.
+                ("code", old, "gone", None),
+                ("old", old, "gone", None),
+                ("old", None, "gone", None),
+                ("old", None, "b", Some((true, "code b is not in"))),
+                (
+                    "old",
+                    new,
+                    "a",
+                    Some((true, "the value set includes version 2026-01-05 of")),
+                ),
+            ]
+        } else {
+            vec![
+                ("code", old, "gone", Some((false, "is not loaded"))),
+                ("old", old, "gone", Some((false, "is not loaded"))),
+            ]
+        }) {
+            let said = self.write(element, version, code);
+            let case = format!("{element} {version:?} {code}: {said:?}");
+            match (said, expected) {
+                (None, None) => {}
+                (Some((refused, why)), Some((refuses, text))) => {
+                    assert!(refused == refuses && why.contains(text), "{case}");
+                }
+                _ => panic!("{case}"),
+            }
+        }
+    }
+
+    /// `valueSetVersion` is the version of the value set, as one in the `url` is, and a version
+    /// that is not held is not answered by another.
+    fn answers_for_the_version_of_a_value_set(&self) {
+        let ask = |operation: &str, url: &str, version: Option<&str>| {
+            let mut args = json!({"url": url, "system": CODES, "code": "gone"});
+            if let Some(version) = version {
+                args["valueSetVersion"] = json!(version);
+            }
+            self.ask(&format!("ValueSet/{operation}"), args)
+        };
+        let old = format!("{PINNED}|2026-01-05");
+        for (url, version) in [
+            (PINNED, Some("2026-01-05")),
+            (&old, Some("2026-01-05")),
+            (&old, None),
+        ] {
+            let checked = ask("$validate-code", url, version).unwrap();
+            assert_eq!(checked["parameter"][0]["valueBoolean"], true, "{checked}");
+            let expanded = ask("$expand", url, version).unwrap();
+            assert_eq!(expanded["version"], "2026-01-05");
+            assert_eq!(expanded["url"], PINNED);
+            assert_eq!(expanded["expansion"]["total"], 2);
+        }
+        let why = format!(
+            "value set {PINNED} version 2027-01-01 is not loaded; installed: 2026-01-05, 2026-11-23"
+        );
+        let checked = ask("$validate-code", PINNED, Some("2027-01-01")).unwrap();
+        assert_eq!(checked["issue"][0]["code"], "not-found");
+        assert_eq!(checked["issue"][0]["diagnostics"], why);
+        match ask("$expand", PINNED, Some("2027-01-01")) {
+            Err(RunError::Fhir(FhirError::Unprocessable(outcome))) => {
+                let said = outcome["issue"][0]["diagnostics"].as_str().unwrap();
+                assert!(said.ends_with(&why), "{said}");
+            }
+            other => panic!("{other:?}"),
+        }
+        for operation in ["$expand", "$validate-code"] {
+            assert!(matches!(
+                ask(operation, &old, Some("2026-11-23")),
+                Err(RunError::Fhir(FhirError::Invalid(_)))
+            ));
+        }
+        // A search by a version that is not held is refused: `:not-in` would find every record.
+        let found = |modifier: &str, value_set: &str| {
+            let mut args = json!({});
+            args[format!("code:{modifier}")] = json!(value_set);
+            self.ask("Basic/search", args)
+                .map(|bundle| bundle["total"].as_u64().unwrap())
+        };
+        assert!(found("in", &old).unwrap() > 0);
+        for modifier in ["in", "not-in"] {
+            assert!(matches!(
+                found(modifier, &format!("{PINNED}|2027-01-01")),
+                Err(RunError::Fhir(FhirError::Invalid(_)))
+            ));
+        }
     }
 
     /// Both versions answer, each for itself, and the newest for a request that names none.
@@ -271,8 +443,11 @@ where
     let host = Host::new(store);
     host.install(&package(&scratch, "1.0.0", &[]));
     host.answers_for_both();
+    host.records_are_held_to_their_versions(true);
+    host.answers_for_the_version_of_a_value_set();
     host.restart();
     host.answers_for_both();
+    host.records_are_held_to_their_versions(true);
 
     // A host that an older release gave the package has the version whose file was read first, and
     // starts with it. It says so when it is asked for the other.
@@ -290,6 +465,7 @@ where
     assert_eq!(host.check(OPEN, None, "b"), (true, "New b".to_string()));
     // The version is judged with old rows too.
     assert!(!host.check(PINNED, Some("2026-01-05"), "a").0);
+    host.records_are_held_to_their_versions(false);
 
     // The next version of the package gives it both, and what the package added.
     let other = json!({

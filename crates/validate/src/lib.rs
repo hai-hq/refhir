@@ -12,7 +12,7 @@ pub use outcome::{Issue, Outcome, Severity};
 pub use schema::{DefinitionSource, Schema, SchemaBuilder, Structure};
 pub use terminology::{
     code_system_key, code_system_row_key, expansion_is_current, is_other_value_set, newest_version,
-    other_value_set_key, winning_scopes, ExpansionFailure, ExpansionUpdate, IncludeAt,
+    other_value_set_key, winning_scopes, ExpansionFailure, ExpansionUpdate, IncludeAt, Judgement,
     MemoryTerminology, Resident, Scope, TermAnswer, TermSource, Terminology, TerminologyBuilder,
     TerminologyChange,
 };
@@ -590,6 +590,123 @@ mod tests {
                 .any(|issue| issue.diagnostics.contains("does not match")),
             "{:#?}",
             mismatched.issues
+        );
+    }
+
+    #[test]
+    fn a_bound_code_is_checked_at_its_version_against_the_version_the_binding_names() {
+        let codes = "http://example.org/codes";
+        let set = "http://example.org/ValueSet/codes";
+        let system = |version: &str, codes_of: &[&str]| {
+            let concept: Vec<_> = codes_of.iter().map(|code| json!({"code": code})).collect();
+            json!({"resourceType": "CodeSystem", "url": codes, "version": version,
+                   "content": "complete", "concept": concept})
+        };
+        let value_set = |url: &str, version: &str, include: serde_json::Value| {
+            json!({"resourceType": "ValueSet", "url": url, "version": version,
+                   "compose": {"include": [include]}})
+        };
+        let open = value_set(set, "2", json!({"system": codes}));
+        let pinned = value_set(
+            "http://example.org/ValueSet/pinned",
+            "2",
+            json!({"system": codes, "version": "2"}),
+        );
+        let terms = MemoryTerminology::from_resources(&[
+            system("1", &["both", "old"]),
+            system("2", &["both", "new"]),
+            open,
+            pinned,
+        ]);
+        // What is said of `value` where `binding` is required: the severity and the end of it.
+        let said = |binding: &str, value: serde_json::Value| {
+            let mut element = json!({
+                "path": "Widget.code", "min": 0, "max": "1",
+                "binding": {"strength": "required", "valueSet": binding}
+            });
+            if value.get("coding").is_some() {
+                element["type"] = json!([{"code": "CodeableConcept"}]);
+            } else {
+                element["type"] = json!([{"code": "Coding"}]);
+                element["constraint"] = json!([{
+                    "key": "in", "severity": "error", "human": "in the set",
+                    "expression": format!("memberOf('{binding}')")
+                }]);
+            }
+            let schema = Schema::from_definitions(&[json!({
+                "resourceType": "StructureDefinition",
+                "url": "http://example.org/StructureDefinition/Widget",
+                "name": "Widget", "type": "Widget", "kind": "resource",
+                "derivation": "specialization",
+                "snapshot": {"element": [{"path": "Widget", "min": 0, "max": "*"}, element]}
+            })]);
+            let widget = json!({"resourceType": "Widget", "code": value});
+            let outcome = validate_resource(&widget, &schema, &terms, &NoHost);
+            let issues = outcome.issues.into_iter();
+            issues
+                .map(|issue| (issue.severity.as_str(), issue.diagnostics))
+                .collect::<Vec<_>>()
+        };
+        let coding = |version: Option<&str>, code: &str| {
+            let mut coding = json!({"system": codes, "code": code});
+            if let Some(version) = version {
+                coding["version"] = json!(version);
+            }
+            coding
+        };
+        let pinned = "http://example.org/ValueSet/pinned";
+        let at_2 = format!("{set}|2");
+        let at_3 = format!("{set}|3");
+        // A `memberOf` of the same value set says the same: a second error where it is out, and a
+        // second warning where it cannot be told.
+        for (binding, version, code, expected) in [
+            (set, None, "new", None),
+            (set, None, "old", Some(("error", "code old is not in"))),
+            // A record coded with the version before stays valid beside a newer one.
+            (set, Some("1"), "old", None),
+            (&at_2, Some("1"), "old", None),
+            (set, Some("1"), "new", Some(("error", "code new is not in"))),
+            (pinned, Some("2"), "both", None),
+            (
+                pinned,
+                Some("1"),
+                "both",
+                Some(("error", "includes version 2 of code system")),
+            ),
+            // Nothing is refused for a version, of either, that is not installed.
+            (set, Some("9"), "old", Some(("warning", "installed: 1, 2"))),
+            (
+                pinned,
+                Some("9"),
+                "both",
+                Some(("warning", "not version 9, which is not loaded")),
+            ),
+            (&at_3, None, "zz", Some(("warning", "installed: 2"))),
+            (
+                pinned,
+                Some("9"),
+                "zz",
+                Some(("error", "code zz is not in")),
+            ),
+        ] {
+            let issues = said(binding, coding(version, code));
+            let case = format!("{binding} {version:?} {code}: {issues:?}");
+            match expected {
+                None => assert!(issues.is_empty(), "{case}"),
+                Some((severity, text)) => {
+                    assert_eq!(issues.len(), 2, "{case}");
+                    assert!(issues.iter().all(|issue| issue.0 == severity), "{case}");
+                    assert!(issues.iter().any(|issue| issue.1.contains(text)), "{case}");
+                }
+            }
+        }
+        // A CodeableConcept needs one coding from the value set: that another says the same in a
+        // version that is not in it is told, and refuses nothing.
+        let both = json!({"coding": [coding(Some("1"), "both"), coding(Some("2"), "both")]});
+        let issues = said(pinned, both);
+        assert!(
+            matches!(issues.as_slice(), [("warning", why)] if why.contains("not version 1")),
+            "{issues:?}"
         );
     }
 

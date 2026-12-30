@@ -9015,6 +9015,20 @@ fn an_answer_outside_a_sample_value_set_is_not_refused_but_one_outside_a_complet
         "not-a-type",
     );
     assert!(refused.is_err(), "{refused:?}");
+    // An answer that says which version it was chosen from is judged at that one: here, one that
+    // the server does not hold, so it cannot say that the code was not in it.
+    let system = "http://terminology.hl7.org/CodeSystem/organization-type";
+    let mut other = json!({"resourceType": "QuestionnaireResponse", "status": "completed",
+        "questionnaire": "http://example.org/Questionnaire/complete",
+        "item": [{"linkId": "a", "answer": [{"valueCoding":
+            {"system": system, "version": "4.0.1", "code": "not-a-type"}}]}]});
+    let create = |response: &Value| {
+        let args = json!({"resource": response});
+        run_op(&harness, "QuestionnaireResponse/create", &args)
+    };
+    assert!(create(&other).is_err());
+    other["item"][0]["answer"][0]["valueCoding"]["version"] = json!("9.9.9");
+    create(&other).unwrap();
     // A code that is in the sample, and one in the complete set, are both fine.
     assert!(answer(
         "sample",

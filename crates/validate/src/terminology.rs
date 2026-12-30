@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use serde_json::{json, Value as Json};
 
 use crate::cache::Cache;
+use crate::failure::read_failed;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TermAnswer {
@@ -22,8 +23,36 @@ pub struct CodeDescription {
     pub properties: Vec<(String, String)>,
 }
 
+/// What a value set says of a code that a resource holds (see [`Terminology::judge`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Judgement {
+    /// It is in the value set. With what its code system says of it, when that is known.
+    In(Option<CodeDescription>),
+    /// It is not in the value set. With why, when that is the version the code came with.
+    Out(Option<String>),
+    /// It cannot be judged, and why.
+    Unknown(String),
+}
+
+/// A value set is named by its URL, or by `url|version`, which means that version of it and no
+/// other: one that is not loaded is not answered for by another.
 pub trait Terminology {
+    /// Whether `code` is in `value_set`. A `system` may be `system|version`: the code is then that
+    /// version's (see [`Self::judge`]).
     fn contains(&self, value_set: &str, system: Option<&str>, code: &str) -> TermAnswer;
+
+    /// [`Self::contains`] for a code as a resource holds it, with what there is to say of the
+    /// answer. A code that comes with the version of its system is judged at that version, as
+    /// `ValueSet/$validate-code` judges it. One difference is meant: where the server does not
+    /// hold that version, a code the value set lists from another one is `Unknown` and not `Out`,
+    /// because a record is not to be refused for a version that is not installed.
+    fn judge(
+        &self,
+        value_set: &str,
+        system: Option<&str>,
+        version: Option<&str>,
+        code: &str,
+    ) -> Judgement;
 
     fn describe(&self, _system: &str, _code: &str) -> Option<CodeDescription> {
         None
@@ -157,6 +186,16 @@ pub fn other_value_set_key(resource: &Json) -> Option<String> {
     let (url, version) = (text("url")?, text("version")?);
     // A URL that ends in its version is a key of its own already.
     (!version.is_empty() && !url.contains('|')).then(|| format!("{url}|{version}"))
+}
+
+/// The version a reference to this value set names: the one its URL ends in, or else its
+/// `version`. No version at all is the empty one.
+fn value_set_version(value_set: &Json) -> &str {
+    let text = |name: &str| value_set.get(name).and_then(|value| value.as_str());
+    text("url")
+        .and_then(|url| split_system(url).1)
+        .or_else(|| text("version"))
+        .unwrap_or("")
 }
 
 /// Whether `resource`, stored under `key`, is a value set that is not the one its package uses
@@ -799,8 +838,9 @@ struct Loader {
     definitions: Cache<(Scope, String), Json>,
     maps: Cache<(Scope, String), MapTargets>,
     /// Expansions made when asked for (see [`MemoryTerminology::expand_on_demand`]), by the value
-    /// set and by the version of a code system it was read at.
-    on_demand: Cache<(String, String), Expansion>,
+    /// set and by the version of a code system it was read at. One that could not be made is kept
+    /// as why, so that a record of many codes, or many records, do not each have it tried again.
+    on_demand: Cache<(String, String), Result<Arc<Expansion>, Failures>>,
     /// Why a value set that has no expansion has none, once worked out.
     reasons: Mutex<BTreeMap<String, Vec<ExpansionFailure>>>,
 }
@@ -1006,6 +1046,42 @@ enum Def {
 /// from, ordered for use like [`Definitions`].
 type Unexpanded = BTreeMap<String, Vec<(Scope, Def)>>;
 
+/// The definition of a value set that a package holds under its URL, and which version it is.
+#[derive(Clone, Debug)]
+struct Defined {
+    scope: Scope,
+    /// Empty when the definition has none.
+    version: Box<str>,
+    /// `None` when it is the row stored under the URL itself.
+    definition: Option<Def>,
+}
+
+impl Defined {
+    fn new(url: &str, scope: Scope, version: &str, definition: Def) -> Self {
+        Self {
+            scope,
+            version: version.into(),
+            definition: match definition {
+                Def::Stored(key) if key == url => None,
+                other => Some(other),
+            },
+        }
+    }
+}
+
+/// Which definition a reference to a value set means.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Named {
+    /// The one that answers for its URL. A value set that is not loaded at all is this one too.
+    InUse,
+    /// A version that its package carries beside the one it uses (see `others`).
+    Beside,
+    /// The one this package holds, which is another version than the one in use.
+    Of(Scope),
+    /// A version that no package holds.
+    NotLoaded,
+}
+
 #[derive(Debug, Default)]
 pub struct MemoryTerminology {
     systems: Systems,
@@ -1014,11 +1090,11 @@ pub struct MemoryTerminology {
     maps: Vec<MapRef>,
     /// Value sets that have no expansion, kept so a refusal can say why.
     unexpanded: Unexpanded,
-    /// The definition each expansion was made from, which is read again to expand the value set
-    /// with a version of a code system that a request names. Terminology that is read when used
-    /// has only those that are stored under another key than their URL: any other is the row under
-    /// the URL, in the package the expansion is from.
-    definitions: BTreeMap<String, Def>,
+    /// Every definition of each value set, one for each package that holds one. It says which
+    /// version is the one in use, so that a reference to another is not answered by it. It is also
+    /// what a value set is expanded from again: at a version that is not in use, or with a version
+    /// of a code system that a request names.
+    defined: BTreeMap<String, Vec<Defined>>,
     /// The versions of value sets that are not the one their package uses, by `url|version`.
     others: BTreeMap<String, (Scope, Def)>,
     /// Why each value set of `unexpanded` has no expansion. Worked out when the terminology is
@@ -1043,7 +1119,7 @@ impl Clone for MemoryTerminology {
             expansions: self.expansions.clone(),
             maps: self.maps.clone(),
             unexpanded: self.unexpanded.clone(),
-            definitions: self.definitions.clone(),
+            defined: self.defined.clone(),
             others: self.others.clone(),
             reasons: self.reasons.clone(),
             uses: self.uses.clone(),
@@ -1080,12 +1156,15 @@ pub struct TerminologyBuilder {
 
 /// A value set definition held by terminology that is loaded as stored. Nothing is expanded
 /// there: the expansions are already made, so a definition is read for three things only. Which
-/// of its package's definitions is in use, which says its `version`; what it draws on, which
-/// is kept as `references`; and, for one that has no expansion, its `compose`, to say why. A
-/// parsed tree is several times the size of its text, and there are thousands of value sets, so
-/// the definition is held as text, and only the few that cannot be expanded are parsed again.
+/// of its package's definitions is in use, and which version it is, which its `version` and its
+/// URL say; what it draws on, which is kept as `references`; and, for one that has no expansion,
+/// its `compose`, to say why. A parsed tree is several times the size of its text, and there are
+/// thousands of value sets, so the definition is held as text, and only the few that cannot be
+/// expanded are parsed again.
 struct Held {
     version: Option<String>,
+    /// The version its URL ends in, which is what a reference to it names.
+    suffix: Option<String>,
     references: BTreeSet<String>,
     text: Text,
 }
@@ -1197,47 +1276,31 @@ impl TerminologyBuilder {
             self.index.add_value_set(scope, value_set);
             return;
         }
-        let Some(url) = value_set
-            .get("url")
-            .and_then(|value| value.as_str())
-            .map(|url| canonical(url).to_string())
-        else {
-            return;
-        };
-        let held = Held {
-            version: value_set
-                .get("version")
-                .and_then(|value| value.as_str())
-                .map(str::to_string),
-            references: compose_references(&value_set),
-            text: Text::Inline(value_set.to_string()),
-        };
-        self.hold(scope, url, held);
+        let text = Text::Inline(value_set.to_string());
+        self.hold(scope, &value_set, text);
     }
 
     /// A value set that package `scope` stores under `key`, to be read again when it is used.
     fn add_stored_value_set(&mut self, scope: Scope, key: &str, value_set: &Json) {
-        let Some(url) = value_set
-            .get("url")
-            .and_then(|value| value.as_str())
-            .map(|url| canonical(url).to_string())
-        else {
+        self.hold(scope, value_set, Text::Stored(key.to_string()));
+    }
+
+    /// What this package defined before is replaced; the definition loaded last stays last.
+    fn hold(&mut self, scope: Scope, value_set: &Json, text: Text) {
+        let Some(url) = value_set.get("url").and_then(|value| value.as_str()) else {
             return;
         };
+        let (url, suffix) = split_system(url);
         let held = Held {
             version: value_set
                 .get("version")
                 .and_then(|value| value.as_str())
                 .map(str::to_string),
+            suffix: suffix.map(str::to_string),
             references: compose_references(value_set),
-            text: Text::Stored(key.to_string()),
+            text,
         };
-        self.hold(scope, url, held);
-    }
-
-    /// What this package defined before is replaced; the definition loaded last stays last.
-    fn hold(&mut self, scope: Scope, url: String, held: Held) {
-        let definitions = self.held.entry(url).or_default();
+        let definitions = self.held.entry(canonical(url).to_string()).or_default();
         definitions.retain(|(owner, _)| *owner != scope);
         definitions.push((scope, held));
     }
@@ -1528,21 +1591,22 @@ impl MemoryTerminology {
             })
             .collect();
         for (url, definitions) in held {
-            let mut definitions: Vec<(Scope, Def)> = definitions
+            let mut defined = Vec::with_capacity(definitions.len());
+            let definitions: Vec<(Scope, Def)> = definitions
                 .into_iter()
-                .map(|(scope, definition)| {
-                    let definition = match definition.text {
+                .map(|(scope, held)| {
+                    let version = held.suffix.or(held.version).unwrap_or_default();
+                    let definition = match held.text {
                         Text::Inline(text) => Def::Text(text.into()),
                         Text::Stored(key) => Def::Stored(key),
                     };
+                    defined.push(Defined::new(&url, scope, &version, definition.clone()));
                     (scope, definition)
                 })
                 .collect();
-            match self.expansions.get(&url).map(Answer::scope) {
-                Some(scope) => self.keep_definition(url, scope, &mut definitions),
-                None => {
-                    self.unexpanded.insert(url, definitions);
-                }
+            self.defined.insert(url.clone(), defined);
+            if !self.expansions.contains_key(&url) {
+                self.unexpanded.insert(url, definitions);
             }
         }
         if self.loader.is_none() {
@@ -1557,15 +1621,19 @@ impl MemoryTerminology {
     fn keep_unexpanded(&mut self, value_sets: Definitions) {
         self.record_references(&value_sets);
         for (url, definitions) in value_sets {
-            let mut definitions: Vec<(Scope, Def)> = definitions
+            let mut defined = Vec::with_capacity(definitions.len());
+            let definitions: Vec<(Scope, Def)> = definitions
                 .into_iter()
-                .map(|(scope, definition)| (scope, Def::Held(definition)))
+                .map(|(scope, held)| {
+                    let version = value_set_version(&held).to_string();
+                    let definition = Def::Held(held);
+                    defined.push(Defined::new(&url, scope, &version, definition.clone()));
+                    (scope, definition)
+                })
                 .collect();
-            match self.expansions.get(&url).map(Answer::scope) {
-                Some(scope) => self.keep_definition(url, scope, &mut definitions),
-                None => {
-                    self.unexpanded.insert(url, definitions);
-                }
+            self.defined.insert(url.clone(), defined);
+            if !self.expansions.contains_key(&url) {
+                self.unexpanded.insert(url, definitions);
             }
         }
         let reasons = self
@@ -1576,22 +1644,78 @@ impl MemoryTerminology {
         self.reasons = reasons;
     }
 
-    /// Keep which of `definitions` the expansion of `url` was made from: the one of package
-    /// `scope`. A row that is stored under the URL itself is found without being noted.
-    fn keep_definition(
-        &mut self,
-        url: String,
-        scope: Option<Scope>,
-        definitions: &mut Vec<(Scope, Def)>,
-    ) {
-        let made_from = definitions
-            .iter()
-            .rposition(|(owner, _)| Some(*owner) == scope);
-        match made_from.map(|position| definitions.swap_remove(position).1) {
-            Some(Def::Stored(key)) if key == url => self.definitions.remove(&url),
-            Some(definition) => self.definitions.insert(url, definition),
-            None => self.definitions.remove(&url),
+    /// The package whose definition of `url` answers for it: the one its expansion was made from,
+    /// or, when it has none, the one that says why.
+    fn scope_in_use(&self, url: &str) -> Option<Scope> {
+        match self.expansions.get(url) {
+            Some(answer) => answer.scope(),
+            None => self.unexpanded.get(url)?.last().map(|(scope, _)| *scope),
+        }
+    }
+
+    /// Which definition a reference to a value set means. The one in use comes first, because its
+    /// expansion is made already, and then the one its own package keeps beside it.
+    fn named(&self, reference: &str) -> Named {
+        let (url, Some(version)) = split_system(reference) else {
+            return Named::InUse;
         };
+        let in_use = self.scope_in_use(url);
+        let defined = self.defined.get(url).map(Vec::as_slice).unwrap_or_default();
+        let mut of = None;
+        for held in defined.iter().filter(|held| &*held.version == version) {
+            if in_use == Some(held.scope) {
+                return Named::InUse;
+            }
+            of = Some(Named::Of(held.scope));
+        }
+        if self.others.contains_key(reference) {
+            return Named::Beside;
+        }
+        of.unwrap_or_else(|| {
+            if defined.is_empty() && !self.expansions.contains_key(url) {
+                Named::InUse
+            } else {
+                Named::NotLoaded
+            }
+        })
+    }
+
+    /// The versions of the value set `url` that are held, oldest first.
+    fn value_set_versions(&self, url: &str) -> Vec<String> {
+        let beside = format!("{url}|");
+        let mut versions: Vec<String> = self
+            .defined
+            .get(url)
+            .into_iter()
+            .flatten()
+            .map(|held| held.version.to_string())
+            .chain(
+                self.others
+                    .range(beside.clone()..)
+                    .map_while(|(key, _)| key.strip_prefix(&beside))
+                    .map(str::to_string),
+            )
+            .collect();
+        versions.sort_by(|left, right| version_order(left, right));
+        versions.dedup();
+        versions
+    }
+
+    /// Why a reference that is [`Named::NotLoaded`] has no answer.
+    fn version_not_loaded(&self, reference: &str) -> ExpansionFailure {
+        let (url, version) = split_system(reference);
+        ExpansionFailure::VersionNotLoaded {
+            value_set: url.to_string(),
+            version: version.unwrap_or_default().to_string(),
+            installed: self.value_set_versions(url),
+        }
+    }
+
+    /// Whether `reference` names a version of a value set that is loaded only in others, and what
+    /// to say of it.
+    pub fn missing_version(&self, reference: &str) -> Option<String> {
+        (self.named(reference) == Named::NotLoaded)
+            .then(|| self.version_not_loaded(reference).message())
     }
 
     /// Why `url`, which is loaded and has no expansion, has none.
@@ -1623,14 +1747,14 @@ impl MemoryTerminology {
         }
     }
 
-    /// The expansion that answers for a reference to a value set: that of the version it names,
-    /// when it is one that its package carries beside the one in use, and otherwise the one that
-    /// answers for its URL.
+    /// The expansion that answers for a reference to a value set: that of the version it names, or,
+    /// when it names none, the one that answers for its URL. A version that is not loaded has none.
     fn expansion_for(&self, reference: &str) -> Option<Arc<Expansion>> {
-        if self.others.contains_key(reference) {
-            return self.expand_on_demand(reference, None).ok();
+        match self.named(reference) {
+            Named::InUse => self.expansion_of(canonical(reference)),
+            Named::Beside | Named::Of(_) => self.expand_on_demand(reference, None).ok(),
+            Named::NotLoaded => None,
         }
-        self.expansion_of(canonical(reference))
     }
 
     /// The expansion of the value set `reference` names, made from its definition now: of a
@@ -1642,20 +1766,22 @@ impl MemoryTerminology {
         reference: &str,
         at: Option<(&str, &str)>,
     ) -> Result<Arc<Expansion>, Failures> {
-        let reference = if self.others.contains_key(reference) {
-            reference
-        } else {
-            canonical(reference)
+        let named = self.named(reference);
+        let reference = match named {
+            Named::NotLoaded => return Err(vec![self.version_not_loaded(reference)]),
+            Named::InUse => canonical(reference),
+            Named::Beside | Named::Of(_) => reference,
         };
         let expand = || {
-            let pool = InUsePool(self);
+            let url = canonical(reference);
             let known = KnownBut {
                 terms: self,
                 system: at.map(|(system, _)| system),
+                value_set: matches!(named, Named::Of(_)).then_some(url),
             };
             let mut expander = Expander {
                 terms: self,
-                value_sets: &pool,
+                value_sets: &DefinedPool(self),
                 scope: None,
                 strict: false,
                 at,
@@ -1663,7 +1789,11 @@ impl MemoryTerminology {
                 cache: BTreeMap::new(),
                 stack: Vec::new(),
             };
-            expander.expand(reference)
+            match named {
+                // As installing its own package expanded it.
+                Named::Of(scope) => expander.expand_from(url, &[scope]),
+                _ => expander.expand(reference),
+            }
         };
         let Some(loader) = &self.loader else {
             return expand().map(Arc::new);
@@ -1673,25 +1803,36 @@ impl MemoryTerminology {
             at.map(|(system, version)| versioned_url(system, version))
                 .unwrap_or_default(),
         );
-        let mut failures = Vec::new();
-        loader
-            .0
-            .on_demand
-            .get_or_load(
-                &key,
-                |key| key.clone(),
-                || match expand() {
-                    Ok(expansion) => {
-                        let weight = expansion.approx_bytes();
-                        Some((expansion, weight))
-                    }
-                    Err(why) => {
-                        failures = why;
-                        None
-                    }
-                },
-            )
-            .ok_or(failures)
+        let mut unread = None;
+        let made = loader.0.on_demand.get_or_load(
+            &key,
+            |key| key.clone(),
+            || match expand() {
+                Ok(expansion) => {
+                    let weight = expansion.approx_bytes();
+                    Some((Ok(Arc::new(expansion)), weight))
+                }
+                // What could not be read is not what is not there: it is tried again.
+                Err(failures) if read_failed() => {
+                    unread = Some(failures);
+                    None
+                }
+                Err(failures) => {
+                    let weight = 256
+                        + key.0.len()
+                        + key.1.len()
+                        + failures
+                            .iter()
+                            .map(|failure| failure.message().len())
+                            .sum::<usize>();
+                    Some((Err(failures), weight))
+                }
+            },
+        );
+        match made {
+            Some(made) => Result::clone(&made),
+            None => Err(unread.unwrap_or_default()),
+        }
     }
 
     /// A definition of a value set, read from where it is kept.
@@ -1748,6 +1889,10 @@ impl MemoryTerminology {
         let mut drawn: BTreeSet<(Option<Scope>, String, String)> = BTreeSet::new();
         let mut read = Vec::new();
         for url in value_sets {
+            // A version that is not the one in use is expanded when it is asked for.
+            if self.named(url) != Named::InUse {
+                continue;
+            }
             let url = canonical(url);
             let Some(Answer::Stored {
                 origin,
@@ -1803,7 +1948,7 @@ impl MemoryTerminology {
     /// expanded is reported with every cause, not just the first: the answer to "install what?"
     /// is the whole list.
     pub fn why_not_expanded(&self, url: &str) -> Option<Vec<ExpansionFailure>> {
-        if self.others.contains_key(url) {
+        if self.named(url) != Named::InUse {
             return self.expand_on_demand(url, None).err();
         }
         let url = canonical(url);
@@ -1989,8 +2134,8 @@ impl MemoryTerminology {
             "status": expansion.status.as_deref().unwrap_or("active"),
             "expansion": body
         });
-        if self.others.contains_key(url) {
-            expanded["version"] = json!(split_system(url).1);
+        if let (_, Some(version)) = split_system(url) {
+            expanded["version"] = json!(version);
         }
         Some((expanded, total))
     }
@@ -2084,54 +2229,38 @@ impl MemoryTerminology {
         display: Option<&str>,
         abstract_allowed: Option<bool>,
     ) -> Json {
-        let cannot = |why: String| {
+        let cannot = |code: &str, why: String| {
             json!({
                 "resourceType": "OperationOutcome",
-                "issue": [{
-                    "severity": "warning",
-                    "code": "not-supported",
-                    "diagnostics": why
-                }]
+                "issue": [{"severity": "warning", "code": code, "diagnostics": why}]
             })
         };
-        let Some(mut expansion) = self.expansion_for(value_set) else {
-            return cannot(match self.expansion_problem(value_set) {
-                Some(reason) => format!("value set {value_set} cannot be expanded: {reason}"),
-                None => format!("value set {value_set} is not expanded"),
-            });
-        };
-        // What the version is a version of, when the caller leaves it to the code.
-        let meant = version.and_then(|version| {
-            let system = system.or_else(|| expansion.only_system_of(code))?;
-            Some((system.to_string(), version))
-        });
-        if let Some((system, version)) = &meant {
-            match self.expansion_at(value_set, &expansion, system, version, code) {
-                Ok(at) => expansion = at,
-                Err(VersionRefused::OtherVersion(why)) => {
-                    return code_parameters(false, None, Some(&why));
+        let standing = match self.standing(value_set, system, version, code) {
+            Ok(standing) => standing,
+            Err(Unjudged::NotExpanded) => {
+                if let Some(why) = self.missing_version(value_set) {
+                    return cannot("not-found", why);
                 }
-                Err(VersionRefused::Missing) => {
-                    return self.system_not_loaded(system, Some(version));
-                }
-                Err(VersionRefused::Unexpandable(failures)) => {
-                    return cannot(format!(
-                        "value set {value_set} cannot be expanded with version {version} of code \
-                         system {system}: {}",
-                        failures
-                            .iter()
-                            .map(ExpansionFailure::message)
-                            .collect::<Vec<_>>()
-                            .join("; ")
-                    ));
-                }
+                let why = match self.expansion_problem(value_set) {
+                    Some(reason) => format!("value set {value_set} cannot be expanded: {reason}"),
+                    None => format!("value set {value_set} is not expanded"),
+                };
+                return cannot("not-supported", why);
             }
-        }
-        match expansion.membership(system, code) {
+            Err(Unjudged::OtherVersion { why, .. }) => {
+                return code_parameters(false, None, Some(&why));
+            }
+            Err(Unjudged::Missing { system }) => {
+                return self.system_not_loaded(&system, version);
+            }
+            Err(Unjudged::Unexpandable(why)) => return cannot("not-supported", why),
+        };
+        let expansion = &standing.expansion;
+        match standing.membership {
             Membership::In => {
-                let (described, is_abstract) = match &meant {
+                let (described, is_abstract) = match &standing.at {
                     Some((system, version)) => {
-                        self.describe_at_version(&expansion, system, version, code)
+                        self.describe_at_version(expansion, system, version, code)
                     }
                     None => (
                         self.describe_bound(value_set, system, code),
@@ -2163,6 +2292,36 @@ impl MemoryTerminology {
         }
     }
 
+    /// Where `code` stands in `value_set`. This is the one rule for a code that comes with the
+    /// version of its system, whether an operation asks or a resource that holds it is validated:
+    /// it is that version's code, and it is in the value set when the value set includes it at
+    /// that version. One that comes with none is in it when any version it includes has it.
+    fn standing<'a>(
+        &self,
+        value_set: &str,
+        system: Option<&str>,
+        version: Option<&'a str>,
+        code: &str,
+    ) -> Result<Standing<'a>, Unjudged> {
+        let Some(mut expansion) = self.expansion_for(value_set) else {
+            return Err(Unjudged::NotExpanded);
+        };
+        // What the version is a version of, when the caller leaves it to the code.
+        let at = version.and_then(|version| {
+            let system = system.or_else(|| expansion.only_system_of(code))?;
+            Some((system.to_string(), version))
+        });
+        if let Some((system, version)) = &at {
+            expansion = self.expansion_at(value_set, &expansion, system, version, code)?;
+        }
+        let membership = expansion.membership(system, code);
+        Ok(Standing {
+            expansion,
+            at,
+            membership,
+        })
+    }
+
     /// The expansion that says whether `code`, as `version` of `system` has it, is in
     /// `value_set`, whose expansion is `expansion`: that one, or, when it was made with another
     /// version where the value set names none, the one made with this version. A value set that
@@ -2174,7 +2333,7 @@ impl MemoryTerminology {
         system: &str,
         version: &str,
         code: &str,
-    ) -> Result<Arc<Expansion>, VersionRefused> {
+    ) -> Result<Arc<Expansion>, Unjudged> {
         let read = expansion.versions_read(system);
         let from = expansion.versions_of(system, code);
         let listed = expansion
@@ -2185,17 +2344,25 @@ impl MemoryTerminology {
         if read.is_empty() || read == [version] || (listed && from.contains(&version)) {
             return Ok(expansion.clone());
         }
+        let installed = || {
+            self.systems
+                .pick_in(None, false, system, Some(version))
+                .is_some()
+        };
         let bound = match self.expand_on_demand(value_set, Some((system, version))) {
             Ok(bound) => bound,
-            Err(_)
-                if self
-                    .systems
-                    .pick_in(None, false, system, Some(version))
-                    .is_none() =>
-            {
-                return Err(VersionRefused::Missing);
+            Err(_) if !installed() => {
+                return Err(Unjudged::Missing {
+                    system: system.to_string(),
+                });
             }
-            Err(failures) => return Err(VersionRefused::Unexpandable(failures)),
+            Err(failures) => {
+                return Err(Unjudged::Unexpandable(format!(
+                    "value set {value_set} cannot be expanded with version {version} of code \
+                     system {system}: {}",
+                    messages_of(&failures)
+                )));
+            }
         };
         let named = |versions: &[&str]| {
             let versions: Vec<String> = versions.iter().map(|text| text.to_string()).collect();
@@ -2208,11 +2375,15 @@ impl MemoryTerminology {
             return if read.iter().all(|version| version.is_empty()) {
                 Ok(bound)
             } else {
-                Err(VersionRefused::OtherVersion(format!(
-                    "the value set includes version {} of code system {system}, not version \
-                     {version}",
-                    named(&read)
-                )))
+                Err(Unjudged::OtherVersion {
+                    why: format!(
+                        "the value set includes version {} of code system {system}, not version \
+                         {version}",
+                        named(&read)
+                    ),
+                    listed: bound.membership(Some(system), code) != Membership::Out,
+                    installed: installed(),
+                })
             };
         }
         let from = bound.versions_of(system, code);
@@ -2220,11 +2391,15 @@ impl MemoryTerminology {
             && !from.contains(&version)
             && bound.membership(Some(system), code) == Membership::In
         {
-            return Err(VersionRefused::OtherVersion(format!(
-                "code is in the value set from version {} of code system {system}, not from \
-                 version {version}",
-                named(&from)
-            )));
+            return Err(Unjudged::OtherVersion {
+                why: format!(
+                    "code is in the value set from version {} of code system {system}, not from \
+                     version {version}",
+                    named(&from)
+                ),
+                listed: true,
+                installed: installed(),
+            });
         }
         Ok(bound)
     }
@@ -2472,15 +2647,69 @@ impl MemoryTerminology {
 
 impl Terminology for MemoryTerminology {
     fn contains(&self, value_set: &str, system: Option<&str>, code: &str) -> TermAnswer {
-        let Some(expansion) = self.expansion_for(value_set) else {
-            return TermAnswer::Unknown;
-        };
-        match expansion.membership(system.map(canonical), code) {
-            Membership::In => TermAnswer::Yes,
-            Membership::Out => TermAnswer::No,
-            // A code missing from a sample says nothing about the system it was taken from, and
-            // `No` would have a `required` binding reject real codes.
-            Membership::NotListed => TermAnswer::Unknown,
+        let version = system.and_then(|system| split_system(system).1);
+        match self.standing(value_set, system.map(canonical), version, code) {
+            Ok(standing) => match standing.membership {
+                Membership::In => TermAnswer::Yes,
+                Membership::Out => TermAnswer::No,
+                // A code missing from a sample says nothing about the system it was taken from,
+                // and `No` would have a `required` binding reject real codes.
+                Membership::NotListed => TermAnswer::Unknown,
+            },
+            Err(why) if why.is_out() => TermAnswer::No,
+            Err(_) => TermAnswer::Unknown,
+        }
+    }
+
+    fn judge(
+        &self,
+        value_set: &str,
+        system: Option<&str>,
+        version: Option<&str>,
+        code: &str,
+    ) -> Judgement {
+        let suffix = system.and_then(|system| split_system(system).1);
+        let version = version.or(suffix).filter(|version| !version.is_empty());
+        let system = system.map(canonical);
+        let unchecked =
+            |why: String| Judgement::Unknown(format!("code {code} cannot be checked: {why}"));
+        match self.standing(value_set, system, version, code) {
+            Ok(standing) => match standing.membership {
+                Membership::In => Judgement::In(match &standing.at {
+                    Some((system, version)) => {
+                        self.describe_at_version(&standing.expansion, system, version, code)
+                            .0
+                    }
+                    None => self.describe_bound(value_set, system, code),
+                }),
+                Membership::Out => Judgement::Out(None),
+                Membership::NotListed => Judgement::Unknown(format!(
+                    "value set {value_set} cannot be expanded: {}",
+                    standing.expansion.incompleteness().unwrap_or_default()
+                )),
+            },
+            Err(Unjudged::NotExpanded) => {
+                Judgement::Unknown(match self.missing_version(value_set) {
+                    Some(why) => why,
+                    None => match self.expansion_problem(value_set) {
+                        Some(reason) => {
+                            format!("value set {value_set} cannot be expanded: {reason}")
+                        }
+                        None => format!("value set {value_set} is not loaded"),
+                    },
+                })
+            }
+            Err(refused) if refused.is_out() => Judgement::Out(match refused {
+                Unjudged::OtherVersion { why, .. } => Some(why),
+                _ => None,
+            }),
+            Err(Unjudged::OtherVersion { why, .. }) => {
+                unchecked(format!("{why}, which is not loaded"))
+            }
+            Err(Unjudged::Missing { system }) => {
+                unchecked(self.not_loaded_message(&system, version))
+            }
+            Err(Unjudged::Unexpandable(why)) => unchecked(why),
         }
     }
 
@@ -2494,13 +2723,7 @@ impl Terminology for MemoryTerminology {
         if matches!(failures.as_slice(), [ExpansionFailure::NotLoaded { .. }]) {
             return None;
         }
-        Some(
-            failures
-                .iter()
-                .map(ExpansionFailure::message)
-                .collect::<Vec<_>>()
-                .join("; "),
-        )
+        Some(messages_of(&failures))
     }
 
     fn describe(&self, system: &str, code: &str) -> Option<CodeDescription> {
@@ -2545,14 +2768,13 @@ impl MemoryTerminology {
         let url = canonical(split_system(system).0);
         // Which versions of the system it was expanded from, and for whom, is kept with the
         // answer: no expansion is read for it, unless there are several to tell apart.
-        let named = if self.others.contains_key(value_set) {
-            self.expansion_for(value_set).map(Answer::Held)
+        let named;
+        let answer = if self.named(value_set) == Named::InUse {
+            self.expansions.get(canonical(value_set))
         } else {
-            None
+            named = self.expansion_for(value_set).map(Answer::Held);
+            named.as_ref()
         };
-        let answer = named
-            .as_ref()
-            .or_else(|| self.expansions.get(canonical(value_set)));
         let made_from = answer.and_then(Answer::scope);
         let mut versions = answer
             .map(|answer| answer.versions_of(url))
@@ -2585,14 +2807,45 @@ impl MemoryTerminology {
     }
 }
 
-/// Why a code cannot be judged, or is not in a value set, at the version it came with.
-enum VersionRefused {
-    /// The value set does not include this version, and what it does include.
-    OtherVersion(String),
-    /// The value set leaves the version open, and this one is not installed.
-    Missing,
-    /// The value set cannot be expanded with this version.
-    Unexpandable(Failures),
+/// Where a code stands in a value set (see [`MemoryTerminology::standing`]).
+struct Standing<'a> {
+    /// The expansion it was looked for in.
+    expansion: Arc<Expansion>,
+    /// The system and version it was looked for at, when it came with a version.
+    at: Option<(String, &'a str)>,
+    membership: Membership,
+}
+
+/// Why a code has no standing in a value set at the version it came with.
+enum Unjudged {
+    /// The value set has no expansion.
+    NotExpanded,
+    /// The value set includes other versions of the code's system, which `why` names. `listed` is
+    /// whether it has the code from one of them, or may have, and `installed` is whether the
+    /// server holds the version the code came with.
+    OtherVersion {
+        why: String,
+        listed: bool,
+        installed: bool,
+    },
+    /// The value set leaves the version open, and this one of `system` is not installed.
+    Missing { system: String },
+    /// The value set cannot be expanded with this version, and why.
+    Unexpandable(String),
+}
+
+impl Unjudged {
+    /// Whether a resource that holds the code is told that it is not in the value set. It is not
+    /// told so of a code the value set lists, only because the version it came with is not
+    /// installed here.
+    fn is_out(&self) -> bool {
+        matches!(
+            self,
+            Unjudged::OtherVersion {
+                listed, installed, ..
+            } if *installed || !*listed
+        )
+    }
 }
 
 /// Where in a ValueSet's `compose` an expansion failed.
@@ -2624,6 +2877,12 @@ impl IncludeAt {
 pub enum ExpansionFailure {
     /// No value set with this URL is loaded.
     NotLoaded { value_set: String },
+    /// The value set is loaded, but not at the version that is asked for.
+    VersionNotLoaded {
+        value_set: String,
+        version: String,
+        installed: Vec<String>,
+    },
     /// The value set is loaded but has no stored expansion.
     NotExpanded { value_set: String },
     /// Value sets that include each other.
@@ -2673,6 +2932,7 @@ impl ExpansionFailure {
     pub fn reason(&self) -> &'static str {
         match self {
             ExpansionFailure::NotLoaded { .. } => "value-set-not-loaded",
+            ExpansionFailure::VersionNotLoaded { .. } => "value-set-version-not-loaded",
             ExpansionFailure::NotExpanded { .. } => "value-set-not-expanded",
             ExpansionFailure::Cycle { .. } => "value-set-cycle",
             ExpansionFailure::NothingToExpand { .. } => "nothing-to-expand",
@@ -2701,6 +2961,14 @@ impl ExpansionFailure {
             ExpansionFailure::NotLoaded { value_set } => {
                 format!("value set {value_set} is not loaded")
             }
+            ExpansionFailure::VersionNotLoaded {
+                value_set,
+                version,
+                installed,
+            } => format!(
+                "value set {value_set} version {version} is not loaded; installed: {}",
+                installed_versions(installed)
+            ),
             ExpansionFailure::NotExpanded { value_set } => {
                 format!("value set {value_set} has no stored expansion")
             }
@@ -2991,10 +3259,31 @@ impl MemoryTerminology {
             self.unexpanded.remove(url);
             self.reasons.remove(url);
             self.uses.remove(url);
-            self.definitions.remove(url);
+        }
+        for url in &gone {
+            if let Some(defined) = self.defined.get_mut(url) {
+                defined.retain(|held| held.scope != scope);
+                if defined.is_empty() {
+                    self.defined.remove(url);
+                }
+            }
         }
         for (url, definitions) in &changed {
             self.uses.insert(url.clone(), references_of(definitions));
+            // What another package defines stays: a reference may name its version.
+            let defined = self.defined.entry(url.clone()).or_default();
+            for (owner, definition) in definitions {
+                // Terminology that is read when used reads the definition again from the row it
+                // is stored in, under its own URL.
+                let key = definition.get("url").and_then(|value| value.as_str());
+                let kept = match (&self.loader, key) {
+                    (Some(_), Some(key)) => Def::Stored(key.to_string()),
+                    _ => Def::Held(definition.clone()),
+                };
+                defined.retain(|held| held.scope != *owner);
+                let version = value_set_version(definition);
+                defined.push(Defined::new(url, *owner, version, kept));
+            }
         }
         // A value set that cannot be expanded may be what a changed one includes, and its own
         // reasons are worked out from its resource, so those are in scope too.
@@ -3027,22 +3316,6 @@ impl MemoryTerminology {
                         scope: expansion.scope,
                         document: Some(expansion_document(&url, &expansion)),
                     });
-                    // Terminology that is read when used reads the definition again from the row
-                    // it is stored in, under its own URL.
-                    let mut definitions: Vec<(Scope, Def)> = changed
-                        .get(&url)
-                        .into_iter()
-                        .flatten()
-                        .map(|(owner, definition)| {
-                            let key = definition.get("url").and_then(|value| value.as_str());
-                            let definition = match (&self.loader, key) {
-                                (Some(_), Some(key)) => Def::Stored(key.to_string()),
-                                _ => Def::Held(definition.clone()),
-                            };
-                            (*owner, definition)
-                        })
-                        .collect();
-                    self.keep_definition(url.clone(), expansion.scope, &mut definitions);
                     self.expansions.insert(url, Answer::held(expansion));
                 }
                 Err(failures) => {
@@ -3112,9 +3385,7 @@ impl MemoryTerminology {
                         scope: expansion.scope,
                         document: Some(expansion_document(&url, &expansion)),
                     });
-                    if let Some(mut definitions) = self.unexpanded.remove(&url) {
-                        self.keep_definition(url.clone(), expansion.scope, &mut definitions);
-                    }
+                    self.unexpanded.remove(&url);
                     self.reasons.remove(&url);
                     self.expansions.insert(url, Answer::held(expansion));
                 }
@@ -3123,6 +3394,10 @@ impl MemoryTerminology {
                     self.reasons.insert(url, failures);
                 }
             }
+        }
+        // What waited for the same code systems at another version may no longer.
+        if let Some(loader) = &self.loader {
+            loader.0.on_demand.forget(|_| true);
         }
         updates
     }
@@ -3164,6 +3439,11 @@ fn versioned(system: &str, version: &Option<String>) -> String {
 }
 
 type Failures = Vec<ExpansionFailure>;
+
+fn messages_of(failures: &[ExpansionFailure]) -> String {
+    let messages: Vec<String> = failures.iter().map(ExpansionFailure::message).collect();
+    messages.join("; ")
+}
 
 /// The definitions of value sets an [`Expander`] may read, by URL.
 trait Pool {
@@ -3238,23 +3518,25 @@ impl Pool for Layered<'_> {
     }
 }
 
-/// The definition each value set is answered from, whether or not it has an expansion: what one
-/// is expanded from again when it is asked for at another version of a code system.
-struct InUsePool<'a>(&'a MemoryTerminology);
+/// Every definition of each value set, whether or not it has an expansion, the one that answers
+/// for its URL last: what one is expanded from again when it is asked for at another version of a
+/// code system, or is not the one in use.
+struct DefinedPool<'a>(&'a MemoryTerminology);
 
-impl Pool for InUsePool<'_> {
+impl Pool for DefinedPool<'_> {
     fn owners(&self, url: &str) -> Vec<Scope> {
-        match self.0.expansions.get(url) {
-            Some(answer) => answer.scope().into_iter().collect(),
-            None => UnexpandedPool(self.0).owners(url),
-        }
+        let in_use = self.0.scope_in_use(url);
+        let defined = self.0.defined.get(url).into_iter().flatten();
+        defined
+            .map(|held| held.scope)
+            .filter(|scope| Some(*scope) != in_use)
+            .chain(in_use)
+            .collect()
     }
 
     fn definition(&self, url: &str, owner: Scope) -> Option<Arc<Json>> {
-        if !self.0.expansions.contains_key(url) {
-            return UnexpandedPool(self.0).definition(url, owner);
-        }
-        match self.0.definitions.get(url) {
+        let mut defined = self.0.defined.get(url)?.iter();
+        match &defined.find(|held| held.scope == owner)?.definition {
             Some(definition) => self.0.definition_of(owner, definition),
             None => self.0.loader.as_ref()?.0.definition(owner, url),
         }
@@ -3262,18 +3544,21 @@ impl Pool for InUsePool<'_> {
 }
 
 /// The expansions that exist, but for the ones that drew on a code system that is now read at a
-/// version of its own: those are made again.
+/// version of its own, and that of the value set another definition of which is asked for: those
+/// are made again.
 struct KnownBut<'a> {
     terms: &'a MemoryTerminology,
     system: Option<&'a str>,
+    value_set: Option<&'a str>,
 }
 
 impl Known for KnownBut<'_> {
     fn known(&self, url: &str) -> Option<Expansion> {
         let answer = self.terms.expansions.get(url)?;
-        if self
-            .system
-            .is_some_and(|system| !answer.versions_of(system).is_empty())
+        if self.value_set == Some(url)
+            || self
+                .system
+                .is_some_and(|system| !answer.versions_of(system).is_empty())
         {
             return None;
         }
@@ -3343,16 +3628,24 @@ impl Expander<'_> {
     /// on another package's code system gets its expansion. When none can be expanded at all, it
     /// is the definition in use that is explained.
     fn expand_in_use(&mut self, url: &str) -> Result<Expansion, Failures> {
-        let url = canonical(url).to_string();
-        let mut owners = self.value_sets.owners(&url);
+        let url = canonical(url);
+        let mut owners = self.value_sets.owners(url);
         owners.reverse();
+        if owners.is_empty() {
+            return self.expand(url);
+        }
+        self.expand_from(url, &owners)
+    }
+
+    /// [`Self::expand_in_use`] for the definitions of these packages, the one to try first first.
+    fn expand_from(&mut self, url: &str, owners: &[Scope]) -> Result<Expansion, Failures> {
         let outer_strict = self.strict;
         let mut first = None;
         for strict in [true, false] {
             self.strict = strict;
-            for &owner in &owners {
+            for &owner in owners {
                 let outer = self.scope.replace(owner);
-                let result = self.expand(&url);
+                let result = self.expand(url);
                 self.scope = outer;
                 match result {
                     Ok(expansion) => {
@@ -3367,10 +3660,7 @@ impl Expander<'_> {
             }
         }
         self.strict = outer_strict;
-        match first {
-            Some(failures) => Err(failures),
-            None => self.expand(&url),
-        }
+        Err(first.unwrap_or_default())
     }
 
     /// A value set as a reference names it. A package that carries several versions of one gives
@@ -4619,7 +4909,7 @@ fn usable_equivalence(equivalence: &str) -> bool {
 mod tests {
     use serde_json::json;
 
-    use super::{ExpansionFailure, MemoryTerminology, TermAnswer, Terminology};
+    use super::{ExpansionFailure, Judgement, MemoryTerminology, TermAnswer, Terminology};
 
     fn code_system(url: &str, content: &str, codes: &[&str]) -> serde_json::Value {
         json!({
@@ -5852,7 +6142,38 @@ mod tests {
                         }
                     }
                 }
+                // A resource that holds the code is told the same, but for a version that is not
+                // installed: the code is listed from another, so it is not said to be out.
+                let judged = terms.judge(&value_set, Some(system), version, code);
+                assert_eq!(judged, terms.judge(&value_set, Some(&suffixed), None, code));
+                match (&judged, expected) {
+                    (Judgement::In(Some(described)), Ok(display)) => {
+                        assert_eq!(described.display.as_deref(), Some(display));
+                    }
+                    (Judgement::Unknown(said), Err(why)) if version == Some("2.9") => {
+                        assert!(
+                            said.contains(why) && said.contains("which is not loaded"),
+                            "{said}"
+                        );
+                    }
+                    (Judgement::Out(said), Err(why)) if version != Some("2.9") => {
+                        let said = said.as_deref().unwrap_or(not_in);
+                        assert!(said.starts_with(why), "{said}");
+                    }
+                    _ => panic!("{id} {version:?} {code}: {judged:?}"),
+                }
+                let contains = match judged {
+                    Judgement::In(_) => TermAnswer::Yes,
+                    Judgement::Out(_) => TermAnswer::No,
+                    Judgement::Unknown(_) => TermAnswer::Unknown,
+                };
+                assert_eq!(terms.contains(&value_set, Some(&suffixed), code), contains);
             }
+            // A code that the value set lists from no version is out, whatever the version.
+            assert!(matches!(
+                terms.judge("http://example.org/pinned", Some(url), Some("2.9"), "zz"),
+                Judgement::Out(Some(_))
+            ));
             // A version the value set would take, and this server does not hold, is not judged.
             let refused = terms.validate_code(
                 Some("http://example.org/open"),
@@ -5865,6 +6186,10 @@ mod tests {
             assert!(
                 text.contains("version 2.9") && text.contains("installed: 2.1, 2.4"),
                 "{text}"
+            );
+            assert_eq!(
+                terms.judge("http://example.org/open", Some(url), Some("2.9"), "a"),
+                Judgement::Unknown(format!("code a cannot be checked: {text}"))
             );
             // An expansion says which version each code is from, and which were used.
             let expanded = &terms.expand("http://example.org/both", None).unwrap()["expansion"];
@@ -5945,8 +6270,23 @@ mod tests {
                 assert_eq!(contains_codes(&terms, reference), codes, "{reference}");
                 assert_eq!(terms.contains(reference, None, codes[0]), TermAnswer::Yes);
             }
-            let named = terms.expand("http://example.org/vs|1", None).unwrap();
-            assert_eq!(named["version"], "1");
+            for version in ["1", "2"] {
+                let named = terms.expand(&format!("http://example.org/vs|{version}"), None);
+                assert_eq!(named.unwrap()["version"], version);
+            }
+            // One that is not held has no answer, and what is held is said.
+            let absent = "http://example.org/vs|3";
+            let why = "value set http://example.org/vs version 3 is not loaded; installed: 1, 2";
+            assert_eq!(terms.expand(absent, None), None);
+            assert_eq!(terms.contains(absent, None, "new"), TermAnswer::Unknown);
+            assert_eq!(
+                terms.judge(absent, None, None, "new"),
+                Judgement::Unknown(why.to_string())
+            );
+            let answer = terms.validate_code(Some(absent), None, None, "new", None);
+            assert_eq!(answer["issue"][0]["diagnostics"], why);
+            assert_eq!(answer["issue"][0]["code"], "not-found");
+            assert_eq!(messages(&terms.why_not_expanded(absent).unwrap()), [why]);
         }
     }
 
@@ -6524,6 +6864,71 @@ mod tests {
         assert_eq!(super::winning_scope(&tagged, Some("4.0.1")), Some(1));
         assert_eq!(super::winning_scope(&tagged, None), Some(2));
         assert_eq!(super::winning_scope(&[], Some("4.0.1")), None);
+    }
+
+    #[test]
+    fn a_version_of_a_value_set_is_answered_by_whichever_package_holds_it() {
+        // The definition in use is the one at the release. A binding of the other package names
+        // its own, which includes another value set that both define.
+        let (mut r4, mut r5) = r4_and_its_r5_style_copy();
+        let outer = |version: &str| {
+            let mut outer = value_set(
+                "http://example.org/outer",
+                json!({"include": [{"valueSet": [SET]}]}),
+            );
+            outer["version"] = json!(version);
+            outer
+        };
+        r4.push((1, outer("4.0.1")));
+        r5.push((2, outer("5.3.0-ballot-tc1")));
+        let resources = together(&[&r4, &r5]);
+        let stored = stored_expansions(&resources, Some("4.0.1"));
+        let codes = |terms: &MemoryTerminology, reference: &str| {
+            let expanded = terms.expand(reference, None)?;
+            let contains = expanded["expansion"]["contains"].as_array()?.clone();
+            let code = |entry: &serde_json::Value| entry["code"].as_str().unwrap().to_string();
+            Some(contains.iter().map(code).collect::<Vec<_>>().concat())
+        };
+        let shelf_of = |written: &serde_json::Value| {
+            let (lazy, shelf) = lazily(&resources, &stored, Some("4.0.1"));
+            let row = ((3, SET.to_string()), written.clone());
+            shelf.resources.lock().unwrap().extend([row]);
+            lazy
+        };
+        let written = value_set(
+            SET,
+            json!({"include": [{"system": SYS, "concept": [{"code": "own"}]}]}),
+        );
+        for mut terms in [
+            held(&resources, &stored, Some("4.0.1")),
+            scoped_for(&resources, Some("4.0.1")),
+            shelf_of(&written),
+        ] {
+            for url in [SET, "http://example.org/outer"] {
+                let at = |version: &str| codes(&terms, &format!("{url}|{version}"));
+                assert_eq!(codes(&terms, url).as_deref(), Some("ab"), "{url}");
+                assert_eq!(at("4.0.1").as_deref(), Some("ab"), "{url}");
+                assert_eq!(at("5.3.0-ballot-tc1").as_deref(), Some("abc"), "{url}");
+                assert_eq!(at("5.0.0"), None, "{url}");
+            }
+            // One written in place of them answers for the URL, and for no version of theirs.
+            let change = TerminologyChange {
+                upserted: vec![written.clone()],
+                removed: Vec::new(),
+            };
+            terms.apply_scoped(&change, 3, &[]);
+            assert_eq!(codes(&terms, SET).as_deref(), Some("own"));
+            let at = |version: &str| codes(&terms, &format!("{SET}|{version}"));
+            assert_eq!(at("4.0.1").as_deref(), Some("ab"));
+            assert_eq!(at("5.3.0-ballot-tc1").as_deref(), Some("abc"));
+            assert_eq!(
+                terms.missing_version(&format!("{SET}|5.0.0")).as_deref(),
+                Some(
+                    "value set http://example.org/vs version 5.0.0 is not loaded; \
+                     installed: (no version), 4.0.1, 5.3.0-ballot-tc1"
+                )
+            );
+        }
     }
 
     #[test]
@@ -8054,6 +8459,20 @@ mod tests {
             assert_eq!(refused["issue"][0]["code"], "not-found");
             assert_eq!(reads(), 3);
         }
+        // That it cannot be expanded at that version is kept, so the next code of a record does
+        // not have it tried again. What a failed read left out is not kept: it may be there.
+        let tried = || lazy.loader.as_ref().unwrap().0.on_demand.keys().len();
+        assert_eq!(tried(), 1);
+        let ask = || lazy.contains(SET, Some(&format!("{R4_SYSTEM}|8")), "a");
+        let failed = crate::watching_reads(|| {
+            crate::note_read_failure("the store is away".to_string());
+            ask()
+        });
+        assert!(failed.is_err());
+        assert_eq!(tried(), 1);
+        assert_eq!(crate::watching_reads(ask), Ok(TermAnswer::Unknown));
+        assert_eq!(tried(), 2);
+        assert_eq!(reads(), 3);
         // A value set no question was asked about is not read.
         assert_eq!(
             lazy.contains("http://example.org/other-set", None, "q"),

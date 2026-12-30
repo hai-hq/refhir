@@ -209,8 +209,8 @@ The terminology operations take **flat names** as `args`, where REST takes a `Pa
 
 | Operation | `args` |
 |-----------|--------|
-| `ValueSet/$expand` | `url` (required), and optionally `filter`, `count`, `offset`, and `activeOnly` |
-| `ValueSet/$validate-code` | `url` (required), `system`, `code`, `display`, `systemVersion`, and `abstract` |
+| `ValueSet/$expand` | `url` (required), and optionally `valueSetVersion`, `filter`, `count`, `offset`, and `activeOnly` |
+| `ValueSet/$validate-code` | `url` (required), `valueSetVersion`, `system`, `code`, `display`, `systemVersion`, and `abstract` |
 
 ```json
 {"type": "ModifyQuerySet", "baseVersion": 0, "newVersion": 1, "modifications": [
