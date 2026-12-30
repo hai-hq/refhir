@@ -1,0 +1,400 @@
+//! A package that carries several versions of one code system, or of one value set, answers for
+//! each of them: on SQLite, on Postgres, and for a tenant of a Postgres database whose packages
+//! are shared. So does a store whose rows an older release wrote, as far as those rows go.
+//!
+//! The Postgres tests run against the server named by `REFHIR_TEST_POSTGRES_URL`. They are skipped
+//! when that is not set, and fail when `REFHIR_REQUIRE_POSTGRES` is.
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+
+use postgres::{Client, NoTls};
+use refhir_database::Database;
+use refhir_fhir::{install_package_dir, run, Catalog, ConformanceStore, FhirError, RunError};
+use refhir_persistence::{NewTerminology, Persistence};
+use refhir_postgres::test_support::with_database;
+use refhir_postgres::{PostgresPersistence, SharedConnections, SharedOptions};
+use refhir_sqlite::SqlitePersistence;
+use serde_json::{json, Value};
+
+const CODES: &str = "http://example.org/procedures";
+const OPEN: &str = "http://example.org/ValueSet/procedures";
+const PINNED: &str = "http://example.org/ValueSet/procedures-pinned";
+
+fn code_system(version: &str, codes: &[(&str, &str)]) -> Value {
+    let concepts: Vec<Value> = codes
+        .iter()
+        .map(|(code, display)| json!({"code": code, "display": display}))
+        .collect();
+    json!({
+        "resourceType": "CodeSystem", "url": CODES, "version": version, "name": "Procedures",
+        "status": "active", "content": "complete", "concept": concepts
+    })
+}
+
+fn first() -> Value {
+    code_system("2026-01-05", &[("a", "Old a"), ("gone", "Gone")])
+}
+
+fn second() -> Value {
+    code_system("2026-11-23", &[("a", "New a"), ("b", "New b")])
+}
+
+/// `example.versions@version`, with both versions of the code system and of a value set that names
+/// the version it includes, a value set that names none, and what else is given.
+fn package(dir: &Path, version: &str, more: &[Value]) -> PathBuf {
+    let dir = dir.join(version);
+    std::fs::create_dir_all(&dir).unwrap();
+    let pinned = |version: &str| {
+        json!({
+            "resourceType": "ValueSet", "url": PINNED, "version": version, "status": "active",
+            "compose": {"include": [{"system": CODES, "version": version}]}
+        })
+    };
+    let open = json!({
+        "resourceType": "ValueSet", "url": OPEN, "status": "active",
+        "compose": {"include": [{"system": CODES}]}
+    });
+    // The newest is written first and last, so that no order of reading is what is relied on.
+    let own = [
+        second(),
+        first(),
+        pinned("2026-11-23"),
+        pinned("2026-01-05"),
+        open,
+    ];
+    for (position, resource) in own.iter().chain(more).enumerate() {
+        let name = format!(
+            "{}-{position}.json",
+            resource["resourceType"].as_str().unwrap()
+        );
+        std::fs::write(dir.join(name), resource.to_string()).unwrap();
+    }
+    let manifest = json!({
+        "name": "example.versions", "version": version, "fhirVersions": ["4.0.1"]
+    });
+    std::fs::write(dir.join("package.json"), manifest.to_string()).unwrap();
+    dir
+}
+
+struct Host<P> {
+    store: P,
+    db: Database,
+    catalog: RwLock<Catalog>,
+}
+
+impl<P: Persistence + ConformanceStore + Clone + 'static> Host<P> {
+    fn new(store: P) -> Self {
+        let db = Database::open(Arc::new(store.clone())).unwrap();
+        let catalog = RwLock::new(Catalog::empty());
+        Self { store, db, catalog }
+    }
+
+    fn install(&self, dir: &Path) {
+        install_package_dir(&self.store, &self.db, &self.catalog, dir).unwrap();
+    }
+
+    /// Read everything again from the store, as a start does. The catalog held goes first: one that
+    /// tenants share is kept, and given again, for as long as anyone holds it.
+    fn restart(&self) {
+        *self.catalog.write().unwrap() = Catalog::empty();
+        *self.catalog.write().unwrap() = Catalog::open(&self.store).unwrap();
+    }
+
+    fn ask(&self, operation: &str, args: Value) -> Result<Value, RunError> {
+        let catalog = self.catalog.read().unwrap();
+        run(&self.db, &catalog, operation, &args).map(|done| done.value)
+    }
+
+    /// The display `$lookup` gives, and the version it says it is from.
+    fn lookup(&self, version: Option<&str>, code: &str) -> Result<(String, String), String> {
+        let mut args = json!({"system": CODES, "code": code});
+        if let Some(version) = version {
+            args["version"] = json!(version);
+        }
+        match self.ask("CodeSystem/$lookup", args) {
+            Ok(found) => Ok((said(&found, "display"), said(&found, "version"))),
+            Err(RunError::Fhir(FhirError::NotFound(why))) => Err(why),
+            Err(other) => panic!("{version:?} {code}: {other:?}"),
+        }
+    }
+
+    /// What `ValueSet/$validate-code` answers, which is the same however the version is given:
+    /// as the `systemVersion`, or as that of a `coding`.
+    fn check(&self, value_set: &str, version: Option<&str>, code: &str) -> (bool, String) {
+        let mut plain = json!({"url": value_set, "system": CODES, "code": code});
+        let mut coding = json!({"system": CODES, "code": code});
+        if let Some(version) = version {
+            plain["systemVersion"] = json!(version);
+            coding["version"] = json!(version);
+        }
+        let parameters = json!({
+            "resourceType": "Parameters",
+            "parameter": [
+                {"name": "url", "valueUri": value_set},
+                {"name": "coding", "valueCoding": coding}
+            ]
+        });
+        let [plain, coded] =
+            [plain, parameters].map(|args| self.ask("ValueSet/$validate-code", args).unwrap());
+        assert_eq!(plain, coded);
+        let result = plain["parameter"][0]["valueBoolean"].as_bool();
+        let what = if result == Some(true) {
+            "display"
+        } else {
+            "message"
+        };
+        (
+            result.unwrap_or_else(|| panic!("{value_set} {version:?} {code}: {plain}")),
+            said(&plain, what),
+        )
+    }
+
+    /// Both versions answer, each for itself, and the newest for a request that names none.
+    fn answers_for_both(&self) {
+        let found = |display: &str, version: &str| Ok((display.to_string(), version.to_string()));
+        for (version, code, expected) in [
+            (Some("2026-01-05"), "a", found("Old a", "2026-01-05")),
+            (Some("2026-01-05"), "gone", found("Gone", "2026-01-05")),
+            (Some("2026-11-23"), "a", found("New a", "2026-11-23")),
+            (None, "b", found("New b", "2026-11-23")),
+            // Not there: an error, which names the version that was read.
+            (
+                None,
+                "gone",
+                Err(format!("code gone is not in {CODES}|2026-11-23")),
+            ),
+            (
+                Some("2026-01-05"),
+                "b",
+                Err(format!("code b is not in {CODES}|2026-01-05")),
+            ),
+            (
+                Some("2025-01-01"),
+                "a",
+                Err(format!(
+                    "code system {CODES} version 2025-01-01 is not loaded; \
+                     installed: 2026-01-05, 2026-11-23"
+                )),
+            ),
+        ] {
+            assert_eq!(self.lookup(version, code), expected);
+            let mut args = json!({"url": CODES, "code": code});
+            if let Some(version) = version {
+                args["version"] = json!(version);
+            }
+            let checked = self.ask("CodeSystem/$validate-code", args).unwrap();
+            if version != Some("2025-01-01") {
+                assert_eq!(checked["parameter"][0]["valueBoolean"], expected.is_ok());
+            }
+        }
+        let valid = |display: &str| (true, display.to_string());
+        let not_in = |why: &str| (false, why.to_string());
+        for (value_set, version, code, expected) in [
+            (OPEN, None, "a", valid("New a")),
+            (OPEN, Some("2026-11-23"), "a", valid("New a")),
+            (OPEN, Some("2026-01-05"), "gone", valid("Gone")),
+            (OPEN, None, "gone", not_in("code is not in the value set")),
+            (PINNED, None, "a", valid("New a")),
+            (PINNED, Some("2026-11-23"), "a", valid("New a")),
+            (
+                PINNED,
+                Some("2026-01-05"),
+                "a",
+                not_in(&format!(
+                    "the value set includes version 2026-11-23 of code system {CODES}, \
+                     not version 2026-01-05"
+                )),
+            ),
+            // The other version of the value set, by name.
+            (
+                &format!("{PINNED}|2026-01-05"),
+                Some("2026-01-05"),
+                "gone",
+                valid("Gone"),
+            ),
+        ] {
+            assert_eq!(
+                self.check(value_set, version, code),
+                expected,
+                "{value_set} {version:?} {code}"
+            );
+        }
+        for (value_set, version, codes) in [
+            (OPEN.to_string(), "2026-11-23", ["a", "b"]),
+            (format!("{PINNED}|2026-01-05"), "2026-01-05", ["a", "gone"]),
+        ] {
+            let expanded = self
+                .ask("ValueSet/$expand", json!({"url": value_set, "count": 10}))
+                .unwrap();
+            let listed: Vec<(&str, &str)> = expanded["expansion"]["contains"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|entry| {
+                    let text = |name: &str| entry[name].as_str().unwrap_or("nothing");
+                    (text("code"), text("version"))
+                })
+                .collect();
+            assert_eq!(listed, codes.map(|code| (code, version)), "{value_set}");
+            assert_eq!(
+                expanded["expansion"]["parameter"],
+                json!([
+                    {"name": "count", "valueInteger": 10},
+                    {"name": "version", "valueUri": format!("{CODES}|{version}")}
+                ])
+            );
+        }
+    }
+}
+
+fn said(answer: &Value, name: &str) -> String {
+    answer["parameter"]
+        .as_array()
+        .and_then(|parts| parts.iter().find(|part| part["name"] == name))
+        .and_then(|part| part["valueString"].as_str())
+        .unwrap_or_else(|| panic!("no {name} in {answer}"))
+        .to_string()
+}
+
+/// `store` holds nothing yet. `as_before` makes the rows of the installed package what the release
+/// before stored: one row for a code system or value set, whatever its versions, under its URL.
+fn exercise<P>(store: P, name: &str, as_before: impl Fn(&P))
+where
+    P: Persistence + ConformanceStore + Clone + 'static,
+{
+    let scratch = std::env::temp_dir().join(format!(
+        "refhir-code-system-versions-{name}-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&scratch);
+    let host = Host::new(store);
+    host.install(&package(&scratch, "1.0.0", &[]));
+    host.answers_for_both();
+    host.restart();
+    host.answers_for_both();
+
+    // A host that an older release gave the package has the version whose file was read first, and
+    // starts with it. It says so when it is asked for the other.
+    as_before(&host.store);
+    host.restart();
+    let newest = Ok(("New a".to_string(), "2026-11-23".to_string()));
+    assert_eq!(host.lookup(None, "a"), newest);
+    assert_eq!(host.lookup(Some("2026-11-23"), "a"), newest);
+    assert_eq!(
+        host.lookup(Some("2026-01-05"), "a"),
+        Err(format!(
+            "code system {CODES} version 2026-01-05 is not loaded; installed: 2026-11-23"
+        ))
+    );
+    assert_eq!(host.check(OPEN, None, "b"), (true, "New b".to_string()));
+    // The version is judged with old rows too.
+    assert!(!host.check(PINNED, Some("2026-01-05"), "a").0);
+
+    // The next version of the package gives it both, and what the package added.
+    let other = json!({
+        "resourceType": "CodeSystem", "url": "http://example.org/added", "status": "active",
+        "content": "complete", "concept": [{"code": "x"}]
+    });
+    host.install(&package(&scratch, "1.1.0", &[other]));
+    host.answers_for_both();
+    host.restart();
+    host.answers_for_both();
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
+#[test]
+fn every_version_in_a_package_answers_on_sqlite() {
+    exercise(
+        SqlitePersistence::open_in_memory().unwrap(),
+        "sqlite",
+        |store| {
+            let package = store
+                .load_packages()
+                .unwrap()
+                .into_iter()
+                .find(|package| package.name == "example.versions")
+                .unwrap();
+            for version in ["2026-01-05", "2026-11-23"] {
+                store
+                    .delete_terminology(package.id, &format!("{CODES}|{version}"))
+                    .unwrap();
+            }
+            store
+                .delete_terminology(package.id, &format!("{PINNED}|2026-01-05"))
+                .unwrap();
+            let row = NewTerminology {
+                resource_type: "CodeSystem".to_string(),
+                url: CODES.to_string(),
+                json: second().to_string(),
+            };
+            store.upsert_terminology(package.id, &row).unwrap();
+        },
+    );
+}
+
+fn admin_url() -> Option<String> {
+    match std::env::var("REFHIR_TEST_POSTGRES_URL") {
+        Ok(url) => Some(url),
+        Err(_) if std::env::var("REFHIR_REQUIRE_POSTGRES").is_ok() => {
+            panic!("REFHIR_REQUIRE_POSTGRES is set but REFHIR_TEST_POSTGRES_URL is not")
+        }
+        Err(_) => {
+            eprintln!("REFHIR_TEST_POSTGRES_URL unset, skipping a code system version test");
+            None
+        }
+    }
+}
+
+/// Run `test` against a database of its own, given its URL.
+fn with_postgres(name: &str, test: impl FnOnce(&str)) {
+    let Some(admin_url) = admin_url() else {
+        return;
+    };
+    let database = format!("refhir_code_versions_{name}_{}", std::process::id());
+    let mut admin = Client::connect(&admin_url, NoTls).expect("admin connection");
+    admin
+        .batch_execute(&format!("DROP DATABASE IF EXISTS {database}"))
+        .unwrap();
+    admin
+        .batch_execute(&format!("CREATE DATABASE {database}"))
+        .unwrap();
+    test(&with_database(&admin_url, &database));
+    admin
+        .batch_execute(&format!("DROP DATABASE {database} WITH (FORCE)"))
+        .unwrap();
+}
+
+/// Shared rows are for the store alone to change, so this says that it is.
+fn as_before(url: &str) {
+    Client::connect(url, NoTls)
+        .unwrap()
+        .batch_execute(&format!(
+            "SET refhir.shared_writer = 'on';
+             DELETE FROM terminology WHERE url IN ('{CODES}|2026-01-05', '{PINNED}|2026-01-05');
+             UPDATE terminology SET url = '{CODES}' WHERE url = '{CODES}|2026-11-23';"
+        ))
+        .unwrap();
+}
+
+#[test]
+fn every_version_in_a_package_answers_on_postgres() {
+    with_postgres("own", |url| {
+        let store = PostgresPersistence::connect(url).unwrap();
+        exercise(store, "postgres", |_| as_before(url));
+    });
+}
+
+#[test]
+fn every_version_in_a_package_answers_for_a_tenant_that_shares_it() {
+    with_postgres("shared", |url| {
+        refhir_postgres::create_tenant(url, "clinic").unwrap();
+        let options = SharedOptions {
+            pool_size: 4,
+            create_schema: false,
+        };
+        let shared = SharedConnections::connect(url, &options).unwrap();
+        let store = PostgresPersistence::open_tenant(&shared, "clinic", 2).unwrap();
+        exercise(store, "tenant", |_| as_before(url));
+    });
+}

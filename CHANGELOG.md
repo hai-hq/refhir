@@ -12,9 +12,36 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
 
 ### Changed
 
+- **`CodeSystem/$lookup` of an unknown code answers `404`.** It answered `200` with an
+  `OperationOutcome` as the body, so a client that read only the status took it for a concept. An
+  unknown code system, or a version of one that is not installed, answers `404` too, and the
+  diagnostics list the versions that are installed. Over `/sync` and MCP the operation now fails
+  with `not-found` where it returned the outcome as its value.
+- **`ValueSet/$validate-code` judges a code at the version it comes with.** It ignored the `version`
+  of a `coding`, and used `systemVersion` only to check that the version was installed. A version
+  that the value set does not include now answers `result` false, with a `message` that names the
+  versions it does include. A value set that names no version is read at the version of the code, as
+  R4 has it. A client that sends a `coding` with a version that this server does not hold can now
+  get an `OperationOutcome` where it got `result` true. See [Terminology](docs/fhir-api.md#terminology).
+- **`ValueSet/$expand` says which version of its code system each code is from**, in
+  `expansion.contains.version`, and names each version it used in a `version` parameter of
+  `expansion.parameter`. A code that a value set includes in two versions of its system is two
+  entries, where it was one. `CodeSystem/$lookup` returns the `version` its answer is from.
+
 - **The benchmark data sets load with `refhir import` at every scale.** `prepare` in `bench/data`
   used the import only for scales M and L. It loaded S through the API, which took hours.
   `--import off` loads through the API.
+
+### Fixed
+
+- **A package keeps every version of a code system it holds.** Two versions of one CodeSystem in a
+  package were stored under the same key, so only the first one read was kept, and a request that
+  named the other was refused. Each is now stored under `url|version`, as one written through the
+  API was. Several versions of a ValueSet in one package are kept as well: a reference that names no
+  version gets the newest. What a server stored before still answers. A version that was lost comes
+  back when a version of the package that this release has not stored yet is installed. On a database
+  that tenants share, the first tenant to install a package after the upgrade stores a new shared
+  copy of it.
 
 ## [0.3.0] - 2026-12-30
 

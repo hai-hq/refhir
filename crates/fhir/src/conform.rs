@@ -12,7 +12,7 @@ use refhir_persistence::{
     ParamStatus, StoredSearchParameter, StoredTerminology,
 };
 use refhir_types::{DocumentId, IndexId, Interval, Order, TabletId, Timestamp};
-use refhir_validate::{winning_scopes, MemoryTerminology, TerminologyChange};
+use refhir_validate::{is_other_value_set, winning_scopes, TerminologyBuilder, TerminologyChange};
 use serde_json::Value;
 
 use crate::error::FhirError;
@@ -849,12 +849,17 @@ pub(crate) fn apply_terminology(
                 if row.resource_type != "ValueSet" {
                     continue;
                 }
+                let value = serde_json::from_str::<Value>(&row.json)
+                    .map_err(|err| FhirError::Invalid(format!("terminology json: {err}")))?;
+                // A version its package does not use has no stored expansion to bring up to date.
+                if is_other_value_set(&row.url, &value) {
+                    continue;
+                }
                 let url = canonical_url(&row.url).to_string();
-                dependents.entry(url).or_default().push((
-                    row.package_id,
-                    serde_json::from_str::<Value>(&row.json)
-                        .map_err(|err| FhirError::Invalid(format!("terminology json: {err}")))?,
-                ));
+                dependents
+                    .entry(url)
+                    .or_default()
+                    .push((row.package_id, value));
             }
             // The catalog says these depend on the change, so their rows must exist. If one
             // does not, the catalog and the store disagree, and only a full rebuild settles it.
@@ -934,7 +939,6 @@ fn sync_expansions(store: &dyn ConformanceStore) -> Result<(), FhirError> {
         .first()
         .map(|package| package.fhir_version.clone());
     let mut resources = Vec::new();
-    let mut packages = Vec::new();
     let mut by_package: BTreeMap<i64, Vec<NewExpansion>> = BTreeMap::new();
     // A package's Questionnaires are stored with its terminology, and are no part of it.
     for row in terminology
@@ -944,20 +948,27 @@ fn sync_expansions(store: &dyn ConformanceStore) -> Result<(), FhirError> {
         by_package.entry(row.package_id).or_default();
         let value: Value = serde_json::from_str(&row.json)
             .map_err(|err| FhirError::Invalid(format!("terminology json: {err}")))?;
-        resources.push(value);
-        packages.push(row.package_id);
+        resources.push((row.package_id, row.url.as_str(), value));
     }
     for row in &existing {
         by_package.entry(row.package_id).or_default();
     }
+    // The package whose definition of a value set is in use holds its stored expansion, because
+    // that is the row a start reads for it.
+    let in_use: Vec<(i64, &Value)> = resources
+        .iter()
+        .filter(|(_, key, value)| !is_other_value_set(key, value))
+        .map(|(package_id, _, value)| (*package_id, value))
+        .collect();
+    let owners = winning_scopes(&in_use, release.as_deref());
     // Every package's resources together, but each value set read with the code systems and
     // value sets of its own package first, which is how installing the package expanded it. A
     // rebuild that read one pool would give a value set another package's copy of a code system.
-    let scoped: Vec<(i64, &Value)> = packages.iter().copied().zip(&resources).collect();
-    // The package whose definition of a value set is in use holds its stored expansion, because
-    // that is the row a start reads for it.
-    let owners = winning_scopes(&scoped, release.as_deref());
-    for document in MemoryTerminology::expansion_documents_scoped(&scoped, release.as_deref()) {
+    let mut builder = TerminologyBuilder::for_package(release.as_deref());
+    for (package_id, key, value) in resources {
+        builder.add_stored_resource(package_id, key, value);
+    }
+    for document in builder.expansion_documents() {
         let Some(url) = document.get("url").and_then(|value| value.as_str()) else {
             continue;
         };

@@ -76,11 +76,13 @@ pub fn operation(
         ("ValueSet", "$validate-code") => {
             let url = required(args, &["url"])?;
             let (system, code, display) = code_parts(args)?;
-            let system_version = optional(args, &["systemVersion", "system-version"]);
+            let version = optional(args, &["systemVersion", "system-version"])
+                .map(str::to_string)
+                .or_else(|| coding_param(args).and_then(|coding| text(coding, "version")));
             Ok(terms.validate_code_as(
                 Some(url),
                 system.as_deref(),
-                system_version,
+                version.as_deref(),
                 &code,
                 display.as_deref(),
                 optional_bool(args, &["abstract"]),
@@ -93,12 +95,11 @@ pub fn operation(
                 .map(str::to_string)
                 .or(system)
                 .ok_or_else(|| FhirError::Invalid("system is required".into()))?;
-            // `version` is the version of the code system, which this server keeps side by side.
-            let version = optional(args, &["version"]);
+            let version = code_system_version(args);
             Ok(terms.validate_code_as(
                 None,
                 Some(&system),
-                version,
+                version.as_deref(),
                 &code,
                 display.as_deref(),
                 optional_bool(args, &["abstract"]),
@@ -111,14 +112,13 @@ pub fn operation(
                 .map(str::to_string)
                 .or(system)
                 .ok_or_else(|| FhirError::Invalid("system is required".into()))?;
-            let version = optional(args, &["version"]);
-            Ok(terms.lookup(&system, version, &code).unwrap_or_else(|| {
-                outcome(
-                    "error",
-                    "not-found",
-                    &format!("code {code} is not in {system}"),
-                )
-            }))
+            let version = code_system_version(args);
+            let version = version.as_deref();
+            // A code that is not there is a failed request, as any other thing asked for and not
+            // found is: a client that reads only the status must not take it for a concept.
+            terms
+                .lookup(&system, version, &code)
+                .ok_or_else(|| FhirError::NotFound(terms.lookup_problem(&system, version, &code)))
         }
         ("CodeSystem", "$subsumes") => {
             let system = optional(args, &["system", "url"])
@@ -346,23 +346,31 @@ fn all_urls(args: &Value) -> Vec<String> {
     urls
 }
 
+/// The version of the code system a CodeSystem operation is asked of, which this server keeps side
+/// by side: its `version`, or that of the `coding`.
+fn code_system_version(args: &Value) -> Option<String> {
+    optional(args, &["version"])
+        .map(str::to_string)
+        .or_else(|| coding_param(args).and_then(|coding| text(coding, "version")))
+}
+
 fn code_parts(args: &Value) -> Result<(Option<String>, String, Option<String>), FhirError> {
-    let (coding_system, coding_code, coding_display) = coding_param(args);
+    let coding = |name: &str| coding_param(args).and_then(|coding| text(coding, name));
     let system = optional(args, &["system"])
         .map(str::to_string)
-        .or(coding_system);
+        .or_else(|| coding("system"));
     let code = optional(args, &["code"])
         .map(str::to_string)
-        .or(coding_code)
+        .or_else(|| coding("code"))
         .ok_or_else(|| FhirError::Invalid("code is required".into()))?;
     let display = optional(args, &["display"])
         .map(str::to_string)
-        .or(coding_display);
+        .or_else(|| coding("display"));
     Ok((system, code, display))
 }
 
-fn coding_param(args: &Value) -> (Option<String>, Option<String>, Option<String>) {
-    let coding = args.get("coding").or_else(|| {
+fn coding_param(args: &Value) -> Option<&Value> {
+    args.get("coding").or_else(|| {
         parameters(args)
             .and_then(|items| {
                 items.iter().find(|parameter| {
@@ -370,15 +378,7 @@ fn coding_param(args: &Value) -> (Option<String>, Option<String>, Option<String>
                 })
             })
             .and_then(|parameter| parameter.get("valueCoding"))
-    });
-    let Some(coding) = coding else {
-        return (None, None, None);
-    };
-    (
-        text(coding, "system"),
-        text(coding, "code"),
-        text(coding, "display"),
-    )
+    })
 }
 
 fn text(value: &Value, name: &str) -> Option<String> {
@@ -488,15 +488,4 @@ fn optional_usize(args: &Value, names: &[&str]) -> Option<usize> {
 
 fn required<'a>(args: &'a Value, names: &[&str]) -> Result<&'a str, FhirError> {
     optional(args, names).ok_or_else(|| FhirError::Invalid(format!("{} is required", names[0])))
-}
-
-fn outcome(severity: &str, code: &str, diagnostics: &str) -> Value {
-    json!({
-        "resourceType": "OperationOutcome",
-        "issue": [{
-            "severity": severity,
-            "code": code,
-            "diagnostics": diagnostics
-        }]
-    })
 }

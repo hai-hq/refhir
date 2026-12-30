@@ -2048,6 +2048,25 @@ async fn terminology_operations_are_http_routes() {
     )
     .await;
     assert_eq!(missing.status, StatusCode::OK, "{}", missing.body);
+    // `$lookup` has nothing to answer for one, and the status says so.
+    for (system, why) in [
+        ("http://example.org/animals", "code unicorn is not in"),
+        ("http://example.org/plants", "is not loaded"),
+    ] {
+        let unknown = send(
+            &app,
+            "GET",
+            &format!("/CodeSystem/$lookup?system={system}&code=unicorn"),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(unknown.status, StatusCode::NOT_FOUND, "{}", unknown.body);
+        assert_eq!(unknown.body["resourceType"], "OperationOutcome");
+        assert_eq!(unknown.body["issue"][0]["code"], "not-found");
+        let said = unknown.body["issue"][0]["diagnostics"].as_str().unwrap();
+        assert!(said.contains(why) && said.contains(system), "{said}");
+    }
     let wrong = send(&app, "GET", "/Patient/$lookup?system=x&code=y", None, None).await;
     assert_eq!(wrong.status, StatusCode::BAD_REQUEST);
 
@@ -2715,6 +2734,9 @@ async fn expand_is_a_get_as_well_as_a_post() {
     assert_eq!(
         flagged.body["expansion"]["parameter"],
         json!([{
+            "name": "version",
+            "valueUri": "http://terminology.hl7.org/CodeSystem/service-category|4.0.1"
+        }, {
             "name": "http://terminology.hl7.org/CodeSystem/service-category|4.0.1#CodeSystem.content",
             "valueCode": "example"
         }])

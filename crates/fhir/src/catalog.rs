@@ -1465,11 +1465,9 @@ impl TerminologyCompiler {
                     self.compartment_definitions.push(json);
                 } else if resource_type == Some("Questionnaire") {
                     self.questionnaires.push(json);
-                } else if self.stored {
+                } else {
                     self.builder
                         .add_stored_resource(row.package_id, &row.url, json);
-                } else {
-                    self.builder.add_resource(row.package_id, json);
                 }
             }
         }

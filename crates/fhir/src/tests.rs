@@ -7792,14 +7792,18 @@ fn a_value_set_over_a_whole_example_system_expands_and_says_it_is_not_complete()
     assert_eq!(page["expansion"]["total"], 3);
     assert_eq!(expansion_summary(&page).1.len(), 1);
 
-    // A value set whose code systems are complete carries no such flag.
+    // A value set whose code systems are complete carries no such flag, only the version it read.
     let complete = apply(
         &harness,
         "ValueSet/$expand",
         json!({"url": "http://hl7.org/fhir/ValueSet/organization-type"}),
     );
     assert_eq!(complete["expansion"]["total"], 12);
-    assert!(complete["expansion"].get("parameter").is_none());
+    let organization_types = "http://terminology.hl7.org/CodeSystem/organization-type";
+    assert_eq!(
+        complete["expansion"]["parameter"],
+        json!([{"name": "version", "valueUri": format!("{organization_types}|4.0.1")}])
+    );
 
     // `$validate-code` agrees with `$expand`: a code it lists is in, and one it does not is out.
     let in_set = |code: &str| {
@@ -8911,8 +8915,13 @@ fn an_expansion_says_which_value_set_status_it_has_which_expansion_it_is_and_wha
         narrower["expansion"]["identifier"],
         plain["expansion"]["identifier"]
     );
-    // Nothing was asked, so nothing is listed as asked.
-    assert!(plain["expansion"].get("parameter").is_none());
+    // Nothing was asked, so nothing is listed as asked: only the version of the code system that
+    // the codes are from, which R4 requires of an expansion.
+    let version = json!({
+        "name": "version",
+        "valueUri": "http://terminology.hl7.org/CodeSystem/organization-type|4.0.1"
+    });
+    assert_eq!(plain["expansion"]["parameter"], json!([version]));
 
     // What was asked that shaped the expansion is listed, as R4 says it should be, and a page
     // says its offset and count.
@@ -8927,13 +8936,14 @@ fn an_expansion_says_which_value_set_status_it_has_which_expansion_it_is_and_wha
         json!({"name": "activeOnly", "valueBoolean": true}),
         json!({"name": "count", "valueInteger": 1}),
         json!({"name": "offset", "valueInteger": 0}),
+        version,
     ] {
         assert!(
             parameters.contains(&expected),
             "{expected} in {parameters:?}"
         );
     }
-    assert_eq!(parameters.len(), 4);
+    assert_eq!(parameters.len(), 5);
     // `activeOnly` only says that inactive codes were left out, and none of these is inactive.
     let all = apply(
         &harness,
