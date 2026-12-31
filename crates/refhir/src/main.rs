@@ -608,6 +608,10 @@ fn serve(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
         import::refuse_unfinished(persistence.as_ref())?;
         let started = std::time::Instant::now();
         let db = Arc::new(Database::open(persistence)?);
+        if let Some(limit) = cfg.commit_limit(pool_size(&cfg)) {
+            tracing::info!("at most {} commits in progress", limit.max());
+            db.set_commit_limit(limit);
+        }
         let opened = started.elapsed();
         let catalog = match warm {
             // The previous primary may have changed the catalog after the last poll: catch up,

@@ -205,6 +205,13 @@ pub(crate) async fn healthz(
             "publish_wait": stats.publish_wait_ns,
             "watermark": stats.watermark_ns,
         });
+        if let Some(limit) = app.db.commit_limit() {
+            body["commit_limit"] = json!({
+                "max": limit.max(),
+                "in_progress": limit.in_progress(),
+                "refused": limit.refused(),
+            });
+        }
         if let Some(delivery) = app.delivery_health.report() {
             body["subscriptions"] = delivery;
         }

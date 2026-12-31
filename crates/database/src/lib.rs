@@ -7,6 +7,7 @@
 
 mod change_log;
 mod commit_bus;
+mod commit_limit;
 pub mod feed;
 mod reads;
 pub mod sink;
@@ -14,6 +15,8 @@ mod snapshot_manager;
 mod subscription;
 mod transaction;
 mod write_log;
+
+pub use commit_limit::{CommitLimit, COMMITS_FULL};
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -412,6 +415,8 @@ pub struct Database {
     follow_counters: FollowCounters,
     /// Runs before each commit takes a timestamp. See [`BeforeCommit`].
     before_commit: OnceLock<Arc<dyn BeforeCommit>>,
+    /// The limit on commits in progress, if one is set.
+    commit_limit: OnceLock<Arc<CommitLimit>>,
 }
 
 /// Work a commit needs before it takes a timestamp, outside every lock: for example, moving large
@@ -483,6 +488,7 @@ impl Database {
             follow: OnceLock::new(),
             follow_counters: FollowCounters::default(),
             before_commit: OnceLock::new(),
+            commit_limit: OnceLock::new(),
         }
     }
 
@@ -705,6 +711,14 @@ impl Database {
         if self.mode == Mode::Reader {
             return Err(CommitError::ReadOnly);
         }
+        let _place = match self.commit_limit.get() {
+            Some(limit) => Some(
+                limit
+                    .enter()
+                    .ok_or_else(|| CommitError::Unavailable(COMMITS_FULL.into()))?,
+            ),
+            None => None,
+        };
         tx.require_indexed()
             .map_err(|err| CommitError::Persist(err.to_string()))?;
         let _prepared = match self.before_commit.get() {
@@ -1285,6 +1299,16 @@ impl Database {
         let _ = self.before_commit.set(hook);
     }
 
+    /// Sets the limit on commits in progress. Only the first call counts.
+    pub fn set_commit_limit(&self, limit: Arc<CommitLimit>) {
+        let _ = self.commit_limit.set(limit);
+    }
+
+    /// The limit on commits in progress, if one is set.
+    pub fn commit_limit(&self) -> Option<&Arc<CommitLimit>> {
+        self.commit_limit.get()
+    }
+
     /// Whether commits run work set with [`Database::set_before_commit`].
     pub fn has_before_commit(&self) -> bool {
         self.before_commit.get().is_some()
@@ -1816,6 +1840,29 @@ mod tests {
         // One commit of two keys the query read is one invalidation.
         assert_eq!(receiver.try_recv().unwrap().write_ts, ts);
         assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_commit_above_the_limit_is_refused_at_once() {
+        let db = memory_db();
+        let limit = Arc::new(CommitLimit::new(1));
+        db.set_commit_limit(limit.clone());
+        let held = limit.enter().unwrap();
+        let mut tx = db.begin();
+        put_doc(&mut tx, "a", "one", None);
+        match db.commit(tx) {
+            Err(CommitError::Unavailable(message)) => assert_eq!(message, COMMITS_FULL),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(db.latest_ts(), Timestamp::ZERO);
+        drop(held);
+        let mut tx = db.begin();
+        put_doc(&mut tx, "a", "one", None);
+        db.commit(tx).unwrap();
+        assert_eq!(limit.in_progress(), 0);
+        // A read-only transaction takes no place.
+        let _held = limit.enter().unwrap();
+        db.commit(db.begin()).unwrap();
     }
 
     #[test]

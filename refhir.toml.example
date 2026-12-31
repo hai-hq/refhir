@@ -67,6 +67,10 @@ bind = "0.0.0.0:8080"
 # its upgrade is answered. A tenant host has one limit for every tenant.
 # REFHIR_MAX_REQUESTS_IN_FLIGHT.
 # max_requests_in_flight = 64
+# The most writes in progress at once. Above it, a write gets 503 at once, with Retry-After: 1.
+# The default is 4 for each database connection: 32 with the default pool of 8. 0 turns the limit
+# off. A tenant host has one limit for every tenant. REFHIR_MAX_COMMITS_IN_PROGRESS.
+# max_commits_in_progress = 32
 
 [database]
 kind = "sqlite" # sqlite | memory | postgres

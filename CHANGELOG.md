@@ -25,6 +25,10 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   interval map for each index, so a commit no longer holds the committer while they run. A commit
   still returns after its live queries are told, and a transaction `Bundle` still wakes a query
   once.
+- **The server limits writes in progress.** It runs at most `[server] max_commits_in_progress`
+  writes at once (`REFHIR_MAX_COMMITS_IN_PROGRESS`). The default is 4 for each database
+  connection, so 32 with the default pool. Above the limit, a write gets `503` at once, with
+  `Retry-After: 1`. See [Overload](deploy/production.md#overload).
 - **The server refuses requests above a limit instead of running out of memory.** It answers at
   most `[server] max_requests_in_flight` requests at once (`REFHIR_MAX_REQUESTS_IN_FLIGHT`). The
   default is 8 for each database connection, so 64 with the default pool. Above the limit, a
