@@ -124,6 +124,15 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   lets one copy of the host sweep at a time held for the whole database. A host on another schema of
   that database then skipped its sweep, and kept the files of expired links. The lock now names the
   schema.
+- **A benchmark run stops when the server stops.** After a cell with requests that got no answer,
+  `rest`, `sync`, `feed`, and `replay` check the server with hostd and `/readyz`. If it is down, the
+  cell gets a `problem` in `run.json`, and the run stops. Before, every later cell recorded refused
+  connections as results.
+- **A stopped benchmark run keeps its cells.** The harness writes `run.json` after each cell, through
+  a temporary file and a rename. The file says `"unfinished": true` until the last cell.
+- **Benchmark results folders name their setup.** A folder is `<date>-<suite>-<setup>-<commit>`,
+  with the backend when the setup does not name it. `s3.sh results` refuses a key that holds the
+  `run.json` of another run.
 
 ### Changed
 

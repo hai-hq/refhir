@@ -205,7 +205,9 @@ func (b *bench) objectsCompat(ctx context.Context) error {
 		}
 	}
 	c.Metrics = map[string]float64{"checks": float64(checks), "failures": float64(failures)}
-	b.r.Cells = append(b.r.Cells, c)
+	if err := b.add(ctx, c); err != nil {
+		return err
+	}
 	fmt.Printf("%-22s #%d  %d checks, %d failed\n", "objects-compat", b.repeat, checks, failures)
 	return nil
 }

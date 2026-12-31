@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"path/filepath"
@@ -28,7 +29,7 @@ func (b *bench) manyTenants(ctx context.Context, s spec) error {
 	for i, name := range tenants {
 		each := *b
 		each.t = b.t.ForTenant(name)
-		each.r = &run.Run{}
+		each.r, each.dir = &run.Run{}, ""
 		runs[i] = each.r
 		one := s
 		one.name = s.name + "-" + name
@@ -43,6 +44,9 @@ func (b *bench) manyTenants(ctx context.Context, s spec) error {
 	for _, r := range runs {
 		b.r.Cells = append(b.r.Cells, r.Cells...)
 	}
+	if cerr := b.r.Checkpoint(b.dir); cerr != nil {
+		return errors.Join(err, cerr)
+	}
 	return err
 }
 
@@ -55,7 +59,7 @@ func (o *options) setupOf(t *target.Target) string {
 
 // notRun writes a run.json that says why the server arm did not run.
 func (o *options) notRun(ctx context.Context, t *target.Target, arm suiteArms.Arm, reason string) error {
-	r, dir, err := run.New(o.Results, "sync")
+	r, dir, err := run.New(o.Results, "sync", o.Tag(t, o.setup))
 	if err != nil {
 		return err
 	}
