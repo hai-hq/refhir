@@ -1488,7 +1488,7 @@ async fn buffered_body(
     if bytes.is_empty() {
         return Ok(None);
     }
-    parse_body(&bytes).map(Some)
+    parse_body(app, &bytes).map(Some)
 }
 
 /// Holds the body of every request to [`ServerConfig::max_request_bytes`], whichever route it is
@@ -1731,7 +1731,7 @@ async fn bundle_post(
     uri: axum::http::Uri,
     body: Bytes,
 ) -> Response {
-    let resource = match parse_body(&body) {
+    let resource = match parse_body(&app, &body) {
         Ok(value) => value,
         Err(response) => return response,
     };
@@ -1759,11 +1759,11 @@ async fn create(
     body: Bytes,
 ) -> Response {
     let (resource, raw) = match request_resource_or_raw(
+        &app,
         &resource_type,
         None,
         &headers,
         &body,
-        app.config.max_request_bytes,
         raw_binary(&app),
     ) {
         Ok(sent) => sent,
@@ -1811,7 +1811,7 @@ async fn validate_op(
     Path(resource_type): Path<String>,
     body: Bytes,
 ) -> Response {
-    let resource = match parse_body(&body) {
+    let resource = match parse_body(&app, &body) {
         Ok(value) => value,
         Err(response) => return response,
     };
@@ -1938,7 +1938,7 @@ async fn sdc_call(
     let resource = if body.is_empty() {
         json!({})
     } else {
-        match parse_body(&body) {
+        match parse_body(&app, &body) {
             Ok(value) => value,
             Err(response) => return response,
         }
@@ -2031,7 +2031,7 @@ async fn terminology_instance_post(
     let mut args = if body.is_empty() {
         json!({})
     } else {
-        match parse_body(&body) {
+        match parse_body(&app, &body) {
             Ok(value) => value,
             Err(response) => return response,
         }
@@ -2094,7 +2094,7 @@ async fn submit_op(
     Query(params): Query<Vec<(String, String)>>,
     body: Bytes,
 ) -> Response {
-    let resource = match parse_body(&body) {
+    let resource = match parse_body(&app, &body) {
         Ok(value) => value,
         Err(response) => return response,
     };
@@ -2125,7 +2125,7 @@ async fn submit_op(
 /// `POST [base]/ChargeItemDefinition/[id]/$apply`: the body is the operation's `Parameters`
 /// (`chargeItem`, and `account` if there is one). It reads a ChargeItem and an Account the path does
 /// not name, so the token needs to be able to read them, and it answers an Invoice that is not
-/// stored. The body is JSON: the XML that `parse_body` reads does not make these Parameters.
+/// stored.
 async fn apply_op(
     State(app): State<AppState>,
     Path((resource_type, id)): Path<(String, String)>,
@@ -2133,14 +2133,7 @@ async fn apply_op(
     uri: axum::http::Uri,
     body: Bytes,
 ) -> Response {
-    if body.first() == Some(&b'<') {
-        return outcome(
-            StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            "not-supported",
-            "$apply takes its Parameters as JSON; XML is not supported",
-        );
-    }
-    let resource = match parse_body(&body) {
+    let resource = match parse_body(&app, &body) {
         Ok(value) => value,
         Err(response) => return response,
     };
@@ -2171,9 +2164,7 @@ async fn apply_op(
 }
 
 /// `POST [base]/Patient/$match`: the body is the operation's `Parameters`, and what the engine makes
-/// of them (and refuses in them) is its answer. It reads, so a replica answers it itself. The body
-/// is JSON: the XML that `parse_body` can read does not make the Parameters this needs, and a
-/// request it answered with "resource is required" would send its sender looking in the wrong place.
+/// of them (and refuses in them) is its answer. It reads, so a replica answers it itself.
 async fn match_op(
     State(app): State<AppState>,
     Path(resource_type): Path<String>,
@@ -2181,13 +2172,6 @@ async fn match_op(
     RawQuery(query): RawQuery,
     body: Bytes,
 ) -> Response {
-    if body.first() == Some(&b'<') {
-        return outcome(
-            StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            "not-supported",
-            "$match takes its Parameters as JSON; XML is not supported",
-        );
-    }
     // The organization is the managingOrganization of the Patient sent. Ignoring it as a query
     // parameter would answer for every organization, which is what the sender did not ask for.
     let named_organization = query.as_deref().unwrap_or("").split('&').any(|pair| {
@@ -2215,7 +2199,7 @@ async fn match_op(
 }
 
 async fn terminology_op(app: AppState, resource_type: String, op: &str, body: Bytes) -> Response {
-    let args = match parse_body(&body) {
+    let args = match parse_body(&app, &body) {
         Ok(value) => value,
         Err(response) => return response,
     };
@@ -2376,11 +2360,11 @@ async fn update(
     body: Bytes,
 ) -> Response {
     let (resource, raw) = match request_resource_or_raw(
+        &app,
         &resource_type,
         Some(&id),
         &headers,
         &body,
-        app.config.max_request_bytes,
         raw_binary(&app),
     ) {
         Ok(sent) => sent,
@@ -2651,13 +2635,7 @@ async fn conditional_update(
     uri: axum::http::Uri,
     body: Bytes,
 ) -> Response {
-    let resource = match request_resource(
-        &resource_type,
-        None,
-        &headers,
-        &body,
-        app.config.max_request_bytes,
-    ) {
+    let resource = match request_resource(&app, &resource_type, None, &headers, &body) {
         Ok(value) => value,
         Err(response) => return response,
     };
@@ -2719,7 +2697,7 @@ async fn patch_op(
     uri: axum::http::Uri,
     body: Bytes,
 ) -> Response {
-    let patch = match parse_body(&body) {
+    let patch = match parse_body(&app, &body) {
         Ok(value) => value,
         Err(response) => return response,
     };
@@ -2953,7 +2931,7 @@ async fn meta_post(
     Query(params): Query<Vec<(String, String)>>,
     body: Bytes,
 ) -> Response {
-    let resource = match parse_body(&body) {
+    let resource = match parse_body(&app, &body) {
         Ok(value) => value,
         Err(response) => return response,
     };
@@ -2982,7 +2960,7 @@ async fn validate_instance(
     let mut args = query_object(params);
     args.insert("id".into(), Value::String(id));
     if !body.is_empty() {
-        match parse_body(&body) {
+        match parse_body(&app, &body) {
             Ok(value) => {
                 args.insert("resource".into(), value);
             }
@@ -3064,7 +3042,7 @@ async fn health_cards_issue(
     if let Err(refused) = cards_refusal(key, &resource_type) {
         return fhir_json(refused.status(), refused.outcome());
     }
-    let parameters = match parse_body(&body) {
+    let parameters = match parse_body(&app, &body) {
         Ok(value) => value,
         Err(response) => return response,
     };
@@ -3268,7 +3246,7 @@ async fn summary_call(
         }
     }
     if !body.is_empty() {
-        match parse_body(&body) {
+        match parse_body(&app, &body) {
             Ok(value) => args["resource"] = value,
             Err(response) => return response,
         }
@@ -3645,7 +3623,9 @@ fn authorize(
     crate::auth::check(app, headers, query, method, resource_type, "", patient)
 }
 
-fn parse_body(bytes: &[u8]) -> Result<Value, Response> {
+/// The resource in a body, sent as JSON or as XML. XML is known by its first character: a body
+/// that starts with `<` is not JSON.
+fn parse_body(app: &AppState, bytes: &[u8]) -> Result<Value, Response> {
     if bytes.is_empty() {
         return Err(outcome(
             StatusCode::BAD_REQUEST,
@@ -3653,10 +3633,16 @@ fn parse_body(bytes: &[u8]) -> Result<Value, Response> {
             "request body is required",
         ));
     }
-    if bytes.first() == Some(&b'<') {
-        let text = std::str::from_utf8(bytes).unwrap_or("");
-        return crate::xml::to_json(text)
-            .map_err(|err| outcome(StatusCode::BAD_REQUEST, "invalid", &err));
+    let start = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+    if start.trim_ascii_start().first() == Some(&b'<') {
+        let catalog = app.catalog.read().expect("catalog");
+        return std::str::from_utf8(start)
+            .map_err(|err| err.to_string())
+            .and_then(|text| crate::xml::to_json(text, catalog.schema()))
+            .map_err(|err| {
+                let message = format!("invalid XML: {err}");
+                outcome(StatusCode::BAD_REQUEST, "invalid", &message)
+            });
     }
     serde_json::from_slice(bytes).map_err(|err| {
         outcome(
@@ -3672,23 +3658,23 @@ fn parse_body(bytes: &[u8]) -> Result<Value, Response> {
 /// its `contentType`, and `X-Security-Context` is its `securityContext`. Anything else is the
 /// resource in JSON or XML.
 fn request_resource(
+    app: &AppState,
     resource_type: &str,
     id: Option<&str>,
     headers: &HeaderMap,
     body: &[u8],
-    limit: usize,
 ) -> Result<Value, Response> {
-    request_resource_or_raw(resource_type, id, headers, body, limit, None).map(|(value, _)| value)
+    request_resource_or_raw(app, resource_type, id, headers, body, None).map(|(value, _)| value)
 }
 
 /// [`request_resource`]; with `direct`, raw content over that many bytes is left out of the
 /// resource, and `true` says so: the commit takes it as it was sent (see [`raw_binary`]).
 fn request_resource_or_raw(
+    app: &AppState,
     resource_type: &str,
     id: Option<&str>,
     headers: &HeaderMap,
     body: &[u8],
-    limit: usize,
     direct: Option<usize>,
 ) -> Result<(Value, bool), Response> {
     let raw = (resource_type == "Binary")
@@ -3701,12 +3687,13 @@ fn request_resource_or_raw(
             !media.is_empty() && !is_fhir_media_type(&media)
         });
     let Some(content_type) = raw else {
-        return parse_body(body).map(|value| (value, false));
+        return parse_body(app, body).map(|value| (value, false));
     };
     // Stored as base64 it is a third larger. Content the server could not take back as the
     // resource (a `PUT` of what a read returned, a `/sync` mutation) is refused here, so that
     // whatever is created this way can also be sent again as JSON.
     const ROOM: usize = 1024;
+    let limit = app.config.max_request_bytes;
     let encoded = body.len().div_ceil(3) * 4;
     if encoded
         .saturating_add(content_type.len())

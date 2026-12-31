@@ -55,6 +55,18 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   - A number with an exponent is answered with one: `1e2` comes back as `1e+2`, where it was `100.0`. A
     number too large for a double, such as `1e999`, was a `400` as JSON that cannot be read, and is now
     refused as an invalid decimal.
+- **A resource can be sent as XML.** Only a resource made of flat values, such as a Patient with an `id`
+  and `active`, was read. An element with other elements in it lost its name, a number was read as
+  text, and an element that repeats but was there once was not an array. So an Observation with a
+  `code` was refused. Now a body in `application/fhir+xml` is read as the same resource in JSON, for
+  a create, an update, a Bundle, a FHIRPath Patch, and the `Parameters` of an operation. This includes
+  extensions on primitive values, contained resources, and narratives. See
+  [XML](docs/fhir-api.md#xml).
+  - The types and the elements that repeat come from the installed StructureDefinitions. A type that is
+    not installed is a `400` that names it.
+  - `Patient/$match`, `RelatedPerson/$match` and `ChargeItemDefinition/$apply` take XML. It was a `415`.
+  - An element that the type does not have, a second value of an element that does not repeat, an empty
+    element, and an element in another namespace are a `400` with the line and the column.
 - **FHIRPath reads the decimals of a resource as decimals.** `Observation.value.value.toString()` and
   `toDecimal()` gave nothing, and `valueDecimal = 38.6` was not true of a `38.6` read from a
   resource. Division keeps the digits it works out, so `1/8` is `0.125` and not `0.1`. `round()`
