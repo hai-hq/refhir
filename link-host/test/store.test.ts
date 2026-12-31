@@ -611,7 +611,7 @@ describe.skipIf(!databaseUrl)('postgres store, as several processes would use it
       let release!: () => void;
       const holding = new Promise<void>((resolve) => (release = resolve));
       const held = raw.begin(async (tx) => {
-        await tx`SELECT pg_advisory_xact_lock(hashtext(${`refhir-link-host-sweep:${schema.schema}`}))`;
+        await tx`SELECT pg_advisory_xact_lock(hashtext('refhir-link-host-sweep:' || current_schema()))`;
         await holding;
       });
       await new Promise((resolve) => setTimeout(resolve, 200));
@@ -622,6 +622,33 @@ describe.skipIf(!databaseUrl)('postgres store, as several processes would use it
       expect(await store.sweep({ now: 1, retainSeconds: 1 })).toEqual({ links: 0, bytes: 0, emptied: 0, forgotten: 0 });
     } finally {
       await schema.done();
+    }
+  });
+
+  it('does not hold up the sweep of a host on another schema of the database', async () => {
+    const [first, second] = [await schemaStore(), await schemaStore()];
+    try {
+      const [one, other] = [await first.open(), await second.open()];
+      await one.create(aLink(ID('a')));
+      const later = Math.floor(Date.now() / 1000) + 2 * 86_400;
+      // The first sweep takes its lock, then waits for the link that another change holds.
+      const raw = first.raw();
+      let release!: () => void;
+      const holding = new Promise<void>((resolve) => (release = resolve));
+      const held = raw.begin(async (tx) => {
+        await tx`SELECT 1 FROM links WHERE id = ${ID('a')} FOR UPDATE`;
+        await holding;
+      });
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      const sweeping = one.sweep({ now: later, retainSeconds: 3600 });
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      expect(await other.sweep({ now: later, retainSeconds: 3600 })).toEqual({ links: 0, bytes: 0, emptied: 0, forgotten: 0 });
+      release();
+      await held;
+      expect(await sweeping).toMatchObject({ links: 0 });
+      await raw.end({ timeout: 1 });
+    } finally {
+      await Promise.allSettled([first.done(), second.done()]);
     }
   });
 
