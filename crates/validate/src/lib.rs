@@ -11,9 +11,9 @@ pub use failure::{note_read_failure, watching_reads};
 pub use outcome::{Issue, Outcome, Severity};
 pub use schema::{DefinitionSource, Schema, SchemaBuilder, Structure};
 pub use terminology::{
-    code_system_key, code_system_row_key, expansion_is_current, winning_scopes, ExpansionFailure,
-    ExpansionUpdate, IncludeAt, MemoryTerminology, Resident, Scope, TermAnswer, TermSource,
-    Terminology, TerminologyBuilder, TerminologyChange,
+    code_system_key, code_system_row_key, is_other_value_set, newest_version, other_value_set_key,
+    winning_scopes, ExpansionFailure, ExpansionUpdate, IncludeAt, Judgement, MemoryTerminology,
+    Resident, Scope, TermAnswer, TermSource, Terminology, TerminologyBuilder, TerminologyChange,
 };
 pub use walk::validate;
 
@@ -590,6 +590,205 @@ mod tests {
             "{:#?}",
             mismatched.issues
         );
+    }
+
+    #[test]
+    fn a_bound_code_is_checked_at_its_version_against_the_version_the_binding_names() {
+        let codes = "http://example.org/codes";
+        let set = "http://example.org/ValueSet/codes";
+        let system = |version: &str, codes_of: &[&str]| {
+            let concept: Vec<_> = codes_of
+                .iter()
+                .map(|code| json!({"code": code, "inactive": *code == "retired"}))
+                .collect();
+            json!({"resourceType": "CodeSystem", "url": codes, "version": version,
+                   "content": "complete", "concept": concept})
+        };
+        let value_set = |url: &str, version: &str, include: serde_json::Value| {
+            json!({"resourceType": "ValueSet", "url": url, "version": version,
+                   "compose": {"include": [include]}})
+        };
+        let open = value_set(set, "2", json!({"system": codes}));
+        let pinned = value_set(
+            "http://example.org/ValueSet/pinned",
+            "2",
+            json!({"system": codes, "version": "2"}),
+        );
+        let terms = MemoryTerminology::from_resources(&[
+            system("1", &["both", "old"]),
+            system("2", &["both", "new", "retired"]),
+            open,
+            pinned,
+        ]);
+        // What is said of `value` under a binding of this strength: the severity and the text.
+        let said = |strength: &str, binding: &str, value: serde_json::Value| {
+            let mut element = json!({
+                "path": "Widget.code", "min": 0, "max": "1",
+                "binding": {"strength": strength, "valueSet": binding}
+            });
+            let concept = value.get("code").is_none();
+            let code = if concept { "CodeableConcept" } else { "Coding" };
+            element["type"] = json!([{"code": code}]);
+            element["constraint"] = json!([{
+                "key": "in", "severity": "error", "human": "in the set",
+                "expression": format!("memberOf('{binding}')")
+            }]);
+            let schema = Schema::from_definitions(&[json!({
+                "resourceType": "StructureDefinition",
+                "url": "http://example.org/StructureDefinition/Widget",
+                "name": "Widget", "type": "Widget", "kind": "resource",
+                "derivation": "specialization",
+                "snapshot": {"element": [{"path": "Widget", "min": 0, "max": "*"}, element]}
+            })]);
+            let widget = json!({"resourceType": "Widget", "code": value});
+            let outcome = validate_resource(&widget, &schema, &terms, &NoHost);
+            let issues = outcome.issues.into_iter();
+            issues
+                .map(|issue| (issue.severity.as_str(), issue.diagnostics))
+                .collect::<Vec<_>>()
+        };
+        let coding = |version: Option<&str>, code: &str| {
+            let mut coding = json!({"system": codes, "code": code});
+            if let Some(version) = version {
+                coding["version"] = json!(version);
+            }
+            coding
+        };
+        let pinned = "http://example.org/ValueSet/pinned";
+        let at_2 = format!("{set}|2");
+        let at_3 = format!("{set}|3");
+        // A `memberOf` of the same value set says the same: a second error where it is out, and a
+        // second warning where it cannot be told.
+        for (binding, version, code, expected) in [
+            (set, None, "new", None),
+            (set, None, "old", Some(("error", "code old is not in"))),
+            // A record coded with the version before stays valid beside a newer one.
+            (set, Some("1"), "old", None),
+            (&at_2, Some("1"), "old", None),
+            (set, Some("1"), "new", Some(("error", "code new is not in"))),
+            (pinned, Some("2"), "both", None),
+            (
+                pinned,
+                Some("1"),
+                "both",
+                Some(("error", "includes version 2 of code system")),
+            ),
+            // Nothing is refused for a version, of either, that is not installed.
+            (set, Some("9"), "old", Some(("warning", "installed: 1, 2"))),
+            (
+                pinned,
+                Some("9"),
+                "both",
+                Some(("warning", "not version 9, which is not loaded")),
+            ),
+            (&at_3, None, "zz", Some(("warning", "installed: 2"))),
+            (
+                pinned,
+                Some("9"),
+                "zz",
+                Some(("error", "code zz is not in")),
+            ),
+        ] {
+            let issues = said("required", binding, coding(version, code));
+            let case = format!("{binding} {version:?} {code}: {issues:?}");
+            match expected {
+                None => assert!(issues.is_empty(), "{case}"),
+                Some((severity, text)) => {
+                    assert_eq!(issues.len(), 2, "{case}");
+                    assert!(issues.iter().all(|issue| issue.0 == severity), "{case}");
+                    assert!(issues.iter().any(|issue| issue.1.contains(text)), "{case}");
+                }
+            }
+        }
+        // A CodeableConcept needs one coding from the value set, and others may stand beside it.
+        let local = |code: &str| json!({"system": "http://example.org/local", "code": code});
+        let (at_1, at_2) = (coding(Some("1"), "both"), coding(Some("2"), "both"));
+        let at_9 = coding(Some("9"), "both");
+        let retired = coding(None, "retired");
+        let coded = |codings: &[&serde_json::Value]| json!({"coding": codings, "text": "both"});
+        let text = json!({"text": "both"});
+        let out_a = "code a is not in";
+        for (strength, binding, concept, expected) in [
+            // One in and one out, by its system or by its version, in either order.
+            ("required", pinned, coded(&[&at_2, &local("a")]), vec![]),
+            ("required", pinned, coded(&[&local("a"), &at_2]), vec![]),
+            ("required", pinned, coded(&[&at_1, &at_2]), vec![]),
+            ("extensible", pinned, coded(&[&at_2, &local("a")]), vec![]),
+            // All out.
+            (
+                "required",
+                pinned,
+                coded(&[&at_1, &local("a")]),
+                vec![("error", "includes version 2"), ("error", out_a)],
+            ),
+            (
+                "extensible",
+                pinned,
+                coded(&[&local("a")]),
+                vec![("warning", out_a)],
+            ),
+            // One that cannot be judged may be the one in the value set, so nothing is refused.
+            (
+                "required",
+                pinned,
+                coded(&[&local("a"), &at_9]),
+                vec![("warning", out_a), ("warning", "which is not loaded")],
+            ),
+            (
+                "required",
+                pinned,
+                coded(&[&at_2, &at_9]),
+                vec![("warning", "which is not loaded")],
+            ),
+            (
+                "required",
+                at_3.as_str(),
+                coded(&[&at_2, &local("a")]),
+                vec![("warning", "installed: 2")],
+            ),
+            // An inactive code does not meet a required binding, and refuses no concept that
+            // another one meets it for.
+            (
+                "required",
+                set,
+                coded(&[&retired, &local("a")]),
+                vec![("error", "code retired is inactive"), ("error", out_a)],
+            ),
+            (
+                "required",
+                set,
+                coded(&[&retired, &at_2]),
+                vec![("warning", "code retired is inactive")],
+            ),
+            // Text does not stand in for a required code, and may stand alone for an extensible one.
+            (
+                "required",
+                pinned,
+                text.clone(),
+                vec![("error", "requires a code from")],
+            ),
+            (
+                "required",
+                pinned,
+                coded(&[&json!({"display": "Both"})]),
+                vec![("error", "requires a code from")],
+            ),
+            ("extensible", pinned, text, vec![]),
+        ] {
+            let issues = said(strength, binding, concept.clone());
+            let case = format!("{strength} {binding} {concept}: {issues:?}");
+            // `memberOf` has the concept in the value set too, where one of its codings is.
+            let (constraint, issues): (Vec<_>, Vec<_>) = issues
+                .into_iter()
+                .partition(|issue| issue.1.starts_with("in: "));
+            let codings = concept["coding"].as_array();
+            let member = binding != at_3 && codings.is_some_and(|all| all.contains(&at_2));
+            assert!(!member || constraint.is_empty(), "{case}");
+            assert_eq!(issues.len(), expected.len(), "{case}");
+            for (issue, (severity, text)) in issues.iter().zip(expected) {
+                assert!(issue.0 == severity && issue.1.contains(text), "{case}");
+            }
+        }
     }
 
     #[test]

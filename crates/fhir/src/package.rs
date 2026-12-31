@@ -1058,8 +1058,10 @@ struct ResourceKind {
 
 /// The version of what [`read_package`] makes of a package's files. Bump it when the rows change:
 /// a shared copy is matched by [`content_identity`], so a copy an older release read is not reused.
-/// 1: 0.1.1 and before. 2: keeps Questionnaires.
-pub(crate) const ROWS: u32 = 2;
+/// 1: 0.1.1 and before. 2: keeps Questionnaires. 3: keeps every version of a CodeSystem and of a
+/// ValueSet. 4: expands an include that names a value set beside another condition to what meets
+/// both. 5: expands an include that names a value set at a version to that version, or not at all.
+pub(crate) const ROWS: u32 = 5;
 
 /// What a store keeps one copy of a package by: the digest of its source, the prepared format, and
 /// [`ROWS`].
@@ -1092,6 +1094,9 @@ pub(crate) fn read_package(path: &Path) -> Result<NewPackage, FhirError> {
     let mut terminology_rows = Vec::new();
     let mut terminology_error = None;
     let mut questionnaire_keys = BTreeSet::new();
+    let mut terminology_keys = BTreeSet::new();
+    // Where in `terminology_rows` each version of a value set is.
+    let mut value_sets: BTreeMap<String, Vec<(String, usize)>> = BTreeMap::new();
     let mut expanded = TerminologyBuilder::for_package(None);
     for entry in fs::read_dir(&root).map_err(|err| FhirError::Invalid(err.to_string()))? {
         let entry = entry.map_err(|err| FhirError::Invalid(err.to_string()))?;
@@ -1149,12 +1154,30 @@ pub(crate) fn read_package(path: &Path) -> Result<NewPackage, FhirError> {
             | Some("ValueSet")
             | Some("ConceptMap")
             | Some("CompartmentDefinition") => {
-                match terminology_row(&value) {
-                    Ok(row) => terminology_rows.push(row),
+                let row = match terminology_row(&value) {
+                    Ok(row) => row,
                     Err(err) => {
                         terminology_error.get_or_insert(err);
+                        continue;
                     }
+                };
+                let version = value
+                    .get("version")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                // A package that holds one twice, at the same version, holds one of it.
+                let is_value_set = row.resource_type == "ValueSet";
+                let key = format!("{}|{}", row.url, if is_value_set { version } else { "" });
+                if !terminology_keys.insert((row.resource_type.clone(), key)) {
+                    continue;
                 }
+                if is_value_set {
+                    value_sets
+                        .entry(row.url.clone())
+                        .or_default()
+                        .push((version.to_string(), terminology_rows.len()));
+                }
+                terminology_rows.push(row);
                 expanded.add_resource(0, value);
                 continue;
             }
@@ -1218,6 +1241,12 @@ pub(crate) fn read_package(path: &Path) -> Result<NewPackage, FhirError> {
     if let Some(err) = terminology_error {
         return Err(err);
     }
+    keep_value_set_versions(
+        &value_sets,
+        &fhir_version,
+        &mut terminology_rows,
+        &mut expanded,
+    )?;
     // Read for the release the package is for, as the catalog and a rebuild read it, so that what a
     // rebuild gives is what is stored here.
     expanded.set_release(Some(fhir_version.as_str()));
@@ -1273,12 +1302,66 @@ fn fhir_version(manifest: &Value, definition_version: Option<String>) -> Result<
     definition_version.ok_or_else(|| FhirError::Invalid("package fhirVersion is required".into()))
 }
 
+/// The row of a CodeSystem, ValueSet, ConceptMap or CompartmentDefinition. A CodeSystem is stored
+/// under `url|version` when it has a version, so that a package may carry more than one version
+/// of it, as one that is written is; anything else is stored under its URL.
 pub(crate) fn terminology_row(resource: &Value) -> Result<NewTerminology, FhirError> {
+    let resource_type = required_str(resource, "resourceType")?;
+    let mut url = required_str(resource, "url")?;
+    if resource_type == "CodeSystem" {
+        url = refhir_validate::code_system_row_key(resource).unwrap_or(url);
+    }
     Ok(NewTerminology {
-        resource_type: required_str(resource, "resourceType")?,
-        url: required_str(resource, "url")?,
+        resource_type,
+        url,
         json: resource.to_string(),
     })
+}
+
+/// A value set answers for its URL, and its expansion is stored under it, so when a package
+/// carries several versions of one, the one that a reference with no version means keeps the URL
+/// (the one at the FHIR release the package is for, or else the newest). Each other is stored
+/// under `url|version`, and answers a reference that names it.
+fn keep_value_set_versions(
+    value_sets: &BTreeMap<String, Vec<(String, usize)>>,
+    release: &str,
+    rows: &mut Vec<NewTerminology>,
+    expanded: &mut TerminologyBuilder,
+) -> Result<(), FhirError> {
+    let mut never_named = BTreeSet::new();
+    for held in value_sets.values().filter(|held| held.len() > 1) {
+        let versions: Vec<&str> = held.iter().map(|(version, _)| version.as_str()).collect();
+        let in_use = refhir_validate::newest_version(&versions, Some(release));
+        let parse = |row: &NewTerminology| {
+            serde_json::from_str::<Value>(&row.json)
+                .map_err(|err| FhirError::Invalid(format!("terminology json: {err}")))
+        };
+        for (position, (_, row)) in held.iter().enumerate() {
+            let value_set = parse(&rows[*row])?;
+            if Some(position) == in_use {
+                // The one added last is the one the package uses.
+                expanded.add_resource(0, value_set);
+                continue;
+            }
+            match refhir_validate::other_value_set_key(&value_set) {
+                Some(key) => {
+                    expanded.add_stored_resource(0, &key, value_set);
+                    rows[*row].url = key;
+                }
+                // One with no version, beside one that has one, cannot be asked for.
+                None => {
+                    never_named.insert(*row);
+                }
+            }
+        }
+    }
+    let mut positions = 0..rows.len();
+    rows.retain(|_| {
+        positions
+            .next()
+            .is_some_and(|position| !never_named.contains(&position))
+    });
+    Ok(())
 }
 
 /// A Questionnaire's row, under `url|version` when it has a version, so that a package may carry
@@ -1514,10 +1597,24 @@ mod rows_tests {
 
     /// The digest of what `read_package` makes of `fixtures/rows-format`, for each value of
     /// [`ROWS`], oldest first. Add an entry for each bump, and keep the old ones.
-    const ROWS_DIGESTS: &[(u32, &str)] = &[(
-        2,
-        "5da61e5c88537e85b1ed8a76370738d21286f4f3c5828dd527afd8d8c0a64a2e",
-    )];
+    const ROWS_DIGESTS: &[(u32, &str)] = &[
+        (
+            2,
+            "5da61e5c88537e85b1ed8a76370738d21286f4f3c5828dd527afd8d8c0a64a2e",
+        ),
+        (
+            3,
+            "aad859ec93e4ea59aa78947400523158ecbda969392f82ed9143ad2778d13a54",
+        ),
+        (
+            4,
+            "46d4dea43ecb2b7cf41a70d275732f81de0c96a6a64e7e1cb69b4e933b2a969f",
+        ),
+        (
+            5,
+            "2604b6d8ca294de19064fc0d537f332e188e872969529902b6fa77aba57fda3c",
+        ),
+    ];
 
     fn rows_digest(mut package: NewPackage) -> String {
         package

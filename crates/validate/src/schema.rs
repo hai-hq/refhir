@@ -79,6 +79,7 @@ pub struct TypeRef {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Binding {
     pub strength: String,
+    /// As the binding names it: a URL, or `url|version`, which is that version and no other.
     pub value_set: String,
 }
 
@@ -888,7 +889,7 @@ fn compile_binding(value: &Json) -> Option<Binding> {
             .and_then(|item| item.as_str())
             .unwrap_or("example")
             .to_string(),
-        value_set: canonical(value_set).to_string(),
+        value_set: value_set.to_string(),
     })
 }
 
@@ -1369,7 +1370,7 @@ mod tests {
         // and not a profile, which is not held.
         assert_eq!(
             builder.finish().checked_value_sets(),
-            Names::from(["http://example.org/vs/gender".to_string()])
+            Names::from(["http://example.org/vs/gender|4.0.1".to_string()])
         );
     }
 }
