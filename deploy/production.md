@@ -367,8 +367,9 @@ the kernel stops the process.
   limit, a request gets `503`, `Retry-After: 1`, and an `OperationOutcome` (`transient`). The
   server does not read its body or wait for a connection. `0` turns the limit off.
 - **Writes in progress.** The server runs at most `max_commits_in_progress` writes at once
-  (`[server]`, or `REFHIR_MAX_COMMITS_IN_PROGRESS`). The default is 4 for each database
-  connection: 32 with the default `db_pool` of 8. Above the limit, a write gets `503`,
+  (`[server]`, or `REFHIR_MAX_COMMITS_IN_PROGRESS`). The default is 32 for each database
+  connection: 256 with the default `db_pool` of 8. The limit is a backstop: with the default
+  `max_requests_in_flight`, the request limit is reached first. Above the limit, a write gets `503`,
   `Retry-After: 1`, and an `OperationOutcome` (`transient`) before it waits for the committer.
   Reads are not limited by it. `0` turns the limit off. `/healthz?verbose=1` shows the limit,
   the writes in progress, and the writes refused, under `commit_limit`.

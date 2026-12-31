@@ -822,7 +822,7 @@ pub enum PackagePlan {
 pub const REQUESTS_PER_CONNECTION: usize = 8;
 
 /// Commits in progress for each database connection, unless `max_commits_in_progress` says.
-pub const COMMITS_PER_CONNECTION: usize = 4;
+pub const COMMITS_PER_CONNECTION: usize = 32;
 
 /// Tokio's own default cap on blocking threads.
 pub const DEFAULT_MAX_BLOCKING_THREADS: usize = 512;
@@ -2594,7 +2594,7 @@ mod tests {
         let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         std::env::remove_var("REFHIR_MAX_COMMITS_IN_PROGRESS");
         let cfg = ResolvedConfig::defaults();
-        assert_eq!(cfg.commit_limit(8).map(|limit| limit.max()), Some(32));
+        assert_eq!(cfg.commit_limit(8).map(|limit| limit.max()), Some(256));
         let mut cfg = resolved("[server]\nmax_commits_in_progress = 5\n");
         assert_eq!(cfg.commit_limit(8).map(|limit| limit.max()), Some(5));
         std::env::set_var("REFHIR_MAX_COMMITS_IN_PROGRESS", "0");

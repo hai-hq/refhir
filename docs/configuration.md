@@ -30,7 +30,7 @@ Other users of the same machine can see command-line flags in the process list. 
 
 `[server].max_requests_in_flight` (or `REFHIR_MAX_REQUESTS_IN_FLIGHT`, and it has no CLI flag) is the most requests the server answers at once. By default, it is 8 for each database connection: 64 with the default pool of 8. Above the limit, the server answers `503` at once, with `Retry-After: 1` and an `OperationOutcome` (`transient`). `0` turns the limit off. The probes are outside the limit. A host that serves every tenant (`--all-tenants`) has one limit for all its tenants. See [Overload](../deploy/production.md#overload).
 
-`[server].max_commits_in_progress` (or `REFHIR_MAX_COMMITS_IN_PROGRESS`) is the most writes in progress at once. By default, it is 4 for each database connection: 32 with the default pool of 8. Above the limit, a write gets `503` at once, with `Retry-After: 1`. `0` turns the limit off. See [Overload](../deploy/production.md#overload).
+`[server].max_commits_in_progress` (or `REFHIR_MAX_COMMITS_IN_PROGRESS`) is the most writes in progress at once. By default, it is 32 for each database connection: 256 with the default pool of 8. Above the limit, a write gets `503` at once, with `Retry-After: 1`. `0` turns the limit off. See [Overload](../deploy/production.md#overload).
 
 `[server].max_assumptions` (or `REFHIR_MAX_ASSUMPTIONS`, and it has no CLI flag) is the most [assumptions](fhir-api.md#writes-that-rest-on-what-a-query-returned-assumptions) one write may carry, over REST or `/sync`. Each is a search the write runs when it commits. It is 16 by default. The server refuses a write that carries more with `400`, before any runs. `0` refuses every write that carries one.
 
