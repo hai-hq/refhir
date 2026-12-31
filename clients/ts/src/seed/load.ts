@@ -1,6 +1,7 @@
 import { readdir, readFile, stat } from "node:fs/promises";
 import path from "node:path";
 
+import { parseJSON } from "../decimal.js";
 import type { JsonValue } from "../types.js";
 
 const uploadRank: Record<string, number> = {
@@ -68,25 +69,12 @@ async function walkJson(dir: string, out: string[]): Promise<void> {
 
 function parseJSONFile(data: string, file: string): Record<string, JsonValue>[] {
   try {
-    const raw = JSON.parse(data, keepDigits) as JsonValue;
+    const raw = parseJSON(data);
     return flattenAny(raw);
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     throw new Error(`${file}: invalid JSON: ${message}`);
   }
-}
-
-/** What newer runtimes have and the `lib` of this package does not: Node 21 and later. */
-const exact = JSON as typeof JSON & { rawJSON?: (text: string) => JsonValue };
-
-/**
- * A `JSON.parse` reviver that keeps a FHIR decimal as it is written, so that `38.60` is sent as
- * `38.60`. A JavaScript number holds `38.6`. A runtime without `JSON.rawJSON` gives the number.
- */
-function keepDigits(_key: string, value: JsonValue, context?: { source?: string }): JsonValue {
-  const source = context?.source;
-  if (typeof value !== "number" || source === undefined || String(value) === source) return value;
-  return exact.rawJSON?.(source) ?? value;
 }
 
 function flattenAny(raw: JsonValue): Record<string, JsonValue>[] {

@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 
 import { describe, expect, it } from "vitest";
 
+import { stringifyJSON } from "../src/decimal.js";
 import { loadResources, transactionBundle } from "../src/seed/load.js";
 
 const library = path.join(
@@ -43,7 +44,7 @@ describe("seed/load", () => {
         path.join(dir, "o1.json"),
         `{"resourceType":"Observation","id":"o1",${parts[0]},${extension}}`,
       );
-      const sent = JSON.stringify(transactionBundle(await loadResources(dir)));
+      const sent = stringifyJSON(transactionBundle(await loadResources(dir)));
       for (const part of parts) expect(sent).toContain(part);
     } finally {
       await rm(dir, { recursive: true, force: true });

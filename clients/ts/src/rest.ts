@@ -1,10 +1,10 @@
+import { parseJSON } from "./decimal.js";
 import { HttpError } from "./errors.js";
 import type { Client } from "./client.js";
 import type { JsonValue } from "./types.js";
 
 export async function metadata(client: Client): Promise<JsonValue> {
-  const body = await doRequest(client, "GET", "/metadata");
-  return JSON.parse(new TextDecoder().decode(body)) as JsonValue;
+  return parseJSON(await doRequest(client, "GET", "/metadata"));
 }
 
 /** Response header carrying the commit (or read snapshot) timestamp. */

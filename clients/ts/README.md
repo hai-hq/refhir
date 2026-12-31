@@ -132,24 +132,49 @@ Failed mutations throw `OutcomeError` with `.outcome`. The error message holds o
 
 ### Decimals
 
-A FHIR decimal keeps its digits: `38.60` is another value than `38.6`, and the server stores and answers what it was sent. A JavaScript number holds only the value, so `JSON.parse` reads `38.60` as `38.6`, and a resource that is read and written back loses the zero.
+A FHIR decimal keeps its digits: `38.60` is another value than `38.6`, because the digits say how precise a measurement is. A JavaScript number holds only the value. The client therefore keeps the digits beside the number, and writes them back. A resource that you read and write again has the digits that it had:
 
-To send the digits, put them in with `JSON.rawJSON` (Node 21 and later, and current browsers). TypeScript has no types for it yet. Every method that sends a resource keeps them:
-
-```js
-await client.update("Observation", id, { ...observation, valueQuantity: { value: JSON.rawJSON("38.60"), unit: "Cel" } });
+```ts
+const watch = await client.read("Observation", id);        // the server has 38.60
+const observation = watch.latest() as Observation;         // your own type
+observation.valueQuantity.value;                           // 38.6, a number: calculate with it, render it
+decimalText(observation.valueQuantity, "value");           // "38.60", to show it
+await client.update("Observation", id, { ...observation, status: "amended" });  // sends 38.60
 ```
 
-To read them, use the text of the answer. `doRequest` gives its bytes:
+This needs no option. It works for watches, mutations, and the SDC functions, in the `useFHIRQuery` hook too.
 
-```js
-const text = new TextDecoder().decode(await client.doRequest("GET", `/Observation/${id}`));
-const observation = JSON.parse(text, (_key, value, { source }) =>
-  typeof value === "number" && String(value) !== source ? JSON.rawJSON(source) : value,
-);
+| Function | Purpose |
+|--------|---------|
+| `decimalText(object, key)` | The number at `key` with its digits, as a string. `undefined` when there is no number. |
+| `withDecimal(object, key, text)` | A copy of `object` with the decimal `text` at `key`. Throws when `text` is not a decimal. |
+| `parseJSON(text)` | `JSON.parse` that keeps the digits. Takes the bytes from `doRequest` too. |
+| `stringifyJSON(value, space?)` | `JSON.stringify` that writes the digits |
+
+**To set a value that a person typed**, use `withDecimal`. It sends the digits as they were typed:
+
+```ts
+const valueQuantity = withDecimal({ unit: "Cel" }, "value", "38.60");
 ```
 
-What a watch or a mutation gives is read with `JSON.parse`, so its numbers have no trailing zeros.
+Use it also to change only the digits. When you put the number `38.6` where `38.60` was, the client sees the same number and sends `38.60`. When you put another number there, the client sends that number.
+
+**For REST and for a cache of your own**, use `parseJSON` and `stringifyJSON` in place of `JSON.parse` and `JSON.stringify`:
+
+```ts
+const observation = parseJSON(await client.doRequest("GET", `/Observation/${id}`));
+await client.doRequest("PUT", `/Observation/${id}`, new TextEncoder().encode(stringifyJSON(observation)));
+localStorage.setItem(id, stringifyJSON(observation));
+```
+
+**What a copy keeps.** The digits are under a symbol key of the object that holds the number.
+
+- `{ ...quantity }`, `Object.assign`, and libraries that copy symbol keys keep them.
+- `structuredClone`, `postMessage`, IndexedDB, `JSON.stringify`, and code that copies an object key by key do not. The copy has the plain number, and the client sends that. To keep the digits in IndexedDB, store the text from `stringifyJSON`.
+- A deep comparison that looks at symbol keys, such as `toEqual` in Vitest and `isEqual` in lodash, finds `38.60` and `38.6` different.
+- In development, React logs an error when a Server Component passes an object with a symbol key to a Client Component. The object arrives without the digits. To pass them, pass the text from `stringifyJSON`.
+
+**Runtimes.** The digits need `JSON.rawJSON`, which Node 21 and later and current browsers have. In an older runtime, such as Node 20, everything works and the numbers have no digits beside them: a resource that is read and written back loses the zeros at the end.
 
 ### Writes that rest on a live query
 
