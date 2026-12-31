@@ -164,6 +164,11 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   moves the rows of an index earlier if the import reads that index. Before, each commit wrote
   pages all over the index, and a large import was limited by the write IOPS of the disk. During
   the import, the disk needs room for the held rows, about the size of the index.
+- **`refhir import` into Postgres keeps its rate as the database grows.** The import copies the
+  search index rows to an unlogged table of their own, `indexes_held`, in the order they arrive.
+  At the end, it writes them to the index in key order and drops the table. It moves the rows of
+  an index earlier if the import reads that index. Before, each commit read and wrote pages all
+  over the index, and a large import was limited by the IOPS of the disk.
 - **`CodeSystem/$lookup` of an unknown code answers `404`.** It answered `200` with an
   `OperationOutcome` as the body, so a client that read only the status took it for a concept. An
   unknown code system, or a version of one that is not installed, answers `404` too, and the
