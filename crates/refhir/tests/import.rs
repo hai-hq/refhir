@@ -632,6 +632,9 @@ fn an_interrupted_import_is_removed_and_loaded_again() {
             )
             .unwrap();
     }
+    // The index rows that a stopped import still held.
+    let held = dir.join("refhir.sqlite-bulk");
+    std::fs::write(&held, b"rows of a stopped import").unwrap();
     let started = common::exits(&dir, &["--sqlite", db, "--bind", "127.0.0.1:0"]);
     let said = String::from_utf8_lossy(&started.stderr);
     assert!(!started.status.success());
@@ -658,6 +661,7 @@ fn an_interrupted_import_is_removed_and_loaded_again() {
         counts,
         BTreeMap::from([("Observation".into(), 5), ("Patient".into(), 3)])
     );
+    assert!(!held.exists(), "the import left its held index rows");
 }
 
 /// With `[objects] backend = "s3"`, an import moves large `Binary` content to the store, under
