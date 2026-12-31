@@ -3,6 +3,7 @@
 //! `WriteLog::is_stale` checks published commits in `(from, to]`.
 //! `PendingWrites::is_stale` checks commits validated but not yet published.
 
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, VecDeque};
 use std::ops::Bound;
 use std::time::{Duration, Instant};
@@ -161,24 +162,83 @@ impl WriteLog {
     }
 }
 
-/// Commits validated but not yet published, by timestamp and by index and key.
+/// Commits validated but not yet published, by timestamp.
 #[derive(Clone, Debug, Default)]
 pub struct PendingWrites {
-    by_ts: BTreeMap<Timestamp, Vec<(IndexId, Vec<u8>)>>,
-    by_key: BTreeMap<IndexId, BTreeMap<Vec<u8>, Vec<Timestamp>>>,
+    by_ts: BTreeMap<Timestamp, Pending>,
+}
+
+/// Keys this small are always scanned.
+const SCAN_AT_MOST: usize = 64;
+/// Checks a larger commit's keys are scanned for before they are sorted once and searched.
+const SCANS_BEFORE_SORT: u32 = 1;
+
+/// The keys of one pending commit. A commit with no other commit in flight is never checked, so
+/// it costs no work past the push. One that is checked often has its keys sorted once.
+#[derive(Clone, Debug, Default)]
+struct Pending {
+    keys: RefCell<Vec<(IndexId, Vec<u8>)>>,
+    sorted: Cell<bool>,
+    checks: Cell<u32>,
+}
+
+impl Pending {
+    fn first_overlap(&self, reads: &ReadSet, visited: &mut u64) -> Option<(IndexId, Vec<u8>)> {
+        let small = self.keys.borrow().len() <= SCAN_AT_MOST;
+        if !self.sorted.get() && (small || self.checks.get() < SCANS_BEFORE_SORT) {
+            self.checks.set(self.checks.get() + 1);
+            let keys = self.keys.borrow();
+            *visited += keys.len() as u64;
+            return keys
+                .iter()
+                .find(|(index, key)| reads.overlaps(index, key))
+                .cloned();
+        }
+        if !self.sorted.get() {
+            self.keys.borrow_mut().sort_unstable();
+            self.sorted.set(true);
+        }
+        let keys = self.keys.borrow();
+        // For each index both sides touch, walks whichever side is smaller.
+        for (index, intervals) in reads.iter() {
+            let low = keys.partition_point(|(written, _)| written < index);
+            let len = keys[low..].partition_point(|(written, _)| written == index);
+            let written = &keys[low..low + len];
+            if written.is_empty() {
+                continue;
+            }
+            if written.len() <= intervals.len() {
+                for (_, key) in written {
+                    *visited += 1;
+                    if intervals.contains(key) {
+                        return Some((index.clone(), key.clone()));
+                    }
+                }
+            } else {
+                for (start, end) in intervals.iter() {
+                    *visited += 1;
+                    let at = written.partition_point(|(_, key)| key.as_slice() < start);
+                    if let Some((_, key)) = written.get(at) {
+                        if end.is_none_or(|end| key.as_slice() < end) {
+                            return Some((index.clone(), key.clone()));
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
 }
 
 impl PendingWrites {
     pub fn push(&mut self, ts: Timestamp, keys: Vec<(IndexId, Vec<u8>)>) {
-        for (index, key) in &keys {
-            self.by_key
-                .entry(index.clone())
-                .or_default()
-                .entry(key.clone())
-                .or_default()
-                .push(ts);
-        }
-        self.by_ts.insert(ts, keys);
+        self.by_ts.insert(
+            ts,
+            Pending {
+                keys: RefCell::new(keys),
+                ..Pending::default()
+            },
+        );
     }
 
     pub fn front_ts(&self) -> Option<Timestamp> {
@@ -186,82 +246,29 @@ impl PendingWrites {
     }
 
     pub fn pop_front(&mut self) {
-        if let Some(ts) = self.front_ts() {
-            self.remove(ts);
-        }
+        self.by_ts.pop_first();
     }
 
     pub fn remove(&mut self, ts: Timestamp) {
-        let Some(keys) = self.by_ts.remove(&ts) else {
-            return;
-        };
-        for (index, key) in keys {
-            let Some(by_key) = self.by_key.get_mut(&index) else {
-                continue;
-            };
-            if let Some(stamps) = by_key.get_mut(&key) {
-                stamps.retain(|stamp| *stamp != ts);
-                if stamps.is_empty() {
-                    by_key.remove(&key);
-                }
-            }
-            if by_key.is_empty() {
-                self.by_key.remove(&index);
-            }
-        }
+        self.by_ts.remove(&ts);
     }
 
     pub fn max_ts(&self) -> Option<Timestamp> {
         self.by_ts.keys().next_back().copied()
     }
 
-    /// For each index both sides touch, walks whichever side is smaller: the pending keys,
-    /// checked against the read intervals, or the read intervals, searched in the pending keys.
+    /// The first pending commit, oldest first, that writes a key `reads` covers.
     pub fn is_stale(&self, reads: &ReadSet) -> Option<OccConflict> {
         let mut visited = 0u64;
-        let mut found: Option<OccConflict> = None;
-        for (index, intervals) in reads.iter() {
-            let Some(by_key) = self.by_key.get(index) else {
-                continue;
-            };
-            let mut note = |key: &Vec<u8>, stamps: &Vec<Timestamp>| {
-                let ts = *stamps.iter().min().expect("one stamp");
-                if found.as_ref().is_none_or(|f| ts < f.write_ts) {
-                    found = Some(OccConflict {
-                        index_id: index.clone(),
-                        key: key.clone(),
-                        write_ts: ts,
-                    });
-                }
-            };
-            if by_key.len() <= intervals.len() {
-                for (key, stamps) in by_key {
-                    visited += 1;
-                    if intervals.contains(key) {
-                        note(key, stamps);
-                        break;
-                    }
-                }
-            } else {
-                for (start, end) in intervals.iter() {
-                    visited += 1;
-                    let upper = match end {
-                        Some(end) => Bound::Excluded(end),
-                        None => Bound::Unbounded,
-                    };
-                    if let Some((key, stamps)) = by_key
-                        .range::<[u8], _>((Bound::Included(start), upper))
-                        .next()
-                    {
-                        note(key, stamps);
-                        break;
-                    }
-                }
-            }
-            if found.is_some() {
-                break;
-            }
-        }
+        let found = self.by_ts.iter().find_map(|(ts, pending)| {
+            pending
+                .first_overlap(reads, &mut visited)
+                .map(|(index_id, key)| OccConflict {
+                    index_id,
+                    key,
+                    write_ts: *ts,
+                })
+        });
         work::add(|work| work.keys_checked += visited);
         found
     }
@@ -351,7 +358,41 @@ mod tests {
         assert!(pending.is_stale(&many).is_none());
         pending.pop_front();
         assert!(pending.is_stale(&few).is_none());
-        assert!(pending.by_key.is_empty());
+        assert!(pending.by_ts.is_empty());
+    }
+
+    #[test]
+    fn a_large_pending_commit_is_found_after_its_keys_are_sorted() {
+        let a = IndexId::new("t/a");
+        let b = IndexId::new("t/b");
+        let mut keys = Vec::new();
+        for n in (0..200u32).rev() {
+            keys.push((b.clone(), format!("k{n:04}").into_bytes()));
+            keys.push((a.clone(), format!("k{n:04}").into_bytes()));
+        }
+        let mut pending = PendingWrites::default();
+        pending.push(ts(3), keys);
+        let mut point = ReadSet::default();
+        point.record(b.clone(), Interval::point(b"k0150".to_vec()));
+        let mut wide = ReadSet::default();
+        for n in 0..300u32 {
+            wide.record(a.clone(), Interval::point(format!("j{n:04}").into_bytes()));
+        }
+        let mut missed = ReadSet::default();
+        missed.record(a.clone(), Interval::prefix(b"x".to_vec()));
+        missed.record(IndexId::new("t/c"), Interval::all());
+        for _ in 0..3 {
+            let found = pending.is_stale(&point).expect("conflict");
+            assert_eq!(
+                (found.index_id.clone(), found.key),
+                (b.clone(), b"k0150".to_vec())
+            );
+            assert_eq!(found.write_ts, ts(3));
+            assert!(pending.is_stale(&wide).is_none());
+            assert!(pending.is_stale(&missed).is_none());
+        }
+        wide.record(a.clone(), Interval::prefix(b"k01".to_vec()));
+        assert_eq!(pending.is_stale(&wide).unwrap().key, b"k0100".to_vec());
     }
 
     #[test]
