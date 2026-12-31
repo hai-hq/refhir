@@ -47,6 +47,11 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
 - **The server keeps the count of each resource type in memory.** Each commit updates it. A
   search of a whole type answers `_summary=count` and `_total=accurate` from it, so no row is
   counted in storage. The search planner skips counting index rows for a type with few resources.
+- **The server keeps documents and small index ranges in memory across requests.** A read by id,
+  and a read of an index range of at most 128 rows, fills the cache when it reads the newest
+  snapshot. Each commit removes what it wrote. Conformance resources and small types are then
+  read from memory. The cache holds at most 64 MiB of documents and 32 MiB of ranges.
+  `/healthz?verbose=1` shows `cache.hits` and `cache.misses`.
 - **The server refuses requests above a limit instead of running out of memory.** It answers at
   most `[server] max_requests_in_flight` requests at once (`REFHIR_MAX_REQUESTS_IN_FLIGHT`). The
   default is 8 for each database connection, so 64 with the default pool. Above the limit, a

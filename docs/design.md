@@ -173,6 +173,16 @@ a crate never depends on one above it.
    the query re-runs at the new snapshot, a transaction Bundle appears to the client as one
    step, never as a half-applied set of resources.
 
+The writer keeps two things in memory across transactions. Neither changes what a read returns.
+
+- **A cache of documents and small index ranges.** A read at the newest snapshot fills it, and each
+  published commit removes what it wrote, so an entry is always the newest state. A document
+  answers any snapshot at or after its revision. A range answers any snapshot at or after the one
+  it was read at.
+- **The live count of each resource type.** The first count is read from storage, and each
+  published commit adds its creates and takes away its deletes. A search of a whole type takes its
+  total from it.
+
 Storage is append-only: every version of a document is a row in the document log, a delete is a
 tombstone row, and each search parameter value is a row in the index log. A read at timestamp
 *t* takes the newest row at or before *t*, which is what makes snapshots cheap and `vread` and
