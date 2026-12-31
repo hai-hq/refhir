@@ -16,7 +16,7 @@ Default clients: `public` (no secret) and `confidential` (`--smart-confidential-
 
 **Refresh tokens.** Each refresh gives a new refresh token, and the old one stops working. If a client sends a used refresh token again, the server revokes every token of that grant. A refresh token for `offline_access` lives 30 days. A refresh token for `online_access` lives only 12 hours. When you revoke a refresh token, the server also revokes the access tokens of its grant. A refresh that the server refuses leaves the refresh token usable. A token in the de-identified view stays in that view after a refresh.
 
-**Patient-scoped tokens.** A token with `patient/` scopes reads and writes only in its patient's compartment. The server checks this for each resource that an operation reads or writes, over REST, `/sync`, and MCP. The server refuses a REST path whose resource type or id is percent-encoded. A patient-scoped token cannot send a conditional create, a conditional update, a conditional delete, a `PATCH`, `$match`, `$submit`, or `$apply`. A person whose `fhirUser` is a `Patient` cannot get `user/` scopes.
+**Patient-scoped tokens.** A token with `patient/` scopes reads and writes only in its patient's compartment. The server checks this for each resource that an operation reads or writes, over REST, `/sync`, and MCP. The server refuses a REST path whose resource type or id is percent-encoded. In a transaction, an entry that names a resource outside the compartment by its id, or that would store one there, gets a `403` for the whole transaction. An id with nothing under it gets the same `403`, unless the entry is a `PUT` that may create it. A patient-scoped token cannot send a conditional create, a conditional update, a conditional delete, a `PATCH`, `$match`, `$submit`, or `$apply`. A person whose `fhirUser` is a `Patient` cannot get `user/` scopes.
 
 **Browser requests.** A write must have a FHIR or JSON `Content-Type`. The server answers HTTP 415 to a write sent as `text/plain`, a form, or `multipart/form-data`. This rule does not apply to `Binary` content, `_search`, or the `/oauth` pages. The server shows the consent page only to the browser that signed in. No page can put the consent page in a frame.
 
@@ -29,3 +29,21 @@ A gateway in front of ReFHIR can ask `POST /oauth/introspect` (confidential or b
 `POST /oauth/register` requires `--smart-dcr-token`. If you omit either flag, the server generates a value. When the process has a terminal, the server prints that value once to stderr. The server never writes secrets to logs. Redirect URIs must be `https` or loopback `http`. Backend clients register with `private_key_jwt`, inline `jwks`, and `system/` scopes. EHR launch context comes from `--smart-patient` / `--smart-encounter`, not from query parameters. When you combine `--smart` with a non-loopback `--bind`, `--public-url` is required.
 
 **A trusted authorization server.** A tenant can accept access tokens that another authorization server issues (RFC 9068 JWTs), and enforce them as its own tokens. Set `smart_trust` with the admin API. For the settings and the checks, see [A trusted authorization server](clustering.md#a-trusted-authorization-server).
+
+## Bundles
+
+A batch or a transaction sent to `POST /` needs the scopes that its entries need, and no others. A token that may only read can send a batch of reads. A token for one type can send entries of that type.
+
+- **Every entry must be allowed, or none of it runs.** The server answers `403`, and the `OperationOutcome` names the method and the type of the entry that it refused. `/sync` does the same with `Bundle/batch` and `Bundle/transaction`.
+- **A token that may create every type** (`system/*.c`, `user/*.write`) is let in without this check. The entries of its batch that the scopes do not allow are answered `403` one by one, and the others run. A transaction is refused whole.
+- **Each entry is checked again as it runs**, as the same request sent by itself is. That check covers what the method and the type do not show: a scope with a query, `_has`, a chain, an `_include`, a conditional request, a Binary's `securityContext`, and the patient of a patient-scoped token. In a batch, an entry refused here is a `403` for that entry.
+- **Anything else sent to `POST /`**, such as a Bundle with no entries or of another `type`, needs the scope to create every type.
+
+## GraphQL
+
+A request to `POST /graphql` needs the scopes that its fields need, and no others. `{ PatientList { id } }` needs a scope to search Patients. `PatientCreate` needs a scope to create them.
+
+- **Every field must be allowed, or none of them runs.** The server answers `403`. The `path` in `errors` names the field that it refused. Only the operation that `operationName` picks is checked, because only that operation runs.
+- **A patient-scoped token may use GraphQL** for the records of its patient. As over REST, it may not patch.
+- **Each field is checked again as it runs**, as the same request over REST is. A field refused here is `null`, with an entry in `errors`, and the other fields are answered.
+- **A request with no query** needs the scope to create every type.

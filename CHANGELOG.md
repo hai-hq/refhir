@@ -10,14 +10,120 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
 
 ## [Unreleased]
 
-### Changed
+### Added
 
-- **The benchmark data sets load with `refhir import` at every scale.** `prepare` in `bench/data`
-  used the import only for scales M and L. It loaded S through the API, which took hours.
-  `--import off` loads through the API.
+- **A `batch` or a `transaction` takes a read of one version.** An entry can be
+  `GET [type]/[id]/_history/[vid]`, as FHIR R4 allows, and answers the resource at that version with
+  its `etag`. Before, such an entry was a `400`. It needs what the same request needs by itself: the
+  scope, and the patient that a token is limited to, which is judged on the version and not on the
+  resource as it is now. The audit trail has it as a `vread`.
+- **A `transaction` takes `PATCH` and `HEAD`**, and a `batch` takes `HEAD`. A patch is a
+  `Parameters` of FHIRPath Patch operations or a JSON Patch array. It runs with the `PUT`s, and its
+  result is checked as an update is. A `HEAD` answers the status and the `etag` with no resource.
+- **An entry of a `batch` says its `etag`** when it answers a resource, as an entry of a
+  `transaction` did.
+- **`ValueSet/$expand` and `ValueSet/$validate-code` take `valueSetVersion`.** It was ignored. It
+  means the same as `url|version`, and a `url` that names another version is refused.
 
 ### Fixed
 
+- **A `transaction` does the same whatever the order of its entries.** It processes `DELETE`, then
+  `POST`, then `PUT` and `PATCH`, then `GET`, then conditional references, as FHIR R4 says, and
+  answers in the order of the request. Before, most entries ran where they were listed. A search
+  listed before a create did not find what it created, a read listed before a conditional update had
+  the old content, and a read listed before a delete answered the resource. See
+  [Interactions](docs/fhir-api.md#interactions).
+- **A conditional reference finds what the same `transaction` writes.** `Patient?identifier=...` can
+  name a Patient that another entry creates or updates, and no longer finds one that an entry deletes.
+  Before, it saw only what was stored before the transaction, so the first was a `412`.
+- **The entries of a `transaction` can refer to each other.** FHIR R4 allows two Observations that
+  each name the other in `hasMember`, or an entry that names itself. With the `strict` reference
+  policy, the entry stored first was refused as naming a resource that does not exist. Now the server
+  stores them all, and then checks and indexes each. A reference inside a `contained` resource can
+  also name an entry that is listed later.
+- **A conditional create that finds a resource says the version of that resource.** In a
+  `transaction`, the `etag` and the `location` of such an entry had the version of the commit, which
+  the resource was never at, or version 0 when the transaction wrote nothing. A client that sent the
+  `etag` as `If-Match` got a `412`.
+- **A `batch` sent over `/sync` with a token takes FHIRPath Patch.** A `PATCH` entry with a
+  `Parameters` was refused, because its URL names another type. Over HTTP it was taken.
+- **A read in a `transaction` that also writes the resource says the right version.** When the
+  body of the `PUT` had a `meta.versionId`, the `etag` of the read was the version before the write.
+- **A token that may only read can send a batch of reads.** With SMART on, or with
+  `X-Refhir-Access`, `POST /` needed the scope to create every type, whatever the Bundle held. A
+  token with `patient/*.read` got a `403` for a batch of reads that it could send one by one, and
+  one with `system/Patient.cruds` could not send a Bundle of Patients. A batch or a transaction now
+  needs only what its entries need. If the scopes do not allow an entry, the whole Bundle is a
+  `403` that names the entry's method and type, and none of it runs, as over `/sync`. A token that
+  may create every type is let in as before, and a Bundle with no entries still needs that scope.
+  See [Bundles](docs/smart.md#bundles).
+- **A token that may only read can query GraphQL.** `POST /graphql` needed the scope to create every
+  type too, and refused a patient-scoped token whatever its scopes. It now needs what the fields of
+  the request need, each on its own type, and a patient-scoped token reaches its own patient's
+  records. If the scopes do not allow one field, the request is a `403` whose `errors` name it, and
+  none of it runs. This changes one thing for a token that was let in before, one that may create
+  every type but not read them all: a request with a field it may not run answered the others, and
+  is now refused whole. See [GraphQL](docs/smart.md#graphql).
+- **An `include.valueSet` that names a version is that version.** `url|version` in an include or an
+  exclude was read as the version in use, unless its own package held the one named beside it. It is
+  now the version named, from any installed package. When none holds it, the value set cannot be
+  expanded: `$expand` answers `422`, and says which include failed and which versions are installed.
+  **A value set that includes a version you have not installed had an expansion of another version,
+  and has none after the upgrade.** Install that version to get it back. No value set in HL7's R4
+  package or in IPS 2.0.1 is such. A database that stores an expansion of a value set with a
+  versioned include has its expansions made again at the first start, once. The others are stored
+  exactly as they were. See [Terminology](docs/fhir-api.md#terminology).
+- **`:in`, `:not-in`, `:above` and `:below` read a code in its own system.** They also read it as a
+  code of any system. So `:in` found a resource with a code of your own that HL7 happens to use too,
+  `:not-in` did not find it, and `:above` and `:below` placed it in the hierarchy of the system in
+  the query.
+- **A search that carries a warning is answered for a caller with several scopes limited by a
+  search.** It was refused with `400` (`unsupported search parameter name on OperationOutcome`).
+  With `handling=lenient` such a caller got that too.
+- **FHIRPath's `memberOf` reads a `CodeableConcept`.** It answered `false` for every one, so a
+  constraint that asks it of a `CodeableConcept` refused each resource that has one. It is now
+  `true` when any of the codings is in the value set, as R4 defines it.
+- **An include with several conditions lists only the codes that meet all of them.** An include that
+  names a `system` and a `valueSet` listed codes of other systems that the value set holds, and
+  listed the whole system when the value set held no codes. One that names several value sets
+  listed the codes of any of them, where R4 has a code be in all. So `$expand` offered, and
+  `$validate-code` and bindings accepted, codes that are not in the value set. An `exclude` was
+  read in the same way, and removed too much. A value set that relied on one include to join two
+  value sets now needs an include for each. In R4 itself only `action-participant-role` is composed
+  in this way, and it expands only where SNOMED CT is installed. A database that stores an
+  expansion of such a value set has its expansions made again at the first start after the upgrade,
+  once. The ones that do not depend on such a value set are stored exactly as they were, so tenants
+  that share a package go on sharing them. See [Terminology](docs/fhir-api.md#terminology).
+- **An `exclude` of a value set that holds only a sample of a code system is not passed off as
+  complete.** When the value set includes a whole system of which the server holds only a few
+  concepts (`content` is `example`), the exclude removed those few and said nothing of the rest. So
+  `$expand` could list, and `$validate-code` accept, a code that is excluded. Where that leaves a
+  code undecided, the value set is now refused with `422` and the reason `code-system-incomplete`,
+  as an exclude that names the system itself already was. Where nothing of the system is left, it is
+  expanded as before. No value set of R4 is composed in this way. A database that stores the
+  expansion of one that excludes a value set has its expansions made again at the first start after
+  the upgrade, once.
+- **`ValueSet/$validate-code` and `CodeSystem/$validate-code` take a `codeableConcept`.** The
+  documentation said so, and the request was refused with "code is required". The concept is valid
+  when one of its codings is, each judged at its own `version`. When none is, the `message` says why
+  for each. When none is and one cannot be judged, the answer is an `OperationOutcome`, as it is for
+  that `coding` by itself. See [Terminology](docs/fhir-api.md#terminology).
+- **`ConceptMap/$translate` takes a `codeableConcept`, and `CodeSystem/$subsumes` takes `codingA`
+  and `codingB`**, as R4 has them. They were refused with "code is required" and "codeA is
+  required". A concept is translated by each of its codings. Two codings are compared in the
+  version they come with, unless the request names one.
+- **A package keeps every version of a code system it holds.** Two versions of one CodeSystem in a
+  package were stored under the same key, so only the first one read was kept, and a request that
+  named the other was refused. Each is now stored under `url|version`, as one written through the
+  API was. Several versions of a ValueSet in one package are kept as well: a reference that names no
+  version gets the newest. What a server stored before still answers. A version that was lost comes
+  back when a version of the package that this release has not stored yet is installed. On a database
+  that tenants share, the first tenant to install a package after the upgrade stores a new shared
+  copy of it.
+- **A link host sweeps a Postgres schema without waiting for hosts on other schemas.** The lock that
+  lets one copy of the host sweep at a time held for the whole database. A host on another schema of
+  that database then skipped its sweep, and kept the files of expired links. The lock now names the
+  schema.
 - **A benchmark run stops when the server stops.** After a cell with requests that got no answer,
   `rest`, `sync`, `feed`, and `replay` check the server with hostd and `/readyz`. If it is down, the
   cell gets a `problem` in `run.json`, and the run stops. Before, every later cell recorded refused
@@ -27,6 +133,109 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
 - **Benchmark results folders name their setup.** A folder is `<date>-<suite>-<setup>-<commit>`,
   with the backend when the setup does not name it. `s3.sh results` refuses a key that holds the
   `run.json` of another run.
+
+### Changed
+
+- **`CodeSystem/$lookup` of an unknown code answers `404`.** It answered `200` with an
+  `OperationOutcome` as the body, so a client that read only the status took it for a concept. An
+  unknown code system, or a version of one that is not installed, answers `404` too, and the
+  diagnostics list the versions that are installed. Over `/sync` and MCP the operation now fails
+  with `not-found` where it returned the outcome as its value.
+- **`ValueSet/$validate-code` judges a code at the version it comes with.** It ignored the `version`
+  of a `coding`, and used `systemVersion` only to check that the version was installed. A version
+  that the value set does not include now answers `result` false, with a `message` that names the
+  versions it does include. A value set that names no version is read at the version of the code, as
+  R4 has it. A client that sends a `coding` with a version that this server does not hold can now
+  get an `OperationOutcome` where it got `result` true. See [Terminology](docs/fhir-api.md#terminology).
+- **`$validate-code` refuses a request with more than one of `code`, `coding` and
+  `codeableConcept`**, with `400`. R4 allows only one. The `code` was used, and the others were
+  ignored.
+- **`CodeSystem/$validate-code` reads the `system` of a `coding`.** When the request also named the
+  code system, a `coding` from another one was answered as if it were from the one named, so
+  `result` was true for a code that both have. It is now false, with a `message` that names the two.
+- **`CodeSystem/$subsumes` answers `404` for a code, a code system or a version that the server does
+  not hold.** It answered `not-subsumed`, or `equivalent` when the two codes were the same. R4 asks
+  for an error when the relationship cannot be determined.
+- **`ConceptMap/$translate` answers `result` true only when a match is a translation.** It was true
+  as well when the map lists the code only as `disjoint` or `unmatched`. The matches are still
+  listed. A request with both a `code` and a `coding` is refused with `400`, because R4 allows only
+  one.
+- **`$validate` and the check on a write judge a code at the version it comes with**, as
+  `ValueSet/$validate-code` does. The `version` of a `Coding` was ignored. A record coded with an
+  older version of a code system is now valid beside a newer one, where it was refused for a code
+  the newer one dropped. **This can refuse a write that was accepted:** a `Coding` at an installed
+  version that a `required` binding does not include is an error. A version that is not installed
+  refuses nothing that was accepted: it is a warning that the code cannot be checked. `memberOf` in
+  a constraint, and `answerValueSet` in a form, read the `version` too. See
+  [Terminology](docs/fhir-api.md#terminology).
+- **A `CodeableConcept` under a `required` binding needs one coding from the value set**, as R4 has
+  it. Every coding was checked by itself, so a write was refused for a local code beside a standard
+  one. It is now refused only when none of its codings is in the value set. Where one is, nothing is
+  said of the others, under an `extensible` binding too, which gave a warning for each. A coding
+  that cannot be checked refuses nothing. **This can refuse a write that was accepted:** a concept
+  with no code, only `text`, is an error under a `required` binding, because R4 does not take text
+  in place of the code. `Condition.clinicalStatus` is one such element. See
+  [Terminology](docs/fhir-api.md#terminology).
+- **A value set named by `url|version` is that version.** A binding, a constraint and a search lost
+  the version, and a version that the server does not hold was answered by the one in use. Each
+  version that an installed package holds now answers for itself. For one that none holds, `$expand`
+  answers `422`, `ValueSet/$validate-code` a `not-found` `OperationOutcome`, and a search with `:in`
+  or `:not-in` answers `400`. A binding to one gives a warning. HL7's R4 bindings to
+  `v3-NullFlavor|4.0.1` and `v3-EntityNameUseR2|4.0.1` are such, because those value sets give
+  themselves another version, so codes in them are no longer checked.
+- **A search with `:in` or `:not-in` answers `400` when the value set cannot answer it.** With a value
+  set that is not loaded, or that cannot be expanded, `:in` found nothing and `:not-in` found every
+  resource, and neither said so. The `OperationOutcome` now says why. This holds behind a chain or
+  `_has`, in a live query and in a conditional request too. A stored Subscription with such criteria
+  gets `status` `error` at the first start after the upgrade. With `Prefer: handling=lenient` the
+  parameter is left out, and the Bundle says so. See
+  [Search](docs/fhir-api.md#search).
+- **A search with `:not-in` finds only what is known not to be in the value set.** Some value sets
+  list only a sample of a code system, such as HL7's `service-type` and `service-category`. A code of
+  that system that is not in the sample may be in the value set or not. `:not-in` found such a
+  resource, and did not say that it could not tell. It no longer finds it, so a conditional delete
+  or a scope limited by such a search does not reach it either. A search by such a value set, with
+  `:in` too, now has an `OperationOutcome` entry (`search.mode` `outcome`) in its Bundle, with a
+  warning that says what is left out. A client that reads every entry as a match must skip it, as
+  it does with `handling=lenient`. See [Search](docs/fhir-api.md#search).
+- **A search with `:in` or `:not-in` judges a code at the version it comes with**, as
+  `ValueSet/$validate-code` does. It ignored the `version` of a `Coding`. So `:in` did not find a
+  record with a code that a newer version of its system dropped, and found one coded in a version
+  that the value set does not include. A code whose version is not installed is judged as before, as
+  one that comes with none. See [Search](docs/fhir-api.md#search).
+- **`ValueSet/$expand` says which version of its code system each code is from**, in
+  `expansion.contains.version`, and names each version it used in a `version` parameter of
+  `expansion.parameter`. A code that a value set includes in two versions of its system is two
+  entries, where it was one. `CodeSystem/$lookup` returns the `version` its answer is from.
+- **A `transaction` that writes one resource twice is a `400`**, and nothing is written, as FHIR R4
+  says. This holds for any two of `DELETE`, `POST`, `PUT` and `PATCH`, and for the resource that a
+  conditional update or delete finds. Before, the entry that ran last won. Send one entry for each
+  resource. `$submit` still takes Bundles that each `PUT` the same resource.
+- **A `transaction` with a resource that refers to one it deletes is a `400`** with the `strict`
+  reference policy, in any order. Before, it was accepted when the delete was listed last.
+- **The benchmark data sets load with `refhir import` at every scale.** `prepare` in `bench/data`
+  used the import only for scales M and L. It loaded S through the API, which took hours.
+  `--import off` loads through the API.
+
+### Security
+
+- **A Bundle does not tell a patient token which Patients there are.** A batch that read
+  `Patient/[id]` of another patient was a `403` if that Patient existed and a `404` for the entry if
+  not. Both are now a `403`, as they are when the read is sent by itself.
+- **A write refused inside a batch is in the audit trail.** The batch was recorded as answered, and
+  nothing said that the caller had tried a write and was refused it. The entry now leaves a row with
+  its own status, as an entry that reads did.
+- **A `transaction` holds each entry to the patient that its token is limited to, while it runs.** An
+  entry that names a resource by id was checked just before the transaction, and not in it. A resource
+  that moved to another patient between the two could be read, changed or deleted. Now the check is
+  part of the transaction, which is a `403` as a whole when the resource is not the patient's. An id
+  with nothing under it is the same `403`. Before, it was a `404`, or a `405` for a `PUT`, which told
+  it from the id of another patient's resource. A `PUT` can still create a resource where the server
+  allows that.
+- **A `POST` in a `transaction` cannot create a second Patient for a token limited to one.** A token
+  that may create Patients could send its own patient's id in the body, and the server stored a new
+  Patient under another id. Now what a `POST` stores must be the patient's, as for a create sent by
+  itself, or the transaction is a `403`.
 
 ## [0.3.0] - 2026-12-30
 

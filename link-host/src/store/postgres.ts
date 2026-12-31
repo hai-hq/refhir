@@ -247,8 +247,9 @@ export async function postgresStore(options: PostgresOptions): Promise<Store> {
 
     async sweep({ now, retainSeconds }) {
       return (await sql.begin(async (tx) => {
-        // One process at a time: the others have nothing to do, and say so.
-        const [lock] = await tx<{ ok: boolean }[]>`SELECT pg_try_advisory_xact_lock(hashtext('refhir-link-host-sweep')) AS ok`;
+        // One process at a time on a schema: the others have nothing to do, and say so. An advisory lock
+        // holds for the whole database, so its key names the schema.
+        const [lock] = await tx<{ ok: boolean }[]>`SELECT pg_try_advisory_xact_lock(hashtext('refhir-link-host-sweep:' || current_schema())) AS ok`;
         if (!lock?.ok) return null;
         // A link that was switched off lost its files then: only links that expired since the last sweep have any.
         const [emptied] = await tx<{ n: number }[]>`

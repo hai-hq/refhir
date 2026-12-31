@@ -2048,6 +2048,25 @@ async fn terminology_operations_are_http_routes() {
     )
     .await;
     assert_eq!(missing.status, StatusCode::OK, "{}", missing.body);
+    // `$lookup` has nothing to answer for one, and the status says so.
+    for (system, why) in [
+        ("http://example.org/animals", "code unicorn is not in"),
+        ("http://example.org/plants", "is not loaded"),
+    ] {
+        let unknown = send(
+            &app,
+            "GET",
+            &format!("/CodeSystem/$lookup?system={system}&code=unicorn"),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(unknown.status, StatusCode::NOT_FOUND, "{}", unknown.body);
+        assert_eq!(unknown.body["resourceType"], "OperationOutcome");
+        assert_eq!(unknown.body["issue"][0]["code"], "not-found");
+        let said = unknown.body["issue"][0]["diagnostics"].as_str().unwrap();
+        assert!(said.contains(why) && said.contains(system), "{said}");
+    }
     let wrong = send(&app, "GET", "/Patient/$lookup?system=x&code=y", None, None).await;
     assert_eq!(wrong.status, StatusCode::BAD_REQUEST);
 
@@ -2414,6 +2433,21 @@ async fn terminology_operations_answer_at_the_instance_too() {
     )
     .await;
     assert_eq!(unknown.body["parameter"][0]["valueBoolean"], false);
+    let coding = |code: &str| json!({"system": system, "code": code});
+    let concept = json!({"resourceType": "Parameters", "parameter": [
+        {"name": "codeableConcept",
+         "valueCodeableConcept": {"coding": [coding("unicorn"), coding("dog")]}}
+    ]});
+    for (type_name, id, operation) in [
+        ("ValueSet", &value_set, "$validate-code"),
+        ("CodeSystem", &code_system, "$validate-code"),
+        ("ConceptMap", &concept_map, "$translate"),
+    ] {
+        let path = instance(type_name, id, operation);
+        let checked = send(&app, "POST", &path, Some(concept.clone()), None).await;
+        assert_eq!(checked.status, StatusCode::OK, "{}", checked.body);
+        assert_eq!(checked.body["parameter"][0]["valueBoolean"], true);
+    }
     let in_system = send(
         &app,
         "GET",
@@ -2453,6 +2487,11 @@ async fn terminology_operations_answer_at_the_instance_too() {
     .await;
     assert_eq!(subsumed.status, StatusCode::OK, "{}", subsumed.body);
     assert_eq!(subsumed.body["parameter"][0]["valueCode"], "subsumes");
+    let codings = json!({"codingA": coding("dog"), "codingB": coding("mammal")});
+    let path = instance("CodeSystem", &code_system, "$subsumes");
+    let subsumed = send(&app, "POST", &path, Some(codings), None).await;
+    assert_eq!(subsumed.status, StatusCode::OK, "{}", subsumed.body);
+    assert_eq!(subsumed.body["parameter"][0]["valueCode"], "subsumed-by");
     let translated = send(
         &app,
         "GET",
@@ -2715,6 +2754,9 @@ async fn expand_is_a_get_as_well_as_a_post() {
     assert_eq!(
         flagged.body["expansion"]["parameter"],
         json!([{
+            "name": "version",
+            "valueUri": "http://terminology.hl7.org/CodeSystem/service-category|4.0.1"
+        }, {
             "name": "http://terminology.hl7.org/CodeSystem/service-category|4.0.1#CodeSystem.content",
             "valueCode": "example"
         }])
@@ -4727,6 +4769,68 @@ async fn a_patient_token_cannot_search_outside_its_compartment_inside_a_bundle()
     }
 }
 
+/// A version is judged by whose it was, not by whose the resource is now, and in a Bundle as when
+/// it is read by itself.
+#[tokio::test]
+async fn a_patient_token_reads_only_its_own_patients_versions_inside_a_bundle() {
+    let app = two_patients_app();
+    let version = |stored: &Value| stored["meta"]["versionId"].as_str().unwrap().to_string();
+    let read = |uri: &'static str| get_as(&app, "admin", uri);
+    let (own, other) = (
+        version(&read("/Observation/o1").await.1),
+        version(&read("/Observation/o2").await.1),
+    );
+    let other_patient = version(&read("/Patient/p2").await.1);
+    // Each Observation is given to the other patient, so that `o1` was p1's and `o2` is.
+    let entries: Vec<Value> = [("o1", "p2"), ("o2", "p1")]
+        .into_iter()
+        .map(|(id, subject)| {
+            json!({
+                "request": {"method": "PUT", "url": format!("Observation/{id}")},
+                "resource": {"resourceType": "Observation", "id": id,
+                             "subject": {"reference": format!("Patient/{subject}")},
+                             "code": {"coding": [{"code": "8480-6"}]}}
+            })
+        })
+        .collect();
+    let moved = json!({"resourceType": "Bundle", "type": "transaction", "entry": entries});
+    let (status, body) = post_bundle_as(&app, "admin", &moved).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    for (url, allowed) in [
+        (format!("Observation/o1/_history/{own}"), true),
+        (format!("Observation/o2/_history/{other}"), false),
+        (format!("Patient/p2/_history/{other_patient}"), false),
+        // Whether another Patient has a version is not said either.
+        ("Patient/p2/_history/9999".to_string(), false),
+    ] {
+        let (direct, resource) = get_as(&app, "p1-writer", &format!("/{url}")).await;
+        let expected = if allowed {
+            StatusCode::OK
+        } else {
+            StatusCode::FORBIDDEN
+        };
+        assert_eq!(direct, expected, "{url}: {resource}");
+        for kind in ["batch", "transaction"] {
+            let bundle = json!({"resourceType": "Bundle", "type": kind, "entry": [
+                {"request": {"method": "GET", "url": url}}
+            ]});
+            let (status, body) = post_bundle_as(&app, "p1-writer", &bundle).await;
+            if allowed {
+                assert_eq!(status, StatusCode::OK, "{kind} {url}: {body}");
+                assert_eq!(body["entry"][0]["resource"], resource, "{kind} {url}");
+                continue;
+            }
+            let answered = body["entry"][0]["response"]["status"].as_str();
+            assert!(
+                status == StatusCode::FORBIDDEN || answered == Some("403 Forbidden"),
+                "{kind} {url}: {status} {body}"
+            );
+            assert!(!leaks_p2(&body), "{kind} {url}: {body}");
+        }
+    }
+}
+
 /// A conditional reference answers whether a search finds something, so a token limited to one
 /// patient may not send one, about its own patient or another.
 #[tokio::test]
@@ -4756,11 +4860,35 @@ async fn a_patient_token_cannot_change_another_patients_data_with_a_conditional_
         "subject": {"reference": "Patient/p1"},
         "code": {"coding": [{"code": "8462-4"}]}
     });
+    // The form R4 has for a patch in a Bundle.
+    let subject = |id: &str| {
+        json!({"resourceType": "Parameters", "parameter": [{"name": "operation", "part": [
+            {"name": "type", "valueCode": "replace"},
+            {"name": "path", "valueString": "Observation.subject.reference"},
+            {"name": "value", "valueString": format!("Patient/{id}")}]}]})
+    };
+    let mine = subject("p1");
     for kind in ["batch", "transaction"] {
+        // A token that may change every Observation may patch one, and `o1` stays `p1`'s.
+        let entry =
+            json!({"request": {"method": "PATCH", "url": "Observation/o1"}, "resource": mine});
+        let bundle = json!({"resourceType": "Bundle", "type": kind, "entry": [entry]});
+        let (status, body) = post_bundle_as(&app, "admin", &bundle).await;
+        assert_eq!(status, StatusCode::OK, "{kind}: {body}");
+        let answered = &body["entry"][0]["response"]["status"];
+        assert_eq!(answered, "200 OK", "{kind}: {body}");
+        // What a patient's token reads, a HEAD of it says the version of.
+        let entry = json!({"request": {"method": "HEAD", "url": "Observation?code=8480-6"}});
+        let bundle = json!({"resourceType": "Bundle", "type": kind, "entry": [entry]});
+        let (status, body) = post_bundle_as(&app, "p1-writer", &bundle).await;
+        assert_eq!(status, StatusCode::OK, "{kind}: {body}");
+        assert_eq!(body["entry"], json!([{"response": {"status": "200 OK"}}]));
         for entry in [
             json!({"request": {"method": "DELETE", "url": other}}),
             json!({"request": {"method": "PUT", "url": other}, "resource": rewrite}),
             json!({"request": {"method": "POST", "url": "Observation", "ifNoneExist": "code=8462-4"}, "resource": rewrite}),
+            json!({"request": {"method": "PATCH", "url": "Observation/o2"}, "resource": mine}),
+            json!({"request": {"method": "HEAD", "url": "Observation/o2"}}),
         ] {
             let (status, body) = post_bundle_as(
                 &app,

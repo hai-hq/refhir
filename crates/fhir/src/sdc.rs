@@ -613,6 +613,7 @@ fn split_params(
     (indexed, rest)
 }
 
+/// The resources a search found. What the server says of the search is not one.
 fn bundle_resources(bundle: &Value) -> Vec<Value> {
     bundle
         .get("entry")
@@ -620,6 +621,7 @@ fn bundle_resources(bundle: &Value) -> Vec<Value> {
         .map(|entries| {
             entries
                 .iter()
+                .filter(|entry| entry["search"]["mode"] != "outcome")
                 .filter_map(|entry| entry.get("resource").cloned())
                 .collect()
         })

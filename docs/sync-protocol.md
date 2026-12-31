@@ -90,7 +90,7 @@ The value is a list of SMART scopes, with spaces between them. Each scope is `sy
 
 **Who may be trusted to send it.** The header takes access away, so a caller gains nothing by sending one. But a caller could leave it out, or send a wider one. So the header holds only where nothing but the gateway gets through. Give the server a [gateway token](configuration.md#gateway-tokens), or a network that only the gateway can reach. The gateway must set the header on every connection that it opens for a caller that it limits. It must replace any header that the caller sent. A gateway that adds its own header beside the caller's is refused (400), and not trusted. A browser cannot set headers on a WebSocket. Without the header, nothing changes.
 
-**The same header on other requests.** REST, `POST /graphql`, [MCP](mcp.md), and `/{type}/{id}/$websocket` are held to it in the same way. The server treats each such request as if it came with a token of those scopes. A refusal is HTTP 403 with the code `forbidden`. A value that is not understood is HTTP 400. As with a token, `POST /graphql` and a Bundle sent to `POST /` need the scope to create every type, even when all they hold is reads. With SMART off, a request with the header does not find an export that was started without the header. It also does not find an export that was started with a scope that the request does not have. The header does not apply to `/healthz`, `/metadata`, `/.well-known/…`, `/oauth/…`, or the admin API of a host with [many tenants](clustering.md). That admin API has its own token.
+**The same header on other requests.** REST, `POST /graphql`, [MCP](mcp.md), and `/{type}/{id}/$websocket` are held to it in the same way. The server treats each such request as if it came with a token of those scopes. A refusal is HTTP 403 with the code `forbidden`. A value that is not understood is HTTP 400. As with a token, a Bundle sent to `POST /` is judged [by its entries](smart.md#bundles), and a request to `POST /graphql` [by its fields](smart.md#graphql), whose refusal is in `errors`. With SMART off, a request with the header does not find an export that was started without the header. It also does not find an export that was started with a scope that the request does not have. The header does not apply to `/healthz`, `/metadata`, `/.well-known/…`, `/oauth/…`, or the admin API of a host with [many tenants](clustering.md). That admin API has its own token.
 
 ### Token lifetime
 
@@ -209,8 +209,8 @@ The terminology operations take **flat names** as `args`, where REST takes a `Pa
 
 | Operation | `args` |
 |-----------|--------|
-| `ValueSet/$expand` | `url` (required), and optionally `filter`, `count`, `offset`, and `activeOnly` |
-| `ValueSet/$validate-code` | `url` (required), `system`, `code`, `display`, `systemVersion`, and `abstract` |
+| `ValueSet/$expand` | `url` (required), and optionally `valueSetVersion`, `filter`, `count`, `offset`, and `activeOnly` |
+| `ValueSet/$validate-code` | `url` (required), `valueSetVersion`, `abstract`, and one of: `code` with `system`, `systemVersion`, and `display`; `coding`; or `codeableConcept` |
 
 ```json
 {"type": "ModifyQuerySet", "baseVersion": 0, "newVersion": 1, "modifications": [
