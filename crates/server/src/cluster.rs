@@ -199,6 +199,8 @@ pub(crate) async fn healthz(
         body["log_reads"] = json!(stats.log_reads);
         body["time_ns"] = json!({
             "validate": stats.validate_ns,
+            "enter_wait": stats.enter_wait_ns,
+            "check": stats.check_ns,
             "persist": stats.persist_ns,
             "publish_wait": stats.publish_wait_ns,
             "watermark": stats.watermark_ns,

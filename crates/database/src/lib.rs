@@ -267,7 +267,12 @@ pub struct DatabaseStats {
     pub commits: u64,
     pub occ_conflicts: u64,
     /// Waiting for the committer lock, then validating and assigning a timestamp.
+    /// The sum of `enter_wait_ns` and `check_ns`.
     pub validate_ns: u64,
+    /// Waiting for the committer lock before the conflict check.
+    pub enter_wait_ns: u64,
+    /// The conflict check and the timestamp, under the committer lock.
+    pub check_ns: u64,
     /// The persistence write: waiting for a connection plus the SQL transaction.
     pub persist_ns: u64,
     /// Waiting for earlier commits to publish before this one may.
@@ -286,6 +291,8 @@ struct Counters {
     commits: AtomicU64,
     occ_conflicts: AtomicU64,
     validate_ns: AtomicU64,
+    enter_wait_ns: AtomicU64,
+    check_ns: AtomicU64,
     persist_ns: AtomicU64,
     publish_wait_ns: AtomicU64,
     watermark_ns: AtomicU64,
@@ -599,6 +606,8 @@ impl Database {
             commits: c.commits.load(Ordering::Relaxed),
             occ_conflicts: c.occ_conflicts.load(Ordering::Relaxed),
             validate_ns: c.validate_ns.load(Ordering::Relaxed),
+            enter_wait_ns: c.enter_wait_ns.load(Ordering::Relaxed),
+            check_ns: c.check_ns.load(Ordering::Relaxed),
             persist_ns: c.persist_ns.load(Ordering::Relaxed),
             publish_wait_ns: c.publish_wait_ns.load(Ordering::Relaxed),
             watermark_ns: c.watermark_ns.load(Ordering::Relaxed),
@@ -703,7 +712,17 @@ impl Database {
         let validating = Instant::now();
         let commit_ts = {
             let mut state = self.state.lock().expect("committer");
-            match state.validate_commit(tx.read_set(), begin_ts, &keys) {
+            let checking = Instant::now();
+            let entered = checking.duration_since(validating).as_nanos() as u64;
+            self.counters
+                .enter_wait_ns
+                .fetch_add(entered, Ordering::Relaxed);
+            work::add(|work| work.enter_wait_ns += entered);
+            let validated = state.validate_commit(tx.read_set(), begin_ts, &keys);
+            let checked = checking.elapsed().as_nanos() as u64;
+            self.counters.check_ns.fetch_add(checked, Ordering::Relaxed);
+            work::add(|work| work.check_ns += checked);
+            match validated {
                 Ok(ts) => ts,
                 Err(err) => {
                     if err.is_occ() {
@@ -740,7 +759,11 @@ impl Database {
         let persisted = self
             .persistence
             .write(&documents, &indexes, ConflictStrategy::Error);
-        add_ns(&self.counters.persist_ns, persisting);
+        let persisted_ns = persisting.elapsed().as_nanos() as u64;
+        self.counters
+            .persist_ns
+            .fetch_add(persisted_ns, Ordering::Relaxed);
+        work::add(|work| work.persist_ns += persisted_ns);
         match persisted {
             Ok(()) => {}
             // The guard removes the pending entry and wakes the publishers.
@@ -778,7 +801,11 @@ impl Database {
         while state.pending.front_ts() != Some(ts) {
             state = self.cv.wait(state).expect("committer wait");
         }
-        add_ns(&self.counters.publish_wait_ns, waiting);
+        let waited = waiting.elapsed().as_nanos() as u64;
+        self.counters
+            .publish_wait_ns
+            .fetch_add(waited, Ordering::Relaxed);
+        work::add(|work| work.publish_wait_ns += waited);
         state.pending.pop_front();
         let prev_ts = state.snapshot.latest_ts();
         state.log.append(ts, &keys);
@@ -2131,6 +2158,24 @@ mod tests {
         assert_eq!(stats.commits, 1);
         assert_eq!(stats.occ_conflicts, 0);
         assert!(stats.pool.is_some());
+    }
+
+    #[test]
+    fn a_commit_reports_its_time_by_cause() {
+        let db = memory_db();
+        let before = work::snapshot();
+        let mut tx = db.begin();
+        put_doc(&mut tx, "a", "one", None);
+        db.commit(tx).unwrap();
+        let spent = work::snapshot() - before;
+        let stats = db.stats();
+        assert!(stats.enter_wait_ns + stats.check_ns <= stats.validate_ns);
+        assert!(stats.check_ns > 0);
+        assert!(stats.persist_ns > 0);
+        assert_eq!(spent.check_ns, stats.check_ns);
+        assert_eq!(spent.persist_ns, stats.persist_ns);
+        assert_eq!(spent.publish_wait_ns, stats.publish_wait_ns);
+        assert_eq!(spent.enter_wait_ns, stats.enter_wait_ns);
     }
 
     #[test]

@@ -26,6 +26,14 @@ pub struct Work {
     pub read_intervals: u64,
     /// Write-log entries the commit check visited: indexes and written keys.
     pub keys_checked: u64,
+    /// Nanoseconds the commit waited for the committer lock.
+    pub enter_wait_ns: u64,
+    /// Nanoseconds of the conflict check under the committer lock.
+    pub check_ns: u64,
+    /// Nanoseconds of the persistence write.
+    pub persist_ns: u64,
+    /// Nanoseconds the commit waited for earlier commits to publish.
+    pub publish_wait_ns: u64,
     /// Database pages the backend read from disk or the OS cache (SQLite cache misses).
     pub pages_read: u64,
     /// Database pages the backend wrote (SQLite pages written to the WAL).
@@ -45,6 +53,10 @@ impl Sub for Work {
             index_rows_written: self.index_rows_written - before.index_rows_written,
             read_intervals: self.read_intervals - before.read_intervals,
             keys_checked: self.keys_checked - before.keys_checked,
+            enter_wait_ns: self.enter_wait_ns - before.enter_wait_ns,
+            check_ns: self.check_ns - before.check_ns,
+            persist_ns: self.persist_ns - before.persist_ns,
+            publish_wait_ns: self.publish_wait_ns - before.publish_wait_ns,
             pages_read: self.pages_read - before.pages_read,
             pages_written: self.pages_written - before.pages_written,
         }
@@ -62,6 +74,10 @@ thread_local! {
             index_rows_written: 0,
             read_intervals: 0,
             keys_checked: 0,
+            enter_wait_ns: 0,
+            check_ns: 0,
+            persist_ns: 0,
+            publish_wait_ns: 0,
             pages_read: 0,
             pages_written: 0,
         })
