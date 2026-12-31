@@ -91,6 +91,10 @@ request again after the wait. In a `batch` Bundle, only that entry gets `503 Ser
 and the other entries commit. A `transaction` Bundle fails as a whole with `503`, and no entry is
 written. A `409` or `412` is always about the versions that the client sent.
 
+The server also answers `503` with `Retry-After: 1` when it has too many requests in flight, or
+when no database connection is free in time. Nothing is written. Send the request again after the
+wait. See [Overload](../deploy/production.md#overload).
+
 `PUT` does not create a resource under an id the client chooses unless you opt in. See
 [Resource ids](#resource-ids).
 

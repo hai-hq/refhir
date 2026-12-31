@@ -16,8 +16,8 @@ import (
 	"unicode"
 )
 
-// ManifestDVersion is the version of manifest-d.json.
-const ManifestDVersion = 1
+// ManifestDVersion is the version of manifest-d.json. Raise it as ManifestVersion.
+const ManifestDVersion = 2
 
 // ManifestD holds the search cases of Suite D with the answer each must give. It is a file of its
 // own, so that manifest.json and the prepared databases made from it stay the same.
@@ -501,7 +501,7 @@ func ReadD(dir string) (*ManifestD, error) {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
 	if m.Version != ManifestDVersion {
-		return nil, fmt.Errorf("%s: version %d, and this harness reads version %d", path, m.Version, ManifestDVersion)
+		return nil, fmt.Errorf("%s: version %d, and this harness reads version %d: run `go run ./data manifest-d --dir %s`", path, m.Version, ManifestDVersion, dir)
 	}
 	return &m, nil
 }

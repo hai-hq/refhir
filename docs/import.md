@@ -110,8 +110,8 @@ An import that stops before its end cannot continue from where it stopped. To lo
 1. Correct the cause, for example the bad input.
 2. Run the same `refhir import` command again.
 
-The new run removes every row that the stopped import wrote, and on SQLite the `<database>-bulk`
-file. Then it loads all the files again.
+The new run removes every row that the stopped import wrote, the `<database>-bulk` file on
+SQLite, and the `indexes_held` table on Postgres. Then it loads all the files again.
 Objects that the stopped import sent to the store stay there. The sweep deletes them after
 `sweep_grace`.
 While an unfinished import is in the database, the server does not start. It shows this message:
@@ -132,4 +132,7 @@ file.
 - On SQLite, the import keeps the search index rows in a file beside the database,
   `<database>-bulk`. At the end, it sorts the rows, writes them to the index in key order, and
   removes the file. The disk needs free space for this file, about the size of the index.
+- On Postgres, the import keeps the search index rows in an unlogged table, `indexes_held`, or
+  `indexes_held_<tenant>` for a tenant. At the end, it writes the rows to the index in key order
+  and drops the table. The database needs free space for this table, about the size of the index.
 - The commits run one after another on one thread. Other threads read and parse the files.

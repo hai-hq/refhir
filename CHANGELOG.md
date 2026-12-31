@@ -12,6 +12,12 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
 
 ### Added
 
+- **The server refuses requests above a limit instead of running out of memory.** It answers at
+  most `[server] max_requests_in_flight` requests at once (`REFHIR_MAX_REQUESTS_IN_FLIGHT`). The
+  default is 8 for each database connection, so 64 with the default pool. Above the limit, a
+  request gets `503` at once, with `Retry-After: 1` and an `OperationOutcome` (`transient`). The
+  probes are outside the limit, and an open `/sync` or `$websocket` connection does not count. See
+  [Overload](deploy/production.md#overload).
 - **A `batch` or a `transaction` takes a read of one version.** An entry can be
   `GET [type]/[id]/_history/[vid]`, as FHIR R4 allows, and answers the resource at that version with
   its `etag`. Before, such an entry was a `400`. It needs what the same request needs by itself: the
@@ -49,6 +55,10 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   `etag` as `If-Match` got a `412`.
 - **A `batch` sent over `/sync` with a token takes FHIRPath Patch.** A `PATCH` entry with a
   `Parameters` was refused, because its URL names another type. Over HTTP it was taken.
+- **A live search no longer keeps showing a resource that has left it.** When a resource left a
+  sorted live search while another write was on its way to storage, the server held the new result
+  back for a moment and could then forget to send it. The client kept the old result until the next
+  change to that search. The same could happen to a resource that was added or changed.
 - **A read in a `transaction` that also writes the resource says the right version.** When the
   body of the `PUT` had a `meta.versionId`, the `etag` of the read was the version before the write.
 - **A token that may only read can send a batch of reads.** With SMART on, or with
@@ -168,6 +178,13 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
 - **Benchmark results folders name their setup.** A folder is `<date>-<suite>-<setup>-<commit>`,
   with the backend when the setup does not name it. `s3.sh results` refuses a key that holds the
   `run.json` of another run.
+- **The benchmark harness writes a data set's manifests again when an older harness wrote them.**
+  `s3.sh dataset` used the `manifest.json` of the research bucket as it was. A manifest from before
+  quantity searches compared in UCUM units expected 36 matches for one search. The server gives
+  131,516, so `prepare` failed its check after a 1 h 42 min import. Each manifest now has a version
+  that changes when an expected count can change. `s3.sh dataset <scale> --put-manifest` replaces
+  the copy in the bucket. When only the check fails, `prepare` keeps the database, and
+  `prepare --check` checks it again without a new load.
 
 ### Changed
 
@@ -184,12 +201,22 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   resource when nobody filled it in, and a value set by an extension on a question was written
   without its answer. An extraction on the Questionnaire itself always gives a resource, and the
   values set there are now written.
+- **A request waits at most 5 seconds for a database connection.** The default of
+  `REFHIR_DB_CHECKOUT_TIMEOUT` was 30 seconds. After the wait, the request gets `503` with
+  `Retry-After: 1`.
+- **Work stops when its client goes away.** A request whose client closed the connection stops
+  at its next wait for a database connection, or before its next retry of a conflicting write.
 - **`refhir import` into SQLite keeps its rate as the database grows.** The import holds the
   search index rows in a file beside the database, `<database>-bulk`, in the order they arrive.
   At the end, it sorts them and writes them to the index in key order, then removes the file. It
   moves the rows of an index earlier if the import reads that index. Before, each commit wrote
   pages all over the index, and a large import was limited by the write IOPS of the disk. During
   the import, the disk needs room for the held rows, about the size of the index.
+- **`refhir import` into Postgres keeps its rate as the database grows.** The import copies the
+  search index rows to an unlogged table of their own, `indexes_held`, in the order they arrive.
+  At the end, it writes them to the index in key order and drops the table. It moves the rows of
+  an index earlier if the import reads that index. Before, each commit read and wrote pages all
+  over the index, and a large import was limited by the IOPS of the disk.
 - **`CodeSystem/$lookup` of an unknown code answers `404`.** It answered `200` with an
   `OperationOutcome` as the body, so a client that read only the status took it for a concept. An
   unknown code system, or a version of one that is not installed, answers `404` too, and the

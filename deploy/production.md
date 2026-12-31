@@ -355,6 +355,33 @@ Only static keys are supported. There is no IAM-role, IRSA, SSO, or profile look
 
 To keep the files in object storage, mount a persistent volume at `/data/export`. Then copy completed files out with a job of your own.
 
+## Overload
+
+A server that gets more requests than it can answer refuses the extra ones at once, so it does not
+run out of memory. Each request that waits holds its memory, so a queue without a limit grows until
+the kernel stops the process.
+
+- **Requests in flight.** The server answers at most `max_requests_in_flight` requests at once
+  (`[server]`, or `REFHIR_MAX_REQUESTS_IN_FLIGHT`). The default is 8 for each database connection:
+  64 with the default `db_pool` of 8, and 128 on a tenant host with its default pool of 16. Above the
+  limit, a request gets `503`, `Retry-After: 1`, and an `OperationOutcome` (`transient`). The
+  server does not read its body or wait for a connection. `0` turns the limit off.
+- **Monitoring is outside the limit.** `/livez`, `/readyz`, and `/healthz` always answer, so a
+  balancer does not take a busy server out of service. The tenant host's admin API is outside it too.
+- **Sockets.** A `/sync` or `$websocket` connection counts only until its upgrade is answered. An
+  open socket does not hold a place. A `$changes` long poll gives back its place while it waits
+  for a commit.
+- **Database connections.** A request waits at most 5 seconds for a free connection
+  (`REFHIR_DB_CHECKOUT_TIMEOUT`), and then gets `503` with `Retry-After: 1`.
+- **Clients that go away.** When a client closes its connection, the server stops the request's
+  work at its next wait for a connection or its next retry of a conflicting write.
+
+To size the limit, start from the default. If clients get `503` while the database has spare
+capacity, raise `db_pool` and the limit together. If p99 latency is high before any `503`, lower the
+limit. Each place can hold a request body of up to `max_request_bytes`, so the limit times that size
+is the most memory that request bodies can take. A client that gets `503` waits for `Retry-After`
+and then sends the request again.
+
 ## Availability and read scaling
 
 One process is a single point of failure. On Postgres, you can run a **standby** that takes over

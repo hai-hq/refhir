@@ -340,6 +340,8 @@ pub(crate) async fn changes(State(app): State<AppState>, headers: HeaderMap, uri
         };
         since = page.through;
         let through = page.through;
+        // A long poll waits for a commit, not for the server, so it gives its place back.
+        crate::overload::release();
         match tokio::time::timeout(left, newest.wait_for(|ts| *ts > through)).await {
             Ok(Ok(_)) => continue,
             _ => break page,
