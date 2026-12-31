@@ -259,8 +259,7 @@ impl Committer {
         if ts > self.snapshot.latest_ts() {
             return true;
         }
-        log.is_stale(reads, ts, self.snapshot.latest_ts())
-            .is_some()
+        log.is_stale(reads, ts, self.snapshot.latest_ts()).is_some()
             || self.pending.is_stale(reads).is_some()
     }
 }
@@ -1308,11 +1307,11 @@ impl Database {
     /// Whether a result that read `reads` at `ts` is still what a run now would read: no commit
     /// since `ts`, published or on its way, wrote what it read.
     pub fn is_current(&self, reads: &ReadSet, ts: Timestamp) -> bool {
-        !self
-            .state
-            .lock()
-            .expect("committer")
-            .reads_are_stale(&self.log.read().expect("write log"), reads, ts)
+        !self.state.lock().expect("committer").reads_are_stale(
+            &self.log.read().expect("write log"),
+            reads,
+            ts,
+        )
     }
 
     pub fn refresh_subscription(
