@@ -71,6 +71,10 @@ The data comes from [Synthea](https://github.com/synthetichealth/synthea) at a f
 
 A patient is about 1,400 resources and 2 MB. Through the API, a load takes the number of resources divided by the ingest rate that Suite A reports, so a large set needs days. `prepare` loads each database with [`refhir import`](../docs/import.md) and then starts the server on it. `--import off` loads through the API, and `--import auto` uses the import only for scales whose name starts with M or L. `load-<backend>.json` says which method made the database. `--no-prepare` makes the data without the databases, and `--jobs` sets how many shards are generated at once. `--settings` prints the settings of a build and builds nothing. To pass options to the server that prepares the databases, put them after `--`, such as `-- --package-bundle refhir-packages.bundle`.
 
+Each manifest has a `version`, which changes when a change to the harness can change an expected number of matches. `go run ./data stale --dir data/sets/<scale>` lists the manifests that are missing or have another version. To write them again, run `go run ./data manifest --dir data/sets/<scale>`.
+
+When a database does not give the numbers of matches in `manifest.json`, `prepare` keeps the database and writes `<database>.unchecked` beside it. The error gives the path of the database. To check it again without a new load, correct `manifest.json`, then run `go run ./data prepare --check --dir data/sets/<scale>` with the same `--backends`.
+
 ## Set up the machines
 
 [`infra/`](infra) has scripts for AWS. **The machines cost money until you remove them.**
@@ -154,7 +158,9 @@ If the connection stops, run `setup.sh` again. It uses each part that is already
 - A key is complete when it holds `SHA256SUMS`. An upload writes that file last, so a stopped upload is not used.
 - Each download is checked against `SHA256SUMS`. A file that does not match stops the setup.
 - The setup compares the `settings.json` of the Synthea key with the output of `build.sh <scale> --settings`. If the date or the zone is different, the setup stops.
-- `manifest.sha256` is the SHA-256 of the `manifest.json` that the databases were prepared from. If it does not match the Synthea key, the setup stops.
+- If the manifests of the Synthea key are missing or from an older harness, the load machine writes them again. It also writes its own `SHA256SUMS` again. The bucket keeps its copy. To replace the copy in the bucket, run `s3.sh dataset <scale> --put-manifest` as root on the load machine.
+- `manifest.sha256` is the SHA-256 of the `manifest.json` that the databases were prepared from. If it does not match the Synthea key, the setup stops. A key prepared from a manifest that differs from the new one in its version only is used.
+- A database that the load machine saved earlier, but did not check against the current `manifest.json`, is checked again. It is not loaded again.
 - `<refhir-version>` comes from `refhir --version`. A build between two releases reports the last release, so use a release build. A release that adds a migration, such as 0.2.1, gets a new key, and the load machine prepares the databases again.
 - `<packages-sha256>` is the SHA-256 of the packages bundle. It is the same value as the `.packages` files.
 
