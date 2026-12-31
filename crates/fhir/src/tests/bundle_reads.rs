@@ -148,6 +148,9 @@ impl PersistenceReader for Counting {
 }
 
 impl Persistence for Counting {
+    fn caches_reads(&self) -> bool {
+        false
+    }
     fn is_fresh(&self) -> bool {
         self.store.is_fresh()
     }

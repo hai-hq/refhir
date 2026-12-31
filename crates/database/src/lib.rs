@@ -679,7 +679,9 @@ impl Database {
         let mut tx = Transaction::new(snapshot_ts, self.reader.clone());
         if self.mode == Mode::Writer {
             tx.counts = Some(self.counts.clone());
-            tx.cache = Some(self.cache.clone());
+            if self.persistence.caches_reads() {
+                tx.cache = Some(self.cache.clone());
+            }
         }
         tx
     }

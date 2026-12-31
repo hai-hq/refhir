@@ -1482,6 +1482,10 @@ impl Persistence for ObjectsPersistence {
         self.inner.max_concurrent_writes()
     }
 
+    fn caches_reads(&self) -> bool {
+        false
+    }
+
     fn wait_for_publish(&self, timeout: Duration) -> bool {
         self.inner.wait_for_publish(timeout)
     }

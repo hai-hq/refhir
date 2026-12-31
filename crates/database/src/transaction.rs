@@ -252,6 +252,11 @@ impl Transaction {
     }
 
     /// What the first limit this transaction went over says, if it went over one.
+    /// Reads go to storage and fill no cache: for a bulk scan that reads each document once.
+    pub fn skip_cache(&mut self) {
+        self.cache = None;
+    }
+
     pub fn limit_breach(&self) -> Option<String> {
         self.breach.borrow().clone()
     }
