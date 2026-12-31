@@ -1969,12 +1969,12 @@ fn finds_tariff_code(host: &Host, tenant: &str, code: &str) -> bool {
     let listed = expansion["expansion"]["contains"]
         .as_array()
         .is_some_and(|codes| codes.iter().any(|entry| entry["code"] == code));
-    // A code that is not there is an OperationOutcome, not Parameters.
-    if status == 200 && found["resourceType"] == "Parameters" {
+    if status == 200 {
         assert_eq!(expanded, 200, "{expansion}");
         assert!(listed, "{code} is looked up and not expanded: {expansion}");
         true
     } else {
+        assert_eq!(status, 404, "{found}");
         assert!(!listed, "{code} is expanded and not looked up: {found}");
         false
     }
