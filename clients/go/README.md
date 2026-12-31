@@ -116,6 +116,8 @@ FHIR REST CRUD is not duplicated on HTTP in this client. Use `Metadata` and `Do`
 
 Resources are **JSON** (`json.RawMessage`). There are no generated R4 structs. Types match whatever packages the server installed.
 
+The client sends and gives the bytes of a resource as they are, so a decimal keeps its digits: `38.60` is another value than `38.6` in FHIR. If you decode a resource, decode a decimal into `json.Number`. A `float64` drops the zero, and sending the resource back would change it.
+
 ## Connecting
 
 ```go

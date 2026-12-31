@@ -6879,6 +6879,30 @@ mod oidc {
         assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 
+    /// Whether a sign-in with an ID token that says `exp` gets a code.
+    async fn signs_in_with_expiry(idp: &Idp, exp: Value) -> bool {
+        let app = smart_app(Some(idp), false);
+        let (_, state, cookie) = start_login(&app, idp).await;
+        idp.mock.lock().unwrap().claims = json!({"exp": exp});
+        let (_, headers, _) = raw(&app, "GET", &callback(&state), &[("cookie", &cookie)], "").await;
+        query_value(&location(&headers), "error").is_none()
+    }
+
+    /// RFC 7519 lets a time have a fraction.
+    #[tokio::test]
+    async fn an_id_token_may_expire_at_a_fraction_of_a_second_and_must_expire() {
+        let idp = start_idp().await;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as f64;
+        assert!(signs_in_with_expiry(&idp, json!(now + 300.25)).await);
+        assert!(!signs_in_with_expiry(&idp, json!(now - 300.25)).await);
+        assert!(!signs_in_with_expiry(&idp, json!(now as u64 - 300)).await);
+        assert!(!signs_in_with_expiry(&idp, json!("later")).await);
+        assert!(!signs_in_with_expiry(&idp, Value::Null).await);
+    }
+
     #[tokio::test]
     async fn an_id_token_with_the_wrong_nonce_is_refused() {
         let idp = start_idp().await;

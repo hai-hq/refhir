@@ -266,7 +266,7 @@ fn quantity_or(item_type: &str, item: &Json, value: Json) -> Json {
     if let Some(unit) = crate::ext::first_ext(item, UNIT).and_then(value_of) {
         if item_type == "decimal" || item_type == "integer" || item_type == "quantity" {
             return json!({
-                "value": value.as_f64().or_else(|| value.as_i64().map(|n| n as f64)).unwrap_or(0.0),
+                "value": crate::items::decimal_or_zero(&value),
                 "unit": unit.get("display").or_else(|| unit.get("code")).cloned().unwrap_or(json!("")),
                 "system": unit.get("system").cloned().unwrap_or(json!("http://unitsofmeasure.org")),
                 "code": unit.get("code").cloned().unwrap_or(json!(""))

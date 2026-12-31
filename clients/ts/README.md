@@ -130,6 +130,27 @@ With `readYourWrites: false`, `lastCommitTs` still tracks. In browsers, `fetch` 
 
 Failed mutations throw `OutcomeError` with `.outcome`. The error message holds only the start of the outcome, and `.outcome` holds all of it. HTTP errors throw `HttpError` with `.status` and `.body`.
 
+### Decimals
+
+A FHIR decimal keeps its digits: `38.60` is another value than `38.6`, and the server stores and answers what it was sent. A JavaScript number holds only the value, so `JSON.parse` reads `38.60` as `38.6`, and a resource that is read and written back loses the zero.
+
+To send the digits, put them in with `JSON.rawJSON` (Node 21 and later, and current browsers). TypeScript has no types for it yet. Every method that sends a resource keeps them:
+
+```js
+await client.update("Observation", id, { ...observation, valueQuantity: { value: JSON.rawJSON("38.60"), unit: "Cel" } });
+```
+
+To read them, use the text of the answer. `doRequest` gives its bytes:
+
+```js
+const text = new TextDecoder().decode(await client.doRequest("GET", `/Observation/${id}`));
+const observation = JSON.parse(text, (_key, value, { source }) =>
+  typeof value === "number" && String(value) !== source ? JSON.rawJSON(source) : value,
+);
+```
+
+What a watch or a mutation gives is read with `JSON.parse`, so its numbers have no trailing zeros.
+
 ### Writes that rest on a live query
 
 A write can rest on what live queries returned. The server refuses the write if any of their

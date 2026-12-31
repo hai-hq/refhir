@@ -1000,17 +1000,14 @@ async fn amounts_are_added_exactly_in_the_currency_the_definition_gives() {
         ]}]}),
     ])
     .await;
-    // 10.1 + 0.2 - 0.05 - 0.05 is 10.2 with none of the error floating point adds.
+    // 10.1 + 0.2 - 0.05 - 0.05 is 10.20 with none of the error floating point adds, and to the cent
+    // as its parts are.
     let reply = apply("scan-usd", apply_body("ChargeItem/scan", None)).await;
     assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
-    assert_eq!(
-        reply.body["totalNet"],
-        json!({"value": 10.2, "currency": "USD"})
-    );
-    assert_eq!(
-        reply.body["totalGross"],
-        json!({"value": 10.2, "currency": "USD"})
-    );
+    for total in ["totalNet", "totalGross"] {
+        assert_eq!(reply.body[total]["currency"], "USD");
+        assert_eq!(reply.body[total]["value"].to_string(), "10.20", "{total}");
+    }
     // Two currencies are not added, and no rate is guessed.
     let reply = apply("scan-mixed", apply_body("ChargeItem/scan", None)).await;
     assert_eq!(

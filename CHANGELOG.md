@@ -35,6 +35,34 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
 
 ### Fixed
 
+- **A decimal keeps the digits it is sent with.** `38.60` was stored and answered as `38.6`, `0.010` as
+  `0.01`, and `5.00` as `5.0`. R4 has these be different values, because the digits say how precise a
+  measurement is. Now every way in and out keeps them: create, update, both kinds of patch, Bundles,
+  versions and history, search results, GraphQL, `/sync`, Subscriptions, `refhir import`, and
+  `$export`. See [Decimals](docs/fhir-api.md#decimals).
+  - `$extract` and `$populate` keep them too. `answer.value.toDecimal()` gives `92` for `'92'`, where
+    it gave `92.0`, and `38.60` for `'38.60'`.
+  - Numbers are still compared by value, in FHIRPath, in the `fixed[x]` and `pattern[x]` of a
+    profile, in the `test` of a JSON Patch, and in Questionnaire answers. Searches by a number or a
+    quantity find what they found.
+  - An update that changes only the digits is a new version, as every update is, and a live query is
+    sent the new result.
+  - The `seed` commands of the Go and TypeScript clients send a decimal as its file has it. In
+    JavaScript, `JSON.parse` drops the zeros at the end of a number. See
+    [Decimals](clients/ts/README.md#decimals) for how to send and read them.
+  - **No migration is needed, and what is stored stays as it is.** A resource written by an earlier
+    release has lost its trailing zeros, and gets them only when it is written again.
+  - A number with an exponent is answered with one: `1e2` comes back as `1e+2`, where it was `100.0`. A
+    number too large for a double, such as `1e999`, was a `400` as JSON that cannot be read, and is now
+    refused as an invalid decimal.
+- **FHIRPath reads the decimals of a resource as decimals.** `Observation.value.value.toString()` and
+  `toDecimal()` gave nothing, and `valueDecimal = 38.6` was not true of a `38.6` read from a
+  resource. Division keeps the digits it works out, so `1/8` is `0.125` and not `0.1`. `round()`
+  rounds a half away from zero, so `2.5.round()` is `3`. `~` rounds to the less precise of two
+  decimals, without counting zeros at the end. `ceiling()`, `floor()`, and `truncate()` give an
+  Integer. These are as the FHIRPath specification has them.
+- **`ChargeItemDefinition/$apply` answers amounts to the cent.** An amount or a total has the digits of
+  the amounts it is made of. Amounts of `38.60` and `1.40` come to `40.00`, where they came to `40`.
 - **A `transaction` does the same whatever the order of its entries.** It processes `DELETE`, then
   `POST`, then `PUT` and `PATCH`, then `GET`, then conditional references, as FHIR R4 says, and
   answers in the order of the request. Before, most entries ran where they were listed. A search

@@ -307,6 +307,32 @@ Versions written before the server kept times have none. A search by time does n
 history by time lists them only when the time is earlier than the first version that has one. A
 resource gets its time the next time it is written.
 
+### Decimals
+
+R4 says that `0.010` is another value than `0.01`, because the digits say how precise a measurement
+is. The server stores a decimal with the digits it is sent with, and answers those digits
+everywhere: reads, versions and history, search, Bundles, patches, GraphQL, `/sync`,
+notifications, and exports.
+
+- **Digits of any number are kept.** `3.14159265358979323846` comes back whole. An exponent comes back
+  as an exponent, with its sign: `1e2` is answered as `1e+2`. A number that is too large for a double,
+  such as `1e999`, is refused.
+- **A change of the digits is a change.** An update from `38.6` to `38.60` is a new version, as every
+  update is, and a live query on `/sync` that holds the resource is sent it again.
+- **To compare is to compare values.** `38.6` and `38.60` are equal in FHIRPath, in a `fixed[x]` or a
+  `pattern[x]` of a profile, in the `test` of a JSON Patch, and in the answers of a Questionnaire. In
+  a search, the digits that count are those of the search, not those that are stored. See
+  [Searching by a quantity](#searching-by-a-quantity).
+- **FHIRPath keeps the digits it reads.** `'38.60'.toDecimal()` is `38.60`, and so is what `$extract`
+  and `$populate` write from it. A sum has the digits of the more precise of its two numbers, and a
+  product has the digits of both.
+- **JavaScript drops trailing zeros.** `JSON.parse` reads `38.60` as `38.6`, so an app that reads a
+  resource and writes it back changes the value. See
+  [Decimals](../clients/ts/README.md#decimals) in the TypeScript client.
+
+Release 0.3.0 and earlier stored `38.60` as `38.6`. A resource that such a release stored stays as it
+is until it is written again, because the digits are gone.
+
 ### Pages of a history
 
 A history of a resource, of a type, or of the server comes in pages, newest first.
@@ -652,6 +678,10 @@ is every parameter of the type. It includes `date` on an `Encounter` or an `Obse
 A `quantity` parameter, such as `value-quantity` on an `Observation`, takes a number, an optional
 prefix, and an optional unit: `[prefix]number|system|code`.
 
+- **The digits of the search say how near a value has to be.** `38.6` finds the values from 38.55
+  up to 38.65, and `38.60` the values from 38.595 up to 38.605. The digits of the stored value do
+  not matter: both searches find a stored `38.6` and a stored `38.60`, and only the first finds
+  `38.64`.
 - **A search with no unit compares the numbers only.** `value-quantity=gt80` finds 81 kg, 85000 g,
   and 190 [lb_av].
 - **A search in a UCUM unit converts the UCUM values of the same dimension.**
@@ -757,7 +787,8 @@ error, and the request that runs it fails:
 - One FHIRPath evaluation does at most 5,000,000 units of work. Each step counts as work. So does
   each item that the evaluation makes, and each pair that a set operation such as `union` or
   `distinct` compares.
-- Arithmetic that does not fit in a decimal gives an empty result.
+- Arithmetic that does not fit in a decimal gives an empty result. A decimal here has at most 28
+  digits.
 - A UCUM unit with an exponent above 12 does not convert.
 - A CQL statement cannot refer to itself, directly or through other statements. A CQL query makes
   at most 100,000 rows.
@@ -832,9 +863,9 @@ curl -s -X POST http://localhost:8080/ChargeItemDefinition/consultation/\$apply 
   that is a `factor` and has no base price to take it of is shown without an amount. There is one
   base price. Two `base` components that apply, in one group or two, are a `422` that names both.
   Nothing says which is the price, and adding them would charge for both. Amounts are added as
-  decimals, not rounded, and keep the currency of the definition. They are as exact as the JSON
-  numbers they are read from (about 15 significant digits, as everywhere in this server). Amounts
-  in two currencies are a `422`, because the server does not guess a rate. A sum too large to hold
+  decimals of up to 28 digits, not rounded, and keep the currency of the definition. They have the
+  digits of their parts: `38.60` and `1.40` come to `40.00`, and a quarter of `38.60` is `9.65`.
+  Amounts in two currencies are a `422`, because the server does not guess a rate. A sum too large to hold
   is a `422` too. The ChargeItem's `quantity` is not applied, since the definition does not say
   what its prices are for. With no base price (no group applies), there is a line and no totals:
   no price.

@@ -34,6 +34,22 @@ describe("seed/load", () => {
     }
   });
 
+  it.skipIf(!("rawJSON" in JSON))("sends the digits of a decimal as the file has them", async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), "refhir-seed-"));
+    try {
+      const parts = ['"valueQuantity":{"value":38.60}', '"valueDecimal":3.14159265358979323846', '"valueInteger":7'];
+      const extension = `"extension":[{${parts[1]}},{${parts[2]}}]`;
+      await writeFile(
+        path.join(dir, "o1.json"),
+        `{"resourceType":"Observation","id":"o1",${parts[0]},${extension}}`,
+      );
+      const sent = JSON.stringify(transactionBundle(await loadResources(dir)));
+      for (const part of parts) expect(sent).toContain(part);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
   it("names the file when JSON is invalid or an id is missing", async () => {
     const dir = await mkdtemp(path.join(tmpdir(), "refhir-seed-"));
     try {

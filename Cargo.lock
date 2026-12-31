@@ -2117,6 +2117,7 @@ dependencies = [
 name = "refhir-cql"
 version = "0.3.0"
 dependencies = [
+ "refhir-fhirpath",
  "serde_json",
 ]
 
