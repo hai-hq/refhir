@@ -120,6 +120,10 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   back when a version of the package that this release has not stored yet is installed. On a database
   that tenants share, the first tenant to install a package after the upgrade stores a new shared
   copy of it.
+- **A link host sweeps a Postgres schema without waiting for hosts on other schemas.** The lock that
+  lets one copy of the host sweep at a time held for the whole database. A host on another schema of
+  that database then skipped its sweep, and kept the files of expired links. The lock now names the
+  schema.
 - **The benchmark harness writes a data set's manifests again when an older harness wrote them.**
   `s3.sh dataset` used the `manifest.json` of the research bucket as it was. A manifest from before
   quantity searches compared in UCUM units expected 36 matches for one search. The server gives
