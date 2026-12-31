@@ -77,8 +77,13 @@ fn unprocessable<T: std::fmt::Debug>(result: Result<T, RunError>) -> Value {
 mod assumptions;
 mod backfills;
 mod basis;
+mod bundle_circles;
 mod bundle_if_match;
+mod bundle_order;
+mod bundle_patch;
+mod bundle_patient;
 mod bundle_reads;
+mod bundle_versions;
 mod cached_rows;
 mod chains;
 mod composite_search;
@@ -442,7 +447,7 @@ fn transaction_bundle_is_one_commit() {
 }
 
 /// R4 lets a transaction name a resource by a search (`Patient?identifier=...`). It stands for the
-/// one resource the search finds among what was stored before.
+/// one resource the search finds. (`bundle_order` has what it finds of the transaction's own.)
 #[test]
 fn a_transaction_resolves_conditional_references() {
     let db = ready();
@@ -480,7 +485,7 @@ fn a_transaction_resolves_conditional_references() {
     let count = || apply(&db, "Observation/search", json!({}))["total"].clone();
     assert_eq!(count(), 2);
 
-    // No match, several matches, a match that only this transaction makes: nothing is stored.
+    // No match, or several: nothing is stored.
     let creates = json!({
         "request": {"method": "POST", "url": "Patient"},
         "resource": patient("new", true, "Cam")
@@ -488,7 +493,6 @@ fn a_transaction_resolves_conditional_references() {
     for (reference, matched) in [
         ("Patient?identifier=http://hospital.example|none", "0"),
         ("Patient?name=Bea", "2"),
-        ("Patient?name=Cam", "0"),
     ] {
         let err = run_op(
             &db,

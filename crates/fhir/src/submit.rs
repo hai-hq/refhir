@@ -177,11 +177,14 @@ pub(crate) fn operation(
         )));
     }
     let response_model = catalog.get(kind.response)?;
-    let stored = bundle::transaction(
+    // Each Bundle of a batch may bring the Patient that its request is for, so one resource may be
+    // written more than once.
+    let stored = bundle::process(
         tx,
         catalog,
         &json!({"resourceType": "Bundle", "type": "transaction", "entry": plan.entries}),
         args,
+        bundle::Repeats::Allowed,
     )?;
     let created = EmptyHost.now();
     let created = format!(

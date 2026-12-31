@@ -500,6 +500,7 @@ fn search_held(
     limit: Option<&Within>,
 ) -> Result<(Value, Work), FhirError> {
     catalog.deny_response_read(&model.name)?;
+    crate::ops::index_waiting(tx, catalog)?;
     if let Some(query) = params.get("_query") {
         return Err(FhirError::Invalid(format!("unknown query {query}")));
     }
