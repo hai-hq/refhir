@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -141,13 +142,21 @@ func (o *options) suiteD(ctx context.Context) error {
 			o.Prepared = filepath.Join(o.dataset, file)
 		}
 	}
+	// A server that stopped ends its arm's run. The next arm starts a server of its own.
+	var down []error
 	for _, name := range o.d.arms {
 		arm, _ := arms.Find(name)
-		if err := o.armSession(ctx, arm); err != nil {
-			return fmt.Errorf("arm %s: %w", name, err)
+		err := o.armSession(ctx, arm)
+		if target.IsDown(err) && ctx.Err() == nil {
+			fmt.Fprintf(os.Stderr, "arm %s: %v\n", name, err)
+			down = append(down, fmt.Errorf("arm %s: %w", name, err))
+			continue
+		}
+		if err != nil {
+			return errors.Join(append(down, fmt.Errorf("arm %s: %w", name, err))...)
 		}
 	}
-	return nil
+	return errors.Join(down...)
 }
 
 // objectsFor is the store of an objects arm and its version.
@@ -230,11 +239,11 @@ func (o *options) armSession(ctx context.Context, arm arms.Arm) error {
 	b.r.Settings["workloads"] = o.workloads
 	b.r.Settings["tenant"] = o.d.tenant
 	b.r.Settings["write_rate"], b.r.Settings["paging_hold_s"] = o.d.writeRate, o.d.pagingHold.Seconds()
-	return b.sessionD(ctx)
+	return b.stopped(b.sessionD(ctx))
 }
 
 func (o *options) notRun(ctx context.Context, t *target.Target, arm arms.Arm, reason string) error {
-	r, dir, err := run.New(o.Results, "rest")
+	r, dir, err := run.New(o.Results, "rest", o.Tag(t, o.d.setup))
 	if err != nil {
 		return err
 	}
@@ -429,7 +438,9 @@ func (b *bench) indexBuild(ctx context.Context) error {
 	if s != nil && s.IndexBytes != nil {
 		c.Metrics["index_bytes"] = *s.IndexBytes
 	}
-	b.r.Cells = append(b.r.Cells, c)
+	if err := b.add(ctx, c); err != nil {
+		return err
+	}
 	return nil
 }
 

@@ -521,6 +521,32 @@ A history of a resource, of a type, or of the server comes in pages, newest firs
   Each alternative of a comma list is read on its own (`birthdate=1990,notadate` names
   `notadate`). So is each occurrence of a parameter given twice. Write a `+` in a time zone as
   `%2B` in a URL, or it reads as a space.
+- **A search with `:in` or `:not-in` by a value set that cannot answer is a `400`.** That is a value
+  set that is not loaded, one that is loaded but not at the version named (`url|version`), and one
+  that cannot be expanded. The `OperationOutcome` says which, and why. R4 has a search for an unknown
+  code find nothing, but there the question has an answer. Here it has none: `:in` would find
+  nothing, and `:not-in` would find every resource. Name the value set by its `url`. A reference to
+  where it is stored (`ValueSet/123`) and an implicit value set (`http://snomed.info/sct?fhir_vs=`)
+  are not read, so they are refused as not loaded. This too holds in a comma list, behind a chain or
+  `_has`, in a live query, in a conditional request and in Subscription criteria.
+- **`:in` and `:not-in` find what the server can tell.** Some value sets list only a sample of a
+  code system (HL7's `service-type` and `service-category` are two; see [Terminology](#terminology)).
+  A code of that system that is not in the sample may be in the value set or not. `:in` does not
+  find a resource by such a code, and `:not-in` does not find a resource that has one. The Bundle
+  then holds an `OperationOutcome` entry (`search.mode` `outcome`) with a warning that names the
+  value set and the code system. `total` does not count it. It is there for every search by such a
+  value set, whatever is stored. A search with `_summary=count` has no entries, so it has no
+  warning. Nor has a conditional request, Subscription criteria or a scope limited by a search:
+  there, such a resource is not matched. So a conditional delete by `:not-in` leaves it in place.
+- **`:in`, `:not-in`, `:above` and `:below` read a code in its own system.** A coding of your own
+  system is not in a value set because HL7 has the same code. A coding with no `system` is read as
+  one of any system.
+- **`:in` and `:not-in` judge a code at the version it comes with**, the `version` of its `Coding`,
+  as `ValueSet/$validate-code` does. A code that a newer version dropped is still found by a value
+  set that names no version, when the record says the older one and it is installed. A value set that
+  includes one version does not have the codes of another that is installed. When the version of a
+  code is not installed, the search judges it as a code that comes with none, so the record is in one
+  of the two answers. `$validate-code` answers `not-found` there, because it can say so of a code.
 - **`Prefer: handling=lenient`** on a search `GET` asks the server to leave such a parameter out
   and run the search on the rest, as FHIR allows. The Bundle then holds an `OperationOutcome` entry
   with a warning for each parameter set aside. Its `search.mode` is `outcome`, and `total` does not
@@ -1710,13 +1736,13 @@ The server assigns the id of every resource it creates. `POST [type]` ignores an
 
 ## Terminology
 
-`ValueSet/$expand` takes `url`, and optionally `filter`, `count`, `offset`, and `activeOnly`. Send them as a `POST` (a JSON body or a Parameters resource), or as a `GET` with the same names in the query string:
+`ValueSet/$expand` takes `url`, and optionally `valueSetVersion`, `filter`, `count`, `offset`, and `activeOnly`. Send them as a `POST` (a JSON body or a Parameters resource), or as a `GET` with the same names in the query string:
 
 ```bash
 curl 'http://localhost:8080/ValueSet/$expand?url=http://hl7.org/fhir/ValueSet/organization-type&filter=hospital&count=10'
 ```
 
-The other terminology operations (`$validate-code`, `$lookup`, `$subsumes`, `$translate`) take their parameters the same way. They take a `POST`, or a `GET` with plain names in the query string (`system`, `code`, `display`, `url`, `version`, `codeA`, `codeB`, `targetsystem`, `abstract`). Send a parameter that is not a plain value (a `coding` or a `codeableConcept`) as a `POST`. R4 also defines operations at the instance level: `$expand` and `$validate-code` on a value set, `$validate-code` and `$subsumes` on a code system, and `$translate` on a concept map. The paths are `POST` or `GET /ValueSet/[id]/$expand`, `/ValueSet/[id]/$validate-code`, `/CodeSystem/[id]/$validate-code`, `/CodeSystem/[id]/$subsumes`, and `/ConceptMap/[id]/$translate`. The instance is a resource that the server stores, one written through the API. The operation asks the value set, code system (at its `version`), or concept map that its `url` names, so no `url` or `system` is given. The body may be empty. An id that the server does not store is `404`. An id whose `url` a package defines too is `409`. The terminology holds one definition of a url and cannot tell which is meant, so ask by `url`. A value set that came from a package has no id to ask for, and is expanded by `url`. (`CodeSystem/$lookup` is defined on the type only.)
+The other terminology operations (`$validate-code`, `$lookup`, `$subsumes`, `$translate`) take their parameters the same way. They take a `POST`, or a `GET` with plain names in the query string (`system`, `code`, `display`, `url`, `valueSetVersion`, `version`, `systemVersion`, `codeA`, `codeB`, `targetsystem`, `abstract`). Send a parameter that is not a plain value as a `POST`: a `coding`, the `codeableConcept` of `$validate-code` and `$translate`, or the `codingA` and `codingB` of `$subsumes`. R4 also defines operations at the instance level: `$expand` and `$validate-code` on a value set, `$validate-code` and `$subsumes` on a code system, and `$translate` on a concept map. The paths are `POST` or `GET /ValueSet/[id]/$expand`, `/ValueSet/[id]/$validate-code`, `/CodeSystem/[id]/$validate-code`, `/CodeSystem/[id]/$subsumes`, and `/ConceptMap/[id]/$translate`. The instance is a resource that the server stores, one written through the API. The operation asks the value set, code system (at its `version`), or concept map that its `url` names, so no `url` or `system` is given. The body may be empty. An id that the server does not store is `404`. An id whose `url` a package defines too is `409`. The terminology holds one definition of a url and cannot tell which is meant, so ask by `url`. A value set that came from a package has no id to ask for, and is expanded by `url`. (`CodeSystem/$lookup` is defined on the type only.)
 
 These operations change nothing. So with SMART, they need only the `read` permission, whichever way they are sent. A client that may only create is refused.
 
@@ -1727,6 +1753,9 @@ One partial case is expanded, and says so. A code system whose `content` is `exa
 ```json
 "expansion": {
   "parameter": [{
+    "name": "version",
+    "valueUri": "http://terminology.hl7.org/CodeSystem/service-category|4.0.1"
+  }, {
     "name": "http://terminology.hl7.org/CodeSystem/service-category|4.0.1#CodeSystem.content",
     "valueCode": "example"
   }],
@@ -1734,15 +1763,71 @@ One partial case is expanded, and says so. A code system whose `content` is `exa
 }
 ```
 
-A client that needs a closed list checks for such a parameter. Only an include of the whole system is expanded this way. A filter on a sample, an exclusion of one, a sample that holds no concepts, and a `fragment` are still refused. `$validate-code` against such a value set answers from the same list. For a code outside the list, it answers with `result` false and a `message` that says the list is only a sample. A resource whose binding is to one is not rejected for a code the sample lacks. The validator reports that the code cannot be checked.
+A client that needs a closed list checks for such a parameter. Only an include of the whole system is expanded this way. A filter on a sample, an exclusion of one, a sample that holds no concepts, and a `fragment` are still refused. An `exclude` that names a value set of such a system is refused too, when the value set it is in still lists a code of that system, or holds only a sample of it: the server cannot tell whether what is left is excluded. When nothing of that system is left, the answer is exact, and it is given. `$validate-code` against such a value set answers from the same list. For a code outside the list, it answers with `result` false and a `message` that says the list is only a sample. A resource whose binding is to one is not rejected for a code the sample lacks. The validator reports that the code cannot be checked. A search with `:in` or `:not-in` finds no resource by such a code, and [says so](#search).
 
-The ValueSet that an expansion comes in has the `status` of the value set it was expanded from (`active` when that says nothing). The expansion carries the `timestamp` that R4 requires: the time the server produced it for the request. It also carries an `identifier`: a `urn:uuid` made from what the expansion says, so it is the same for two answers that say the same. What was asked that shaped it is listed in `expansion.parameter`: `filter`, `count`, `offset`, and `activeOnly`. An entry says `"inactive": true` when its code system says the concept is inactive (no longer to be used, but kept to make sense of old data). The entry is still listed, unless the request said `activeOnly=true`. That leaves such codes out, and the `total` counts what is left.
+The ValueSet that an expansion comes in has the `status` of the value set it was expanded from (`active` when that says nothing). The expansion carries the `timestamp` that R4 requires: the time the server produced it for the request. It also carries an `identifier`: a `urn:uuid` made from what the expansion says, so it is the same for two answers that say the same. What was asked that shaped it is listed in `expansion.parameter`: `filter`, `count`, `offset`, and `activeOnly`. After those comes a `version` parameter for each version of a code system that the expansion was made from, with `system|version` as its value. An entry says which version its code is from in `version`. A code that the value set includes in two versions of its system is two entries. Neither is given for a code system that has no version. An entry says `"inactive": true` when its code system says the concept is inactive (no longer to be used, but kept to make sense of old data). The entry is still listed, unless the request said `activeOnly=true`. That leaves such codes out, and the `total` counts what is left.
 
 An expansion marks an entry `"abstract": true` when its code system says the concept is not to be selected as a value. This is the `notSelectable` property. HL7's v3 code systems use it for their grouping concepts, such as `_ActCoverageTypeCode` and `_ActInsuranceTypeCode` in `coverage-type`. The entry is still listed, for navigation, so a picker leaves out the entries that carry the flag. `$validate-code` takes R4's `abstract` input. With `abstract=false`, an abstract code is not valid (`result` false, and the `message` says why). With `abstract=true`, it is valid. Without the input, it is valid, and the `message` says it is a grouping concept.
 
 HL7 publishes `ValueSet/currencies` (the binding of `Money.currency`) as an include of ISO 4217, with no CodeSystem for it. So ReFHIR installs one itself at start: the active alphabetic currency codes. There are 178, with their numeric codes and English names, for example `NGN` Nigerian Naira. `$expand` of `currencies` lists them, and `filter=naira` finds `NGN`. `$validate-code` accepts a real code and refuses an unknown one. `$validate` and a write refuse a `Money` with an unknown `currency`. It is installed once, as the package `refhir.builtin.terminology`, after the packages the server installs. So it works with packages you add with `--package` too. A server that has no package has nothing to use it, and gets it at the first start after it has one.
 
-A code system can be installed in several versions, and each is kept. To use one version, name it with `system|version` (or `include.version`). The expansion then uses exactly that one. A version that is not installed is refused, and the error lists the versions that are. With no version named, a value set from a package uses the versions its own package holds. A value set you write through the API, or one whose package does not hold the system, uses the version of the FHIR release the server serves (`4.0.1` for R4). If that version is not installed, it uses the latest installed version. The expansion records the version it read. `$lookup`, `$subsumes`, and `CodeSystem/$validate-code` take a `version` parameter.
+A value set is composed as R4's [composition rules](https://hl7.org/fhir/R4/valueset.html#compositions) say. Several includes add up. Within one include, every condition has to hold: a code is listed when the `system` selects it (after `concept` or `filter`) and it is in **every** value set that `valueSet` names. So an include with a `system` and a `valueSet` lists only codes of that system, and none when the value set has none of them. To list the codes of either of two value sets, give each an include of its own. An `exclude` is read in the same way, and removes only the codes that meet all of its conditions. (R4's description of `include.valueSet` says "union" where its rules say "in all the referenced value sets". R5 corrects the description, and HL7 publishes R4's `action-participant-role`, which names two value sets that share no code, with 0 concepts.)
+
+Codes are compared by system and code. When the include names a version of the system, the codes are that version's. When it names none, they are from the version that the value sets list them from.
+
+A code system can be installed in several versions, and each is kept. To use one version, name it with `system|version` (or `include.version`). The expansion then uses exactly that one. A version that is not installed is refused, and the error lists the versions that are. With no version named, a value set from a package uses the versions its own package holds. A value set you write through the API, or one whose package does not hold the system, uses the version of the FHIR release the server serves (`4.0.1` for R4). If that version is not installed, it uses the latest installed version. The expansion says the version it read. `$lookup`, `$subsumes`, and `CodeSystem/$validate-code` take a `version` parameter. `$lookup` and `$validate-code` also use the `version` of a `coding`. The answer of `$lookup` says the `version` it is from.
+
+A package may hold several versions of one code system. A new version of the package can then keep the old codes beside the new ones, so that a record coded last year is still understood. A package may hold several versions of a value set too. The one at the FHIR release of the package answers for the URL, or the newest when none is at that release. Any other answers a reference that names it: `url|version` in `$expand`, in `ValueSet/$validate-code`, in the binding of a profile, in FHIRPath's `memberOf`, in a search with `:in` or `:not-in`, and in the `include.valueSet` of another value set. So does one that another installed package holds. A value set written through the API replaces the one with the same URL.
+
+`$expand` and `ValueSet/$validate-code` also take the version as `valueSetVersion`, which means the same as `url|version`. Two that differ are refused with `400`. A version that the server does not hold is not answered by another one, because it would be the answer to a different question:
+
+- **`$expand`** answers `422`, and the `diagnostics` list the versions that are installed.
+- **`$validate-code`** answers an `OperationOutcome` whose issue is `not-found`, with the same list.
+- **A search with `:in` or `:not-in`** answers `400`, as it does for a value set that is not loaded or cannot be expanded.
+- **An `include.valueSet` or `exclude.valueSet`** makes the value set it is in one that cannot be expanded. `$expand` of that one answers `422`, and says which include failed and which versions are installed. When the version is installed later, the value set is expanded then.
+- **A binding** is not checked, and the validator says so in a warning. HL7's own bindings name the FHIR release (`|4.0.1`), and two in R4 name a value set that gives itself another version: `v3-NullFlavor` and `v3-EntityNameUseR2`. Codes in those two are not checked.
+
+`ValueSet/$validate-code` judges a code at the version it comes with. That is the `systemVersion`, or the `version` of the `coding`:
+
+- **The value set includes that version, and lists the code from it.** `result` is true, and the `display` is that version's.
+- **The value set includes only other versions.** `result` is false, and the `message` names the versions it includes. The server does not need to hold the version to say so.
+- **The value set names no version for the system.** R4 leaves the version to the context of use, so the code is judged against that version of the system. A code that is only in an older version is valid when it comes with that version, and it is not in the plain `$expand`, which reads the newest. If the server does not hold the version, the answer is an `OperationOutcome` that lists the versions it holds. A value set that lists its codes one by one needs no code system, and answers for any version.
+
+With no version, a code is valid when the value set lists it from any version it includes.
+
+`$validate-code` on a value set or a code system takes one of `code`, `coding`, and `codeableConcept`, as R4 has it. A request with two of them is refused with `400`. A `codeableConcept` is valid when one of its codings is. Each coding is judged as a `coding` is, at its own `version`, and a concept with one coding gets the answer of that `coding`. With several:
+
+- **One is valid.** `result` is true, and the `display` is that of the first valid coding that has one. Nothing is said of a coding that is not valid, because R4 lets others stand beside the valid one. A `message` holds what there is to say of the valid ones, for example that a `display` does not match, and names a coding that could not be judged.
+- **None is.** `result` is false, and the `message` says why for each. It names each coding as `system|version#code`, and separates them with `; `.
+- **None is, and one cannot be judged,** for example because its version is not installed. That one may be the valid one, so there is no `result`. The answer is an `OperationOutcome` with an issue for each reason, as it is for that `coding` by itself.
+- **The concept has no code, only `text`.** `result` is false.
+
+`system`, `systemVersion`, and `display` describe a `code`. Beside a `codeableConcept` they are refused with `400`, because each coding has its own. `CodeSystem/$validate-code` still takes the `url` and the `version` of the code system, and needs the `url` for a concept with several codings. A coding from another code system is not valid there, even when the code is the same. The server does not check whether the codings of a concept agree with each other, which R4 leaves open.
+
+FHIRPath's `memberOf` takes a `code`, a `Coding` or a `CodeableConcept`, as R4 defines it. A `CodeableConcept` is a member when any of its codings is. When the value set is not loaded or cannot be expanded, `memberOf` is an error, not `false`. A constraint that uses it is then reported as a warning that it was not checked.
+
+`$validate`, and the check on every write, judge a `Coding` in a resource in the same way, by its `version` and by the version of the value set that the binding names. So a record coded with an older version of a code system stays valid when a newer version is installed beside it. A code from a version that the value set does not include is not valid. The error for a `required` binding names the versions it does include.
+
+A `CodeableConcept` can hold several codings, for example a hospital's own code beside a standard one. R4 asks for one of them to be from the value set, and lets the others stand beside it:
+
+- **One coding is in the value set.** The binding is met. Nothing is said of a coding that is outside the value set, whether its system or its version is another one.
+- **None is.** Under a `required` binding, each coding is an error, and the write is refused. Under an `extensible` binding, each is a warning, because only a person can tell whether a code of the value set applies.
+- **None is, but one cannot be checked.** It may be the one that is asked for, so nothing is refused. That coding gives a `not-supported` warning, and the others give a warning.
+- **The concept has no code, only `text`.** Under a `required` binding this is an error, because R4 does not take text in place of the code. It is one even where the value set cannot be read, because no code can be in it. Under an `extensible` binding it is accepted.
+
+A code that its code system marks as inactive does not meet a `required` binding. It is an error, or a warning when another coding meets the binding. An element of type `Coding` or `code` holds one code, and that code is checked by itself.
+
+**A version that is not installed never refuses a write.** Where the value set names no version of the system, or lists the code from another one, the validator cannot say, and reports a `not-supported` warning with the versions that are installed. This is the one difference from `$validate-code`, which answers `result` false for a version that the value set does not include, installed or not. A code that is in none of the versions the value set does name is still an error. An answer to a question with an `answerValueSet` is judged by the same rule.
+
+`$lookup` of a code that the code system does not have answers `404`, with an `OperationOutcome` whose issue is `not-found`. So does `$lookup` in a code system, or a version of one, that is not installed. `$validate-code` answers `200` for such a code, because "not valid" is its answer.
+
+`$subsumes` compares two codes of one code system, which `system` names. Each is a code (`codeA`, `codeB`) or a coding (`codingA`, `codingB`). They are compared in the `version` that the request names, or else in the one the codings come with. R4 has it answer with an error when it cannot tell how the two are related, so `not-subsumed` always means that both codes were found:
+
+- **A code, a code system, or a version that the server does not hold** answers `404`, as `$lookup` does.
+- **A coding from another code system than `system`** answers `400`. The server knows of no relationship between code systems.
+- **Two codings of different versions**, with no `version` named, answer `400`.
+
+`$translate` takes one of `code`, `coding`, and `codeableConcept`, and refuses two of them with `400`. A `codeableConcept` is translated by each of its codings, and each match is listed once. A coding with no `system` is not translated. `system` and `version` describe a `code`, and are refused beside a `codeableConcept`. `result` is true only when a match has an `equivalence` other than `unmatched` or `disjoint`. A map can list those to say that a code has no translation, so read the `equivalence` of each match.
 
 A value set that includes a code system, or a value set, that another package carries is expanded when both are installed, whichever came first. After any install, the server tries again the value sets that have no expansion, and it stores what it can now expand. See `$expandability` for the ones that still have none.
 
