@@ -1630,36 +1630,77 @@ async fn a_conditional_put_creates_and_so_needs_the_scope_to_create() {
 }
 
 #[tokio::test]
-async fn a_submission_is_answered_as_xml_when_asked_and_apply_takes_json_only() {
+async fn a_submission_can_be_xml_and_is_answered_as_xml_when_asked() {
     seed().await;
-    // (The server's XML reader does not take a Claim: it keeps no name for an element that holds
-    // others, so a request is JSON, and the answer may be either.)
-    let (status, text) = crate::tests::send_text(
-        &billing(),
-        "POST",
-        "/Claim/$submit",
-        &parameters(claim("claim")).to_string(),
-        &[
-            ("content-type", "application/fhir+json"),
-            ("accept", "application/fhir+xml"),
-        ],
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{text}");
-    assert!(
-        text.contains("<ClaimResponse") && text.contains(r#"<outcome value="queued""#),
-        "{text}"
+    let coding = |system: &str, code: &str| {
+        format!(
+            r#"<coding><system value="http://terminology.hl7.org/CodeSystem/{system}"/><code value="{code}"/></coding>"#
+        )
+    };
+    // `claim("claim")`, in XML.
+    let xml = format!(
+        r#"<Parameters xmlns="http://hl7.org/fhir"><parameter><name value="resource"/><resource><Claim>
+            <status value="active"/>
+            <type>{}</type>
+            <use value="claim"/>
+            <patient><reference value="Patient/billed"/></patient>
+            <created value="2026-10-19"/>
+            <insurer><reference value="Organization/insurer"/></insurer>
+            <provider><reference value="Organization/clinic"/></provider>
+            <priority>{}</priority>
+            <insurance><sequence value="1"/><focal value="true"/><coverage><reference value="Coverage/policy"/></coverage></insurance>
+        </Claim></resource></parameter></Parameters>"#,
+        coding("claim-type", "institutional"),
+        coding("processpriority", "normal"),
     );
-    // `$apply` takes Parameters as JSON, and says so.
+    for (body, sent_as) in [
+        (
+            parameters(claim("claim")).to_string(),
+            "application/fhir+json",
+        ),
+        (xml, "application/fhir+xml"),
+    ] {
+        let (status, text) = crate::tests::send_text(
+            &billing(),
+            "POST",
+            "/Claim/$submit",
+            &body,
+            &[
+                ("content-type", sent_as),
+                ("accept", "application/fhir+xml"),
+            ],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{sent_as}: {text}");
+        assert!(
+            text.contains("<ClaimResponse") && text.contains(r#"<outcome value="queued""#),
+            "{sent_as}: {text}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_parameters_of_apply_can_be_xml() {
+    put_all(vec![
+        json!({"resourceType": "Patient", "id": "xml-priced"}),
+        consultation_prices("xml-consult"),
+        charged("xml-visit", "xml-priced", "billable", None),
+    ])
+    .await;
+    let from_json = apply("xml-consult", apply_body("ChargeItem/xml-visit", None)).await;
+    assert_eq!(from_json.status, StatusCode::OK, "{}", from_json.body);
     let (status, text) = crate::tests::send_text(
         &billing(),
         "POST",
-        "/ChargeItemDefinition/any/$apply",
-        r#"<Parameters xmlns="http://hl7.org/fhir"/>"#,
+        "/ChargeItemDefinition/xml-consult/$apply",
+        r#"<Parameters xmlns="http://hl7.org/fhir"><parameter><name value="chargeItem"/><valueReference><reference value="ChargeItem/xml-visit"/></valueReference></parameter></Parameters>"#,
         &[("content-type", "application/fhir+xml")],
     )
     .await;
-    assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE, "{text}");
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let from_xml: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(from_xml["lineItem"], from_json.body["lineItem"]);
+    assert_eq!(from_xml["totalNet"], from_json.body["totalNet"]);
 }
 
 #[tokio::test]

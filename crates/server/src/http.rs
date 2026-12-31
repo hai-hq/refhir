@@ -608,10 +608,11 @@ pub fn tenant_app(
     let delivery_health = state.delivery_health.clone();
     let public_url = state.public_url.clone();
     let trust = state.trust.clone();
-    // Outermost first: cors, the legacy request line (silent once governance logs instead), the
-    // limit on requests in flight, governance's scope, authentication, the caller's own limits,
-    // and then what a replica does with a request it cannot serve. The limits come before that, so that a request is turned
-    // away before a replica buffers its body to forward it or waits for a snapshot.
+    // Outermost first: cors, the format of an error, the legacy request line (silent once
+    // governance logs instead), the limit on requests in flight, governance's scope,
+    // authentication, the caller's own limits, and then what a replica does with a request it
+    // cannot serve. The limits come before that, so that a request is turned away before a replica
+    // buffers its body to forward it or waits for a snapshot.
     let router = router
         // Innermost, so it covers each handler and nothing that only forwards a request.
         .layer(middleware::from_fn(carry_assumptions))
@@ -645,6 +646,10 @@ pub fn tenant_app(
     };
     let router = router
         .layer(middleware::from_fn_with_state(state.clone(), request_log))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            errors_as_asked,
+        ))
         .layer(middleware::from_fn_with_state(state.clone(), cors))
         // After every layer, on purpose: `layer` wraps only the routes added before it, so the
         // probes skip SMART, CORS, request logging and a replica's forwarding. Keep them here.
@@ -959,7 +964,11 @@ async fn run_engine(
     })
 }
 
-async fn metadata(State(app): State<AppState>, headers: HeaderMap) -> Response {
+async fn metadata(
+    State(app): State<AppState>,
+    headers: HeaderMap,
+    uri: axum::http::Uri,
+) -> Response {
     let cached = app.catalog.read().expect("catalog").capability_statement();
     let mut statement = Value::clone(&cached);
     if crate::auth::advertised(&app) {
@@ -995,7 +1004,12 @@ async fn metadata(State(app): State<AppState>, headers: HeaderMap) -> Response {
             }
         }
     }
-    fhir_json(StatusCode::OK, statement)
+    render(
+        &app,
+        StatusCode::OK,
+        statement,
+        prefers_xml(&headers, uri.query()),
+    )
 }
 
 async fn cors(State(app): State<AppState>, request: Request<Body>, next: Next) -> Response {
@@ -1488,7 +1502,7 @@ async fn buffered_body(
     if bytes.is_empty() {
         return Ok(None);
     }
-    parse_body(&bytes).map(Some)
+    parse_body(app, &bytes).map(Some)
 }
 
 /// Holds the body of every request to [`ServerConfig::max_request_bytes`], whichever route it is
@@ -1731,7 +1745,7 @@ async fn bundle_post(
     uri: axum::http::Uri,
     body: Bytes,
 ) -> Response {
-    let resource = match parse_body(&body) {
+    let resource = match parse_body(&app, &body) {
         Ok(value) => value,
         Err(response) => return response,
     };
@@ -1746,7 +1760,12 @@ async fn bundle_post(
         limit_to_patient(&app, &headers, uri.query(), object);
     }
     match execute_write(&app, &headers, uri.query(), path, args).await {
-        Ok(result) => render(StatusCode::OK, result.value, prefer_xml(&headers, &[])),
+        Ok(result) => render(
+            &app,
+            StatusCode::OK,
+            result.value,
+            prefers_xml(&headers, uri.query()),
+        ),
         Err(err) => error_response(err),
     }
 }
@@ -1759,11 +1778,11 @@ async fn create(
     body: Bytes,
 ) -> Response {
     let (resource, raw) = match request_resource_or_raw(
+        &app,
         &resource_type,
         None,
         &headers,
         &body,
-        app.config.max_request_bytes,
         raw_binary(&app),
     ) {
         Ok(sent) => sent,
@@ -1796,10 +1815,11 @@ async fn create(
                 StatusCode::CREATED
             };
             resource_response(
+                &app,
                 status,
                 with_content(result, raw),
                 Some(location),
-                prefer_xml(&headers, &[]),
+                prefers_xml(&headers, uri.query()),
             )
         }
         Err(err) => error_response(err),
@@ -1811,7 +1831,7 @@ async fn validate_op(
     Path(resource_type): Path<String>,
     body: Bytes,
 ) -> Response {
-    let resource = match parse_body(&body) {
+    let resource = match parse_body(&app, &body) {
         Ok(value) => value,
         Err(response) => return response,
     };
@@ -1938,7 +1958,7 @@ async fn sdc_call(
     let resource = if body.is_empty() {
         json!({})
     } else {
-        match parse_body(&body) {
+        match parse_body(&app, &body) {
             Ok(value) => value,
             Err(response) => return response,
         }
@@ -2031,7 +2051,7 @@ async fn terminology_instance_post(
     let mut args = if body.is_empty() {
         json!({})
     } else {
-        match parse_body(&body) {
+        match parse_body(&app, &body) {
             Ok(value) => value,
             Err(response) => return response,
         }
@@ -2091,10 +2111,9 @@ async fn submit_op(
     Path(resource_type): Path<String>,
     headers: HeaderMap,
     uri: axum::http::Uri,
-    Query(params): Query<Vec<(String, String)>>,
     body: Bytes,
 ) -> Response {
-    let resource = match parse_body(&body) {
+    let resource = match parse_body(&app, &body) {
         Ok(value) => value,
         Err(response) => return response,
     };
@@ -2113,10 +2132,11 @@ async fn submit_op(
     .await
     {
         Ok(result) => resource_response(
+            &app,
             StatusCode::OK,
             result.value,
             None,
-            prefer_xml(&headers, &params),
+            prefers_xml(&headers, uri.query()),
         ),
         Err(err) => error_response(err),
     }
@@ -2125,7 +2145,7 @@ async fn submit_op(
 /// `POST [base]/ChargeItemDefinition/[id]/$apply`: the body is the operation's `Parameters`
 /// (`chargeItem`, and `account` if there is one). It reads a ChargeItem and an Account the path does
 /// not name, so the token needs to be able to read them, and it answers an Invoice that is not
-/// stored. The body is JSON: the XML that `parse_body` reads does not make these Parameters.
+/// stored.
 async fn apply_op(
     State(app): State<AppState>,
     Path((resource_type, id)): Path<(String, String)>,
@@ -2133,14 +2153,7 @@ async fn apply_op(
     uri: axum::http::Uri,
     body: Bytes,
 ) -> Response {
-    if body.first() == Some(&b'<') {
-        return outcome(
-            StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            "not-supported",
-            "$apply takes its Parameters as JSON; XML is not supported",
-        );
-    }
-    let resource = match parse_body(&body) {
+    let resource = match parse_body(&app, &body) {
         Ok(value) => value,
         Err(response) => return response,
     };
@@ -2171,9 +2184,7 @@ async fn apply_op(
 }
 
 /// `POST [base]/Patient/$match`: the body is the operation's `Parameters`, and what the engine makes
-/// of them (and refuses in them) is its answer. It reads, so a replica answers it itself. The body
-/// is JSON: the XML that `parse_body` can read does not make the Parameters this needs, and a
-/// request it answered with "resource is required" would send its sender looking in the wrong place.
+/// of them (and refuses in them) is its answer. It reads, so a replica answers it itself.
 async fn match_op(
     State(app): State<AppState>,
     Path(resource_type): Path<String>,
@@ -2181,13 +2192,6 @@ async fn match_op(
     RawQuery(query): RawQuery,
     body: Bytes,
 ) -> Response {
-    if body.first() == Some(&b'<') {
-        return outcome(
-            StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            "not-supported",
-            "$match takes its Parameters as JSON; XML is not supported",
-        );
-    }
     // The organization is the managingOrganization of the Patient sent. Ignoring it as a query
     // parameter would answer for every organization, which is what the sender did not ask for.
     let named_organization = query.as_deref().unwrap_or("").split('&').any(|pair| {
@@ -2215,7 +2219,7 @@ async fn match_op(
 }
 
 async fn terminology_op(app: AppState, resource_type: String, op: &str, body: Bytes) -> Response {
-    let args = match parse_body(&body) {
+    let args = match parse_body(&app, &body) {
         Ok(value) => value,
         Err(response) => return response,
     };
@@ -2241,6 +2245,7 @@ async fn read(
     State(app): State<AppState>,
     Path((resource_type, id)): Path<(String, String)>,
     headers: HeaderMap,
+    uri: axum::http::Uri,
     Query(params): Query<Vec<(String, String)>>,
 ) -> Response {
     if let Some(response) = archiver_read(&app, &resource_type) {
@@ -2266,10 +2271,11 @@ async fn read(
             binary_content(result.value)
         }
         Ok(result) => resource_response(
+            &app,
             StatusCode::OK,
             result.value,
             None,
-            prefer_xml(&headers, &params),
+            prefers_xml(&headers, uri.query()),
         ),
         Err(err) => error_response(err),
     }
@@ -2376,11 +2382,11 @@ async fn update(
     body: Bytes,
 ) -> Response {
     let (resource, raw) = match request_resource_or_raw(
+        &app,
         &resource_type,
         Some(&id),
         &headers,
         &body,
-        app.config.max_request_bytes,
         raw_binary(&app),
     ) {
         Ok(sent) => sent,
@@ -2402,10 +2408,11 @@ async fn update(
                 StatusCode::OK
             };
             resource_response(
+                &app,
                 status,
                 with_content(result, raw),
                 Some(location),
-                prefer_xml(&headers, &[]),
+                prefers_xml(&headers, uri.query()),
             )
         }
         Err(err) => error_response(err),
@@ -2449,7 +2456,7 @@ async fn search(
     if let Some(response) = authorize(&app, &headers, uri.query(), "GET", &resource_type, None) {
         return response;
     }
-    let xml = prefer_xml(&headers, &params);
+    let xml = prefers_xml(&headers, uri.query());
     let mut args = search_object(params);
     args.remove("access_token");
     limit_to_patient(&app, &headers, uri.query(), &mut args);
@@ -2464,7 +2471,7 @@ async fn search(
     )
     .await;
     let response = match outcome {
-        Ok(result) => note_handling(render(StatusCode::OK, result.value, xml), lenient),
+        Ok(result) => note_handling(render(&app, StatusCode::OK, result.value, xml), lenient),
         Err(err) => note_handling(error_response(err), lenient),
     };
     with_search_work(with_search_path(response, answered), work)
@@ -2529,6 +2536,8 @@ fn with_search_path(
 async fn instance_history(
     State(app): State<AppState>,
     Path((resource_type, id)): Path<(String, String)>,
+    headers: HeaderMap,
+    uri: axum::http::Uri,
     Query(params): Query<Vec<(String, String)>>,
 ) -> Response {
     if let Some(response) = archiver_read(&app, &resource_type) {
@@ -2536,24 +2545,15 @@ async fn instance_history(
     }
     let mut args = query_object(params);
     args.insert("id".into(), Value::String(id));
-    match execute(
-        &app.db,
-        &app.catalog,
-        &app.store,
-        &format!("{resource_type}/history"),
-        Value::Object(args),
-    )
-    .await
-    {
-        Ok(result) => fhir_json(StatusCode::OK, result.value),
-        Err(err) => error_response(err),
-    }
+    let path = format!("{resource_type}/history");
+    history(&app, &headers, &uri, &path, Value::Object(args)).await
 }
 
 async fn vread(
     State(app): State<AppState>,
     Path((resource_type, id, vid)): Path<(String, String, String)>,
     headers: HeaderMap,
+    uri: axum::http::Uri,
     Query(params): Query<Vec<(String, String)>>,
 ) -> Response {
     if let Some(response) = archiver_read(&app, &resource_type) {
@@ -2579,7 +2579,13 @@ async fn vread(
         Ok(result) if wants_binary_content(&resource_type, &headers, &params) => {
             binary_content(result.value)
         }
-        Ok(result) => resource_response(StatusCode::OK, result.value, None, false),
+        Ok(result) => resource_response(
+            &app,
+            StatusCode::OK,
+            result.value,
+            None,
+            prefers_xml(&headers, uri.query()),
+        ),
         Err(err) => error_response(err),
     }
 }
@@ -2613,24 +2619,26 @@ fn search_object(params: Vec<(String, String)>) -> serde_json::Map<String, Value
 async fn type_history(
     State(app): State<AppState>,
     Path(resource_type): Path<String>,
+    headers: HeaderMap,
+    uri: axum::http::Uri,
     Query(params): Query<Vec<(String, String)>>,
 ) -> Response {
     if let Some(response) = archiver_read(&app, &resource_type) {
         return response;
     }
-    run_read(
-        &app,
-        &format!("{resource_type}/history"),
-        Value::Object(query_object(params)),
-    )
-    .await
+    let args = Value::Object(query_object(params));
+    let path = format!("{resource_type}/history");
+    history(&app, &headers, &uri, &path, args).await
 }
 
 async fn system_history(
     State(app): State<AppState>,
+    headers: HeaderMap,
+    uri: axum::http::Uri,
     Query(params): Query<Vec<(String, String)>>,
 ) -> Response {
-    run_read(&app, "system/history", Value::Object(query_object(params))).await
+    let args = Value::Object(query_object(params));
+    history(&app, &headers, &uri, "system/history", args).await
 }
 
 /// The search of a conditional update or delete, as it was sent: the engine decodes it. A token in
@@ -2651,13 +2659,7 @@ async fn conditional_update(
     uri: axum::http::Uri,
     body: Bytes,
 ) -> Response {
-    let resource = match request_resource(
-        &resource_type,
-        None,
-        &headers,
-        &body,
-        app.config.max_request_bytes,
-    ) {
+    let resource = match request_resource(&app, &resource_type, None, &headers, &body) {
         Ok(value) => value,
         Err(response) => return response,
     };
@@ -2681,7 +2683,13 @@ async fn conditional_update(
             } else {
                 StatusCode::OK
             };
-            resource_response(status, result.value, None, false)
+            resource_response(
+                &app,
+                status,
+                result.value,
+                None,
+                prefers_xml(&headers, uri.query()),
+            )
         }
         Err(err) => error_response(err),
     }
@@ -2719,7 +2727,7 @@ async fn patch_op(
     uri: axum::http::Uri,
     body: Bytes,
 ) -> Response {
-    let patch = match parse_body(&body) {
+    let patch = match parse_body(&app, &body) {
         Ok(value) => value,
         Err(response) => return response,
     };
@@ -2737,10 +2745,11 @@ async fn patch_op(
     .await
     {
         Ok(result) => resource_response(
+            &app,
             StatusCode::OK,
             result.value,
             None,
-            prefer_xml(&headers, &[]),
+            prefers_xml(&headers, uri.query()),
         ),
         Err(err) => error_response(err),
     }
@@ -2929,7 +2938,13 @@ async fn compartment_search(
     let ((response, work), answered) = routed_search(
         &app,
         &headers,
-        counting_search(run_read(&app, &path, Value::Object(args))),
+        counting_search(read_as_asked(
+            &app,
+            &headers,
+            &uri,
+            &path,
+            Value::Object(args),
+        )),
     )
     .await;
     with_search_work(
@@ -2953,7 +2968,7 @@ async fn meta_post(
     Query(params): Query<Vec<(String, String)>>,
     body: Bytes,
 ) -> Response {
-    let resource = match parse_body(&body) {
+    let resource = match parse_body(&app, &body) {
         Ok(value) => value,
         Err(response) => return response,
     };
@@ -2982,7 +2997,7 @@ async fn validate_instance(
     let mut args = query_object(params);
     args.insert("id".into(), Value::String(id));
     if !body.is_empty() {
-        match parse_body(&body) {
+        match parse_body(&app, &body) {
             Ok(value) => {
                 args.insert("resource".into(), value);
             }
@@ -3064,7 +3079,7 @@ async fn health_cards_issue(
     if let Err(refused) = cards_refusal(key, &resource_type) {
         return fhir_json(refused.status(), refused.outcome());
     }
-    let parameters = match parse_body(&body) {
+    let parameters = match parse_body(&app, &body) {
         Ok(value) => value,
         Err(response) => return response,
     };
@@ -3268,7 +3283,7 @@ async fn summary_call(
         }
     }
     if !body.is_empty() {
-        match parse_body(&body) {
+        match parse_body(&app, &body) {
             Ok(value) => args["resource"] = value,
             Err(response) => return response,
         }
@@ -3514,6 +3529,47 @@ fn export_caller(
     }
 }
 
+/// [`run_read`], answered in XML when the request asks for that.
+async fn read_as_asked(
+    app: &AppState,
+    headers: &HeaderMap,
+    uri: &axum::http::Uri,
+    path: &str,
+    args: Value,
+) -> Response {
+    let xml = prefers_xml(headers, uri.query());
+    match execute(&app.db, &app.catalog, &app.store, path, args).await {
+        Ok(result) => render(app, StatusCode::OK, result.value, xml),
+        Err(err) => error_response(err),
+    }
+}
+
+/// A page of a history. When `_format` asks for XML, its links do too, so that whoever follows
+/// them gets the next page as this one.
+async fn history(
+    app: &AppState,
+    headers: &HeaderMap,
+    uri: &axum::http::Uri,
+    path: &str,
+    args: Value,
+) -> Response {
+    let xml = prefers_xml(headers, uri.query());
+    match execute(&app.db, &app.catalog, &app.store, path, args).await {
+        Ok(mut result) => {
+            let links = result.value.get_mut("link").and_then(Value::as_array_mut);
+            if let (true, Some(format)) = (xml, format_asked(uri.query())) {
+                for link in links.into_iter().flatten() {
+                    if let Some(Value::String(url)) = link.get_mut("url") {
+                        url.push_str(&format!("&_format={format}"));
+                    }
+                }
+            }
+            render(app, StatusCode::OK, result.value, xml)
+        }
+        Err(err) => error_response(err),
+    }
+}
+
 async fn run_read(app: &AppState, path: &str, args: Value) -> Response {
     match execute(&app.db, &app.catalog, &app.store, path, args).await {
         Ok(result) => fhir_json(StatusCode::OK, result.value),
@@ -3645,7 +3701,9 @@ fn authorize(
     crate::auth::check(app, headers, query, method, resource_type, "", patient)
 }
 
-fn parse_body(bytes: &[u8]) -> Result<Value, Response> {
+/// The resource in a body, sent as JSON or as XML. XML is known by its first character: a body
+/// that starts with `<` is not JSON.
+fn parse_body(app: &AppState, bytes: &[u8]) -> Result<Value, Response> {
     if bytes.is_empty() {
         return Err(outcome(
             StatusCode::BAD_REQUEST,
@@ -3653,10 +3711,16 @@ fn parse_body(bytes: &[u8]) -> Result<Value, Response> {
             "request body is required",
         ));
     }
-    if bytes.first() == Some(&b'<') {
-        let text = std::str::from_utf8(bytes).unwrap_or("");
-        return crate::xml::to_json(text)
-            .map_err(|err| outcome(StatusCode::BAD_REQUEST, "invalid", &err));
+    let start = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+    if start.trim_ascii_start().first() == Some(&b'<') {
+        let catalog = app.catalog.read().expect("catalog");
+        return std::str::from_utf8(start)
+            .map_err(|err| err.to_string())
+            .and_then(|text| crate::xml::to_json(text, catalog.schema()))
+            .map_err(|err| {
+                let message = format!("invalid XML: {err}");
+                outcome(StatusCode::BAD_REQUEST, "invalid", &message)
+            });
     }
     serde_json::from_slice(bytes).map_err(|err| {
         outcome(
@@ -3672,23 +3736,23 @@ fn parse_body(bytes: &[u8]) -> Result<Value, Response> {
 /// its `contentType`, and `X-Security-Context` is its `securityContext`. Anything else is the
 /// resource in JSON or XML.
 fn request_resource(
+    app: &AppState,
     resource_type: &str,
     id: Option<&str>,
     headers: &HeaderMap,
     body: &[u8],
-    limit: usize,
 ) -> Result<Value, Response> {
-    request_resource_or_raw(resource_type, id, headers, body, limit, None).map(|(value, _)| value)
+    request_resource_or_raw(app, resource_type, id, headers, body, None).map(|(value, _)| value)
 }
 
 /// [`request_resource`]; with `direct`, raw content over that many bytes is left out of the
 /// resource, and `true` says so: the commit takes it as it was sent (see [`raw_binary`]).
 fn request_resource_or_raw(
+    app: &AppState,
     resource_type: &str,
     id: Option<&str>,
     headers: &HeaderMap,
     body: &[u8],
-    limit: usize,
     direct: Option<usize>,
 ) -> Result<(Value, bool), Response> {
     let raw = (resource_type == "Binary")
@@ -3701,12 +3765,13 @@ fn request_resource_or_raw(
             !media.is_empty() && !is_fhir_media_type(&media)
         });
     let Some(content_type) = raw else {
-        return parse_body(body).map(|value| (value, false));
+        return parse_body(app, body).map(|value| (value, false));
     };
     // Stored as base64 it is a third larger. Content the server could not take back as the
     // resource (a `PUT` of what a read returned, a `/sync` mutation) is refused here, so that
     // whatever is created this way can also be sent again as JSON.
     const ROOM: usize = 1024;
+    let limit = app.config.max_request_bytes;
     let encoded = body.len().div_ceil(3) * 4;
     if encoded
         .saturating_add(content_type.len())
@@ -3952,14 +4017,7 @@ fn binary_response(value: &Value, body: axum::body::Body) -> Response {
     // HTML or SVG Binary would run its script with the reader's session, so content is never
     // sniffed into something else, runs in a sandbox with nothing allowed, and a type a browser
     // would render as a page is downloaded instead.
-    headers.insert(
-        header::X_CONTENT_TYPE_OPTIONS,
-        axum::http::HeaderValue::from_static("nosniff"),
-    );
-    headers.insert(
-        header::CONTENT_SECURITY_POLICY,
-        axum::http::HeaderValue::from_static("sandbox; default-src 'none'"),
-    );
+    run_nothing(headers);
     if renders_as_page(content_type.to_str().unwrap_or("")) {
         headers.insert(
             header::CONTENT_DISPOSITION,
@@ -3980,6 +4038,18 @@ fn binary_response(value: &Value, body: axum::body::Body) -> Response {
     response
 }
 
+/// Has a browser take the answer for the type it says it is, and run and load nothing in it.
+fn run_nothing(headers: &mut HeaderMap) {
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        axum::http::HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        axum::http::HeaderValue::from_static("sandbox; default-src 'none'"),
+    );
+}
+
 /// Whether a browser shown `content_type` would render it as a page that can run script.
 fn renders_as_page(content_type: &str) -> bool {
     let media = content_type
@@ -3998,13 +4068,20 @@ fn renders_as_page(content_type: &str) -> bool {
         || media == "application/pdf"
 }
 
-fn prefer_xml(headers: &HeaderMap, params: &[(String, String)]) -> bool {
-    // `_format` is there for clients that cannot set `Accept`, and wins over it.
-    if let Some((_, value)) = params.iter().find(|(key, _)| key == "_format") {
-        return value == "xml"
-            || value.contains("fhir+xml")
-            || value == "application/xml"
-            || value == "text/xml";
+/// The `_format` of a query, as it was sent.
+fn format_asked(query: Option<&str>) -> Option<&str> {
+    let mut pairs = query?.split('&').filter_map(|pair| pair.split_once('='));
+    pairs.find_map(|(name, value)| (name == "_format").then_some(value))
+}
+
+/// Whether a request asks for its answer in XML. `_format` is there for clients that cannot set
+/// `Accept`, and wins over it.
+pub(crate) fn prefers_xml(headers: &HeaderMap, query: Option<&str>) -> bool {
+    if let Some(value) = format_asked(query) {
+        // The `+` of `application/fhir+xml` is a space in a query, unless it is escaped.
+        let value = crate::auth::percent_decode(value).replace(' ', "+");
+        return value.contains("fhir+xml")
+            || matches!(value.as_str(), "xml" | "application/xml" | "text/xml");
     }
     headers
         .get(header::ACCEPT)
@@ -4018,27 +4095,90 @@ fn prefer_xml(headers: &HeaderMap, params: &[(String, String)]) -> bool {
         })
 }
 
-fn render(status: StatusCode, value: Value, xml: bool) -> Response {
-    if xml {
-        let text = crate::xml::from_json(&value);
-        return (
-            status,
-            [(header::CONTENT_TYPE, "application/fhir+xml")],
-            text,
-        )
-            .into_response();
+fn render(app: &AppState, status: StatusCode, value: Value, xml: bool) -> Response {
+    if !xml {
+        return fhir_json(status, value);
     }
-    fhir_json(status, value)
+    let text = {
+        let catalog = app.catalog.read().expect("catalog");
+        crate::xml::from_json(&value, catalog.schema())
+    };
+    let mut response = (status, text).into_response();
+    mark_as_xml(response.headers_mut());
+    response
+}
+
+/// Says that an answer is FHIR XML. A browser shows the narratives in one as the markup they are,
+/// so it is told to run nothing.
+fn mark_as_xml(headers: &mut HeaderMap) {
+    headers.insert(
+        header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static("application/fhir+xml"),
+    );
+    run_nothing(headers);
+}
+
+/// Writes errors in XML for whoever asks for XML. They are made in many places, and some before a
+/// handler runs (no token, too many requests, a body that is too large), so this is around them all.
+async fn errors_as_asked(
+    State(app): State<AppState>,
+    request: Request<Body>,
+    next: Next,
+) -> Response {
+    let xml = prefers_xml(request.headers(), request.uri().query());
+    let response = next.run(request).await;
+    error_as_asked(response, xml, Some(&app.catalog)).await
+}
+
+/// `response`, in XML when `xml` asks for that and it is an `OperationOutcome`. The catalog is that
+/// of the server that answers; what answers outside of every server has none.
+pub(crate) async fn error_as_asked(
+    response: Response,
+    xml: bool,
+    catalog: Option<&RwLock<Catalog>>,
+) -> Response {
+    let status = response.status();
+    let content_type = response.headers().get(header::CONTENT_TYPE);
+    let is_json = content_type.is_some_and(|it| {
+        [FHIR_JSON, "application/json"]
+            .iter()
+            .any(|json| it.as_bytes().starts_with(json.as_bytes()))
+    });
+    if !xml || !is_json || !(status.is_client_error() || status.is_server_error()) {
+        return response;
+    }
+    let (mut parts, body) = response.into_parts();
+    let bytes = axum::body::to_bytes(body, usize::MAX)
+        .await
+        .unwrap_or_default();
+    // Not the error of something else, such as OAuth, or the answer to a HEAD, which has no body.
+    let outcome = serde_json::from_slice::<Value>(&bytes)
+        .ok()
+        .filter(|value| value["resourceType"] == "OperationOutcome");
+    let Some(outcome) = outcome else {
+        return Response::from_parts(parts, Body::from(bytes));
+    };
+    let text = match catalog {
+        Some(catalog) => {
+            let catalog = catalog.read().expect("catalog");
+            crate::xml::from_json(&outcome, catalog.schema())
+        }
+        None => crate::xml::from_json(&outcome, &refhir_validate::Schema::from_definitions(&[])),
+    };
+    parts.headers.remove(header::CONTENT_LENGTH);
+    mark_as_xml(&mut parts.headers);
+    Response::from_parts(parts, Body::from(text))
 }
 
 fn resource_response(
+    app: &AppState,
     status: StatusCode,
     value: Value,
     location: Option<String>,
     xml: bool,
 ) -> Response {
     let etag = version_etag(&value);
-    let mut response = render(status, value, xml);
+    let mut response = render(app, status, value, xml);
     let headers = response.headers_mut();
     if let Some(location) = location.and_then(|value| value.parse().ok()) {
         headers.insert(header::LOCATION, location);
@@ -4049,17 +4189,14 @@ fn resource_response(
     response
 }
 
+const FHIR_JSON: &str = "application/fhir+json";
+
 pub fn fhir_json_public(status: StatusCode, value: Value) -> Response {
     fhir_json(status, value)
 }
 
 fn fhir_json(status: StatusCode, value: Value) -> Response {
-    (
-        status,
-        [(header::CONTENT_TYPE, "application/fhir+json")],
-        Json(value),
-    )
-        .into_response()
+    (status, [(header::CONTENT_TYPE, FHIR_JSON)], Json(value)).into_response()
 }
 
 pub(crate) fn error_response(err: RunError) -> Response {

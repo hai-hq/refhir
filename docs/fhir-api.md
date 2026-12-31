@@ -1,10 +1,10 @@
 # FHIR API
 
-ReFHIR serves FHIR R4 (4.0.1). Request and response bodies are `application/fhir+json`. A read
-can also come back as XML with `_format=xml` or `Accept: application/fhir+xml`. Errors are
-`OperationOutcome` resources with a 4xx or 5xx status. `GET /metadata` returns the
-CapabilityStatement. The server builds it from what is installed, so it is the authority on what
-this server supports.
+ReFHIR serves FHIR R4 (4.0.1). Request and response bodies are `application/fhir+json`. A request
+body can also be [XML](#xml), and so can the answer to a read, a search, a history, or a write. Errors
+are `OperationOutcome` resources with a 4xx or 5xx status.
+`GET /metadata` returns the CapabilityStatement. The server builds it from what is installed, so it
+is the authority on what this server supports.
 
 Resource types, search parameters, and profiles come from the FHIR packages the server has
 installed (see [Configuration](configuration.md#configuration-file)), not from a fixed list. With
@@ -332,6 +332,61 @@ notifications, and exports.
 
 Release 0.3.0 and earlier stored `38.60` as `38.6`. A resource that such a release stored stays as it
 is until it is written again, because the digits are gone.
+
+### XML
+
+A request can send its resource as FHIR XML, with `Content-Type: application/fhir+xml`: a create, an
+update, a Bundle, a FHIRPath Patch, or the `Parameters` of an operation. The server reads it as the
+same resource in JSON, and checks and stores that.
+
+Ask for an answer in XML with `Accept: application/fhir+xml` or with `_format=xml`. If a request has
+both, `_format` decides.
+
+- These answer in XML: a read, a read of a version, a search, a history, a create, an update, a patch,
+  a `batch` or `transaction` Bundle, `Claim/$submit`, and `GET /metadata`.
+- **An error is in XML too**, for every request, also when it is refused before it is read, for
+  example without a token.
+- Every other operation, such as `$everything` or `$validate`, answers in JSON.
+- A browser asks for XML in its `Accept`. To see JSON in one, add `_format=json`.
+
+```bash
+curl -X PUT http://localhost:8080/Observation/temp \
+  -H 'Content-Type: application/fhir+xml' \
+  -d '<Observation xmlns="http://hl7.org/fhir">
+        <id value="temp"/>
+        <status value="final"/>
+        <code><text value="Body temperature"/></code>
+        <valueQuantity><value value="38.60"/><unit value="Cel"/></valueQuantity>
+      </Observation>'
+```
+
+- **The installed definitions say what an element is.** XML does not say whether an element repeats, or
+  whether `12` is a number or a text. The server reads that from the StructureDefinition of the type.
+  A type that is not installed is a `400` that names it, also inside a Bundle or a `contained`. With
+  `hl7.fhir.r4.core`, every type of R4 is installed.
+- **It takes what JSON takes.** This includes extensions and ids on primitive values, contained
+  resources, and the resources of Bundle entries and `Parameters`. A [decimal](#decimals) keeps its
+  digits. A narrative is stored as it is written.
+- **What is not the XML of the resource is a `400`**, and nothing is written. The error gives the line
+  and the column. Examples are an element that the type does not have, a second `birthDate`, an empty
+  element, or an element in another namespace. A document with a DTD is refused, and so is one that
+  nests deeper than JSON may. `$validate` answers this `400` too, because there is no resource to
+  validate. The server does not check the order of the elements.
+- **Write a character as XML has it.** XML has no `&nbsp;`: write `&#160;`. A line break inside a
+  `value` is read as a space: write `&#10;`.
+- **An answer can be sent back.** It has the elements in the order of the StructureDefinition, and a
+  request that sends it stores the same resource. To change a resource, read it as XML, change that,
+  and send it. The next three points have the exceptions.
+- **A narrative is markup when it is one that FHIR allows.** Any other narrative, such as one with a
+  script or with `&nbsp;`, is written as text inside its `div`. An XML answer also tells a browser to
+  run and load nothing in it (`Content-Security-Policy: sandbox; default-src 'none'`).
+- **A type that is not installed does not stop an answer.** Its elements are written in the order that
+  JSON has them, because their right order is not known, and the server refuses it when it is sent
+  back as XML. With `hl7.fhir.r4.core` this does not happen. An `OperationOutcome` is always in the
+  right order.
+- **A character that XML does not have is written as U+FFFD**, the replacement character. These are
+  the control characters other than a tab and a line break.
+- **Some requests take JSON only**: `/sync`, GraphQL, and JSON Patch.
 
 ### Pages of a history
 
@@ -871,8 +926,7 @@ curl -s -X POST http://localhost:8080/ChargeItemDefinition/consultation/\$apply 
   no price.
 - **Not found.** An `[id]` that is not a definition is a `404`. A `chargeItem` or `account` that does not
   exist is a `422`: the request is well formed, and what it names is not there. A parameter that is
-  missing, is not a reference, or refers to a resource of another type is a `400`. The body is JSON: XML
-  is a `415`.
+  missing, is not a reference, or refers to a resource of another type is a `400`.
 - **Access.** With SMART, the token needs to be able to read the definition, the ChargeItem, and, if
   one is named, the Account. The operation writes nothing, so reading is enough. A token that is limited to one
   patient cannot use it, since it prices a ChargeItem the path does not name.
@@ -1130,8 +1184,7 @@ may leave it out, or name any organization.
 A Patient with nothing to look up matches nothing, and the Bundle is empty. That is a Patient with
 no identifier with a system and a value, and no name with a full birth date. More than 20,000
 Patients sharing an identifier or the birth date is a `422` (`too-costly`) rather than an answer
-that left some out. A resource with more than 50 identifiers, names, or telecoms is a `400`. The
-body is JSON: an XML body is a `415`.
+that left some out. A resource with more than 50 identifiers, names, or telecoms is a `400`.
 
 Only the store the request is made to is searched. The caller needs a scope that may search
 Patients (`user/Patient.read` or `user/Patient.rs`). A token limited to one patient is refused,
