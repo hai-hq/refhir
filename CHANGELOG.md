@@ -47,6 +47,10 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   `etag` as `If-Match` got a `412`.
 - **A `batch` sent over `/sync` with a token takes FHIRPath Patch.** A `PATCH` entry with a
   `Parameters` was refused, because its URL names another type. Over HTTP it was taken.
+- **A live search no longer keeps showing a resource that has left it.** When a resource left a
+  sorted live search while another write was on its way to storage, the server held the new result
+  back for a moment and could then forget to send it. The client kept the old result until the next
+  change to that search. The same could happen to a resource that was added or changed.
 - **A read in a `transaction` that also writes the resource says the right version.** When the
   body of the `PUT` had a `meta.versionId`, the `etag` of the read was the version before the write.
 - **A token that may only read can send a batch of reads.** With SMART on, or with
