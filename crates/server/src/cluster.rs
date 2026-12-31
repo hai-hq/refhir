@@ -205,6 +205,10 @@ pub(crate) async fn healthz(
             "publish_wait": stats.publish_wait_ns,
             "watermark": stats.watermark_ns,
         });
+        body["group_commit"] = json!({
+            "writes": stats.group_writes,
+            "commits": stats.group_commits,
+        });
         if let Some(limit) = app.db.commit_limit() {
             body["commit_limit"] = json!({
                 "max": limit.max(),

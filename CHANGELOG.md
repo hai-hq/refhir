@@ -29,6 +29,12 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   writes at once (`REFHIR_MAX_COMMITS_IN_PROGRESS`). The default is 32 for each database
   connection, so 256 with the default pool. Above the limit, a write gets `503` at once, with
   `Retry-After: 1`. See [Overload](deploy/production.md#overload).
+- **Commits that wait together are written together.** The committer writes waiting commits in
+  one SQL transaction (group commit). A write waits at most 1 ms for a group of 3. A group holds at
+  most 128 commits and 20,000 rows. Each commit still publishes in commit order.
+  `/healthz?verbose=1` shows `group_commit.writes` and `group_commit.commits`.
+- **Postgres writes several groups of commits at once,** up to half the connection pool. SQLite
+  keeps one write at a time on its one writer connection.
 - **The server refuses requests above a limit instead of running out of memory.** It answers at
   most `[server] max_requests_in_flight` requests at once (`REFHIR_MAX_REQUESTS_IN_FLIGHT`). The
   default is 8 for each database connection, so 64 with the default pool. Above the limit, a

@@ -159,9 +159,14 @@ a crate never depends on one above it.
    published, that wrote a key inside a read interval is a conflict. A conflict is retried by
    re-running the handler, which is safe because handlers only touch the `Transaction`. When the
    retries run out, the client gets a `503` with `Retry-After` and the issue code `transient`.
-3. A commit with no conflict is written to storage as documents and index rows in **one SQL
-   transaction**. Read-only transactions skip this step. If the process cannot tell whether the
-   write reached disk it exits rather than carry on with an unknown state.
+3. A commit with no conflict is written to storage as documents and index rows. Commits that wait
+   at the same time are written together, in **one SQL transaction for the group** (group
+   commit). A write waits at most 1 ms for a group of 3, and a group holds at most 128 commits
+   and 20,000 rows. When a group fails, each of its commits is written alone, so only a commit
+   that fails by itself fails. Postgres writes several groups at once, up to half the connection
+   pool. SQLite has one writer connection, so it writes one group at a time. Read-only
+   transactions skip this step. If the process cannot tell whether the write reached disk, it
+   exits rather than carry on with an unknown state.
 4. The committer then publishes: it appends the write log, advances the snapshot readers may use,
    and wakes the subscriptions whose read sets overlap what was written.
 5. A woken `/sync` query re-runs its FHIR operation and sends the client the new result. Because
