@@ -23,6 +23,19 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   versions it does include. A value set that names no version is read at the version of the code, as
   R4 has it. A client that sends a `coding` with a version that this server does not hold can now
   get an `OperationOutcome` where it got `result` true. See [Terminology](docs/fhir-api.md#terminology).
+- **`$validate-code` refuses a request with more than one of `code`, `coding` and
+  `codeableConcept`**, with `400`. R4 allows only one. The `code` was used, and the others were
+  ignored.
+- **`CodeSystem/$validate-code` reads the `system` of a `coding`.** When the request also named the
+  code system, a `coding` from another one was answered as if it were from the one named, so
+  `result` was true for a code that both have. It is now false, with a `message` that names the two.
+- **`CodeSystem/$subsumes` answers `404` for a code, a code system or a version that the server does
+  not hold.** It answered `not-subsumed`, or `equivalent` when the two codes were the same. R4 asks
+  for an error when the relationship cannot be determined.
+- **`ConceptMap/$translate` answers `result` true only when a match is a translation.** It was true
+  as well when the map lists the code only as `disjoint` or `unmatched`. The matches are still
+  listed. A request with both a `code` and a `coding` is refused with `400`, because R4 allows only
+  one.
 - **`$validate` and the check on a write judge a code at the version it comes with**, as
   `ValueSet/$validate-code` does. The `version` of a `Coding` was ignored. A record coded with an
   older version of a code system is now valid beside a newer one, where it was refused for a code
@@ -30,6 +43,14 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   version that a `required` binding does not include is an error. A version that is not installed
   refuses nothing that was accepted: it is a warning that the code cannot be checked. `memberOf` in
   a constraint, and `answerValueSet` in a form, read the `version` too. See
+  [Terminology](docs/fhir-api.md#terminology).
+- **A `CodeableConcept` under a `required` binding needs one coding from the value set**, as R4 has
+  it. Every coding was checked by itself, so a write was refused for a local code beside a standard
+  one. It is now refused only when none of its codings is in the value set. Where one is, nothing is
+  said of the others, under an `extensible` binding too, which gave a warning for each. A coding
+  that cannot be checked refuses nothing. **This can refuse a write that was accepted:** a concept
+  with no code, only `text`, is an error under a `required` binding, because R4 does not take text
+  in place of the code. `Condition.clinicalStatus` is one such element. See
   [Terminology](docs/fhir-api.md#terminology).
 - **A value set named by `url|version` is that version.** A binding, a constraint and a search lost
   the version, and a version that the server does not hold was answered by the one in use. Each
@@ -113,6 +134,15 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   expanded as before. No value set of R4 is composed in this way. A database that stores the
   expansion of one that excludes a value set has its expansions made again at the first start after
   the upgrade, once.
+- **`ValueSet/$validate-code` and `CodeSystem/$validate-code` take a `codeableConcept`.** The
+  documentation said so, and the request was refused with "code is required". The concept is valid
+  when one of its codings is, each judged at its own `version`. When none is, the `message` says why
+  for each. When none is and one cannot be judged, the answer is an `OperationOutcome`, as it is for
+  that `coding` by itself. See [Terminology](docs/fhir-api.md#terminology).
+- **`ConceptMap/$translate` takes a `codeableConcept`, and `CodeSystem/$subsumes` takes `codingA`
+  and `codingB`**, as R4 has them. They were refused with "code is required" and "codeA is
+  required". A concept is translated by each of its codings. Two codings are compared in the
+  version they come with, unless the request names one.
 - **A package keeps every version of a code system it holds.** Two versions of one CodeSystem in a
   package were stored under the same key, so only the first one read was kept, and a request that
   named the other was refused. Each is now stored under `url|version`, as one written through the

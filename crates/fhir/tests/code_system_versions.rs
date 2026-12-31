@@ -157,8 +157,8 @@ impl<P: Persistence + ConformanceStore + Clone + 'static> Host<P> {
         }
     }
 
-    /// What `ValueSet/$validate-code` answers, which is the same however the version is given:
-    /// as the `systemVersion`, or as that of a `coding`.
+    /// What `ValueSet/$validate-code` answers, which is the same however the code is given: with a
+    /// `systemVersion`, as a `coding`, or as a `codeableConcept` that has only that coding.
     fn check(&self, value_set: &str, version: Option<&str>, code: &str) -> (bool, String) {
         let mut plain = json!({"url": value_set, "system": CODES, "code": code});
         let mut coding = json!({"system": CODES, "code": code});
@@ -176,6 +176,10 @@ impl<P: Persistence + ConformanceStore + Clone + 'static> Host<P> {
         let [plain, coded] =
             [plain, parameters].map(|args| self.ask("ValueSet/$validate-code", args).unwrap());
         assert_eq!(plain, coded);
+        assert_eq!(
+            plain,
+            self.check_concept("ValueSet", value_set, json!([coding]))
+        );
         let result = plain["parameter"][0]["valueBoolean"].as_bool();
         let what = if result == Some(true) {
             "display"
@@ -186,6 +190,146 @@ impl<P: Persistence + ConformanceStore + Clone + 'static> Host<P> {
             result.unwrap_or_else(|| panic!("{value_set} {version:?} {code}: {plain}")),
             said(&plain, what),
         )
+    }
+
+    /// What `$validate-code` answers for a `codeableConcept` with these codings, which is the same
+    /// for a Parameters resource and for a plain body.
+    fn check_concept(&self, type_name: &str, url: &str, codings: Value) -> Value {
+        let concept = json!({"coding": codings, "text": "as written"});
+        let parameters = json!({
+            "resourceType": "Parameters",
+            "parameter": [
+                {"name": "url", "valueUri": url},
+                {"name": "codeableConcept", "valueCodeableConcept": concept}
+            ]
+        });
+        let plain = json!({"url": url, "codeableConcept": concept});
+        let [plain, parameters] = [plain, parameters].map(|args| {
+            self.ask(&format!("{type_name}/$validate-code"), args)
+                .unwrap()
+        });
+        assert_eq!(plain, parameters);
+        plain
+    }
+
+    /// A concept is valid when one of its codings is, each at its own version. When none is, and
+    /// one cannot be judged, there is no result to give.
+    fn answers_for_a_concept(&self) {
+        const LOCAL: &str = "http://example.org/local";
+        let coding =
+            |version: &str, code: &str| json!({"system": CODES, "version": version, "code": code});
+        let (old, new) = ("2026-01-05", "2026-11-23");
+        let local = json!({"system": LOCAL, "code": "a"});
+        let latest = json!({"system": CODES, "code": "b"});
+        let misnamed = json!({"system": CODES, "code": "a", "display": "Wrong"});
+        let answer = |result: bool, display: Option<&str>, message: Option<String>| {
+            let mut parameter = vec![json!({"name": "result", "valueBoolean": result})];
+            parameter.extend(display.map(|text| json!({"name": "display", "valueString": text})));
+            parameter.extend(message.map(|text| json!({"name": "message", "valueString": text})));
+            json!({"resourceType": "Parameters", "parameter": parameter})
+        };
+        let not_loaded = format!(
+            "code system {CODES} version 2025-01-01 is not loaded; installed: {old}, {new}"
+        );
+        let cannot_say = json!({
+            "resourceType": "OperationOutcome",
+            "issue": [{"severity": "warning", "code": "not-found", "diagnostics": not_loaded}]
+        });
+        let other_system = format!("the coding is from code system {LOCAL}, not {CODES}");
+        for (type_name, url, codings, expected) in [
+            // One is valid, wherever it stands. Nothing is said of one that is not.
+            (
+                "ValueSet",
+                OPEN,
+                json!([local, coding(old, "gone")]),
+                answer(true, Some("Gone"), None),
+            ),
+            (
+                "CodeSystem",
+                CODES,
+                json!([coding(old, "gone"), local]),
+                answer(true, Some("Gone"), None),
+            ),
+            // What is said of a valid one, and of one that cannot be judged, is a hint.
+            (
+                "ValueSet",
+                OPEN,
+                json!([misnamed, latest]),
+                answer(
+                    true,
+                    Some("New b"),
+                    Some(format!("{CODES}#a: display does not match New a")),
+                ),
+            ),
+            (
+                "ValueSet",
+                OPEN,
+                json!([coding("2025-01-01", "a"), latest]),
+                answer(
+                    true,
+                    Some("New b"),
+                    Some(format!("{CODES}|2025-01-01#a: {not_loaded}")),
+                ),
+            ),
+            // None is valid: why, for each.
+            (
+                "ValueSet",
+                PINNED,
+                json!([coding(old, "a"), local]),
+                answer(
+                    false,
+                    None,
+                    Some(format!(
+                        "{CODES}|{old}#a: the value set includes version {new} of code system \
+                         {CODES}, not version {old}; {LOCAL}#a: code is not in the value set"
+                    )),
+                ),
+            ),
+            (
+                "CodeSystem",
+                CODES,
+                json!([coding(new, "gone"), local]),
+                answer(
+                    false,
+                    None,
+                    Some(format!(
+                        "{CODES}|{new}#gone: code is not in the code system; \
+                         {LOCAL}#a: {other_system}"
+                    )),
+                ),
+            ),
+            // None is valid, and one or more cannot be judged. The same reason is given once.
+            (
+                "ValueSet",
+                OPEN,
+                json!([local, coding("2025-01-01", "a"), coding("2025-01-01", "b")]),
+                cannot_say.clone(),
+            ),
+            (
+                "CodeSystem",
+                CODES,
+                json!([coding("2025-01-01", "a"), local]),
+                cannot_say,
+            ),
+        ] {
+            let case = format!("{type_name} {url} {codings}");
+            assert_eq!(
+                self.check_concept(type_name, url, codings),
+                expected,
+                "{case}"
+            );
+        }
+        // The same code in another code system is not in this one, as a `coding` or in a concept.
+        let coded = self.ask(
+            "CodeSystem/$validate-code",
+            json!({"url": CODES, "coding": local}),
+        );
+        let coded = coded.unwrap();
+        assert_eq!(coded, answer(false, None, Some(other_system)));
+        assert_eq!(
+            coded,
+            self.check_concept("CodeSystem", CODES, json!([local]))
+        );
     }
 
     /// Write a record with this code, and say what the server says of the code: nothing, a warning,
@@ -444,6 +588,33 @@ impl<P: Persistence + ConformanceStore + Clone + 'static> Host<P> {
                 assert_eq!(checked["parameter"][0]["valueBoolean"], expected.is_ok());
             }
         }
+        // Two codings are compared in the version they come with, and not in two at once.
+        let compared = |a: (Option<&str>, &str), b: (Option<&str>, &str)| {
+            let coding = |(version, code): (Option<&str>, &str)| {
+                let mut coding = json!({"system": CODES, "code": code});
+                if let Some(version) = version {
+                    coding["version"] = json!(version);
+                }
+                coding
+            };
+            let args = json!({"system": CODES, "codingA": coding(a), "codingB": coding(b)});
+            self.ask("CodeSystem/$subsumes", args)
+        };
+        let (old, new) = (Some("2026-01-05"), Some("2026-11-23"));
+        for (a, b) in [((old, "a"), (old, "gone")), ((old, "gone"), (None, "a"))] {
+            let answer = compared(a, b).unwrap();
+            assert_eq!(answer["parameter"][0]["valueCode"], "not-subsumed");
+        }
+        match compared((None, "a"), (None, "gone")) {
+            Err(RunError::Fhir(FhirError::NotFound(why))) => {
+                assert_eq!(why, format!("code gone is not in {CODES}|2026-11-23"));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(
+            compared((old, "a"), (new, "a")),
+            Err(RunError::Fhir(FhirError::Invalid(_)))
+        ));
         let valid = |display: &str| (true, display.to_string());
         let not_in = |why: &str| (false, why.to_string());
         for (value_set, version, code, expected) in [
@@ -531,6 +702,7 @@ where
     let host = Host::new(store);
     host.install(&package(&scratch, "1.0.0", &[]));
     host.answers_for_both();
+    host.answers_for_a_concept();
     host.records_are_held_to_their_versions(true);
     host.answers_for_the_version_of_a_value_set();
     host.searches_by_the_version_of_a_code();

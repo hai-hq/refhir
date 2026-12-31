@@ -750,6 +750,9 @@ impl State<'_> {
         }
     }
 
+    /// R4 (terminologies.html, "Binding Strengths") asks a `CodeableConcept` for one coding from
+    /// the value set, and lets others stand beside it: a hospital's own code beside the standard
+    /// one. A `Coding` or a `code` is the only one there is, so the same rule judges it.
     fn binding(&self, element: &ElementDef, value: &Json, type_code: Option<&str>) {
         let Some(binding) = &element.binding else {
             return;
@@ -757,6 +760,7 @@ impl State<'_> {
         if !binding.is_checked() {
             return;
         }
+        let required = binding.strength == "required";
         let judged: Vec<(BoundCode, Judgement)> = bound_codes(value, type_code.unwrap_or(""))
             .into_iter()
             .map(|bound| {
@@ -769,23 +773,52 @@ impl State<'_> {
                 (bound, judgement)
             })
             .collect();
-        let one_is_in = judged
+        // `text` is "not an acceptable substitute for the required code". An `extensible` binding
+        // allows it alone, where no code applies, which only a person can tell.
+        if judged.is_empty() {
+            if required && type_code == Some("CodeableConcept") && value.is_object() {
+                self.issue(
+                    Severity::Error,
+                    "required",
+                    format!(
+                        "{} requires a code from {}",
+                        element.path, binding.value_set
+                    ),
+                    &element.path,
+                );
+            }
+            return;
+        }
+        let inactive = |described: &Option<CodeDescription>| {
+            required && described.as_ref().is_some_and(|code| code.inactive)
+        };
+        let met = judged.iter().any(
+            |(_, judgement)| matches!(judgement, Judgement::In(described) if !inactive(described)),
+        );
+        // One that cannot be judged may be the one that is asked for.
+        let unsure = judged
             .iter()
-            .any(|(_, judgement)| matches!(judgement, Judgement::In(_)));
+            .any(|(_, judgement)| matches!(judgement, Judgement::Unknown(_)));
+        let severity = if required && !met && !unsure {
+            Severity::Error
+        } else {
+            Severity::Warning
+        };
         for (bound, judgement) in &judged {
             match judgement {
                 Judgement::In(described) => {
-                    self.bound_concept(element, &binding.strength, bound, described.as_ref());
+                    if inactive(described) {
+                        self.issue(
+                            severity,
+                            "code-invalid",
+                            format!("{} code {} is inactive", element.path, bound.code),
+                            &element.path,
+                        );
+                    }
+                    self.bound_display(element, bound, described.as_ref());
                 }
+                Judgement::Out(_) if met => {}
                 Judgement::Out(why) => {
-                    // A CodeableConcept needs one coding from the value set. A second one that
-                    // says the same in another version of the system is no reason to refuse it.
-                    let severity = if binding.strength != "required" || (why.is_some() && one_is_in)
-                    {
-                        Severity::Warning
-                    } else {
-                        Severity::Error
-                    };
                     let why = why.as_ref().map_or(String::new(), |why| format!(": {why}"));
                     self.issue(
                         severity,
@@ -807,25 +840,14 @@ impl State<'_> {
         }
     }
 
-    fn bound_concept(
+    fn bound_display(
         &self,
         element: &ElementDef,
-        strength: &str,
         bound: &BoundCode,
         described: Option<&CodeDescription>,
     ) {
-        let Some(described) = described else {
-            return;
-        };
-        if described.inactive && strength == "required" {
-            self.issue(
-                Severity::Error,
-                "code-invalid",
-                format!("{} code {} is inactive", element.path, bound.code),
-                &element.path,
-            );
-        }
-        if let (Some(given), Some(expected)) = (&bound.display, &described.display) {
+        let expected = described.and_then(|described| described.display.as_ref());
+        if let (Some(given), Some(expected)) = (&bound.display, expected) {
             if given != expected {
                 self.issue(
                     Severity::Warning,

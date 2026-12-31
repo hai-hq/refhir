@@ -2433,6 +2433,21 @@ async fn terminology_operations_answer_at_the_instance_too() {
     )
     .await;
     assert_eq!(unknown.body["parameter"][0]["valueBoolean"], false);
+    let coding = |code: &str| json!({"system": system, "code": code});
+    let concept = json!({"resourceType": "Parameters", "parameter": [
+        {"name": "codeableConcept",
+         "valueCodeableConcept": {"coding": [coding("unicorn"), coding("dog")]}}
+    ]});
+    for (type_name, id, operation) in [
+        ("ValueSet", &value_set, "$validate-code"),
+        ("CodeSystem", &code_system, "$validate-code"),
+        ("ConceptMap", &concept_map, "$translate"),
+    ] {
+        let path = instance(type_name, id, operation);
+        let checked = send(&app, "POST", &path, Some(concept.clone()), None).await;
+        assert_eq!(checked.status, StatusCode::OK, "{}", checked.body);
+        assert_eq!(checked.body["parameter"][0]["valueBoolean"], true);
+    }
     let in_system = send(
         &app,
         "GET",
@@ -2472,6 +2487,11 @@ async fn terminology_operations_answer_at_the_instance_too() {
     .await;
     assert_eq!(subsumed.status, StatusCode::OK, "{}", subsumed.body);
     assert_eq!(subsumed.body["parameter"][0]["valueCode"], "subsumes");
+    let codings = json!({"codingA": coding("dog"), "codingB": coding("mammal")});
+    let path = instance("CodeSystem", &code_system, "$subsumes");
+    let subsumed = send(&app, "POST", &path, Some(codings), None).await;
+    assert_eq!(subsumed.status, StatusCode::OK, "{}", subsumed.body);
+    assert_eq!(subsumed.body["parameter"][0]["valueCode"], "subsumed-by");
     let translated = send(
         &app,
         "GET",
