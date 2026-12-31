@@ -166,6 +166,27 @@ impl Value<'_> {
         }
     }
 
+    /// The same value, pointing into the JSON of this one.
+    pub fn borrowed(&self) -> Value<'_> {
+        match self {
+            Self::Node {
+                json,
+                fhir_type,
+                path,
+                extensions,
+            } => Value::Node {
+                json: Cow::Borrowed(json.as_ref()),
+                fhir_type: fhir_type.clone(),
+                path: path.clone(),
+                extensions: extensions
+                    .iter()
+                    .map(|item| Cow::Borrowed(item.as_ref()))
+                    .collect(),
+            },
+            other => other.clone().into_owned(),
+        }
+    }
+
     /// The same value, holding its own JSON, so it can outlive the resource it was read from.
     pub fn into_owned(self) -> Value<'static> {
         match self {

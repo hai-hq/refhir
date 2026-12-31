@@ -8,11 +8,14 @@ mod adaptive;
 mod assemble;
 mod behavior;
 mod chart;
+mod element;
 mod evalexpr;
 mod ext;
 mod extract;
 mod items;
 mod populate;
+mod repetition;
+mod template;
 mod validate;
 
 use serde_json::{json, Value as Json};

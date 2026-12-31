@@ -151,6 +151,14 @@ pub fn expression_of(ext: &Json) -> Option<(&str, &str)> {
     Some((language, text))
 }
 
+/// The expression of an `$extract` extension or of a part of one. SDC has most as a string of
+/// FHIRPath and the others as an `Expression`; either is taken for any of them.
+pub fn fhirpath_of(ext: &Json) -> Option<(&str, &str)> {
+    let text = value_of(ext).and_then(|value| value.as_str());
+    text.map(|text| ("text/fhirpath", text))
+        .or_else(|| expression_of(ext))
+}
+
 pub fn expression_name(ext: &Json) -> Option<String> {
     nested(ext, "name")
         .and_then(value_of)

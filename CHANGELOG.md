@@ -28,6 +28,8 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   result is checked as an update is. A `HEAD` answers the status and the `etag` with no resource.
 - **An entry of a `batch` says its `etag`** when it answers a resource, as an entry of a
   `transaction` did.
+- **FHIRPath has `join()`**, which makes one string of a collection, as in
+  `name.given.join(' ')`.
 - **`ValueSet/$expand` and `ValueSet/$validate-code` take `valueSetVersion`.** It was ignored. It
   means the same as `url|version`, and a `url` that names another version is refused.
 
@@ -74,6 +76,39 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   none of it runs. This changes one thing for a token that was let in before, one that may create
   every type but not read them all: a request with a field it may not run answered the others, and
   is now refused whole. See [GraphQL](docs/smart.md#graphql).
+- **`QuestionnaireResponse/$extract` gives a resource for each entry of a repeating group.** Two
+  entries in a group of medicines with a `definitionExtract` came back as one MedicationStatement
+  with both names in one element, which is not valid FHIR. Now each repetition gives its own
+  resource, filled from that repetition alone, as SDC says. The same holds for `templateExtract`,
+  which took only the first entry, and for the answers to a repeating question that extracts.
+  Groups that extract the same type no longer mix, and a value named for one type is no longer
+  written into a resource of another.
+- **The resources that `$extract` gives can refer to each other.** An id from `extractAllocateId` is
+  now a `urn:uuid:`, so the server resolves it when the Bundle is written. One on the Questionnaire
+  is the same for the whole Bundle, and one on a repeating item is new for each repetition. The
+  `fullUrl` of a `definitionExtract` or a `templateExtract` is read as the FHIRPath string that SDC
+  defines, and before it was ignored. Every entry they give has a `fullUrl` of its own.
+- **`$extract` writes each value as the type of its element.** The answer to a choice question went
+  into a `code` such as `Patient.gender` as a whole Coding, which is not valid FHIR. Now the code is
+  written there, a CodeableConcept where the element is one, and the display where it is a string. An
+  option with no code writes no code. A number becomes a Quantity, a dateTime a date, and an id from
+  `extractAllocateId` a Reference, where the element needs that. A value that has no such form stays
+  as it is.
+- **A `definition` can name a choice element in each way that SDC does.** `Observation.value` and
+  `Observation.value[x]` take the type of the answer, and `Observation.value[x]:valueQuantity.value`
+  is the same as `Observation.valueQuantity.value`. Before, these were written as members with those
+  names.
+- **A group with a `definition` gives a new element for each repetition.** Two entries in a group of
+  names with `Patient.name` could end up in one HumanName, with the given names of both.
+- **The `fixed-value` of a `definitionExtractValue` is written.** It was ignored.
+- **`ifNoneExist`, `ifMatch`, `ifNoneMatch` and `ifModifiedSince` of an extraction go into the entry's
+  `request`**, and the `resourceId` of a `templateExtract` is the id of the resource, which makes the
+  entry a `PUT`. They were ignored, so a form that was sent twice created its patient twice.
+- **Templates are filled as SDC says.** The FHIRPath string of a `templateExtractContext` or a
+  `templateExtractValue` is evaluated, where only an `Expression` was. An element with a context is
+  repeated for each result, or removed when there is none, and what is inside it starts from that
+  result. The value of a primitive replaces the one in the template, and no longer stays in `_text`.
+  All the results of a value are written where the template has an array.
 - **An `include.valueSet` that names a version is that version.** `url|version` in an include or an
   exclude was read as the version in use, unless its own package held the one named beside it. It is
   now the version named, from any installed package. When none holds it, the value set cannot be
@@ -153,6 +188,19 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
 
 ### Changed
 
+- **An expression in `definitionExtractValue` starts from the item it is on**, as SDC says, and not
+  from the whole response. `%resource` is the whole response, in a template too, where it was the
+  item. A form whose expression on an item reads another part of the response must now say so: write
+  `%resource.item.where(linkId='date').answer.value` for `item.where(linkId='date').answer.value`.
+  An expression can also read `%questionnaire` and `%qitem`.
+- **An expression inside a `templateExtractContext` starts from the result of that context**, as SDC
+  says, and not from the item. In a context of `item.where(linkId='phone')`, write `answer.value`
+  for `item.where(linkId='phone').answer.value`, or give the context a `name` and use that.
+- **The templates of one `$extract` make at most 100,000 elements.** One that makes more is refused.
+- **`$extract` gives nothing for an item that has no answer.** A group that extracts gave an empty
+  resource when nobody filled it in, and a value set by an extension on a question was written
+  without its answer. An extraction on the Questionnaire itself always gives a resource, and the
+  values set there are now written.
 - **A request waits at most 5 seconds for a database connection.** The default of
   `REFHIR_DB_CHECKOUT_TIMEOUT` was 30 seconds. After the wait, the request gets `503` with
   `Retry-After: 1`.
