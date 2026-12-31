@@ -309,7 +309,9 @@ func (b *bench) knee(ctx context.Context, name, workload string, params map[stri
 	if failed == 0 {
 		c.Notes = append(c.Notes, fmt.Sprintf("the server held every rate up to %.0f/s, so the knee is higher", held))
 	}
-	b.r.Cells = append(b.r.Cells, c)
+	if err := b.add(ctx, c); err != nil {
+		return nil, err
+	}
 	fmt.Printf("%-22s #%d  knee %.0f/s\n", name, b.repeat, held)
 	return c, nil
 }
@@ -381,7 +383,9 @@ func (b *bench) exportCell(ctx context.Context, name, kickoff string) (*run.Cell
 	c.Metrics["total_s"], c.Metrics["build_s"] = took.Seconds(), built.Seconds()
 	c.Metrics["resources"], c.Metrics["megabytes"] = float64(got.lines), float64(got.size)/1e6
 	c.Metrics["resources_per_s"], c.Metrics["megabytes_per_s"] = float64(got.lines)/took.Seconds(), float64(got.size)/1e6/took.Seconds()
-	b.r.Cells = append(b.r.Cells, c)
+	if err := b.add(ctx, c); err != nil {
+		return nil, got, err
+	}
 	fmt.Printf("%-22s #%d  %d resources, %.0f/s, %.1f MB/s\n", name, b.repeat, got.lines, c.Metrics["resources_per_s"], c.Metrics["megabytes_per_s"])
 	return c, got, nil
 }
@@ -450,6 +454,12 @@ func (o *options) ingest(ctx context.Context) error {
 		return err
 	}
 	defer func() { b.t.Close() }()
+	return b.stopped(b.ingest(ctx))
+}
+
+func (b *bench) ingest(ctx context.Context) error {
+	o := b.options
+	var err error
 	first := true
 	for b.repeat = 1; b.repeat <= o.Repeats; b.repeat++ {
 		for _, threads := range o.threads {
@@ -498,7 +508,9 @@ func (o *options) ingest(ctx context.Context) error {
 			for _, r := range loaded.Refusals {
 				c.Notes = append(c.Notes, fmt.Sprintf("refused %d Bundles: %s", r.Bundles, r.Reason))
 			}
-			b.r.Cells = append(b.r.Cells, c)
+			if err := b.add(ctx, c); err != nil {
+				return err
+			}
 			fmt.Printf("%-22s #%d  %.0f resources/s in %.1f s, database %.0f MB, %d Bundles refused\n", c.Name, b.repeat, c.Metrics["resources_per_s"], loaded.Seconds, float64(after)/1e6, failed.Load())
 		}
 	}

@@ -652,6 +652,12 @@ pub trait Persistence: PersistenceReader {
         self.write(documents, indexes, ConflictStrategy::Error)
     }
 
+    /// Makes the index rows that a bulk load wrote for `index_ids` readable, or for every index
+    /// with `None`. Until then a backend may hold them apart. Call it before such a read.
+    fn reveal_bulk_rows(&self, _index_ids: Option<&[IndexId]>) -> Result<(), PersistError> {
+        Ok(())
+    }
+
     /// Ends a bulk load: makes what it wrote durable and puts the connection back as it was.
     fn end_bulk_load(&self) -> Result<(), PersistError> {
         Ok(())

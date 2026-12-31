@@ -126,6 +126,19 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   back when a version of the package that this release has not stored yet is installed. On a database
   that tenants share, the first tenant to install a package after the upgrade stores a new shared
   copy of it.
+- **A link host sweeps a Postgres schema without waiting for hosts on other schemas.** The lock that
+  lets one copy of the host sweep at a time held for the whole database. A host on another schema of
+  that database then skipped its sweep, and kept the files of expired links. The lock now names the
+  schema.
+- **A benchmark run stops when the server stops.** After a cell with requests that got no answer,
+  `rest`, `sync`, `feed`, and `replay` check the server with hostd and `/readyz`. If it is down, the
+  cell gets a `problem` in `run.json`, and the run stops. Before, every later cell recorded refused
+  connections as results.
+- **A stopped benchmark run keeps its cells.** The harness writes `run.json` after each cell, through
+  a temporary file and a rename. The file says `"unfinished": true` until the last cell.
+- **Benchmark results folders name their setup.** A folder is `<date>-<suite>-<setup>-<commit>`,
+  with the backend when the setup does not name it. `s3.sh results` refuses a key that holds the
+  `run.json` of another run.
 
 ### Changed
 
@@ -134,6 +147,12 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   `Retry-After: 1`.
 - **Work stops when its client goes away.** A request whose client closed the connection stops
   at its next wait for a database connection, or before its next retry of a conflicting write.
+- **`refhir import` into SQLite keeps its rate as the database grows.** The import holds the
+  search index rows in a file beside the database, `<database>-bulk`, in the order they arrive.
+  At the end, it sorts them and writes them to the index in key order, then removes the file. It
+  moves the rows of an index earlier if the import reads that index. Before, each commit wrote
+  pages all over the index, and a large import was limited by the write IOPS of the disk. During
+  the import, the disk needs room for the held rows, about the size of the index.
 - **`CodeSystem/$lookup` of an unknown code answers `404`.** It answered `200` with an
   `OperationOutcome` as the body, so a client that read only the status took it for a concept. An
   unknown code system, or a version of one that is not installed, answers `404` too, and the
