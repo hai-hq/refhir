@@ -62,9 +62,30 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   none of it runs. This changes one thing for a token that was let in before, one that may create
   every type but not read them all: a request with a field it may not run answered the others, and
   is now refused whole. See [GraphQL](docs/smart.md#graphql).
+- **`QuestionnaireResponse/$extract` gives a resource for each entry of a repeating group.** Two
+  entries in a group of medicines with a `definitionExtract` came back as one MedicationStatement
+  with both names in one element, which is not valid FHIR. Now each repetition gives its own
+  resource, filled from that repetition alone, as SDC says. The same holds for `templateExtract`,
+  which took only the first entry, and for the answers to a repeating question that extracts.
+  Groups that extract the same type no longer mix, and a value named for one type is no longer
+  written into a resource of another.
+- **The resources that `$extract` gives can refer to each other.** An id from `extractAllocateId` is
+  now a `urn:uuid:`, so the server resolves it when the Bundle is written. One on the Questionnaire
+  is the same for the whole Bundle, and one on a repeating item is new for each repetition. The
+  `fullUrl` of a `definitionExtract` or a `templateExtract` is read as the FHIRPath string that SDC
+  defines, and before it was ignored. Every entry they give has a `fullUrl` of its own.
 
 ### Changed
 
+- **An expression in `definitionExtractValue` starts from the item it is on**, as SDC says, and not
+  from the whole response. `%resource` is the whole response, in a template too, where it was the
+  item. A form whose expression on an item reads another part of the response must now say so: write
+  `%resource.item.where(linkId='date').answer.value` for `item.where(linkId='date').answer.value`.
+  An expression can also read `%questionnaire` and `%qitem`.
+- **`$extract` gives nothing for an item that has no answer.** A group that extracts gave an empty
+  resource when nobody filled it in, and a value set by an extension on a question was written
+  without its answer. An extraction on the Questionnaire itself always gives a resource, and the
+  values set there are now written.
 - **A `transaction` that writes one resource twice is a `400`**, and nothing is written, as FHIR R4
   says. This holds for any two of `DELETE`, `POST`, `PUT` and `PATCH`, and for the resource that a
   conditional update or delete finds. Before, the entry that ran last won. Send one entry for each

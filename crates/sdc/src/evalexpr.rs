@@ -5,15 +5,48 @@ use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
 use refhir_cql::{run, DataSource};
-use refhir_fhirpath::{evaluate, parse, EmptyHost, Error, Host, Value};
+use refhir_fhirpath::{evaluate_at, parse, EmptyHost, Error, Host, Value};
 use serde_json::{json, Value as Json};
 
 use crate::chart::Chart;
 use crate::ext::{expression_name, expression_of, value_of, LIBRARY};
 
+/// Where an expression is evaluated.
+#[derive(Clone, Copy)]
+pub struct Focus<'a> {
+    /// The node it starts from, `%context`.
+    pub node: &'a Json,
+    /// The element path of `node`; empty when it is a resource.
+    pub path: &'a str,
+    /// `%resource`: `node`, or the resource it is in.
+    pub resource: &'a Json,
+    /// The form the expression is in, when no variable names it.
+    pub form: Option<Form<'a>>,
+}
+
+impl<'a> Focus<'a> {
+    pub fn resource(resource: &'a Json) -> Self {
+        Self {
+            node: resource,
+            path: "",
+            resource,
+            form: None,
+        }
+    }
+}
+
+/// `%questionnaire`, and `%qitem` for an expression on an item. They are copied only when an
+/// expression reads them.
+#[derive(Clone, Copy)]
+pub struct Form<'a> {
+    pub questionnaire: &'a Json,
+    pub item: Option<&'a Json>,
+}
+
 pub struct ChartHost<'a> {
     pub chart: RefCell<&'a mut dyn Chart>,
     pub vars: BTreeMap<String, Vec<Value<'static>>>,
+    pub form: Option<Form<'a>>,
 }
 
 impl Host for ChartHost<'_> {
@@ -34,7 +67,24 @@ impl Host for ChartHost<'_> {
     }
 
     fn lookup_variable(&self, name: &str) -> Result<Option<Vec<Value<'static>>>, Error> {
-        Ok(self.vars.get(name).cloned())
+        if let Some(values) = self.vars.get(name) {
+            return Ok(Some(values.clone()));
+        }
+        let Some(form) = self.form else {
+            return Ok(None);
+        };
+        Ok(match name {
+            "questionnaire" => Some(vec![json_value(form.questionnaire)]),
+            "qitem" => form.item.map(|item| {
+                vec![Value::Node {
+                    json: std::borrow::Cow::Owned(item.clone()),
+                    path: "Questionnaire.item".into(),
+                    fhir_type: Some("BackboneElement".into()),
+                    extensions: Vec::new(),
+                }]
+            }),
+            _ => None,
+        })
     }
 
     fn now(&self) -> refhir_fhirpath::Temporal {
@@ -102,7 +152,18 @@ pub fn eval_text(
     root: &Json,
     vars: &BTreeMap<String, Vec<Value<'static>>>,
 ) -> Result<Vec<Json>, String> {
-    let expression = substitute(chart, expression, root, vars)?;
+    eval_at(chart, language, expression, Focus::resource(root), vars)
+}
+
+/// Like [`eval_text`], with a node inside a resource as the context.
+pub fn eval_at(
+    chart: &mut dyn Chart,
+    language: &str,
+    expression: &str,
+    focus: Focus,
+    vars: &BTreeMap<String, Vec<Value<'static>>>,
+) -> Result<Vec<Json>, String> {
+    let expression = substitute(chart, expression, focus, vars)?;
     if is_query(&expression) {
         return run_query(chart, &expression);
     }
@@ -121,15 +182,25 @@ pub fn eval_text(
             chart: &RefCell::new(chart),
         };
         // The RefCell above borrows chart for the whole call. `run` only uses data.
-        return run(&expression, "", root, &params, &mut source);
+        return run(&expression, "", focus.node, &params, &mut source);
     }
     let model = chart.path_model();
     let host = ChartHost {
         chart: RefCell::new(chart),
         vars: vars.clone(),
+        form: focus.form,
     };
     let expr = parse(&expression).map_err(|err| err.to_string())?;
-    let values = evaluate(&expr, root, &model, &host).map_err(|err| err.to_string())?;
+    let values = evaluate_at(
+        &expr,
+        focus.node,
+        focus.path,
+        focus.resource,
+        focus.resource,
+        &model,
+        &host,
+    )
+    .map_err(|err| err.to_string())?;
     // An answer is a value: an element that is there without one gives none.
     Ok(values
         .iter()
@@ -302,7 +373,7 @@ fn newer(left: &Json, right: &Json) -> Ordering {
 fn substitute(
     chart: &mut dyn Chart,
     expression: &str,
-    root: &Json,
+    focus: Focus,
     vars: &BTreeMap<String, Vec<Value<'static>>>,
 ) -> Result<String, String> {
     let mut out = String::new();
@@ -317,9 +388,19 @@ fn substitute(
         let host = ChartHost {
             chart: RefCell::new(chart),
             vars: vars.clone(),
+            form: focus.form,
         };
         let expr = parse(inner).map_err(|err| err.to_string())?;
-        let values = evaluate(&expr, root, &model, &host).unwrap_or_default();
+        let values = evaluate_at(
+            &expr,
+            focus.node,
+            focus.path,
+            focus.resource,
+            focus.resource,
+            &model,
+            &host,
+        )
+        .unwrap_or_default();
         if let Some(first) = values.iter().find(|value| !value.lacks_value()) {
             out.push_str(
                 &value_json(first)

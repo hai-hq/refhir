@@ -4939,6 +4939,163 @@ fn sdc_resolves_versioned_canonicals_and_extracts_repeating_elements() {
     assert_eq!(found["total"], 1, "{found}");
 }
 
+/// SDC definition-based `$extract` on the R4 definitions: a repeating group with a
+/// `definitionExtract` gives a resource for each entry, filled from that entry alone, and all of
+/// them refer to the Patient of the page through an id allocated at the root. The Bundle can be
+/// written as it is.
+#[test]
+fn sdc_extracts_a_resource_for_each_entry_of_a_repeating_group() {
+    let harness = empty();
+    install_package_dir(&harness.store, &harness.db, &harness.catalog, r4_dir()).unwrap();
+    install_package_dir(&harness.store, &harness.db, &harness.catalog, sdc_dir()).unwrap();
+    let url = "https://forms.example.org/Questionnaire/paper-page";
+    let sdc = |name: &str| {
+        format!("http://hl7.org/fhir/uv/sdc/StructureDefinition/sdc-questionnaire-{name}")
+    };
+    let element = |path: &str| {
+        let type_name = path.split('.').next().unwrap();
+        format!("http://hl7.org/fhir/StructureDefinition/{type_name}#{path}")
+    };
+    let extracts = |type_name: &str| {
+        json!({"url": sdc("definitionExtract"), "extension": [
+            {"url": "definition",
+             "valueCanonical": format!("http://hl7.org/fhir/StructureDefinition/{type_name}")}
+        ]})
+    };
+    let sets = |path: &str, expression: &str| {
+        json!({"url": sdc("definitionExtractValue"), "extension": [
+            {"url": "definition", "valueUri": element(path)},
+            {"url": "expression",
+             "valueExpression": {"language": "text/fhirpath", "expression": expression}}
+        ]})
+    };
+    let mut patient = extracts("Patient");
+    patient["extension"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"url": "fullUrl", "valueString": "%patientId"}));
+    let page_date = "%resource.item.where(linkId='page-date').answer.value";
+    apply(
+        &harness,
+        "Questionnaire/create",
+        json!({"resource": {
+            "resourceType": "Questionnaire",
+            "url": url,
+            "status": "active",
+            "extension": [{"url": sdc("extractAllocateId"), "valueString": "patientId"}],
+            "item": [
+                {"linkId": "page-date", "type": "date"},
+                {"linkId": "who", "type": "group", "extension": [patient], "item": [
+                    {"linkId": "family", "type": "string", "definition": element("Patient.name.family")}
+                ]},
+                {"linkId": "medicines", "type": "group", "repeats": true,
+                 "extension": [
+                     extracts("MedicationStatement"),
+                     sets("MedicationStatement.status", "'active'"),
+                     sets("MedicationStatement.subject.reference", "%patientId"),
+                     sets("MedicationStatement.dateAsserted", page_date),
+                     sets("MedicationStatement.note.text",
+                          "item.where(linkId='medicine').answer.value & ' as written'")
+                 ],
+                 "item": [{"linkId": "medicine", "type": "string",
+                           "definition": element("MedicationStatement.medicationCodeableConcept.text")}]},
+                {"linkId": "readings", "type": "group", "repeats": true,
+                 "extension": [
+                     extracts("Observation"),
+                     sets("Observation.status", "'final'"),
+                     sets("Observation.subject.reference", "%patientId"),
+                     sets("Observation.valueQuantity.unit", "'kg'")
+                 ],
+                 "item": [
+                     {"linkId": "what", "type": "string", "definition": element("Observation.code.text")},
+                     {"linkId": "value", "type": "decimal",
+                      "definition": element("Observation.valueQuantity.value")}
+                 ]}
+            ]
+        }}),
+    );
+    let medicine = |name: &str| {
+        json!({"linkId": "medicines", "item": [
+            {"linkId": "medicine", "answer": [{"valueString": name}]}
+        ]})
+    };
+    let reading = |what: &str, value: f64| {
+        json!({"linkId": "readings", "item": [
+            {"linkId": "what", "answer": [{"valueString": what}]},
+            {"linkId": "value", "answer": [{"valueDecimal": value}]}
+        ]})
+    };
+    let extracted = apply(
+        &harness,
+        "QuestionnaireResponse/$extract",
+        json!({"resource": {
+            "resourceType": "QuestionnaireResponse",
+            "questionnaire": url,
+            "status": "completed",
+            "item": [
+                {"linkId": "page-date", "answer": [{"valueDate": "2026-11-05"}]},
+                {"linkId": "who", "item": [
+                    {"linkId": "family", "answer": [{"valueString": "Lovelace"}]}
+                ]},
+                medicine("Ferrous sulfate"),
+                medicine("Amlodipine"),
+                reading("Weight at booking", 64.0),
+                reading("Weight today", 66.5)
+            ]
+        }}),
+    );
+    let entries = extracted["entry"].as_array().unwrap();
+    let patient = entries[0]["fullUrl"].as_str().unwrap();
+    assert!(patient.starts_with("urn:uuid:"), "{extracted}");
+    let resources: Vec<Value> = entries
+        .iter()
+        .map(|entry| entry["resource"].clone())
+        .collect();
+    let statement = |name: &str| {
+        json!({"resourceType": "MedicationStatement", "status": "active",
+               "medicationCodeableConcept": {"text": name},
+               "subject": {"reference": patient}, "dateAsserted": "2026-11-05",
+               "note": [{"text": format!("{name} as written")}]})
+    };
+    let observation = |what: &str, value: f64| {
+        json!({"resourceType": "Observation", "status": "final", "code": {"text": what},
+               "subject": {"reference": patient}, "valueQuantity": {"value": value, "unit": "kg"}})
+    };
+    assert_eq!(
+        resources,
+        [
+            json!({"resourceType": "Patient", "name": [{"family": "Lovelace"}]}),
+            statement("Ferrous sulfate"),
+            statement("Amlodipine"),
+            observation("Weight at booking", 64.0),
+            observation("Weight today", 66.5),
+        ]
+    );
+    let full_urls: std::collections::BTreeSet<&str> = entries
+        .iter()
+        .map(|entry| entry["fullUrl"].as_str().unwrap())
+        .collect();
+    assert_eq!(full_urls.len(), entries.len(), "{extracted}");
+
+    let written = apply(
+        &harness,
+        "Bundle/transaction",
+        json!({"resource": extracted}),
+    );
+    let location = written["entry"][0]["response"]["location"]
+        .as_str()
+        .expect("location");
+    let patient = location.split("/_history").next().unwrap();
+    for type_name in ["MedicationStatement", "Observation"] {
+        let found = apply(
+            &harness,
+            &format!("{type_name}/search"),
+            json!({"subject": patient}),
+        );
+        assert_eq!(found["total"], 2, "{type_name}: {found}");
+    }
+}
+
 /// `$behavior` on the R4 model: a calculatedExpression reads `answer.value` as the choice element
 /// `value[x]`, through `%resource` as well as from the response, and SDC `weight()` reads each
 /// answer option's R4 `ordinalValue`.
