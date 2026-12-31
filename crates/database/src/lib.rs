@@ -1477,8 +1477,8 @@ mod tests {
         assert_eq!(done.documents_read, 0);
         assert_eq!(done.documents_written, 2);
         assert_eq!(done.index_rows_written, 2);
-        // The `get` of b, and the keys of b and c.
-        assert_eq!(done.read_intervals, 3);
+        // The `get` of b and the key of b merge into one. The key of c is the other.
+        assert_eq!(done.read_intervals, 2);
         // The read of b, the write, and the watermark.
         assert_eq!(done.calls, 3);
     }

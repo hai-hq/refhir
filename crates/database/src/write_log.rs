@@ -161,13 +161,23 @@ impl WriteLog {
     }
 }
 
+/// Commits validated but not yet published, by timestamp and by index and key.
 #[derive(Clone, Debug, Default)]
 pub struct PendingWrites {
     by_ts: BTreeMap<Timestamp, Vec<(IndexId, Vec<u8>)>>,
+    by_key: BTreeMap<IndexId, BTreeMap<Vec<u8>, Vec<Timestamp>>>,
 }
 
 impl PendingWrites {
     pub fn push(&mut self, ts: Timestamp, keys: Vec<(IndexId, Vec<u8>)>) {
+        for (index, key) in &keys {
+            self.by_key
+                .entry(index.clone())
+                .or_default()
+                .entry(key.clone())
+                .or_default()
+                .push(ts);
+        }
         self.by_ts.insert(ts, keys);
     }
 
@@ -176,30 +186,84 @@ impl PendingWrites {
     }
 
     pub fn pop_front(&mut self) {
-        self.by_ts.pop_first();
+        if let Some(ts) = self.front_ts() {
+            self.remove(ts);
+        }
     }
 
     pub fn remove(&mut self, ts: Timestamp) {
-        self.by_ts.remove(&ts);
+        let Some(keys) = self.by_ts.remove(&ts) else {
+            return;
+        };
+        for (index, key) in keys {
+            let Some(by_key) = self.by_key.get_mut(&index) else {
+                continue;
+            };
+            if let Some(stamps) = by_key.get_mut(&key) {
+                stamps.retain(|stamp| *stamp != ts);
+                if stamps.is_empty() {
+                    by_key.remove(&key);
+                }
+            }
+            if by_key.is_empty() {
+                self.by_key.remove(&index);
+            }
+        }
     }
 
     pub fn max_ts(&self) -> Option<Timestamp> {
         self.by_ts.keys().next_back().copied()
     }
 
+    /// For each index both sides touch, walks whichever side is smaller: the pending keys,
+    /// checked against the read intervals, or the read intervals, searched in the pending keys.
     pub fn is_stale(&self, reads: &ReadSet) -> Option<OccConflict> {
-        let visited = self.by_ts.values().map(Vec::len).sum::<usize>() as u64;
-        work::add(|work| work.keys_checked += visited);
-        for (ts, keys) in &self.by_ts {
-            if let Some((index_id, key)) = reads.first_overlap(keys) {
-                return Some(OccConflict {
-                    index_id,
-                    key,
-                    write_ts: *ts,
-                });
+        let mut visited = 0u64;
+        let mut found: Option<OccConflict> = None;
+        for (index, intervals) in reads.iter() {
+            let Some(by_key) = self.by_key.get(index) else {
+                continue;
+            };
+            let mut note = |key: &Vec<u8>, stamps: &Vec<Timestamp>| {
+                let ts = *stamps.iter().min().expect("one stamp");
+                if found.as_ref().is_none_or(|f| ts < f.write_ts) {
+                    found = Some(OccConflict {
+                        index_id: index.clone(),
+                        key: key.clone(),
+                        write_ts: ts,
+                    });
+                }
+            };
+            if by_key.len() <= intervals.len() {
+                for (key, stamps) in by_key {
+                    visited += 1;
+                    if intervals.contains(key) {
+                        note(key, stamps);
+                        break;
+                    }
+                }
+            } else {
+                for (start, end) in intervals.iter() {
+                    visited += 1;
+                    let upper = match end {
+                        Some(end) => Bound::Excluded(end),
+                        None => Bound::Unbounded,
+                    };
+                    if let Some((key, stamps)) = by_key
+                        .range::<[u8], _>((Bound::Included(start), upper))
+                        .next()
+                    {
+                        note(key, stamps);
+                        break;
+                    }
+                }
+            }
+            if found.is_some() {
+                break;
             }
         }
-        None
+        work::add(|work| work.keys_checked += visited);
+        found
     }
 }
 
@@ -265,6 +329,29 @@ mod tests {
         log.prune(Instant::now() + KEPT_FOR);
         assert!(log.held() <= KEPT);
         assert!(log.horizon > ts(0));
+    }
+
+    #[test]
+    fn pending_writes_find_a_conflict_from_either_side() {
+        let index = IndexId::new("t/by_id");
+        let mut pending = PendingWrites::default();
+        pending.push(ts(1), vec![(index.clone(), b"m".to_vec())]);
+        pending.push(ts(2), vec![(index.clone(), b"q".to_vec())]);
+        let mut few = ReadSet::default();
+        few.record(index.clone(), Interval::point(b"q".to_vec()));
+        assert_eq!(pending.is_stale(&few).unwrap().write_ts, ts(2));
+        let mut many = ReadSet::default();
+        for key in [b"a", b"c", b"e", b"n"] {
+            many.record(index.clone(), Interval::point(key.to_vec()));
+        }
+        assert!(pending.is_stale(&many).is_none());
+        many.record(index.clone(), Interval::prefix(b"m".to_vec()));
+        assert_eq!(pending.is_stale(&many).unwrap().key, b"m".to_vec());
+        pending.remove(ts(1));
+        assert!(pending.is_stale(&many).is_none());
+        pending.pop_front();
+        assert!(pending.is_stale(&few).is_none());
+        assert!(pending.by_key.is_empty());
     }
 
     #[test]
