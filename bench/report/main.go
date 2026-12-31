@@ -70,6 +70,8 @@ func write(out string, draft bool, table string, folders []string) error {
 		for _, problem := range r.Check() {
 			reasons = append(reasons, r.ID+": "+problem)
 		}
+		// A cell on a server that stopped is not a result, even in a draft.
+		r.Cells = r.Measured()
 		runs = append(runs, r)
 	}
 	if len(reasons) > 0 && !draft {

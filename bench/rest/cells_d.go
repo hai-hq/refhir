@@ -97,8 +97,11 @@ func (b *bench) parity(ctx context.Context) error {
 	if err := os.WriteFile(filepath.Join(b.dir, "parity.json"), data, 0o644); err != nil {
 		return err
 	}
-	b.r.Cells = append(b.r.Cells, &run.Cell{Name: "parity", Workload: "parity", Repeat: b.repeat, Files: []string{"parity.json"},
-		Metrics: map[string]float64{"cases": float64(len(out)), "wrong_counts": float64(wrong)}})
+	c := &run.Cell{Name: "parity", Workload: "parity", Repeat: b.repeat, Files: []string{"parity.json"},
+		Metrics: map[string]float64{"cases": float64(len(out)), "wrong_counts": float64(wrong)}}
+	if err := b.add(ctx, c); err != nil {
+		return err
+	}
 	fmt.Printf("%-22s #%d  %d cases, %d with the wrong number of matches\n", "parity", b.repeat, len(out), wrong)
 	return nil
 }
@@ -395,7 +398,9 @@ func (b *bench) paging(ctx context.Context) error {
 	if got.Duplicates > 0 || got.Skipped > 0 {
 		c.Notes = append(c.Notes, fmt.Sprintf("the pages repeat %d matches and skip %d", got.Duplicates, got.Skipped))
 	}
-	b.r.Cells = append(b.r.Cells, c)
+	if err := b.add(ctx, c); err != nil {
+		return err
+	}
 	fmt.Printf("%-22s #%d  %d matches, %d pages, %d duplicates, %d skipped, next link after hold: HTTP %d\n", "paging", b.repeat, len(before), pages.Count(), got.Duplicates, got.Skipped, afterHold)
 	// The resources it made would change the matches of the cells after it.
 	for _, id := range made {
@@ -513,7 +518,9 @@ func (b *bench) restartCell(ctx context.Context, hard bool) error {
 	c.Samples = monitor.Stop()
 	if err != nil {
 		c.Notes = append(c.Notes, "not run: "+err.Error())
-		b.r.Cells = append(b.r.Cells, c)
+		if err := b.add(ctx, c); err != nil {
+			return err
+		}
 		fmt.Printf("%-22s #%d  not run: %v\n", name, b.repeat, err)
 		return nil
 	}
@@ -542,7 +549,9 @@ func (b *bench) restartCell(ctx context.Context, hard bool) error {
 	if lost > 0 {
 		c.Notes = append(c.Notes, fmt.Sprintf("%d writes the server confirmed are gone after the restart", lost))
 	}
-	b.r.Cells = append(b.r.Cells, c)
+	if err := b.add(ctx, c); err != nil {
+		return err
+	}
 	fmt.Printf("%-22s #%d  ready after %.1f s, longest gap %.1f s, %d confirmed writes, %d lost\n", name, b.repeat, ready.Seconds(), gap.Seconds(), len(acked), lost)
 	return nil
 }
@@ -597,6 +606,8 @@ func (b *bench) tenantCells(ctx context.Context) error {
 	if leaks > 0 {
 		c.Notes = append(c.Notes, fmt.Sprintf("%d resources showed in a tenant that did not write them", leaks))
 	}
-	b.r.Cells = append(b.r.Cells, c)
+	if err := b.add(ctx, c); err != nil {
+		return err
+	}
 	return nil
 }

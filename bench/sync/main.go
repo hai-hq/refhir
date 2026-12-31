@@ -39,7 +39,7 @@ type options struct {
 }
 
 func main() {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	o := &options{Options: target.Flags(flag.CommandLine)}
 	scenarios := flag.String("scenarios", "1,2,3,4,5,6,7,9,10,11", "scenarios to run; 8.2, 8.3 and 8.4 are 2, 3 and 4 with the clients on the replicas; 12 runs in every tenant at once")
@@ -141,7 +141,7 @@ func (o *options) run(ctx context.Context) error {
 			return fmt.Errorf("scenario %s needs replicas: use the postgres-replicas backend", s.scenario)
 		}
 	}
-	r, dir, err := run.New(o.Results, "sync")
+	r, dir, err := run.New(o.Results, "sync", o.Tag(t, o.setup))
 	if err != nil {
 		return err
 	}
@@ -165,7 +165,22 @@ func (o *options) run(ctx context.Context) error {
 	}
 	defer hooks.server.Close()
 	b := &bench{options: o, t: t, r: r, dir: dir, hooks: hooks}
-	for b.repeat = 1; b.repeat <= o.Repeats; b.repeat++ {
+	if err := b.cells(ctx, specs, sustained); err != nil {
+		return target.Stopped(r, dir, err)
+	}
+	if err := t.Finish(ctx, r); err != nil {
+		return target.Stopped(r, dir, err)
+	}
+	if err := r.Save(dir); err != nil {
+		return err
+	}
+	fmt.Println("wrote", filepath.Join(dir, "run.json"))
+	return nil
+}
+
+// cells runs every cell of the run, once for each repeat.
+func (b *bench) cells(ctx context.Context, specs []spec, sustained bool) error {
+	for b.repeat = 1; b.repeat <= b.Repeats; b.repeat++ {
 		for _, s := range specs {
 			var err error
 			switch {
@@ -186,13 +201,6 @@ func (o *options) run(ctx context.Context) error {
 			}
 		}
 	}
-	if err := t.Finish(ctx, r); err != nil {
-		return err
-	}
-	if err := r.Save(dir); err != nil {
-		return err
-	}
-	fmt.Println("wrote", filepath.Join(dir, "run.json"))
 	return nil
 }
 

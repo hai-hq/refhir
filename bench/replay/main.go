@@ -39,7 +39,7 @@ type options struct {
 }
 
 func main() {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	o := &options{Options: target.Flags(flag.CommandLine)}
 	flag.StringVar(&o.traces, "traces", "", "transcripts to play: files, patterns or folders, with commas between them")
@@ -84,7 +84,7 @@ func (o *options) run(ctx context.Context) error {
 		return err
 	}
 	defer t.Close()
-	r, dir, err := run.New(o.Results, "replay")
+	r, dir, err := run.New(o.Results, "replay", o.Tag(t, ""))
 	if err != nil {
 		return err
 	}
@@ -101,14 +101,16 @@ func (o *options) run(ctx context.Context) error {
 	for repeat := 1; repeat <= o.Repeats; repeat++ {
 		for _, agents := range sizes {
 			c, err := o.cell(ctx, t, traces, agents, repeat)
-			if err != nil {
-				return fmt.Errorf("%d agents: %w", agents, err)
+			if err == nil {
+				err = target.Record(ctx, t, r, dir, c)
 			}
-			r.Cells = append(r.Cells, c)
+			if err != nil {
+				return target.Stopped(r, dir, fmt.Errorf("%d agents: %w", agents, err))
+			}
 		}
 	}
 	if err := t.Finish(ctx, r); err != nil {
-		return err
+		return target.Stopped(r, dir, err)
 	}
 	if err := r.Save(dir); err != nil {
 		return err

@@ -216,13 +216,33 @@ fetch() {
   echo "$file from $s3/$key"
 }
 
+# The id and start time of a run.json: two runs of one name on other machines differ in the second.
+run_of() { # file
+  jq -r '[.id, .started_at] | join(" ")' "$1"
+}
+
+# results refuses a key that holds the run.json of another run.
 results() {
-  local folder=${1%/} name
+  local folder=${1%/} name key found theirs ours
   [ -d "$folder" ] || [ "$DRY_RUN" = 1 ] || die "no folder $folder"
   name=$(basename "$folder")
+  key=bench/results/$name
   need_aws
-  run aws s3 sync "$folder/" "$s3/bench/results/$name/" --only-show-errors
-  echo "$folder is in $s3/bench/results/$name/"
+  found=None
+  [ "${DRY_RUN_FOUND:-0}" = 1 ] && found=$key/run.json
+  found=$(run_out "$found" aws s3api list-objects-v2 --bucket "$BENCH_BUCKET" --prefix "$key/run.json" \
+    --max-items 1 --query 'Contents[0].Key' --output text)
+  if [ "$found" = "$key/run.json" ] && [ "$DRY_RUN" != 1 ]; then
+    theirs=$(mktemp)
+    aws s3 cp "$s3/$key/run.json" "$theirs" --only-show-errors
+    ours='no run.json'
+    [ ! -e "$folder/run.json" ] || ours=$(run_of "$folder/run.json")
+    found=$(run_of "$theirs")
+    rm -f "$theirs"
+    [ "$found" = "$ours" ] || die "$s3/$key/ holds another run ($found): rename $folder, then upload it again"
+  fi
+  run aws s3 sync "$folder/" "$s3/$key/" --only-show-errors
+  echo "$folder is in $s3/$key/"
 }
 
 case "${1:-}" in

@@ -24,7 +24,7 @@ data/build.sh XS
 go run ./rest --local --dataset data/sets/XS --repeats 1 --window 10s --rate 50
 ```
 
-The program prints one line for each cell and writes `results/<date>-rest-<commit>/run.json`. To turn a result into tables and charts:
+The program prints one line for each cell and writes `results/<date>-rest-sqlite-<commit>/run.json`. To turn a result into tables and charts:
 
 ```bash
 go run ./report --draft --out report-out results/<folder>
@@ -177,6 +177,8 @@ aws s3 rm --recursive s3://haihq-research-<account-id>/bench/datasets/prepared/S
 ```bash
 ./s3.sh results results/<folder>
 ```
+
+`s3.sh results` refuses a key that holds the `run.json` of another run, with another `id` or `started_at`. To upload that folder, rename it, then run the command again.
 
 To get a results folder on your own machine:
 
@@ -407,13 +409,20 @@ The manual job `bench-smoke` runs a small part of every suite from an empty chec
 
 ## Results
 
-Each run makes a folder `results/<date>-<suite>-<commit>/`. The folder is not committed. `run.json` holds everything, so that a result can be read without a monitoring system. This is **schema version 1**:
+Each run makes a folder `results/<date>-<suite>-<tag>-<commit>/`, such as `results/2026-12-30-rest-small-postgres-6da3a14/`. The tag is the setup (`BENCH_SETUP`, `--setup`, or the `setup` of the targets file) and the backend, so that runs of one day on other machines get other names. Suite C names its folder without the tag. The folder is not committed. `run.json` holds everything, so that a result can be read without a monitoring system.
+
+The harness writes `run.json` after each cell, through a temporary file and a rename, so that a reader never sees part of the file. Until the last cell, `unfinished` is `true`. If a run stops, for example on an error or on `systemctl stop`, `run.json` keeps the cells that finished.
+
+After a cell with requests that got no answer, the harness checks that the server still runs. It asks the hostd of each server machine whether the `refhir` process runs, and waits up to two minutes for `/readyz`. If the server is down, the harness gives the cell a `problem`, writes `run.json`, and stops the run with an error. In Suite D, the next arm then starts a server of its own. The report leaves out the numbers of a cell with a `problem`, and lists the cell as a reason not to publish.
+
+This is **schema version 1**:
 
 | Field | Meaning |
 | --- | --- |
 | `schema_version`, `id`, `suite`, `started_at`, `ended_at` | What the file is |
 | `local` | The parts of the run shared a machine |
 | `problems` | The rules the run broke. The report checks them again from the data. |
+| `unfinished`, `stop_reason` | The harness has not run every cell, and why the run stopped before its end |
 | `harness` | The commit of this folder, and whether it had uncommitted changes (`dirty`) |
 | `server` | The version, commit, backend, variant, flags and config file of ReFHIR, with secrets removed |
 | `database` | Every Postgres setting, or SQLite's `journal_mode` and `synchronous`, and the size before and after |
@@ -438,6 +447,7 @@ In a cell:
 | `metrics` | Single numbers, each with its unit in its name |
 | `samples` | The monitors, every 5 seconds: `/healthz?verbose=1` of each server, the CPU and memory of each process, the node exporter, `pg_stat_database` with the totals of `pg_stat_statements`, and `disks`: the bytes of the database and the search index folders of each machine |
 | `notes` | Anything a reader should know |
+| `problem` | Why the cell is not a result, such as a server that stopped during it |
 
 ### Add prices to a finished run
 
