@@ -1,0 +1,1 @@
+{"resourceType": "ValueSet", "url": "http://example.org/ValueSet/shared", "status": "active", "compose": {"include": [{"valueSet": ["http://example.org/ValueSet/pinned|1", "http://example.org/ValueSet/temp"]}]}}

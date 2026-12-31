@@ -2048,6 +2048,25 @@ async fn terminology_operations_are_http_routes() {
     )
     .await;
     assert_eq!(missing.status, StatusCode::OK, "{}", missing.body);
+    // `$lookup` has nothing to answer for one, and the status says so.
+    for (system, why) in [
+        ("http://example.org/animals", "code unicorn is not in"),
+        ("http://example.org/plants", "is not loaded"),
+    ] {
+        let unknown = send(
+            &app,
+            "GET",
+            &format!("/CodeSystem/$lookup?system={system}&code=unicorn"),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(unknown.status, StatusCode::NOT_FOUND, "{}", unknown.body);
+        assert_eq!(unknown.body["resourceType"], "OperationOutcome");
+        assert_eq!(unknown.body["issue"][0]["code"], "not-found");
+        let said = unknown.body["issue"][0]["diagnostics"].as_str().unwrap();
+        assert!(said.contains(why) && said.contains(system), "{said}");
+    }
     let wrong = send(&app, "GET", "/Patient/$lookup?system=x&code=y", None, None).await;
     assert_eq!(wrong.status, StatusCode::BAD_REQUEST);
 
@@ -2414,6 +2433,21 @@ async fn terminology_operations_answer_at_the_instance_too() {
     )
     .await;
     assert_eq!(unknown.body["parameter"][0]["valueBoolean"], false);
+    let coding = |code: &str| json!({"system": system, "code": code});
+    let concept = json!({"resourceType": "Parameters", "parameter": [
+        {"name": "codeableConcept",
+         "valueCodeableConcept": {"coding": [coding("unicorn"), coding("dog")]}}
+    ]});
+    for (type_name, id, operation) in [
+        ("ValueSet", &value_set, "$validate-code"),
+        ("CodeSystem", &code_system, "$validate-code"),
+        ("ConceptMap", &concept_map, "$translate"),
+    ] {
+        let path = instance(type_name, id, operation);
+        let checked = send(&app, "POST", &path, Some(concept.clone()), None).await;
+        assert_eq!(checked.status, StatusCode::OK, "{}", checked.body);
+        assert_eq!(checked.body["parameter"][0]["valueBoolean"], true);
+    }
     let in_system = send(
         &app,
         "GET",
@@ -2453,6 +2487,11 @@ async fn terminology_operations_answer_at_the_instance_too() {
     .await;
     assert_eq!(subsumed.status, StatusCode::OK, "{}", subsumed.body);
     assert_eq!(subsumed.body["parameter"][0]["valueCode"], "subsumes");
+    let codings = json!({"codingA": coding("dog"), "codingB": coding("mammal")});
+    let path = instance("CodeSystem", &code_system, "$subsumes");
+    let subsumed = send(&app, "POST", &path, Some(codings), None).await;
+    assert_eq!(subsumed.status, StatusCode::OK, "{}", subsumed.body);
+    assert_eq!(subsumed.body["parameter"][0]["valueCode"], "subsumed-by");
     let translated = send(
         &app,
         "GET",
@@ -2715,6 +2754,9 @@ async fn expand_is_a_get_as_well_as_a_post() {
     assert_eq!(
         flagged.body["expansion"]["parameter"],
         json!([{
+            "name": "version",
+            "valueUri": "http://terminology.hl7.org/CodeSystem/service-category|4.0.1"
+        }, {
             "name": "http://terminology.hl7.org/CodeSystem/service-category|4.0.1#CodeSystem.content",
             "valueCode": "example"
         }])
