@@ -20,6 +20,11 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   search. A pending commit adds no work until another commit checks it. Its keys are scanned at the
   first check and sorted for later checks, which walk whichever side is smaller. `read_intervals`
   in the `work` trace now counts merged intervals.
+- **Live queries are checked outside the committer lock.** A commit queues what it wrote in
+  commit order. The live queries are checked from that queue under their own lock, through an
+  interval map for each index, so a commit no longer holds the committer while they run. A commit
+  still returns after its live queries are told, and a transaction `Bundle` still wakes a query
+  once.
 - **The server refuses requests above a limit instead of running out of memory.** It answers at
   most `[server] max_requests_in_flight` requests at once (`REFHIR_MAX_REQUESTS_IN_FLIGHT`). The
   default is 8 for each database connection, so 64 with the default pool. Above the limit, a

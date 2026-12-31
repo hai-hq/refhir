@@ -1,8 +1,10 @@
 //! Subscriptions woken when a published write overlaps their read set.
 //!
-//! The sync worker reruns the FHIR operation after an `Invalidation`.
+//! The sync worker reruns the FHIR operation after an `Invalidation`. Each index keeps an
+//! interval map of the subscriptions that read it, so a written key finds the subscriptions
+//! whose intervals hold it with one search.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 
 use refhir_types::{IndexId, Timestamp};
 use tokio::sync::mpsc::UnboundedSender;
@@ -23,17 +25,78 @@ pub struct Invalidation {
 pub struct SubscriptionManager {
     next_id: u64,
     subs: BTreeMap<u64, Subscription>,
-    /// The subscriptions that read each index, so a commit checks only those.
-    by_index: HashMap<IndexId, BTreeSet<u64>>,
+    by_index: HashMap<IndexId, IntervalMap>,
 }
 
 struct Subscription {
     query_id: u64,
     reads: ReadSet,
-    /// Snapshot the read set was taken at. Refresh replaces it after a rerun.
-    #[allow(dead_code)]
+    /// Snapshot the read set was taken at. A commit at or before it does not wake it.
     ts: Timestamp,
     tx: UnboundedSender<Invalidation>,
+}
+
+/// Intervals of one index, each with its subscription, sorted by start. `reach[i]` is the
+/// furthest end of entries `0..=i`, so a search walks back from the last start at or before
+/// a key only while an earlier interval can still reach it.
+#[derive(Default)]
+struct IntervalMap {
+    entries: Vec<(Vec<u8>, Option<Vec<u8>>, u64)>,
+    reach: Vec<Option<Vec<u8>>>,
+    sorted: bool,
+}
+
+impl IntervalMap {
+    fn insert(&mut self, start: &[u8], end: Option<&[u8]>, id: u64) {
+        self.entries
+            .push((start.to_vec(), end.map(<[u8]>::to_vec), id));
+        self.sorted = false;
+    }
+
+    fn remove(&mut self, id: u64) {
+        self.entries.retain(|entry| entry.2 != id);
+        self.sorted = false;
+    }
+
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    fn prepare(&mut self) {
+        if self.sorted {
+            return;
+        }
+        self.entries.sort_unstable();
+        self.reach.clear();
+        let mut furthest: Option<Option<Vec<u8>>> = None;
+        for (_, end, _) in &self.entries {
+            furthest = Some(match furthest {
+                None => end.clone(),
+                Some(None) => None,
+                Some(Some(far)) => end.as_ref().map(|end| end.clone().max(far)),
+            });
+            self.reach.push(furthest.clone().expect("set"));
+        }
+        self.sorted = true;
+    }
+
+    /// Adds to `out` every subscription with an interval that holds `key`.
+    fn holding(&mut self, key: &[u8], out: &mut Vec<u64>) {
+        self.prepare();
+        let mut i = self
+            .entries
+            .partition_point(|entry| entry.0.as_slice() <= key);
+        while i > 0 {
+            i -= 1;
+            if self.reach[i].as_deref().is_some_and(|reach| reach <= key) {
+                break;
+            }
+            let (_, end, id) = &self.entries[i];
+            if end.as_deref().is_none_or(|end| key < end) {
+                out.push(*id);
+            }
+        }
+    }
 }
 
 impl SubscriptionManager {
@@ -43,6 +106,10 @@ impl SubscriptionManager {
             subs: BTreeMap::new(),
             by_index: HashMap::new(),
         }
+    }
+
+    pub fn len(&self) -> usize {
+        self.subs.len()
     }
 
     pub fn insert(
@@ -117,28 +184,27 @@ impl SubscriptionManager {
         }
     }
 
+    /// Wakes, once, each subscription that read a key of the commit at `write_ts`.
     pub fn invalidate(&mut self, keys: &[(IndexId, Vec<u8>)], write_ts: Timestamp) {
         if self.subs.is_empty() {
             return;
         }
-        let mut candidates = BTreeSet::new();
-        let mut last: Option<&IndexId> = None;
-        for (index, _) in keys {
-            if last == Some(index) {
-                continue;
-            }
-            last = Some(index);
-            if let Some(ids) = self.by_index.get(index) {
-                candidates.extend(ids.iter().copied());
+        let mut candidates = Vec::new();
+        for (index, key) in keys {
+            if let Some(map) = self.by_index.get_mut(index) {
+                map.holding(key, &mut candidates);
             }
         }
+        candidates.sort_unstable();
+        candidates.dedup();
         let mut dead = Vec::new();
         let mut notified = Vec::new();
         for id in candidates {
             let Some(sub) = self.subs.get(&id) else {
                 continue;
             };
-            if sub.reads.first_overlap(keys).is_none() {
+            // Its read set already saw this commit.
+            if sub.ts >= write_ts {
                 continue;
             }
             if sub
@@ -169,17 +235,20 @@ impl SubscriptionManager {
     }
 }
 
-fn index(by_index: &mut HashMap<IndexId, BTreeSet<u64>>, id: u64, reads: &ReadSet) {
-    for index in reads.indexes() {
-        by_index.entry(index.clone()).or_default().insert(id);
+fn index(by_index: &mut HashMap<IndexId, IntervalMap>, id: u64, reads: &ReadSet) {
+    for (index, intervals) in reads.iter() {
+        let map = by_index.entry(index.clone()).or_default();
+        for (start, end) in intervals.iter() {
+            map.insert(start, end, id);
+        }
     }
 }
 
-fn unindex(by_index: &mut HashMap<IndexId, BTreeSet<u64>>, id: u64, reads: &ReadSet) {
+fn unindex(by_index: &mut HashMap<IndexId, IntervalMap>, id: u64, reads: &ReadSet) {
     for index in reads.indexes() {
-        if let Some(ids) = by_index.get_mut(index) {
-            ids.remove(&id);
-            if ids.is_empty() {
+        if let Some(map) = by_index.get_mut(index) {
+            map.remove(id);
+            if map.is_empty() {
                 by_index.remove(index);
             }
         }
@@ -207,23 +276,86 @@ mod tests {
     fn a_commit_wakes_only_the_subscriptions_that_read_what_it_wrote() {
         let mut subs = SubscriptionManager::new();
         let ts = Timestamp::from_u64(1).unwrap();
+        let write = Timestamp::from_u64(2).unwrap();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let a = subs.insert(1, reads("a", b"k"), ts, tx.clone());
         subs.insert(2, reads("b", b"k"), ts, tx.clone());
-        subs.invalidate(&[(IndexId::new("a"), b"k".to_vec())], ts);
+        subs.invalidate(&[(IndexId::new("a"), b"k".to_vec())], write);
         assert_eq!(rx.try_recv().unwrap().query_id, 1);
         assert!(rx.try_recv().is_err());
 
         assert!(subs.refresh(a, reads("c", b"k"), ts));
-        subs.invalidate(&[(IndexId::new("a"), b"k".to_vec())], ts);
+        subs.invalidate(&[(IndexId::new("a"), b"k".to_vec())], write);
         assert!(rx.try_recv().is_err());
-        subs.invalidate(&[(IndexId::new("c"), b"k".to_vec())], ts);
+        subs.invalidate(&[(IndexId::new("c"), b"k".to_vec())], write);
         assert_eq!(rx.try_recv().unwrap().query_id, 1);
 
         subs.remove(a);
         assert!(!subs.by_index.contains_key(&IndexId::new("c")));
         drop(rx);
-        subs.invalidate(&[(IndexId::new("b"), b"k".to_vec())], ts);
+        subs.invalidate(&[(IndexId::new("b"), b"k".to_vec())], write);
         assert!(subs.subs.is_empty() && subs.by_index.is_empty());
+    }
+
+    #[test]
+    fn a_commit_the_read_set_already_saw_wakes_nothing() {
+        let mut subs = SubscriptionManager::new();
+        let ts = Timestamp::from_u64(5).unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        subs.insert(1, reads("a", b"k"), ts, tx);
+        subs.invalidate(&[(IndexId::new("a"), b"k".to_vec())], ts);
+        assert!(rx.try_recv().is_err());
+    }
+
+    /// The map answers as a check of every subscription's read set does.
+    #[test]
+    fn the_interval_map_agrees_with_each_read_set() {
+        let mut seed = 11u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % 30) as u8
+        };
+        let index = IndexId::new("i");
+        let ts = Timestamp::from_u64(1).unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut subs = SubscriptionManager::new();
+        let mut all = Vec::new();
+        for query in 0..40 {
+            let mut set = ReadSet::default();
+            for _ in 0..3 {
+                let (a, b) = (next(), next());
+                let end = (b != 29).then(|| vec![b]);
+                set.record(
+                    index.clone(),
+                    Interval {
+                        start: vec![a],
+                        end,
+                    },
+                );
+            }
+            all.push((query, set.clone()));
+            subs.insert(query, set, ts, tx.clone());
+        }
+        for key in 0..31u8 {
+            let mut found = Vec::new();
+            subs.by_index
+                .get_mut(&index)
+                .unwrap()
+                .holding(&[key], &mut found);
+            let mut found: Vec<u64> = found
+                .into_iter()
+                .map(|id| subs.subs[&id].query_id)
+                .collect();
+            found.sort_unstable();
+            found.dedup();
+            let expected: Vec<u64> = all
+                .iter()
+                .filter(|(_, set)| set.overlaps(&index, &[key]))
+                .map(|(query, _)| *query)
+                .collect();
+            assert_eq!(found, expected, "key {key}");
+        }
     }
 }
