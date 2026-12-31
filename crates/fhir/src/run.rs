@@ -261,6 +261,11 @@ fn run_in_transaction(
                     status,
                 });
             }
+            Err(CommitError::Occ(_)) if refhir_persistence::cancel::cancelled() => {
+                return Err(RunError::Commit(CommitError::Unavailable(
+                    refhir_persistence::cancel::CANCELLED.into(),
+                )));
+            }
             Err(CommitError::Occ(conflict)) if wrote && attempt < MAX_OCC_FAILURES => {
                 tracing::debug!(
                     target: ENGINE,

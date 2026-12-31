@@ -200,6 +200,8 @@ pub(crate) struct Manager {
     stream: Option<Arc<refhir_server::CommitStream>>,
     /// With `commit_bus = "primary"` on a replica: the one connection to the primary.
     follower: Option<Arc<refhir_server::CommitFollower>>,
+    /// The limit on requests in flight, which every tenant's server shares.
+    request_limit: Option<refhir_server::RequestLimit>,
 }
 
 /// Runs the process: serves `listener` (and the admin listener, if any) until told to stop.
@@ -313,6 +315,14 @@ pub(crate) fn run(
         let follower = follower.clone();
         host.set_commit_stream_status(move || follower.status());
     }
+    let request_limit = cfg.request_limit(pool_size);
+    match &request_limit {
+        Some(limit) => tracing::info!(
+            "at most {} requests in flight, for every tenant",
+            limit.max()
+        ),
+        None => tracing::info!("no limit on requests in flight"),
+    }
     let manager = Arc::new_cyclic(|me| Manager {
         me: me.clone(),
         dcr_secret: cfg.smart_dcr_token.clone().unwrap_or_default(),
@@ -331,6 +341,7 @@ pub(crate) fn run(
         cards_retry: AtomicBool::new(false),
         stream: stream.clone(),
         follower,
+        request_limit,
         cfg,
     });
     host.set_admin(manager.clone());
@@ -1140,6 +1151,7 @@ impl Manager {
             mcp: self.cfg.mcp.clone(),
             events: self.cfg.events.clone(),
             search: self.cfg.search.clone(),
+            request_limit: self.request_limit.clone(),
             smart_trust: settings.smart_trust.clone(),
         };
         // Opened: the lease is the tenant's now.

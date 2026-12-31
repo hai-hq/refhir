@@ -316,6 +316,9 @@ pub struct ServerSection {
     pub max_blocking_threads: Option<usize>,
     /// How long an idle blocking thread waits for work before it stops.
     pub blocking_keep_alive_seconds: Option<u64>,
+    /// The most requests answered at once; 0 is no limit. See `[server] max_requests_in_flight`
+    /// in `refhir.toml.example`.
+    pub max_requests_in_flight: Option<usize>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -813,6 +816,9 @@ pub enum PackagePlan {
     Bundled(FhirRelease, Vec<String>),
 }
 
+/// Requests in flight for each database connection, unless `max_requests_in_flight` says.
+pub const REQUESTS_PER_CONNECTION: usize = 8;
+
 /// Tokio's own default cap on blocking threads.
 pub const DEFAULT_MAX_BLOCKING_THREADS: usize = 512;
 /// Longer than Tokio's 10 s, so a pause between bursts does not end the threads.
@@ -875,6 +881,9 @@ pub struct ResolvedConfig {
     pub max_blocking_threads: usize,
     /// How long an idle blocking thread is kept.
     pub blocking_keep_alive: Duration,
+    /// The most requests answered at once: `None` is [`REQUESTS_PER_CONNECTION`] for each
+    /// connection of the pool, `Some(0)` is no limit.
+    pub max_requests_in_flight: Option<usize>,
     /// Observing by default: usage, the request log and the audit trail are on, and nothing is
     /// limited until an operator sizes a limit for their traffic.
     pub governance: GovernanceConfig,
@@ -899,6 +908,17 @@ pub struct ResolvedConfig {
 }
 
 impl ResolvedConfig {
+    /// The limit on requests in flight for a process whose pool has `pool_size` connections.
+    pub fn request_limit(&self, pool_size: usize) -> Option<refhir_server::RequestLimit> {
+        match self.max_requests_in_flight {
+            Some(0) => None,
+            Some(count) => Some(refhir_server::RequestLimit::new(count)),
+            None => Some(refhir_server::RequestLimit::new(
+                pool_size.max(1).saturating_mul(REQUESTS_PER_CONNECTION),
+            )),
+        }
+    }
+
     pub fn defaults() -> Self {
         Self {
             sqlite: None,
@@ -938,6 +958,7 @@ impl ResolvedConfig {
             allow_unencrypted_signing_key: false,
             max_blocking_threads: DEFAULT_MAX_BLOCKING_THREADS,
             blocking_keep_alive: DEFAULT_BLOCKING_KEEP_ALIVE,
+            max_requests_in_flight: None,
             governance: GovernanceConfig::observing(),
             role: Role::Primary,
             primary_url: None,
@@ -1007,6 +1028,9 @@ impl ResolvedConfig {
         }
         if let Some(seconds) = file.server.blocking_keep_alive_seconds {
             self.blocking_keep_alive = Duration::from_secs(seconds);
+        }
+        if let Some(count) = file.server.max_requests_in_flight {
+            self.max_requests_in_flight = Some(count);
         }
 
         match file.database.kind.as_deref() {
@@ -1697,6 +1721,13 @@ pub fn apply_env(cfg: &mut ResolvedConfig) -> Result<(), String> {
                 .map_err(|_| {
                     format!("REFHIR_BLOCKING_KEEP_ALIVE_SECONDS must be a number, not `{seconds}`")
                 })?;
+    }
+    if let Some(count) = env_value("REFHIR_MAX_REQUESTS_IN_FLIGHT") {
+        cfg.max_requests_in_flight = Some(count.parse::<usize>().map_err(|_| {
+            format!(
+                "REFHIR_MAX_REQUESTS_IN_FLIGHT must be a number (0 for no limit), not `{count}`"
+            )
+        })?);
     }
     if let Some(size) = env_value("REFHIR_DEFAULT_PAGE_SIZE") {
         cfg.default_page_size = size.parse::<usize>().map_err(|_| {
@@ -2524,6 +2555,28 @@ mod tests {
         assert!(refused.unwrap_err().contains("REFHIR_MAX_BLOCKING_THREADS"));
         let file: FileConfig = toml::from_str("[server]\nmax_blocking_threads = 0\n").unwrap();
         assert!(ResolvedConfig::defaults().apply_file(&file).is_err());
+    }
+
+    #[test]
+    fn the_request_limit_follows_the_pool_unless_it_is_set() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::remove_var("REFHIR_MAX_REQUESTS_IN_FLIGHT");
+        let cfg = ResolvedConfig::defaults();
+        assert_eq!(cfg.request_limit(8).map(|limit| limit.max()), Some(64));
+        assert_eq!(cfg.request_limit(16).map(|limit| limit.max()), Some(128));
+        let mut cfg = resolved("[server]\nmax_requests_in_flight = 200\n");
+        assert_eq!(cfg.request_limit(8).map(|limit| limit.max()), Some(200));
+        std::env::set_var("REFHIR_MAX_REQUESTS_IN_FLIGHT", "0");
+        let applied = apply_env(&mut cfg);
+        std::env::remove_var("REFHIR_MAX_REQUESTS_IN_FLIGHT");
+        applied.unwrap();
+        assert!(cfg.request_limit(8).is_none(), "0 is no limit");
+        std::env::set_var("REFHIR_MAX_REQUESTS_IN_FLIGHT", "many");
+        let refused = apply_env(&mut cfg);
+        std::env::remove_var("REFHIR_MAX_REQUESTS_IN_FLIGHT");
+        assert!(refused
+            .unwrap_err()
+            .contains("REFHIR_MAX_REQUESTS_IN_FLIGHT"));
     }
 
     #[test]

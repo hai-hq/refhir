@@ -130,6 +130,10 @@ pub struct ServerConfig {
     pub events: crate::feed::EventsConfig,
     /// Where searches are answered (`[search]`).
     pub search: crate::search::SearchConfig,
+    /// The most requests answered at once; above it a request gets `503` with `Retry-After`.
+    /// The probes are outside it, and a websocket counts only until its upgrade is answered.
+    /// `None` has no limit.
+    pub request_limit: Option<crate::RequestLimit>,
     /// How a test holds Subscription delivery back, and knows when it is done.
     #[cfg(test)]
     pub(crate) delivery: crate::jobs::DeliveryProbe,
@@ -206,6 +210,7 @@ impl Default for ServerConfig {
             smart_trust: None,
             events: crate::feed::EventsConfig::default(),
             search: crate::search::SearchConfig::default(),
+            request_limit: None,
             #[cfg(test)]
             delivery: Default::default(),
         }
@@ -603,9 +608,9 @@ pub fn tenant_app(
     let delivery_health = state.delivery_health.clone();
     let public_url = state.public_url.clone();
     let trust = state.trust.clone();
-    // Outermost first: cors, the legacy request line (silent once governance logs instead),
-    // governance's scope, authentication, the caller's own limits, and then what a replica does
-    // with a request it cannot serve. The limits come before that, so that a request is turned
+    // Outermost first: cors, the legacy request line (silent once governance logs instead), the
+    // limit on requests in flight, governance's scope, authentication, the caller's own limits,
+    // and then what a replica does with a request it cannot serve. The limits come before that, so that a request is turned
     // away before a replica buffers its body to forward it or waits for a snapshot.
     let router = router
         // Innermost, so it covers each handler and nothing that only forwards a request.
@@ -628,7 +633,17 @@ pub fn tenant_app(
         .layer(middleware::from_fn_with_state(
             state.clone(),
             crate::governance::govern,
-        ))
+        ));
+    // Outside everything that authenticates, meters or reads the body, so that a request above
+    // the limit costs next to nothing. Inside CORS, so that a browser can read the 503.
+    let router = match config.request_limit.clone() {
+        Some(limit) => router.layer(middleware::from_fn_with_state(
+            limit,
+            crate::overload::limit,
+        )),
+        None => router,
+    };
+    let router = router
         .layer(middleware::from_fn_with_state(state.clone(), request_log))
         .layer(middleware::from_fn_with_state(state.clone(), cors))
         // After every layer, on purpose: `layer` wraps only the routes added before it, so the
@@ -892,7 +907,7 @@ async fn run_engine(
     let store = store.clone();
     let path = path.to_string();
     let raw = RAW_BODY.try_with(Arc::clone).ok();
-    let outcome = match tokio::task::spawn_blocking(move || {
+    let outcome = match crate::overload::blocking(move || {
         let commit = || refhir_fhir::commit_operation(store.as_ref(), &db, &catalog, &path, &args);
         let run = || match &raw {
             Some(raw) => refhir_fhir::with_raw_binary(raw.clone(), commit),
@@ -3379,7 +3394,7 @@ async fn run_blocking_with<T: Send + 'static>(
 ) -> Result<T, Response> {
     // A task-local does not cross into a blocking thread, so the scope goes along with the work.
     let scope = crate::governance::current();
-    tokio::task::spawn_blocking(move || crate::governance::in_blocking(scope, work))
+    crate::overload::blocking(move || crate::governance::in_blocking(scope, work))
         .await
         .map_err(|_| {
             (

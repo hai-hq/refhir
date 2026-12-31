@@ -12,6 +12,12 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
 
 ### Added
 
+- **The server refuses requests above a limit instead of running out of memory.** It answers at
+  most `[server] max_requests_in_flight` requests at once (`REFHIR_MAX_REQUESTS_IN_FLIGHT`). The
+  default is 8 for each database connection, so 64 with the default pool. Above the limit, a
+  request gets `503` at once, with `Retry-After: 1` and an `OperationOutcome` (`transient`). The
+  probes are outside the limit, and an open `/sync` or `$websocket` connection does not count. See
+  [Overload](deploy/production.md#overload).
 - **A `batch` or a `transaction` takes a read of one version.** An entry can be
   `GET [type]/[id]/_history/[vid]`, as FHIR R4 allows, and answers the resource at that version with
   its `etag`. Before, such an entry was a `400`. It needs what the same request needs by itself: the
@@ -147,6 +153,11 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
 
 ### Changed
 
+- **A request waits at most 5 seconds for a database connection.** The default of
+  `REFHIR_DB_CHECKOUT_TIMEOUT` was 30 seconds. After the wait, the request gets `503` with
+  `Retry-After: 1`.
+- **Work stops when its client goes away.** A request whose client closed the connection stops
+  at its next wait for a database connection, or before its next retry of a conflicting write.
 - **`refhir import` into SQLite keeps its rate as the database grows.** The import holds the
   search index rows in a file beside the database, `<database>-bulk`, in the order they arrive.
   At the end, it sorts them and writes them to the index in key order, then removes the file. It
