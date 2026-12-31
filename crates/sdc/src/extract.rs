@@ -1,17 +1,18 @@
 //! $extract returns a transaction Bundle and does not write it.
 
-use refhir_fhirpath::Model;
 use refhir_map::apply;
 use serde_json::{json, Value as Json};
 
 use crate::chart::Chart;
-use crate::evalexpr::find_canonical;
+use crate::element::{Typed, Writer};
+use crate::evalexpr::{find_canonical, into_json};
 use crate::ext::{
     value_of, DEFINITION_EXTRACT, DEFINITION_VALUE, IS_SUBJECT, OBS_CATEGORY, OBS_ENTRY,
-    OBS_EXTRACT, TARGET_MAP, TEMPLATE_CONTEXT, TEMPLATE_EXTRACT, TEMPLATE_VALUE, UNIT,
+    OBS_EXTRACT, TARGET_MAP, TEMPLATE_EXTRACT, UNIT,
 };
 use crate::items::{answer_values, each_item};
 use crate::repetition::{new_urn, Repetition};
+use crate::template;
 
 pub fn extract(chart: &mut dyn Chart, response: &Json) -> Result<Json, String> {
     let questionnaire = questionnaire_for(chart, response)?;
@@ -22,7 +23,8 @@ pub fn extract(chart: &mut dyn Chart, response: &Json) -> Result<Json, String> {
     extract_observation(&questionnaire, response, &mut entries);
     let root = Repetition::root(&questionnaire, response);
     extract_definition(chart, &root, &mut entries);
-    extract_template(chart, &root, &mut entries)?;
+    let mut budget = template::MAX_ELEMENTS;
+    extract_template(chart, &root, &mut entries, &mut budget)?;
     if entries.len() == 1 && entries[0].get("request").is_none() {
         if let Some(resource) = entries[0].get("resource") {
             return Ok(resource.clone());
@@ -288,8 +290,13 @@ fn extract_definition(chart: &mut dyn Chart, at: &Repetition, entries: &mut Vec<
         {
             resource["meta"] = json!({"profile": [profile]});
         }
-        let model = chart.path_model();
-        fill_definition(chart, &model, at, &mut resource, canonical);
+        let mut writer = Writer {
+            model: chart.path_model(),
+            chart: &mut *chart,
+            resource,
+        };
+        fill_definition(&mut writer, at, canonical);
+        let resource = writer.finish();
         let entry = entry_of(chart, at, ext, resource);
         entries.push(entry);
     }
@@ -306,30 +313,28 @@ fn extracted_definition(ext: &Json) -> Option<&str> {
 }
 
 /// Write what `at` and the items in it have for the resource that `canonical` extracts.
-fn fill_definition(
-    chart: &mut dyn Chart,
-    model: &Model,
-    at: &Repetition,
-    resource: &mut Json,
-    canonical: &str,
-) {
+fn fill_definition(writer: &mut Writer, at: &Repetition, canonical: &str) {
     let definition = at.form.get("definition").and_then(|value| value.as_str());
     if let Some(path) = definition.and_then(|definition| path_in(definition, canonical)) {
+        if at.form.get("type").and_then(|value| value.as_str()) == Some("group") {
+            writer.open(path);
+        }
         for value in at.answers() {
-            set_fhir_path(chart, model, resource, path, value.clone());
+            writer.write(path, value);
         }
     }
     for ext in crate::ext::extensions(at.form, DEFINITION_VALUE) {
-        let Some((language, expression)) = crate::ext::expression_of(ext) else {
-            continue;
-        };
         let Some(path) =
             extracted_definition(ext).and_then(|definition| path_in(definition, canonical))
         else {
             continue;
         };
-        for value in at.evaluate(chart, language, expression) {
-            set_fhir_path(chart, model, resource, path, value);
+        if let Some(value) = crate::ext::nested(ext, "fixed-value").and_then(Typed::value_x) {
+            writer.write(path, value);
+        } else if let Some((language, expression)) = crate::ext::expression_of(ext) {
+            for value in at.evaluate(writer.chart, language, expression) {
+                writer.write(path, value.into());
+            }
         }
     }
     for item in &at.items {
@@ -339,7 +344,7 @@ fn fill_definition(
             .filter_map(extracted_definition)
             .any(|inner| same_profile(inner, canonical));
         if !again {
-            fill_definition(chart, model, item, resource, canonical);
+            fill_definition(writer, item, canonical);
         }
     }
 }
@@ -351,32 +356,38 @@ fn path_in<'a>(definition: &'a str, canonical: &str) -> Option<&'a str> {
     (!path.is_empty() && same_profile(definition, canonical)).then_some(path)
 }
 
+/// The parts of an extraction that are expressions for the same field of `Bundle.entry.request`.
+const REQUEST_FIELDS: &[&str] = &["ifNoneMatch", "ifModifiedSince", "ifMatch", "ifNoneExist"];
+
 /// The Bundle entry of a `resource` that `ext`, a `definitionExtract` or a `templateExtract`, gave
 /// at `at`. Its `fullUrl` is what the extension's expression gives, or else a new uuid.
-fn entry_of(chart: &mut dyn Chart, at: &Repetition, ext: &Json, resource: Json) -> Json {
+fn entry_of(chart: &mut dyn Chart, at: &Repetition, ext: &Json, mut resource: Json) -> Json {
+    let mut text_of = |part: &str| {
+        let (language, expression) =
+            crate::ext::nested(ext, part).and_then(crate::ext::fhirpath_of)?;
+        let results = at.evaluate(chart, language, expression);
+        let first = results.into_iter().next().map(into_json)?;
+        first
+            .as_str()
+            .filter(|text| !text.is_empty())
+            .map(str::to_string)
+    };
+    if let Some(id) = text_of("resourceId") {
+        resource["id"] = json!(id);
+    }
     let text = |key: &str| resource.get(key).and_then(|value| value.as_str());
     let type_name = text("resourceType").unwrap_or("Resource");
-    let request = match text("id") {
+    let mut request = match text("id") {
         Some(id) => json!({"method": "PUT", "url": format!("{type_name}/{id}")}),
         None => json!({"method": "POST", "url": type_name}),
     };
-    let full_url = crate::ext::nested(ext, "fullUrl")
-        .and_then(fhirpath_of)
-        .map(|(language, expression)| at.evaluate(chart, language, expression))
-        .unwrap_or_default()
-        .into_iter()
-        .next()
-        .filter(|value| value.as_str().is_some_and(|url| !url.is_empty()))
-        .unwrap_or_else(|| json!(new_urn()));
+    for field in REQUEST_FIELDS {
+        if let Some(value) = text_of(field) {
+            request[*field] = json!(value);
+        }
+    }
+    let full_url = text_of("fullUrl").unwrap_or_else(new_urn);
     json!({"fullUrl": full_url, "resource": resource, "request": request})
-}
-
-/// The expression of a part of an extension. SDC has it as a string of FHIRPath; an `Expression`
-/// is taken as well.
-fn fhirpath_of(part: &Json) -> Option<(&str, &str)> {
-    let text = value_of(part).and_then(|value| value.as_str());
-    text.map(|text| ("text/fhirpath", text))
-        .or_else(|| crate::ext::expression_of(part))
 }
 
 /// Template-based extraction: each repetition of an item with a `templateExtract` gives a copy of
@@ -385,6 +396,7 @@ fn extract_template(
     chart: &mut dyn Chart,
     at: &Repetition,
     entries: &mut Vec<Json>,
+    budget: &mut usize,
 ) -> Result<(), String> {
     for ext in crate::ext::extensions(at.form, TEMPLATE_EXTRACT) {
         let Some(template) = crate::ext::nested(ext, "template")
@@ -396,67 +408,15 @@ fn extract_template(
         else {
             continue;
         };
-        let mut resource = template.clone();
-        resource.as_object_mut().map(|object| object.remove("id"));
-        apply_template(chart, &mut resource, at)?;
-        let entry = entry_of(chart, at, ext, resource);
-        entries.push(entry);
+        let mut template = template.clone();
+        template.as_object_mut().map(|object| object.remove("id"));
+        for resource in template::fill(chart, &template, at, budget)? {
+            let entry = entry_of(chart, at, ext, resource);
+            entries.push(entry);
+        }
     }
     for item in &at.items {
-        extract_template(chart, item, entries)?;
-    }
-    Ok(())
-}
-
-fn apply_template(chart: &mut dyn Chart, node: &mut Json, at: &Repetition) -> Result<(), String> {
-    if let Some(object) = node.as_object_mut() {
-        let keys: Vec<String> = object.keys().cloned().collect();
-        for key in keys {
-            let child = object.get_mut(&key).unwrap();
-            if key.starts_with('_') || child.is_object() || child.is_array() {
-                apply_template(chart, child, at)?;
-            }
-        }
-    } else if let Some(items) = node.as_array_mut() {
-        for item in items {
-            apply_template(chart, item, at)?;
-        }
-    }
-    let contexts: Vec<Json> = crate::ext::extensions(node, TEMPLATE_CONTEXT)
-        .into_iter()
-        .cloned()
-        .collect();
-    let values: Vec<Json> = crate::ext::extensions(node, TEMPLATE_VALUE)
-        .into_iter()
-        .cloned()
-        .collect();
-    if contexts.is_empty() && values.is_empty() {
-        return Ok(());
-    }
-    for ext in &contexts {
-        if let Some((language, expression)) = crate::ext::expression_of(ext) {
-            let result = at.evaluate(chart, language, expression);
-            if result.is_empty() {
-                *node = Json::Null;
-                return Ok(());
-            }
-        }
-    }
-    for ext in &values {
-        if let Some((language, expression)) = crate::ext::expression_of(ext) {
-            let result = at.evaluate(chart, language, expression);
-            if result.is_empty() {
-                *node = Json::Null;
-                return Ok(());
-            }
-            if let Some(value) = result.first() {
-                if let Some(primitive) = node.as_object_mut() {
-                    primitive.remove("extension");
-                    let _ = primitive;
-                }
-                *node = value.clone();
-            }
-        }
+        extract_template(chart, item, entries, budget)?;
     }
     Ok(())
 }
@@ -477,103 +437,6 @@ fn same_profile(definition: &str, canonical: &str) -> bool {
     left == right || resource_type_from(left) == resource_type_from(right)
 }
 
-/// Write `value` at the element `path` (`Patient.name.given`) of `resource`. Elements go where
-/// their definition says (SDC definition-based extraction): one that repeats is an array in JSON,
-/// and each further value for it is added to that array. One that does not repeat takes one value;
-/// a second value for it starts a new instance of the nearest repeating element above it, so two
-/// items naming `Patient.telecom.value` give two ContactPoints. Where the model does not know an
-/// element, a second value turns it into an array.
-fn set_fhir_path(
-    chart: &mut dyn Chart,
-    model: &Model,
-    resource: &mut Json,
-    path: &str,
-    value: Json,
-) {
-    let type_name = resource
-        .get("resourceType")
-        .and_then(|item| item.as_str())
-        .unwrap_or("")
-        .to_string();
-    let relative = path.strip_prefix(&format!("{type_name}.")).unwrap_or(path);
-    let segments: Vec<&str> = relative
-        .split('.')
-        .filter(|segment| !segment.is_empty())
-        .collect();
-    if segments.is_empty() {
-        return;
-    }
-    write_segments(chart, model, &type_name, resource, &segments, value);
-}
-
-/// Write `value` at `segments` below `node`, whose members the model looks up at `at`. False
-/// when the element there does not repeat and already holds a value.
-fn write_segments(
-    chart: &mut dyn Chart,
-    model: &Model,
-    at: &str,
-    node: &mut Json,
-    segments: &[&str],
-    value: Json,
-) -> bool {
-    if !node.is_object() {
-        *node = json!({});
-    }
-    let key = segments[0];
-    let repeats = if at.is_empty() {
-        None
-    } else {
-        chart.repeats(&format!("{at}.{key}"))
-    };
-    let object = node.as_object_mut().expect("object");
-    if segments.len() == 1 {
-        match (repeats, object.get_mut(key)) {
-            (Some(false), Some(_)) => return false,
-            (Some(true), None) => {
-                object.insert(key.to_string(), json!([value]));
-            }
-            (_, None) => {
-                object.insert(key.to_string(), value);
-            }
-            (_, Some(Json::Array(items))) => items.push(value),
-            (_, Some(existing)) => {
-                let prior = existing.take();
-                *existing = json!([prior, value]);
-            }
-        }
-        return true;
-    }
-    let next = if at.is_empty() {
-        key.to_string()
-    } else {
-        model.child_path(at, key).to_string()
-    };
-    let child = object.entry(key.to_string()).or_insert_with(|| json!({}));
-    if repeats == Some(true) && !child.is_array() {
-        let prior = child.take();
-        *child = if prior.is_object() && prior.as_object().is_some_and(|map| !map.is_empty()) {
-            json!([prior])
-        } else {
-            json!([])
-        };
-    }
-    if !child.is_object() && !child.is_array() {
-        *child = json!({});
-    }
-    let Some(list) = child.as_array_mut() else {
-        return write_segments(chart, model, &next, child, &segments[1..], value);
-    };
-    if list.last().is_some_and(|last| last.is_object()) {
-        let last = list.last_mut().expect("last");
-        if write_segments(chart, model, &next, last, &segments[1..], value.clone()) {
-            return true;
-        }
-    }
-    list.push(json!({}));
-    let last = list.last_mut().expect("last");
-    write_segments(chart, model, &next, last, &segments[1..], value)
-}
-
 fn response_reference(response: &Json) -> String {
     match response.get("id").and_then(|value| value.as_str()) {
         Some(id) => format!("QuestionnaireResponse/{id}"),
@@ -585,7 +448,7 @@ fn response_reference(response: &Json) -> String {
 mod tests {
     use super::*;
     use crate::chart::MemoryChart;
-    use crate::ext::ALLOCATE_ID;
+    use crate::ext::{ALLOCATE_ID, TEMPLATE_CONTEXT, TEMPLATE_VALUE};
 
     const FORM: &str = "http://example.org/Questionnaire/paper";
 
@@ -1119,5 +982,705 @@ mod tests {
 
         let entries = entries_of(questionnaire(json!([template(None)])), json!([patient]));
         assert!(entries.is_empty(), "{entries:?}");
+    }
+
+    fn fixed(path: &str, key: &str, value: Json) -> Json {
+        json!({"url": DEFINITION_VALUE, "extension": [
+            {"url": "definition", "valueUri": element(path)},
+            {"url": "fixed-value", key: value}
+        ]})
+    }
+
+    /// The definitions these forms write to, and what repeats in them.
+    fn typed_chart(questionnaire: Json) -> MemoryChart {
+        let definition = |name: &str, elements: &[(&str, &[&str])]| {
+            let mut snapshot = vec![json!({"path": name})];
+            for (path, types) in elements {
+                let types: Vec<Json> = types.iter().map(|code| json!({"code": code})).collect();
+                snapshot.push(json!({"path": format!("{name}.{path}"), "type": types}));
+            }
+            json!({"name": name, "snapshot": {"element": snapshot}})
+        };
+        let model = refhir_fhirpath::Model::from_definitions(&[
+            definition(
+                "Patient",
+                &[
+                    ("name", &["HumanName"]),
+                    ("identifier", &["Identifier"]),
+                    ("telecom", &["ContactPoint"]),
+                    ("gender", &["code"]),
+                    ("birthDate", &["date"]),
+                    ("maritalStatus", &["CodeableConcept"]),
+                    ("managingOrganization", &["Reference"]),
+                ],
+            ),
+            definition(
+                "Observation",
+                &[
+                    ("status", &["code"]),
+                    ("code", &["CodeableConcept"]),
+                    ("subject", &["Reference"]),
+                    ("effective[x]", &["dateTime", "Period"]),
+                    (
+                        "value[x]",
+                        &[
+                            "Quantity",
+                            "CodeableConcept",
+                            "string",
+                            "boolean",
+                            "dateTime",
+                        ],
+                    ),
+                    ("derivedFrom", &["Reference"]),
+                ],
+            ),
+            definition(
+                "MedicationStatement",
+                &[
+                    ("status", &["code"]),
+                    ("medication[x]", &["CodeableConcept", "Reference"]),
+                    ("subject", &["Reference"]),
+                ],
+            ),
+            definition(
+                "HumanName",
+                &[
+                    ("text", &["string"]),
+                    ("family", &["string"]),
+                    ("given", &["string"]),
+                ],
+            ),
+            definition(
+                "Identifier",
+                &[
+                    ("type", &["CodeableConcept"]),
+                    ("system", &["uri"]),
+                    ("value", &["string"]),
+                ],
+            ),
+            definition(
+                "ContactPoint",
+                &[("system", &["code"]), ("value", &["string"])],
+            ),
+            definition(
+                "CodeableConcept",
+                &[("coding", &["Coding"]), ("text", &["string"])],
+            ),
+            definition(
+                "Coding",
+                &[
+                    ("system", &["uri"]),
+                    ("code", &["code"]),
+                    ("display", &["string"]),
+                ],
+            ),
+            definition(
+                "Quantity",
+                &[("value", &["decimal"]), ("unit", &["string"])],
+            ),
+            definition("Reference", &[("reference", &["string"])]),
+        ]);
+        MemoryChart::new(vec![questionnaire]).with_model(
+            model,
+            &[
+                "Patient.name",
+                "Patient.identifier",
+                "Patient.telecom",
+                "Observation.derivedFrom",
+                "HumanName.given",
+                "CodeableConcept.coding",
+            ],
+        )
+    }
+
+    fn typed_entries(questionnaire: Json, items: Json) -> Vec<Json> {
+        let response = json!({
+            "resourceType": "QuestionnaireResponse",
+            "id": "page-1",
+            "questionnaire": FORM,
+            "status": "completed",
+            "authored": "2026-12-30T10:00:00Z",
+            "item": items
+        });
+        let bundle = extract(&mut typed_chart(questionnaire), &response).unwrap();
+        bundle["entry"].as_array().unwrap().clone()
+    }
+
+    fn answered(link_id: &str, key: &str, value: Json) -> Json {
+        json!({"linkId": link_id, "answer": [{key: value}]})
+    }
+
+    #[test]
+    fn fixed_values_go_with_the_answer_they_are_on() {
+        let questionnaire = form(
+            json!([extracts("Patient")]),
+            json!([
+                {"linkId": "hospital", "type": "string",
+                 "definition": element("Patient.identifier.value"),
+                 "extension": [
+                     fixed("Patient.identifier.type", "valueCodeableConcept", json!({"text": "Hospital number"})),
+                     fixed("Patient.identifier.system", "valueUri", json!("http://example.org/hospital"))
+                 ]},
+                {"linkId": "clinic", "type": "string",
+                 "definition": element("Patient.identifier.value"),
+                 "extension": [
+                     fixed("Patient.identifier.system", "valueUri", json!("http://example.org/clinic"))
+                 ]}
+            ]),
+        );
+        let entries = typed_entries(
+            questionnaire.clone(),
+            json!([
+                answered("hospital", "valueString", json!("H1")),
+                answered("clinic", "valueString", json!("C1"))
+            ]),
+        );
+        assert_eq!(
+            entries[0]["resource"],
+            json!({"resourceType": "Patient", "identifier": [
+                {"value": "H1", "type": {"text": "Hospital number"}, "system": "http://example.org/hospital"},
+                {"value": "C1", "system": "http://example.org/clinic"}
+            ]})
+        );
+        let entries = typed_entries(questionnaire, json!([]));
+        assert_eq!(entries[0]["resource"], json!({"resourceType": "Patient"}));
+    }
+
+    /// Nothing in one name is written again for the next, so only the group tells them apart.
+    #[test]
+    fn a_group_with_a_definition_keeps_its_repetitions_apart() {
+        let questionnaire = form(
+            json!([extracts("Patient")]),
+            json!([{
+                "linkId": "name", "type": "group", "repeats": true,
+                "definition": element("Patient.name"),
+                "item": [
+                    {"linkId": "given", "type": "string", "definition": element("Patient.name.given")},
+                    {"linkId": "family", "type": "string", "definition": element("Patient.name.family")}
+                ]
+            }]),
+        );
+        let entries = typed_entries(
+            questionnaire,
+            json!([
+                {"linkId": "name", "item": [answered("given", "valueString", json!("Ada"))]},
+                {"linkId": "name", "item": [answered("family", "valueString", json!("Byron"))]},
+                {"linkId": "name", "item": [answered("given", "valueString", json!("Augusta"))]}
+            ]),
+        );
+        assert_eq!(
+            entries[0]["resource"]["name"],
+            json!([{"given": ["Ada"]}, {"family": "Byron"}, {"given": ["Augusta"]}])
+        );
+    }
+
+    /// The `name` group of the guide's Complex Definition Extract.
+    #[test]
+    fn a_group_with_a_definition_is_a_new_element_for_each_repetition() {
+        let questionnaire = form(
+            json!([extracts("Patient")]),
+            json!([{
+                "linkId": "name", "type": "group", "repeats": true,
+                "definition": element("Patient.name"),
+                "extension": [sets(
+                    "Patient.name.text",
+                    "item.where(linkId='given' or linkId='family').answer.value.join(' ')"
+                )],
+                "item": [
+                    {"linkId": "given", "type": "string", "repeats": true,
+                     "definition": element("Patient.name.given")},
+                    {"linkId": "family", "type": "string", "definition": element("Patient.name.family")},
+                    {"linkId": "remark", "type": "string"}
+                ]
+            }]),
+        );
+        let given = |names: &[&str]| {
+            let answers: Vec<Json> = names
+                .iter()
+                .map(|name| json!({"valueString": name}))
+                .collect();
+            json!({"linkId": "given", "answer": answers})
+        };
+        let entries = typed_entries(
+            questionnaire,
+            json!([
+                {"linkId": "name", "item": [
+                    given(&["Ada", "Augusta"]), answered("family", "valueString", json!("Lovelace"))
+                ]},
+                {"linkId": "name", "item": [answered("remark", "valueString", json!("illegible"))]},
+                {"linkId": "name", "item": [given(&["Ada"])]}
+            ]),
+        );
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            entries[0]["resource"]["name"],
+            json!([
+                {"text": "Ada Augusta Lovelace", "given": ["Ada", "Augusta"], "family": "Lovelace"},
+                {"text": "Ada", "given": ["Ada"]}
+            ]),
+            "an entry with nothing for the name leaves no empty one"
+        );
+    }
+
+    /// A question has fewer types than an element, so an answer is written as the element has it.
+    #[test]
+    fn an_answer_is_written_as_the_type_of_its_element() {
+        let coding = json!({"system": "http://example.org", "code": "female", "display": "Female"});
+        let concept = json!({"coding": [coding]});
+        for (path, key, value, member, expected) in [
+            (
+                "Patient.gender",
+                "valueCoding",
+                &coding,
+                "gender",
+                json!("female"),
+            ),
+            (
+                "Patient.maritalStatus",
+                "valueCoding",
+                &coding,
+                "maritalStatus",
+                concept.clone(),
+            ),
+            (
+                "Patient.maritalStatus.coding",
+                "valueCoding",
+                &coding,
+                "maritalStatus",
+                concept.clone(),
+            ),
+            (
+                "Patient.maritalStatus.text",
+                "valueCoding",
+                &coding,
+                "maritalStatus",
+                json!({"text": "Female"}),
+            ),
+            (
+                "Patient.maritalStatus",
+                "valueString",
+                &json!("Married"),
+                "maritalStatus",
+                json!({"text": "Married"}),
+            ),
+            (
+                "Patient.birthDate",
+                "valueDateTime",
+                &json!("1990-01-02T10:00:00Z"),
+                "birthDate",
+                json!("1990-01-02"),
+            ),
+            (
+                "Patient.managingOrganization",
+                "valueString",
+                &json!("Organization/1"),
+                "managingOrganization",
+                json!({"reference": "Organization/1"}),
+            ),
+            // A choice element takes the type of the answer, or one it can be written as.
+            (
+                "Observation.value",
+                "valueBoolean",
+                &json!(true),
+                "valueBoolean",
+                json!(true),
+            ),
+            (
+                "Observation.value[x]",
+                "valueString",
+                &json!("clear"),
+                "valueString",
+                json!("clear"),
+            ),
+            (
+                "Observation.value[x]",
+                "valueCoding",
+                &coding,
+                "valueCodeableConcept",
+                concept.clone(),
+            ),
+            (
+                "Observation.value",
+                "valueDecimal",
+                &json!(64.5),
+                "valueQuantity",
+                json!({"value": 64.5}),
+            ),
+            (
+                "Observation.effective[x]",
+                "valueDate",
+                &json!("2026-11-05"),
+                "effectiveDateTime",
+                json!("2026-11-05"),
+            ),
+            (
+                "MedicationStatement.medication",
+                "valueString",
+                &json!("Iron"),
+                "medicationCodeableConcept",
+                json!({"text": "Iron"}),
+            ),
+            // An allocated id is a reference to the entry that has it.
+            (
+                "MedicationStatement.medication",
+                "valueString",
+                &json!("urn:uuid:0d6b1a5e-5c0b-4c39-8a10-6a3f3f0c7d11"),
+                "medicationReference",
+                json!({"reference": "urn:uuid:0d6b1a5e-5c0b-4c39-8a10-6a3f3f0c7d11"}),
+            ),
+            // A type named in the path, both ways SDC writes it.
+            (
+                "Observation.value[x]:valueQuantity.value",
+                "valueDecimal",
+                &json!(64.5),
+                "valueQuantity",
+                json!({"value": 64.5}),
+            ),
+            (
+                "Observation.valueQuantity.value",
+                "valueInteger",
+                &json!(64),
+                "valueQuantity",
+                json!({"value": 64}),
+            ),
+            (
+                "Observation.valueCodeableConcept.coding",
+                "valueCoding",
+                &coding,
+                "valueCodeableConcept",
+                concept.clone(),
+            ),
+            // Only one of the types of `medication[x]` has a `text`.
+            (
+                "MedicationStatement.medication.text",
+                "valueString",
+                &json!("Iron"),
+                "medicationCodeableConcept",
+                json!({"text": "Iron"}),
+            ),
+            // A slice is an element of the same name.
+            (
+                "Patient.identifier:hospital.value",
+                "valueString",
+                &json!("H1"),
+                "identifier",
+                json!([{"value": "H1"}]),
+            ),
+            // With no way to write it, the answer stays as it is, for the validator to refuse.
+            (
+                "Observation.valueQuantity.value",
+                "valueString",
+                &json!("sixty"),
+                "valueQuantity",
+                json!({"value": "sixty"}),
+            ),
+        ] {
+            let type_name = path.split('.').next().unwrap();
+            let entries = typed_entries(
+                form(
+                    json!([]),
+                    json!([{"linkId": "q", "type": "string", "definition": element(path),
+                            "extension": [extracts(type_name)]}]),
+                ),
+                json!([answered("q", key, value.clone())]),
+            );
+            assert_eq!(
+                entries[0]["resource"],
+                json!({"resourceType": type_name, member: expected}),
+                "{path} from {key}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_choice_element_holds_one_value() {
+        let entries = typed_entries(
+            form(
+                json!([extracts("Observation")]),
+                json!([
+                    {"linkId": "a", "type": "decimal", "definition": element("Observation.value")},
+                    {"linkId": "b", "type": "string", "definition": element("Observation.value")}
+                ]),
+            ),
+            json!([
+                answered("a", "valueDecimal", json!(1.5)),
+                answered("b", "valueString", json!("x"))
+            ]),
+        );
+        assert_eq!(
+            entries[0]["resource"],
+            json!({"resourceType": "Observation", "valueQuantity": {"value": 1.5}})
+        );
+    }
+
+    #[test]
+    fn the_request_has_what_the_extension_gives() {
+        let mut extraction = extracts("Patient");
+        for (part, expression) in [
+            (
+                "ifNoneExist",
+                "'identifier=' & item.where(linkId='number').answer.value",
+            ),
+            ("ifNoneMatch", "item.where(linkId='none').answer.value"),
+            ("ifMatch", "'W/\"3\"'"),
+            ("ifModifiedSince", "%resource.authored"),
+        ] {
+            extraction["extension"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"url": part, "valueString": expression}));
+        }
+        let entries = typed_entries(
+            form(
+                json!([extraction]),
+                json!([{"linkId": "number", "type": "string"}]),
+            ),
+            json!([answered("number", "valueString", json!("H1"))]),
+        );
+        assert_eq!(
+            entries[0]["request"],
+            json!({"method": "POST", "url": "Patient", "ifNoneExist": "identifier=H1",
+                   "ifMatch": "W/\"3\"", "ifModifiedSince": "2026-12-30T10:00:00Z"})
+        );
+    }
+
+    fn from(expression: &str) -> Json {
+        json!({"extension": [{"url": TEMPLATE_VALUE, "valueString": expression}]})
+    }
+
+    fn within(expression: &str) -> Json {
+        json!({"url": TEMPLATE_CONTEXT, "valueString": expression})
+    }
+
+    fn template(id: &str, parts: &[(&str, &str)]) -> Json {
+        let mut extension =
+            vec![json!({"url": "template", "valueReference": {"reference": format!("#{id}")}})];
+        extension.extend(
+            parts
+                .iter()
+                .map(|(part, expression)| json!({"url": part, "valueString": expression})),
+        );
+        json!({"url": TEMPLATE_EXTRACT, "extension": extension})
+    }
+
+    /// The shapes of the guide's Complex Template Extract: a context that repeats an element and
+    /// one that removes it, primitives filled beside their value, and an allocated id.
+    #[test]
+    fn a_template_is_filled_as_the_guide_shows() {
+        let mut questionnaire = form(
+            json!([allocates("NewPatientId")]),
+            json!([
+                {"linkId": "patient", "type": "group",
+                 "extension": [template("patTemplate", &[("fullUrl", "%NewPatientId")])],
+                 "item": [
+                     {"linkId": "name", "type": "group", "repeats": true, "item": [
+                         {"linkId": "given", "type": "string", "repeats": true},
+                         {"linkId": "family", "type": "string"}
+                     ]},
+                     {"linkId": "gender", "type": "choice"},
+                     {"linkId": "ihi", "type": "string"},
+                     {"linkId": "phone", "type": "string"}
+                 ]},
+                {"linkId": "weight", "type": "decimal", "extension": [template("obsTemplate", &[])]}
+            ]),
+        );
+        questionnaire["contained"] = json!([
+            {
+                "resourceType": "Patient",
+                "id": "patTemplate",
+                "identifier": [{
+                    "extension": [within("item.where(linkId = 'ihi').answer.value")],
+                    "type": {"text": "National Identifier (IHI)"},
+                    "system": "http://example.org/nhio",
+                    "_value": from("first()")
+                }],
+                "name": [{
+                    "extension": [within("item.where(linkId = 'name')")],
+                    "_text": from("item.where(linkId='given' or linkId='family').answer.value.join(' ')"),
+                    "_family": from("item.where(linkId = 'family').answer.value.first()"),
+                    "_given": [from("item.where(linkId = 'given').answer.value")]
+                }],
+                "telecom": [
+                    {
+                        "extension": [within("item.where(linkId = 'phone').answer.value")],
+                        "system": "phone",
+                        "_value": from("$this")
+                    },
+                    {"system": "url", "value": "https://example.org"}
+                ],
+                "gender": "unknown",
+                "_gender": from("item.where(linkId = 'gender').answer.value.first().code")
+            },
+            {
+                "resourceType": "Observation",
+                "id": "obsTemplate",
+                "status": "final",
+                "code": {"coding": [{"system": "http://loinc.org", "code": "29463-7"}]},
+                "subject": from("%NewPatientId"),
+                "effectiveDateTime": "1900-01-01",
+                "_effectiveDateTime": from("%resource.authored"),
+                "valueQuantity": {"_value": from("answer.value"), "unit": "kg"},
+                "derivedFrom": [{
+                    "extension": [within("%resource.id")],
+                    "_reference": from("'QuestionnaireResponse/' + %resource.id")
+                }]
+            }
+        ]);
+        let name = |given: &[&str], family: &str| {
+            let answers: Vec<Json> = given
+                .iter()
+                .map(|name| json!({"valueString": name}))
+                .collect();
+            json!({"linkId": "name", "item": [
+                {"linkId": "given", "answer": answers}, answered("family", "valueString", json!(family))
+            ]})
+        };
+        let entries = typed_entries(
+            questionnaire.clone(),
+            json!([
+                {"linkId": "patient", "item": [
+                    name(&["Ada", "Augusta"], "Lovelace"),
+                    name(&["Ada"], "Byron"),
+                    answered("gender", "valueCoding", json!({"code": "female"})),
+                    answered("phone", "valueString", json!("555"))
+                ]},
+                answered("weight", "valueDecimal", json!(64.5))
+            ]),
+        );
+        let urls = full_urls(&entries);
+        assert_eq!(
+            entries[0]["resource"],
+            json!({
+                "resourceType": "Patient",
+                "name": [
+                    {"text": "Ada Augusta Lovelace", "family": "Lovelace", "given": ["Ada", "Augusta"]},
+                    {"text": "Ada Byron", "family": "Byron", "given": ["Ada"]}
+                ],
+                "telecom": [
+                    {"system": "phone", "value": "555"},
+                    {"system": "url", "value": "https://example.org"}
+                ],
+                "gender": "female"
+            })
+        );
+        assert_eq!(
+            entries[1]["resource"],
+            json!({
+                "resourceType": "Observation",
+                "status": "final",
+                "code": {"coding": [{"system": "http://loinc.org", "code": "29463-7"}]},
+                "subject": {"reference": urls[0]},
+                "effectiveDateTime": "2026-12-30T10:00:00Z",
+                "valueQuantity": {"value": 64.5, "unit": "kg"},
+                "derivedFrom": [{"reference": "QuestionnaireResponse/page-1"}]
+            })
+        );
+
+        // With no answer, what was to be filled is gone and the rest stays.
+        let entries = typed_entries(
+            questionnaire,
+            json!([{"linkId": "patient", "item": [answered("ihi", "valueString", json!("8003"))]}]),
+        );
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            entries[0]["resource"],
+            json!({
+                "resourceType": "Patient",
+                "identifier": [{"type": {"text": "National Identifier (IHI)"},
+                                "system": "http://example.org/nhio", "value": "8003"}],
+                "telecom": [{"system": "url", "value": "https://example.org"}]
+            })
+        );
+    }
+
+    #[test]
+    fn a_template_takes_a_resource_id_a_named_context_and_keeps_other_extensions() {
+        let mut questionnaire = form(
+            json!([template(
+                "t",
+                &[("resourceId", "item.where(linkId='id').answer.value")]
+            )]),
+            json!([{"linkId": "id", "type": "string"}, {"linkId": "phone", "type": "string"}]),
+        );
+        let absent = json!({"url": "http://hl7.org/fhir/StructureDefinition/data-absent-reason",
+                            "valueCode": "unknown"});
+        questionnaire["contained"] = json!([{
+            "resourceType": "Patient",
+            "id": "t",
+            "_birthDate": {"extension": [absent]},
+            "gender": "unknown",
+            "_gender": {"extension": [
+                {"url": TEMPLATE_VALUE, "valueString": "'female'"},
+                {"url": "http://example.org/checked", "valueBoolean": true}
+            ]},
+            "name": [{
+                "_family": from("'Lovelace' | 'King'"),
+                "_given": [from("'Ada'"), {"extension": [absent]}]
+            }],
+            "telecom": [{
+                "extension": [
+                    {"url": TEMPLATE_CONTEXT, "valueExpression": {
+                        "name": "phone", "language": "text/fhirpath",
+                        "expression": "item.where(linkId='phone')"
+                    }},
+                    {"url": "http://example.org/checked", "_valueString": from("%phone.linkId")}
+                ],
+                "_value": from("%phone.answer.value & ' or ' & answer.value")
+            }]
+        }]);
+        let entries = typed_entries(
+            questionnaire,
+            json!([
+                answered("id", "valueString", json!("p1")),
+                answered("phone", "valueString", json!("555"))
+            ]),
+        );
+        assert_eq!(
+            entries[0]["request"],
+            json!({"method": "PUT", "url": "Patient/p1"})
+        );
+        assert_eq!(
+            entries[0]["resource"],
+            json!({
+                "resourceType": "Patient",
+                "id": "p1",
+                "_birthDate": {"extension": [absent]},
+                "gender": "female",
+                "_gender": {"extension": [
+                    {"url": "http://example.org/checked", "valueBoolean": true}
+                ]},
+                "name": [{
+                    "family": "Lovelace",
+                    "given": ["Ada", null],
+                    "_given": [null, {"extension": [absent]}]
+                }],
+                "telecom": [{
+                    "extension": [{"url": "http://example.org/checked", "valueString": "phone"}],
+                    "value": "555 or 555"
+                }]
+            })
+        );
+    }
+
+    /// Contexts inside contexts multiply, so what one `$extract` makes is limited.
+    #[test]
+    fn templates_make_a_limited_number_of_elements() {
+        let ten = "1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10";
+        for (depth, innermost) in [
+            (7, json!({"text": "x"})),
+            // The results of a value count as well.
+            (4, json!({"_given": [from(ten)]})),
+        ] {
+            let mut nested = innermost;
+            for _ in 0..depth {
+                nested = json!({"extension": [within(ten)], "contact": [nested]});
+            }
+            let mut questionnaire = form(json!([template("t", &[])]), json!([]));
+            questionnaire["contained"] =
+                json!([{"resourceType": "Patient", "id": "t", "contact": [nested]}]);
+            let response = json!({"resourceType": "QuestionnaireResponse", "questionnaire": FORM});
+            let error = extract(&mut typed_chart(questionnaire), &response).unwrap_err();
+            assert!(error.contains("more than 100000 elements"), "{error}");
+        }
     }
 }

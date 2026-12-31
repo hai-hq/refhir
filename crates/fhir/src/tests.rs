@@ -5096,6 +5096,180 @@ fn sdc_extracts_a_resource_for_each_entry_of_a_repeating_group() {
     }
 }
 
+/// What `$extract` writes is what R4 has for the element: a code for a chosen option, one HumanName
+/// for each entry of a group, the typed member of a choice element, and a template filled in. The
+/// Bundle is written twice, and `ifNoneExist` keeps the second from adding the patient again.
+#[test]
+fn sdc_extracts_elements_as_r4_types_them() {
+    let harness = empty();
+    install_package_dir(&harness.store, &harness.db, &harness.catalog, r4_dir()).unwrap();
+    install_package_dir(&harness.store, &harness.db, &harness.catalog, sdc_dir()).unwrap();
+    let url = "https://forms.example.org/Questionnaire/booking";
+    let sdc = |name: &str| {
+        format!("http://hl7.org/fhir/uv/sdc/StructureDefinition/sdc-questionnaire-{name}")
+    };
+    let element = |path: &str| {
+        let type_name = path.split('.').next().unwrap();
+        format!("http://hl7.org/fhir/StructureDefinition/{type_name}#{path}")
+    };
+    let value = |path: &str, part: Value| {
+        json!({"url": sdc("definitionExtractValue"),
+               "extension": [{"url": "definition", "valueUri": element(path)}, part]})
+    };
+    let fixed = |path: &str, key: &str, fixed: Value| {
+        value(path, json!({"url": "fixed-value", key: fixed}))
+    };
+    let sets = |path: &str, expression: &str| {
+        value(
+            path,
+            json!({"url": "expression",
+                   "valueExpression": {"language": "text/fhirpath", "expression": expression}}),
+        )
+    };
+    let from = |expression: &str| json!({"extension": [{"url": sdc("templateExtractValue"), "valueString": expression}]});
+    apply(
+        &harness,
+        "Questionnaire/create",
+        json!({"resource": {
+            "resourceType": "Questionnaire",
+            "url": url,
+            "status": "active",
+            "contained": [{
+                "resourceType": "Condition",
+                "id": "complaint",
+                "code": {"_text": from("item.where(linkId='complaint').answer.value")},
+                "subject": {"_reference": from("%patientId")},
+                "recordedDate": "1900-01-01",
+                "_recordedDate": from("%resource.authored"),
+                "note": [{
+                    "extension": [{"url": sdc("templateExtractContext"),
+                                   "valueString": "item.where(linkId='remark')"}],
+                    "_text": from("answer.value")
+                }]
+            }],
+            "extension": [{"url": sdc("extractAllocateId"), "valueString": "patientId"}],
+            "item": [
+                {"linkId": "who", "type": "group",
+                 "extension": [{"url": sdc("definitionExtract"), "extension": [
+                     {"url": "definition",
+                      "valueCanonical": "http://hl7.org/fhir/StructureDefinition/Patient"},
+                     {"url": "fullUrl", "valueString": "%patientId"},
+                     {"url": "ifNoneExist", "valueString":
+                      "'identifier=http://example.org/hospital|' & item.where(linkId='number').answer.value"}
+                 ]}],
+                 "item": [
+                    {"linkId": "number", "type": "string",
+                     "definition": element("Patient.identifier.value"),
+                     "extension": [fixed("Patient.identifier.system", "valueUri",
+                                         json!("http://example.org/hospital"))]},
+                    {"linkId": "name", "type": "group", "repeats": true,
+                     "definition": element("Patient.name"),
+                     "extension": [sets("Patient.name.text",
+                         "item.where(linkId='given' or linkId='family').answer.value.join(' ')")],
+                     "item": [
+                        {"linkId": "given", "type": "string", "repeats": true,
+                         "definition": element("Patient.name.given")},
+                        {"linkId": "family", "type": "string",
+                         "definition": element("Patient.name.family")}
+                     ]},
+                    {"linkId": "gender", "type": "choice", "definition": element("Patient.gender")}
+                 ]},
+                {"linkId": "weight", "type": "decimal",
+                 "definition": element("Observation.value[x]:valueQuantity.value"),
+                 "extension": [
+                    {"url": sdc("definitionExtract"), "extension": [
+                        {"url": "definition",
+                         "valueCanonical": "http://hl7.org/fhir/StructureDefinition/Observation"}
+                    ]},
+                    fixed("Observation.status", "valueCode", json!("final")),
+                    fixed("Observation.code", "valueCodeableConcept", json!({"text": "Weight"})),
+                    fixed("Observation.value[x]:valueQuantity.unit", "valueString", json!("kg")),
+                    sets("Observation.subject", "%patientId"),
+                    sets("Observation.effective", "%resource.authored")
+                 ]},
+                {"linkId": "problem", "type": "group", "repeats": true,
+                 "extension": [{"url": sdc("templateExtract"), "extension": [
+                     {"url": "template", "valueReference": {"reference": "#complaint"}}
+                 ]}],
+                 "item": [{"linkId": "complaint", "type": "string"},
+                          {"linkId": "remark", "type": "string"}]}
+            ]
+        }}),
+    );
+    let answer = |link_id: &str, values: Value| json!({"linkId": link_id, "answer": values});
+    let response = json!({"resource": {
+        "resourceType": "QuestionnaireResponse",
+        "questionnaire": url,
+        "status": "completed",
+        "authored": "2026-12-30T10:00:00Z",
+        "item": [
+            {"linkId": "who", "item": [
+                answer("number", json!([{"valueString": "H1"}])),
+                {"linkId": "name", "item": [
+                    answer("given", json!([{"valueString": "Ada"}, {"valueString": "Augusta"}])),
+                    answer("family", json!([{"valueString": "Lovelace"}]))
+                ]},
+                {"linkId": "name", "item": [answer("given", json!([{"valueString": "Ada"}]))]},
+                answer("gender", json!([{"valueCoding": {
+                    "system": "http://hl7.org/fhir/administrative-gender", "code": "female"
+                }}]))
+            ]},
+            answer("weight", json!([{"valueDecimal": 64.5}])),
+            {"linkId": "problem", "item": [
+                answer("complaint", json!([{"valueString": "Headache"}])),
+                answer("remark", json!([{"valueString": "since Monday"}]))
+            ]},
+            {"linkId": "problem", "item": [answer("complaint", json!([{"valueString": "Cough"}]))]}
+        ]
+    }});
+    let extracted = apply(&harness, "QuestionnaireResponse/$extract", response.clone());
+    let patient = extracted["entry"][0]["fullUrl"].as_str().unwrap();
+    let resources: Vec<&Value> = extracted["entry"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| &entry["resource"])
+        .collect();
+    assert_eq!(
+        resources,
+        [
+            &json!({"resourceType": "Patient",
+                    "identifier": [{"system": "http://example.org/hospital", "value": "H1"}],
+                    "name": [
+                        {"text": "Ada Augusta Lovelace", "given": ["Ada", "Augusta"], "family": "Lovelace"},
+                        {"text": "Ada", "given": ["Ada"]}
+                    ],
+                    "gender": "female"}),
+            &json!({"resourceType": "Observation", "status": "final", "code": {"text": "Weight"},
+                    "subject": {"reference": patient}, "effectiveDateTime": "2026-12-30T10:00:00Z",
+                    "valueQuantity": {"value": 64.5, "unit": "kg"}}),
+            &json!({"resourceType": "Condition", "code": {"text": "Headache"},
+                    "subject": {"reference": patient}, "recordedDate": "2026-12-30T10:00:00Z",
+                    "note": [{"text": "since Monday"}]}),
+            &json!({"resourceType": "Condition", "code": {"text": "Cough"},
+                    "subject": {"reference": patient}, "recordedDate": "2026-12-30T10:00:00Z"}),
+        ]
+    );
+    apply(
+        &harness,
+        "Bundle/transaction",
+        json!({"resource": extracted}),
+    );
+    let again = apply(&harness, "QuestionnaireResponse/$extract", response);
+    apply(&harness, "Bundle/transaction", json!({"resource": again}));
+    let patients = apply(&harness, "Patient/search", json!({"identifier": "H1"}));
+    assert_eq!(patients["total"], 1, "{patients}");
+    let id = patients["entry"][0]["resource"]["id"].as_str().unwrap();
+    for (type_name, total) in [("Observation", 2), ("Condition", 4)] {
+        let found = apply(
+            &harness,
+            &format!("{type_name}/search"),
+            json!({"subject": format!("Patient/{id}")}),
+        );
+        assert_eq!(found["total"], total, "{type_name}: {found}");
+    }
+}
+
 /// `$behavior` on the R4 model: a calculatedExpression reads `answer.value` as the choice element
 /// `value[x]`, through `%resource` as well as from the response, and SDC `weight()` reads each
 /// answer option's R4 `ordinalValue`.

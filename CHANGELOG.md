@@ -22,6 +22,8 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   result is checked as an update is. A `HEAD` answers the status and the `etag` with no resource.
 - **An entry of a `batch` says its `etag`** when it answers a resource, as an entry of a
   `transaction` did.
+- **FHIRPath has `join()`**, which makes one string of a collection, as in
+  `name.given.join(' ')`.
 
 ### Fixed
 
@@ -74,6 +76,26 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   is the same for the whole Bundle, and one on a repeating item is new for each repetition. The
   `fullUrl` of a `definitionExtract` or a `templateExtract` is read as the FHIRPath string that SDC
   defines, and before it was ignored. Every entry they give has a `fullUrl` of its own.
+- **`$extract` writes each value as the type of its element.** The answer to a choice question went
+  into a `code` such as `Patient.gender` as a whole Coding, which is not valid FHIR. Now the code is
+  written there, a CodeableConcept where the element is one, and the display where it is a string. A
+  number becomes a Quantity, a dateTime a date, and an id from `extractAllocateId` a Reference, where
+  the element needs that. A value that has no such form stays as it is.
+- **A `definition` can name a choice element in each way that SDC does.** `Observation.value` and
+  `Observation.value[x]` take the type of the answer, and `Observation.value[x]:valueQuantity.value`
+  is the same as `Observation.valueQuantity.value`. Before, these were written as members with those
+  names.
+- **A group with a `definition` gives a new element for each repetition.** Two entries in a group of
+  names with `Patient.name` could end up in one HumanName, with the given names of both.
+- **The `fixed-value` of a `definitionExtractValue` is written.** It was ignored.
+- **`ifNoneExist`, `ifMatch`, `ifNoneMatch` and `ifModifiedSince` of an extraction go into the entry's
+  `request`**, and the `resourceId` of a `templateExtract` is the id of the resource, which makes the
+  entry a `PUT`. They were ignored, so a form that was sent twice created its patient twice.
+- **Templates are filled as SDC says.** The FHIRPath string of a `templateExtractContext` or a
+  `templateExtractValue` is evaluated, where only an `Expression` was. An element with a context is
+  repeated for each result, or removed when there is none, and what is inside it starts from that
+  result. The value of a primitive replaces the one in the template, and no longer stays in `_text`.
+  All the results of a value are written where the template has an array.
 
 ### Changed
 
@@ -82,6 +104,10 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   item. A form whose expression on an item reads another part of the response must now say so: write
   `%resource.item.where(linkId='date').answer.value` for `item.where(linkId='date').answer.value`.
   An expression can also read `%questionnaire` and `%qitem`.
+- **An expression inside a `templateExtractContext` starts from the result of that context**, as SDC
+  says, and not from the item. In a context of `item.where(linkId='phone')`, write `answer.value`
+  for `item.where(linkId='phone').answer.value`, or give the context a `name` and use that.
+- **The templates of one `$extract` make at most 100,000 elements.** One that makes more is refused.
 - **`$extract` gives nothing for an item that has no answer.** A group that extracts gave an empty
   resource when nobody filled it in, and a value set by an extension on a question was written
   without its answer. An extraction on the Questionnaire itself always gives a resource, and the

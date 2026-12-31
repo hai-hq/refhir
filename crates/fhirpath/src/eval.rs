@@ -80,6 +80,17 @@ pub fn evaluate_at<'a>(
     )
 }
 
+/// Like `evaluate_at`, with a value as the context node, such as one another expression gave.
+pub fn evaluate_from<'a>(
+    expr: &Expr,
+    context: Value<'a>,
+    resource: &'a Json,
+    model: &Model,
+    host: &dyn Host,
+) -> Result<Vec<Value<'a>>, Error> {
+    evaluate_node(expr, context, resource, resource, model, host, false, false)
+}
+
 /// Like `evaluate_expr`, but `as()` keeps every item that casts, for a search parameter's
 /// expression.
 pub fn evaluate_search<'a>(
@@ -137,6 +148,29 @@ fn evaluate_focused<'a>(
         focus_path,
         Vec::new(),
     );
+    evaluate_node(
+        expr,
+        focus_node,
+        resource,
+        root_resource,
+        model,
+        host,
+        r4_invariant,
+        cast_each,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_node<'a>(
+    expr: &Expr,
+    focus_node: Value<'a>,
+    resource: &'a Json,
+    root_resource: &'a Json,
+    model: &Model,
+    host: &dyn Host,
+    r4_invariant: bool,
+    cast_each: bool,
+) -> Result<Vec<Value<'a>>, Error> {
     let budget = Cell::new(MAX_WORK);
     let ctx = Ctx {
         resource,
@@ -1273,6 +1307,7 @@ impl<'c, 'a> Ctx<'c, 'a> {
             Func::MemberOf => self.member_of(input, args),
             Func::Weight | Func::Ordinal => self.weight(input),
             Func::Sum => self.sum(input),
+            Func::Join => join(input, args),
             Func::Avg => {
                 let count = values_of(&input.items).count();
                 if count == 0 {
@@ -2050,6 +2085,36 @@ fn operand<'v, 'a>(items: &'v [Value<'a>]) -> &'v [Value<'a>] {
         [item] if item.lacks_value() => &[],
         _ => items,
     }
+}
+
+/// `join([separator])`: the items as one string, and nothing for no items.
+fn join<'a>(input: &Outcome<'a>, args: &[Vec<Value<'a>>]) -> Result<Outcome<'a>, Error> {
+    let separator = args.first().and_then(|arg| arg_string(arg));
+    let separator = separator.as_deref().unwrap_or("");
+    let mut joined: Option<String> = None;
+    let mut longest = 0;
+    for item in values_of(&input.items) {
+        let text = as_text(item)
+            .ok_or_else(|| Error::eval(format!("join() cannot join {}", item.type_name().1)))?;
+        longest = longest.max(text.len());
+        joined = Some(match joined {
+            None => text,
+            Some(mut joined) => {
+                let length = joined.len() + separator.len() + text.len();
+                check_string_growth(length, longest)?;
+                joined.push_str(separator);
+                joined.push_str(&text);
+                joined
+            }
+        });
+    }
+    Ok(joined.map(Value::String).map_or(
+        Outcome {
+            items: vec![],
+            ordered: true,
+        },
+        one,
+    ))
 }
 
 /// The items that have a value, for an aggregate of values.
@@ -3231,7 +3296,9 @@ fn choice_values<'a: 'p, 'p>(
     items
 }
 
-fn choice_type_name(suffix: &str) -> String {
+/// The type that a member of a choice element holds, from what follows the element's name:
+/// `Quantity` of `valueQuantity`, and `dateTime` of `valueDateTime`.
+pub fn choice_type_name(suffix: &str) -> String {
     let mut chars = suffix.chars();
     match chars.next() {
         Some(first) => {

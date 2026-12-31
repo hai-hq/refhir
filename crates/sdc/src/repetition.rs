@@ -1,20 +1,35 @@
 //! A Questionnaire paired with the response to it, as `$extract` walks them.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use refhir_fhirpath::Value;
 use serde_json::Value as Json;
 
 use crate::chart::Chart;
-use crate::evalexpr::{eval_at, Focus, Form};
+use crate::element::Typed;
+use crate::evalexpr::{eval_at, resource_node, Focus, Form, Vars};
 use crate::ext::{
     extensions, first_ext, value_of, ALLOCATE_ID, DEFINITION_EXTRACT, TEMPLATE_EXTRACT,
 };
 use crate::populate::new_id;
 
-type Ids = BTreeMap<String, Vec<Value<'static>>>;
+/// What an expression starts from, and the variables it can use.
+pub struct Scope<'a> {
+    context: Value<'a>,
+    vars: Rc<Vars>,
+}
+
+impl<'a> Scope<'a> {
+    /// The scope of what is inside a template's context, which a variable may name.
+    pub fn within(&self, context: Value<'static>, name: Option<&str>) -> Self {
+        let mut vars = self.vars.clone();
+        if let Some(name) = name {
+            Rc::make_mut(&mut vars).insert(name.to_string(), vec![context.clone()]);
+        }
+        Self { context, vars }
+    }
+}
 
 /// One repetition of a node of a Questionnaire, with what the response has for it and the
 /// repetitions of the items inside it. An item that is not answered has none.
@@ -31,7 +46,7 @@ pub struct Repetition<'a> {
     pub response: Cow<'a, Json>,
     pub items: Vec<Repetition<'a>>,
     /// The ids allocated for this repetition and for those it is in, by variable name.
-    ids: Rc<Ids>,
+    ids: Rc<Vars>,
 }
 
 impl<'a> Repetition<'a> {
@@ -105,29 +120,61 @@ impl<'a> Repetition<'a> {
     }
 
     /// The values of the answers to this question.
-    pub fn answers(&self) -> impl Iterator<Item = &Json> {
-        list(&self.response, "answer").filter_map(value_of)
+    pub fn answers(&self) -> impl Iterator<Item = Typed> + '_ {
+        list(&self.response, "answer").filter_map(Typed::value_x)
     }
 
-    /// What an expression of the form gives here (SDC, Using Expressions, `$extract` extensions):
-    /// its context is this repetition, `%resource` the whole response, and the ids allocated here
-    /// and above are variables. One that fails gives nothing, and extraction goes on without it.
-    pub fn evaluate(&self, chart: &mut dyn Chart, language: &str, expression: &str) -> Vec<Json> {
-        let within = !std::ptr::eq(self.form, self.questionnaire);
+    /// What an expression of the form starts from here (SDC, Using Expressions, `$extract`
+    /// extensions): this repetition, with the ids allocated here and above as variables.
+    pub fn scope(&self) -> Scope<'_> {
+        let context = if self.is_item() {
+            Value::Node {
+                json: Cow::Borrowed(&self.response),
+                fhir_type: Some("BackboneElement".into()),
+                path: "QuestionnaireResponse.item".into(),
+                extensions: Vec::new(),
+            }
+        } else {
+            resource_node(&self.response)
+        };
+        Scope {
+            context,
+            vars: self.ids.clone(),
+        }
+    }
+
+    fn is_item(&self) -> bool {
+        !std::ptr::eq(self.form, self.questionnaire)
+    }
+
+    /// What an expression gives in the scope of this repetition.
+    pub fn evaluate(
+        &self,
+        chart: &mut dyn Chart,
+        language: &str,
+        expression: &str,
+    ) -> Vec<Value<'static>> {
+        self.evaluate_in(&self.scope(), chart, language, expression)
+    }
+
+    /// What an expression gives in `scope`, where `%resource` is the whole response. One that
+    /// fails gives nothing, and extraction goes on without it.
+    pub fn evaluate_in(
+        &self,
+        scope: &Scope,
+        chart: &mut dyn Chart,
+        language: &str,
+        expression: &str,
+    ) -> Vec<Value<'static>> {
         let focus = Focus {
-            node: &self.response,
-            path: if within {
-                "QuestionnaireResponse.item"
-            } else {
-                ""
-            },
+            context: scope.context.borrowed(),
             resource: self.whole,
             form: Some(Form {
                 questionnaire: self.questionnaire,
-                item: within.then_some(self.form),
+                item: self.is_item().then_some(self.form),
             }),
         };
-        eval_at(chart, language, expression, focus, &self.ids).unwrap_or_default()
+        eval_at(chart, language, expression, &focus, &scope.vars).unwrap_or_default()
     }
 
     /// The resource of the Questionnaire that a `#id` names.
