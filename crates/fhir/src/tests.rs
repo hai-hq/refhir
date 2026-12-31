@@ -365,6 +365,36 @@ fn a_request_past_a_transaction_limit_is_refused_as_too_costly() {
 }
 
 #[test]
+fn the_total_of_a_whole_type_comes_from_the_count_in_memory() {
+    let db = ready();
+    for id in ["t1", "t2", "t3"] {
+        apply(
+            &db,
+            "Patient/create",
+            json!({"resource": patient(id, true, "Ann")}),
+        );
+    }
+    let total = |args: Value| apply(&db, "Patient/search", args)["total"].clone();
+    assert_eq!(total(json!({"_summary": "count"})), 3);
+    crate::search::take_search_work();
+    assert_eq!(total(json!({"_total": "accurate", "_count": "1"})), 3);
+    assert_eq!(
+        crate::search::take_search_work().counted,
+        0,
+        "nothing counted in storage"
+    );
+    apply(&db, "Patient/delete", json!({"id": "t2"}));
+    assert_eq!(total(json!({"_summary": "count"})), 2);
+    let page = apply(
+        &db,
+        "Patient/search",
+        json!({"_total": "accurate", "_count": "1"}),
+    );
+    assert_eq!(page["total"], 2);
+    assert_eq!(page["entry"].as_array().unwrap().len(), 1);
+}
+
+#[test]
 fn transaction_bundle_is_one_commit() {
     let db = ready();
     let patient_url = "urn:uuid:11111111-1111-4111-8111-111111111111";

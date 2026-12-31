@@ -13,6 +13,7 @@ mod reads;
 pub mod sink;
 mod snapshot_manager;
 mod subscription;
+mod table_counts;
 mod transaction;
 mod write_batcher;
 mod write_log;
@@ -433,6 +434,8 @@ pub struct Database {
     batcher: write_batcher::WriteBatcher,
     /// The limits of an API transaction, if set.
     transaction_limits: OnceLock<TransactionLimits>,
+    /// The live document count of each tablet. Kept by the writer only.
+    counts: Arc<table_counts::TableCounts>,
 }
 
 /// Work a commit needs before it takes a timestamp, outside every lock: for example, moving large
@@ -508,6 +511,7 @@ impl Database {
             commit_limit: OnceLock::new(),
             batcher: write_batcher::WriteBatcher::default(),
             transaction_limits: OnceLock::new(),
+            counts: Arc::default(),
         }
     }
 
@@ -662,7 +666,11 @@ impl Database {
             snapshot_ts = snapshot_ts.as_u64(),
             "transaction opened at snapshot"
         );
-        Transaction::new(snapshot_ts, self.reader.clone())
+        let mut tx = Transaction::new(snapshot_ts, self.reader.clone());
+        if self.mode == Mode::Writer {
+            tx.counts = Some(self.counts.clone());
+        }
+        tx
     }
 
     /// A transaction for reading the database as the commit at `ts` left it: what someone who gets
@@ -828,6 +836,7 @@ impl Database {
         let expected = write_batcher::Expected::new(&self.batcher);
         tx.stamp_new_json(commit_ts, &mut stamp);
         let written = tx.written_documents();
+        let count_changes = tx.count_changes();
         let (documents, indexes) = tx.log_entries(commit_ts, drafts);
         let persisting = Instant::now();
         let index_rows = indexes.len();
@@ -866,7 +875,7 @@ impl Database {
         );
         // `publish_commit` takes over the pending entry.
         pending.armed = false;
-        self.publish_commit(commit_ts, keys, written);
+        self.publish_commit(commit_ts, keys, written, &count_changes);
         self.counters.commits.fetch_add(1, Ordering::Relaxed);
         Ok((commit_ts, documents))
     }
@@ -878,6 +887,7 @@ impl Database {
         ts: Timestamp,
         keys: Vec<(IndexId, Vec<u8>)>,
         written: Vec<change_log::Written>,
+        count_changes: &[(TabletId, i64)],
     ) {
         let waiting = Instant::now();
         let mut state = self.state.lock().expect("committer");
@@ -893,6 +903,7 @@ impl Database {
         let prev_ts = state.snapshot.latest_ts();
         self.log.write().expect("write log").append(ts, &keys);
         state.changes.known(ts, written);
+        self.counts.publish(ts, count_changes);
         state.snapshot.push(ts);
         self.latest.store(ts.as_u64(), Ordering::Release);
         self.queue_invalidation(ts, &keys);
@@ -2119,6 +2130,47 @@ mod tests {
         assert!(tx.limit_breach().is_none(), "the same range counts once");
         assert!(tx.get(&tablet(), "c", &by_id()).is_err());
         assert!(tx.limit_breach().unwrap().contains("index ranges"));
+    }
+
+    #[test]
+    fn table_counts_follow_creates_and_deletes_and_match_storage() {
+        let db = memory_db();
+        let mut tx = db.begin();
+        for id in ["a", "b", "c"] {
+            put_doc(&mut tx, id, "x", None);
+        }
+        db.commit(tx).unwrap();
+        // The first count is read from storage.
+        let mut tx = db.begin();
+        assert_eq!(tx.known_table_count(&tablet()), None);
+        assert_eq!(tx.table_count(&tablet(), &by_id()).unwrap(), Some(3));
+        let at_three = tx;
+        // An update leaves it, a create adds one, a delete takes one.
+        let mut tx = db.begin();
+        let a = tx.get(&tablet(), "a", &by_id()).unwrap().unwrap();
+        put_doc(&mut tx, "a", "y", a.ts);
+        put_doc(&mut tx, "d", "x", None);
+        put_doc(&mut tx, "e", "x", None);
+        let b = tx.get(&tablet(), "b", &by_id()).unwrap().unwrap();
+        tx.stage_delete(Delete {
+            tablet: tablet(),
+            id: "b".into(),
+            old_keys: vec![(by_id(), exact_key("b"))],
+            prev_ts: b.ts.unwrap(),
+        })
+        .unwrap();
+        db.commit(tx).unwrap();
+        let mut tx = db.begin();
+        assert_eq!(tx.known_table_count(&tablet()), Some(4));
+        assert_eq!(tx.table_count(&tablet(), &by_id()).unwrap(), Some(4));
+        let in_storage = tx.index_range(&by_id(), Interval::all()).unwrap().len();
+        assert_eq!(in_storage, 4);
+        // An older snapshot still has its own count.
+        assert_eq!(at_three.known_table_count(&tablet()), Some(3));
+        // A transaction that wrote to the tablet gets none.
+        let mut tx = db.begin();
+        put_doc(&mut tx, "f", "x", None);
+        assert_eq!(tx.table_count(&tablet(), &by_id()).unwrap(), None);
     }
 
     #[test]

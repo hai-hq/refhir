@@ -44,6 +44,9 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   Past a limit, the request gets `422` with an `OperationOutcome` (`too-costly`) that names the
   limit. `refhir import` has no limits. See
   [Transaction limits](docs/configuration.md#transaction-limits-transaction).
+- **The server keeps the count of each resource type in memory.** Each commit updates it. A
+  search of a whole type answers `_summary=count` and `_total=accurate` from it, so no row is
+  counted in storage. The search planner skips counting index rows for a type with few resources.
 - **The server refuses requests above a limit instead of running out of memory.** It answers at
   most `[server] max_requests_in_flight` requests at once (`REFHIR_MAX_REQUESTS_IN_FLIGHT`). The
   default is 8 for each database connection, so 64 with the default pool. Above the limit, a
