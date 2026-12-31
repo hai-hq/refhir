@@ -24,6 +24,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/hai-hq/refhir/bench/internal/arms"
@@ -53,7 +54,7 @@ type options struct {
 }
 
 func main() {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if err := start(ctx); err != nil {
 		fmt.Fprintln(os.Stderr, "feed:", err)
@@ -133,7 +134,7 @@ func (o *options) run(ctx context.Context) error {
 	if why := o.arm.Missing(t.IgnoredSections, func(path string) int { return t.Status(ctx, path) }); why != "" {
 		return o.notRun(ctx, t, why)
 	}
-	r, dir, err := run.New(o.Results, "feed")
+	r, dir, err := run.New(o.Results, "feed", o.Tag(t, o.setup))
 	if err != nil {
 		return err
 	}
@@ -151,6 +152,28 @@ func (o *options) run(ctx context.Context) error {
 		}
 		defer b.hooks.server.Close()
 	}
+	if err := b.cells(ctx); err != nil {
+		return target.Stopped(r, dir, err)
+	}
+	if err := t.Finish(ctx, r); err != nil {
+		return target.Stopped(r, dir, err)
+	}
+	if err := r.Save(dir); err != nil {
+		return err
+	}
+	fmt.Println("wrote", filepath.Join(dir, "run.json"))
+	return nil
+}
+
+// add adds a finished cell to the run and writes run.json. It returns a target.DownError when the
+// server stopped during the cell.
+func (b *bench) add(ctx context.Context, c *run.Cell) error {
+	return target.Record(ctx, b.t, b.r, b.dir, c)
+}
+
+// cells runs every cell of the run, once for each repeat.
+func (b *bench) cells(ctx context.Context) error {
+	o := b.options
 	consumers := o.consumers
 	if o.arm.Name == "none" {
 		consumers = []int{0}
@@ -174,13 +197,6 @@ func (o *options) run(ctx context.Context) error {
 			}
 		}
 	}
-	if err := t.Finish(ctx, r); err != nil {
-		return err
-	}
-	if err := r.Save(dir); err != nil {
-		return err
-	}
-	fmt.Println("wrote", filepath.Join(dir, "run.json"))
 	return nil
 }
 
@@ -192,7 +208,7 @@ func (o *options) setupOf(t *target.Target) string {
 }
 
 func (o *options) notRun(ctx context.Context, t *target.Target, reason string) error {
-	r, dir, err := run.New(o.Results, "feed")
+	r, dir, err := run.New(o.Results, "feed", o.Tag(t, o.setup))
 	if err != nil {
 		return err
 	}
@@ -430,7 +446,9 @@ func (b *bench) cell(ctx context.Context, rate float64, size, consumers int, fai
 			c.Notes = append(c.Notes, fmt.Sprintf("consumers read %d changes twice with no failure before", early))
 		}
 	}
-	b.r.Cells = append(b.r.Cells, c)
+	if err := b.add(ctx, c); err != nil {
+		return err
+	}
 	fmt.Printf("%-34s #%d  %6.0f commits/s  commit p99 %7.2f ms  lag p99 %8.2f ms  lost %d  duplicates %d (%d early)\n",
 		name, b.repeat, c.Metrics["commits_per_s"], c.Metrics["commit_p99_ms"], lag.Millis(99), lost, dups, early)
 	return nil

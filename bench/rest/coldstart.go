@@ -20,7 +20,7 @@ func (o *options) coldStart(ctx context.Context) error {
 	if !o.Local {
 		return fmt.Errorf("a start is timed on the server's own machine: run it there with --local --on-server --workloads coldstart")
 	}
-	r, dir, err := run.New(o.Results, "rest")
+	r, dir, err := run.New(o.Results, "rest", o.Tag(nil, ""))
 	if err != nil {
 		return err
 	}
