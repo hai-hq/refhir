@@ -22,6 +22,8 @@ pub trait Chart {
         let _ = path;
         None
     }
+    /// Whether `code` is in `value_set`. `system` is `system|version` for a Coding that has a
+    /// version. `None` where it cannot be told.
     fn in_valueset(&mut self, system: Option<&str>, code: &str, value_set: &str) -> Option<bool> {
         let _ = (system, code, value_set);
         None

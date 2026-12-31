@@ -771,6 +771,35 @@ impl Extractor {
         self.indexed_values(resource, path_model, host)
     }
 
+    /// The codes a token parameter reads, each once, with the system and the version it comes with.
+    /// `indexed` gives a code that has a system in both ways, so that a search finds it by either.
+    /// A value set or a hierarchy must not be asked about the one without: it would answer for that
+    /// code in any system.
+    pub(crate) fn codes(
+        &self,
+        resource: &Value,
+        path_model: &Model,
+        host: &dyn Host,
+    ) -> Vec<ElementCode> {
+        let (Source::Path(expr), SearchKind::Token) = (&self.source, self.kind) else {
+            let tokens = self.indexed_values(resource, path_model, host);
+            return tokens.iter().map(|token| token_code(token)).collect();
+        };
+        if let Some(found) = refhir_fhirpath::member_values(expr, resource, path_model) {
+            return found.into_iter().flat_map(element_codes).collect();
+        }
+        eval_items(expr, resource, path_model, host)
+            .iter()
+            .flat_map(|item| match item {
+                refhir_fhirpath::Value::Node { json, .. } => element_codes(json),
+                other => encode_value(self.kind, other)
+                    .iter()
+                    .map(|token| token_code(token))
+                    .collect(),
+            })
+            .collect()
+    }
+
     pub fn matches_modifier(
         &self,
         resource: &Value,
@@ -1760,6 +1789,42 @@ fn token_elements(json: &Value) -> &[Value] {
     match json.get("coding").and_then(|item| item.as_array()) {
         Some(codings) => codings,
         None => std::slice::from_ref(json),
+    }
+}
+
+/// A code as an element of a resource has it.
+pub(crate) struct ElementCode {
+    pub system: Option<String>,
+    /// The version of the system it was chosen from. Only a `Coding` says one.
+    pub version: Option<String>,
+    pub code: String,
+}
+
+/// The code of each element that `json` holds. `token_json` gives an element the code alone first.
+fn element_codes(json: &Value) -> Vec<ElementCode> {
+    let text = |node: &Value, name: &str| text_of(node, name).map(str::to_string);
+    token_elements(json)
+        .iter()
+        .filter_map(|node| {
+            Some(ElementCode {
+                system: text(node, "system"),
+                version: text(node, "version"),
+                code: token_json(node).into_iter().next()?,
+            })
+        })
+        .collect()
+}
+
+/// The code that `system|code`, or the code alone, stands for.
+fn token_code(token: &str) -> ElementCode {
+    let (system, code) = match token.split_once('|') {
+        Some((system, code)) => (Some(system.to_string()), code),
+        None => (None, token),
+    };
+    ElementCode {
+        system,
+        version: None,
+        code: code.to_string(),
     }
 }
 

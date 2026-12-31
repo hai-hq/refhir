@@ -568,10 +568,10 @@ pub(super) fn answer(
     params: &BTreeMap<String, String>,
     clauses: &[Clause],
     controls: &Controls,
-    ignored: &[Ignored],
+    warnings: &[Value],
 ) -> Option<(Value, Work)> {
     match try_answer(
-        route, tx, catalog, model, params, clauses, controls, ignored,
+        route, tx, catalog, model, params, clauses, controls, warnings,
     ) {
         Ok(found) => {
             route.policy.counters.index.fetch_add(1, Ordering::Relaxed);
@@ -601,7 +601,7 @@ fn try_answer(
     params: &BTreeMap<String, String>,
     clauses: &[Clause],
     controls: &Controls,
-    ignored: &[Ignored],
+    warnings: &[Value],
 ) -> Result<(Value, Work), Fallback> {
     let policy = &route.policy;
     // A `_cursor` reads the snapshot of its first page, and the index holds only its watermark.
@@ -696,7 +696,7 @@ fn try_answer(
     let mut bundle = assemble(&mut at, catalog, model, params, controls, found, page.total)
         .map_err(|_| Fallback::Failed)?;
     if controls.summary.as_deref() != Some("count") {
-        report_ignored(&mut bundle, ignored);
+        report(&mut bundle, warnings);
     }
     answered(SearchPath::Index(page.at));
     Ok((bundle, work))
