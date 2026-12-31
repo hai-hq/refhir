@@ -370,10 +370,13 @@ curl -X PUT http://localhost:8080/Observation/temp \
   `value` is read as a space: write `&#10;`.
 - **An answer can be sent back.** It has the elements in the order of the StructureDefinition, and a
   request that sends it stores the same resource. To change a resource, read it as XML, change that,
-  and send it. The next two points have the exceptions.
+  and send it. The next three points have the exceptions.
 - **A narrative is markup when it is one that FHIR allows.** Any other narrative, such as one with a
   script or with `&nbsp;`, is written as text inside its `div`. An XML answer also tells a browser to
   run and load nothing in it (`Content-Security-Policy: sandbox; default-src 'none'`).
+- **A type that is not installed does not stop an answer.** Its elements are written in the order that
+  JSON has them, because their right order is not known, and the server refuses it when it is sent
+  back as XML. With `hl7.fhir.r4.core` this does not happen.
 - **A character that XML does not have is written as U+FFFD**, the replacement character. These are
   the control characters other than a tab and a line break.
 - **Some requests take JSON only**: `/sync`, GraphQL, and JSON Patch.

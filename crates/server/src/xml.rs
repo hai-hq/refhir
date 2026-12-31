@@ -5,7 +5,9 @@ use std::collections::btree_map::{BTreeMap, Entry};
 use std::collections::BTreeSet;
 
 use refhir_fhirpath::html_checks;
-use refhir_validate::{fhir_type, is_primitive, type_suffix, Cardinality, Schema, Structure};
+use refhir_validate::{
+    fhir_type, is_primitive, type_suffix, Cardinality, ElementDef, Schema, Structure,
+};
 use roxmltree::{Document, Node};
 use serde_json::{Map, Number, Value};
 
@@ -130,6 +132,8 @@ struct Definition<'s> {
     /// The code of its type; empty for one that is defined by reference to another element.
     code: &'s str,
     repeats: bool,
+    /// Where the element is among those beside it, which is the order that XML has them in.
+    position: usize,
 }
 
 impl<'s> Definition<'s> {
@@ -180,6 +184,7 @@ impl<'a> Reader<'a> {
         object: &mut Map<String, Value>,
     ) -> Result<(), String> {
         let mut members: BTreeMap<&str, Member<'_>> = BTreeMap::new();
+        let elements = Elements::of(place);
         for child in self.inside(node)? {
             let name = child.tag_name().name();
             let parent = || place.map_or(node.tag_name().name(), |place| place.path);
@@ -190,7 +195,7 @@ impl<'a> Reader<'a> {
                         let message = format!("{}.{name} is an attribute in XML", parent());
                         return Err(self.at(child, message));
                     }
-                    let Some(definition) = definition(place, name) else {
+                    let Some(definition) = elements.definition(name) else {
                         let message = format!("{} has no element {name}", parent());
                         return Err(self.at(child, message));
                     };
@@ -427,64 +432,87 @@ fn is_attribute(place: Place<'_>, name: &str) -> bool {
     }
 }
 
-/// What the element `name` inside `place` is.
-fn definition<'s>(place: Option<Place<'s>>, name: &str) -> Option<Definition<'s>> {
-    place
-        .and_then(|place| defined(place, name))
-        .or_else(|| infrastructure(place, name))
+/// The definitions of the elements inside an element.
+struct Elements<'s> {
+    place: Option<Place<'s>>,
+    /// In the order of the definition.
+    defined: Vec<&'s ElementDef>,
 }
 
-fn defined<'s>(place: Place<'s>, name: &str) -> Option<Definition<'s>> {
-    // XML allows a dot in a name, which would be the path of an element further down.
-    if name.contains('.') {
-        return None;
-    }
-    let Place { structure, path } = place;
-    let exact = format!("{}.{name}", structure.canonical_path(path));
-    let (element, code) = match structure.base_element(&exact) {
-        Some(element) => {
-            let first = element.types.first();
-            (element, first.map_or("", |item| item.code.as_str()))
+impl<'s> Elements<'s> {
+    fn of(place: Option<Place<'s>>) -> Self {
+        let defined = place.map(|place| place.structure.direct_children(place.path));
+        Elements {
+            place,
+            defined: defined.unwrap_or_default(),
         }
-        // `valueQuantity` is `value[x]` with the type Quantity.
-        None => structure.direct_children(path).into_iter().find_map(|it| {
-            let base = it.path.rsplit('.').next()?.strip_suffix("[x]")?;
-            let suffix = name.strip_prefix(base)?;
-            let mut types = it.types.iter();
-            let chosen = types.find(|item| type_suffix(&item.code) == suffix)?;
-            Some((it, chosen.code.as_str()))
-        })?,
-    };
-    Some(Definition {
-        place: Some(Place {
-            structure,
-            path: &element.path,
-        }),
-        code,
-        repeats: !matches!(element.max, Cardinality::Zero | Cardinality::One),
-    })
-}
+    }
 
-/// The elements every resource has, and the extensions every element has, for a definition that
-/// does not list them. The validator allows them there too.
-fn infrastructure(place: Option<Place<'_>>, name: &str) -> Option<Definition<'static>> {
-    let (code, repeats) = match name {
-        "extension" => ("Extension", true),
-        _ if !place.is_some_and(|place| place.is_resource()) => return None,
-        "modifierExtension" => ("Extension", true),
-        "contained" => ("Resource", true),
-        "id" => ("id", false),
-        "implicitRules" => ("uri", false),
-        "language" => ("code", false),
-        "meta" => ("Meta", false),
-        "text" => ("Narrative", false),
-        _ => return None,
-    };
-    Some(Definition {
-        place: None,
-        code,
-        repeats,
-    })
+    fn definition(&self, name: &str) -> Option<Definition<'s>> {
+        self.defined(name).or_else(|| self.infrastructure(name))
+    }
+
+    fn defined(&self, name: &str) -> Option<Definition<'s>> {
+        let structure = self.place?.structure;
+        // XML allows a dot in a name, and `contact.name` is how a path in `Patient.contact` ends.
+        if name.contains('.') {
+            return None;
+        }
+        let is_called = |it: &&ElementDef| {
+            let before = it.path.strip_suffix(name);
+            before.is_some_and(|path| path.ends_with('.'))
+        };
+        // `valueQuantity` is `value[x]` with the type Quantity.
+        let choice = |it: &&'s ElementDef| {
+            let base = it.path.strip_suffix("[x]")?.rsplit('.').next()?;
+            let suffix = name.strip_prefix(base)?;
+            let mut codes = it.types.iter().map(|item| item.code.as_str());
+            codes.find(|code| code.len() == suffix.len() && type_suffix(code) == suffix)
+        };
+        let (position, code) = match self.defined.iter().position(is_called) {
+            Some(position) => {
+                let first = self.defined[position].types.first();
+                (position, first.map_or("", |item| item.code.as_str()))
+            }
+            None => {
+                let mut elements = self.defined.iter().enumerate();
+                elements.find_map(|(position, it)| Some((position, choice(it)?)))?
+            }
+        };
+        let element = self.defined[position];
+        Some(Definition {
+            place: Some(Place {
+                structure,
+                path: &element.path,
+            }),
+            code,
+            repeats: !matches!(element.max, Cardinality::Zero | Cardinality::One),
+            position,
+        })
+    }
+
+    /// The elements every resource has, and the extensions every element has, for a definition
+    /// that does not list them. The validator allows them there too.
+    fn infrastructure(&self, name: &str) -> Option<Definition<'static>> {
+        let (code, repeats) = match name {
+            "extension" => ("Extension", true),
+            _ if !self.place.is_some_and(|place| place.is_resource()) => return None,
+            "modifierExtension" => ("Extension", true),
+            "contained" => ("Resource", true),
+            "id" => ("id", false),
+            "implicitRules" => ("uri", false),
+            "language" => ("code", false),
+            "meta" => ("Meta", false),
+            "text" => ("Narrative", false),
+            _ => return None,
+        };
+        Some(Definition {
+            place: None,
+            code,
+            repeats,
+            position: usize::MAX,
+        })
+    }
 }
 
 /// The value of a primitive as JSON has it. Text that is not one of its type stays text, which the
@@ -541,27 +569,27 @@ impl Writer<'_> {
 
     /// The elements inside an element, without those that are `written` as something else.
     fn members(&mut self, object: &Map<String, Value>, place: Option<Place<'_>>, written: &[&str]) {
+        let elements = Elements::of(place);
         let mut members = Vec::with_capacity(object.len());
         for key in object.keys() {
+            // What a primitive has besides its value is written with the value.
             let name = match key.strip_prefix('_') {
                 Some(name) if object.contains_key(name) => continue,
                 Some(name) => name,
                 None => key,
             };
-            if written.contains(&name) || !is_name(name) {
-                continue;
+            if !written.contains(&name) && is_name(name) {
+                members.push((name, elements.definition(name)));
             }
-            let definition = definition(place, name);
-            let position = definition
-                .as_ref()
-                .and_then(|definition| definition.place)
-                .and_then(|at| at.structure.position(at.path));
-            members.push((position.unwrap_or(usize::MAX), name, definition));
         }
-        members.sort_by_key(|(position, ..)| *position);
-        for (_, name, definition) in members {
+        members.sort_by_key(|(_, it)| it.as_ref().map_or(usize::MAX, |it| it.position));
+        let has_extras = object.keys().any(|key| key.starts_with('_'));
+        for (name, definition) in members {
             let values = items(object.get(name));
-            let extras = items(object.get(&format!("_{name}")));
+            let extras = match has_extras {
+                true => items(object.get(&format!("_{name}"))),
+                false => &[],
+            };
             for index in 0..values.len().max(extras.len()) {
                 let value = values.get(index).unwrap_or(&Value::Null);
                 self.element(name, value, extras.get(index), definition.as_ref());
@@ -582,8 +610,8 @@ impl Writer<'_> {
                 let installed = definition.and_then(|it| self.schema.base_type(fhir_type(it.code)));
                 let place = definition.and_then(|it| it.inside(installed.as_deref()));
                 // An `ExampleScenario.instance` has an element of this name, and is no resource.
-                let is_element = place.is_some_and(|at| defined(at, "resourceType").is_some());
-                if !is_element && object.get("resourceType").is_some_and(Value::is_string) {
+                let is_element = || Elements::of(place).defined("resourceType").is_some();
+                if object.get("resourceType").is_some_and(Value::is_string) && !is_element() {
                     return self.tag(name, &[], |writer| writer.resource(object, None));
                 }
                 let written: &[&str] = match name {
@@ -640,7 +668,9 @@ impl Writer<'_> {
         self.out.push_str(name);
         for (name, value) in attributes {
             if let Some(value) = value {
-                self.out.push_str(&format!(" {name}=\""));
+                self.out.push(' ');
+                self.out.push_str(name);
+                self.out.push_str("=\"");
                 escape(value, true, &mut self.out);
                 self.out.push('"');
             }
@@ -652,7 +682,9 @@ impl Writer<'_> {
             self.out.pop();
             self.out.push_str("/>");
         } else {
-            self.out.push_str(&format!("</{name}>"));
+            self.out.push_str("</");
+            self.out.push_str(name);
+            self.out.push('>');
         }
     }
 }
@@ -701,20 +733,25 @@ fn markup(div: &str) -> Option<&str> {
 /// includes line breaks and tabs, which are read as spaces there. A character that XML cannot have
 /// in any form becomes U+FFFD.
 fn escape(text: &str, attribute: bool, out: &mut String) {
-    for ch in text.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' if attribute => out.push_str("&quot;"),
-            '\n' if attribute => out.push_str("&#10;"),
-            '\t' if attribute => out.push_str("&#9;"),
-            '\r' => out.push_str("&#13;"),
-            '\n' | '\t' => out.push(ch),
-            '\0'..='\u{1f}' | '\u{fffe}' | '\u{ffff}' => out.push('\u{fffd}'),
-            _ => out.push(ch),
-        }
+    let mut written = 0;
+    for (at, ch) in text.char_indices() {
+        let escaped = match ch {
+            '&' => "&amp;",
+            '<' => "&lt;",
+            '>' => "&gt;",
+            '\r' => "&#13;",
+            '"' if attribute => "&quot;",
+            '\n' if attribute => "&#10;",
+            '\t' if attribute => "&#9;",
+            '\n' | '\t' => continue,
+            '\0'..='\u{1f}' | '\u{fffe}' | '\u{ffff}' => "\u{fffd}",
+            _ => continue,
+        };
+        out.push_str(&text[written..at]);
+        out.push_str(escaped);
+        written = at + ch.len_utf8();
     }
+    out.push_str(&text[written..]);
 }
 
 /// What is inside a narrative's outer `<div>`.
@@ -914,6 +951,29 @@ mod tests {
                 "<a xmlns=\"http://www.w3.org/2000/svg\" xmlns:x=\"http://www.w3.org/1999/xlink\" x:href=\"javascript:y()\">z</a>",
                 "&lt;a xmlns=",
             ),
+            // Script without an element for it: an event, an address, and an address in disguise.
+            ("<p onclick=\"x()\">a</p>", "&lt;p onclick="),
+            ("<p OnClick='x()'>a</p>", "&lt;p OnClick="),
+            ("<a href=\"javascript:x()\">a</a>", "&lt;a href="),
+            ("<a href=\" &#x6A;ava&#115;cript&#58;x()\">a</a>", "&lt;a href="),
+            ("<a href=\"java&#10;script:x()\">a</a>", "&lt;a href="),
+            ("<img src=\"vbscript:x()\"/>a", "&lt;img src="),
+            // What FHIR has no use for: a form, a frame, an object, a style sheet, a drawing.
+            ("<form action=\"x\">a</form>", "&lt;form"),
+            ("<iframe src=\"x\"/>a", "&lt;iframe"),
+            ("<object data=\"x\"/>a", "&lt;object"),
+            ("<style>a{}</style>", "&lt;style"),
+            ("<svg xmlns=\"http://www.w3.org/2000/svg\" onload=\"x()\"/>a", "&lt;svg"),
+            // An allowed name in a namespace where it is another element, also with a prefix.
+            ("<p xmlns=\"http://www.w3.org/2000/svg\">a</p>", "&lt;p xmlns="),
+            (
+                "<h:script xmlns:h=\"http://www.w3.org/1999/xhtml\">x()</h:script>",
+                "&lt;h:script",
+            ),
+            // What a reader of XML does with text: another document, a section, an instruction.
+            ("<![CDATA[<script>x()</script>]]>", "&lt;![CDATA["),
+            ("<?xml-stylesheet href=\"x\"?>a", "&lt;?xml-stylesheet"),
+            ("&lt;script&gt;&x;", "&amp;lt;script&amp;gt;&amp;x;"),
             // Not XML: an entity of HTML, an attribute that is there twice.
             ("a&nbsp;b", "a&amp;nbsp;b"),
             ("<p id=\"a\" id=\"b\">c</p>", "&lt;p id="),
@@ -928,6 +988,16 @@ mod tests {
             assert_eq!(div.children().count(), 1, "{xml}");
             assert!(xml.contains(escaped), "{xml}");
         }
+        // A document of its own, whose entity would be the script.
+        let entity = format!(
+            "<!DOCTYPE div [<!ENTITY e \"<script>x()</script>\">]>{}",
+            xhtml("&e;")
+        );
+        let xml = written(&entity);
+        assert!(!xml.contains("<script") && !xml.contains("<!"), "{xml}");
+        // Text that only looks like markup is text in a narrative that is allowed, and stays it.
+        let quoted = xhtml("&lt;script&gt;x()&lt;/script&gt;");
+        assert!(written(&quoted).contains(&quoted), "{}", written(&quoted));
     }
 
     #[test]

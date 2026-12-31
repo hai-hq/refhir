@@ -253,13 +253,8 @@ impl Structure {
     }
 
     pub fn base_element(&self, path: &str) -> Option<&ElementDef> {
-        Some(&self.elements[self.position(path)?])
-    }
-
-    /// Where the element with this path is among the elements. They are in the order that a
-    /// resource has them in XML.
-    pub fn position(&self, path: &str) -> Option<usize> {
-        self.index().base.get(path).copied()
+        let position = *self.index().base.get(path)?;
+        Some(&self.elements[position])
     }
 
     pub fn element_by_id(&self, id: &str) -> Option<&ElementDef> {

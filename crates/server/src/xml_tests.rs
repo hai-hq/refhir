@@ -443,6 +443,10 @@ async fn xml_that_is_not_the_resource_is_refused_with_what_is_wrong() {
             "Patient has no element contact.gender",
         ),
         (
+            patient("<contact><contact.gender value=\"male\"/></contact>"),
+            "Patient.contact has no element contact.gender",
+        ),
+        (
             patient("<birthDate value=\"2000\"/><birthDate value=\"2001\"/>"),
             "Patient.birthDate must not repeat",
         ),
@@ -616,5 +620,67 @@ async fn a_browser_runs_nothing_in_an_answer_in_xml() {
     assert_eq!(
         headers["content-security-policy"],
         "sandbox; default-src 'none'"
+    );
+}
+
+/// Writes `json` as XML and checks that it is read back as it was, with the digits it has.
+#[track_caller]
+fn goes_there_and_back(json: &str) -> String {
+    let resource: Value = serde_json::from_str(json).unwrap();
+    let xml = crate::xml::from_json(&resource, served().1.read().unwrap().schema());
+    let back = json_of(&xml);
+    assert_eq!(back, resource, "{xml}");
+    assert_eq!(back.to_string(), resource.to_string(), "{xml}");
+    xml
+}
+
+#[tokio::test]
+async fn the_xml_of_r4_is_what_its_json_is_written_as() {
+    // The XML here is that of the specification. A mistake that the writer and the reader share
+    // would pass a test that only goes there and back.
+    for (xml, json) in [
+        example!("patient-example"),
+        example!("medicationexample0301"),
+        example!("bundle-request-medsallergies"),
+        example!("parameters-example"),
+    ] {
+        assert_eq!(said(&goes_there_and_back(&json.to_string())), said(xml));
+    }
+}
+
+#[tokio::test]
+async fn a_history_and_the_outcome_of_an_entry_are_written() {
+    let xml = goes_there_and_back(
+        r#"{"resourceType": "Bundle", "type": "history", "total": 3, "entry": [
+            {"fullUrl": "http://example.org/Observation/a",
+                "resource": {"resourceType": "Observation", "id": "a", "status": "final",
+                    "code": {"text": "t"}, "valueQuantity": {"value": 38.60}},
+                "request": {"method": "PUT", "url": "Observation/a"},
+                "response": {"status": "200", "etag": "W/\"2\"", "lastModified": "2026-12-31T10:00:00Z"}},
+            {"fullUrl": "http://example.org/Observation/a",
+                "request": {"method": "DELETE", "url": "Observation/a"},
+                "response": {"status": "204", "outcome": {"resourceType": "OperationOutcome",
+                    "issue": [{"severity": "information", "code": "informational", "diagnostics": "gone"}]}}}]}"#,
+    );
+    assert!(xml.contains("<value value=\"38.60\"/>"), "{xml}");
+    assert!(
+        xml.contains(
+            "<outcome><OperationOutcome><issue><severity value=\"information\"/><code value="
+        ),
+        "{xml}"
+    );
+}
+
+#[tokio::test]
+async fn a_narrative_keeps_all_that_it_has() {
+    let xml = goes_there_and_back(
+        r#"{"resourceType": "Patient", "text": {"id": "n",
+            "extension": [{"url": "http://example.org/e", "valueBoolean": true}],
+            "status": "extensions", "_status": {"id": "s"},
+            "div": "<div xmlns=\"http://www.w3.org/1999/xhtml\" lang=\"en\">a <b>b</b>&#160;c\n</div>"}}"#,
+    );
+    assert!(
+        xml.contains("<text id=\"n\"><extension url=\"http://example.org/e\"><valueBoolean value=\"true\"/></extension><status id=\"s\" value=\"extensions\"/><div xmlns=\"http://www.w3.org/1999/xhtml\" lang=\"en\">a <b>b</b>&#160;c\n</div></text>"),
+        "{xml}"
     );
 }
