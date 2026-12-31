@@ -78,9 +78,10 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   defines, and before it was ignored. Every entry they give has a `fullUrl` of its own.
 - **`$extract` writes each value as the type of its element.** The answer to a choice question went
   into a `code` such as `Patient.gender` as a whole Coding, which is not valid FHIR. Now the code is
-  written there, a CodeableConcept where the element is one, and the display where it is a string. A
-  number becomes a Quantity, a dateTime a date, and an id from `extractAllocateId` a Reference, where
-  the element needs that. A value that has no such form stays as it is.
+  written there, a CodeableConcept where the element is one, and the display where it is a string. An
+  option with no code writes no code. A number becomes a Quantity, a dateTime a date, and an id from
+  `extractAllocateId` a Reference, where the element needs that. A value that has no such form stays
+  as it is.
 - **A `definition` can name a choice element in each way that SDC does.** `Observation.value` and
   `Observation.value[x]` take the type of the answer, and `Observation.value[x]:valueQuantity.value`
   is the same as `Observation.valueQuantity.value`. Before, these were written as members with those

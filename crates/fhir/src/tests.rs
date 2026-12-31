@@ -5172,7 +5172,12 @@ fn sdc_extracts_elements_as_r4_types_them() {
                         {"linkId": "family", "type": "string",
                          "definition": element("Patient.name.family")}
                      ]},
-                    {"linkId": "gender", "type": "choice", "definition": element("Patient.gender")}
+                    {"linkId": "gender", "type": "choice", "definition": element("Patient.gender")},
+                    {"linkId": "kind", "type": "choice", "definition": element("Patient.telecom.system")},
+                    {"linkId": "phone", "type": "string", "definition": element("Patient.telecom.value")},
+                    {"linkId": "kin-gender", "type": "choice",
+                     "definition": element("Patient.contact.gender")},
+                    {"linkId": "kin", "type": "string", "definition": element("Patient.contact.name.text")}
                  ]},
                 {"linkId": "weight", "type": "decimal",
                  "definition": element("Observation.value[x]:valueQuantity.value"),
@@ -5197,6 +5202,13 @@ fn sdc_extracts_elements_as_r4_types_them() {
         }}),
     );
     let answer = |link_id: &str, values: Value| json!({"linkId": link_id, "answer": values});
+    let coded = |link_id: &str, system: &str, code: &str| {
+        let system = format!("http://hl7.org/fhir/{system}");
+        answer(
+            link_id,
+            json!([{"valueCoding": {"system": system, "code": code, "display": "As printed"}}]),
+        )
+    };
     let response = json!({"resource": {
         "resourceType": "QuestionnaireResponse",
         "questionnaire": url,
@@ -5210,9 +5222,11 @@ fn sdc_extracts_elements_as_r4_types_them() {
                     answer("family", json!([{"valueString": "Lovelace"}]))
                 ]},
                 {"linkId": "name", "item": [answer("given", json!([{"valueString": "Ada"}]))]},
-                answer("gender", json!([{"valueCoding": {
-                    "system": "http://hl7.org/fhir/administrative-gender", "code": "female"
-                }}]))
+                coded("gender", "administrative-gender", "female"),
+                coded("kind", "contact-point-system", "phone"),
+                answer("phone", json!([{"valueString": "555"}])),
+                coded("kin-gender", "administrative-gender", "male"),
+                answer("kin", json!([{"valueString": "William King"}]))
             ]},
             answer("weight", json!([{"valueDecimal": 64.5}])),
             {"linkId": "problem", "item": [
@@ -5239,7 +5253,9 @@ fn sdc_extracts_elements_as_r4_types_them() {
                         {"text": "Ada Augusta Lovelace", "given": ["Ada", "Augusta"], "family": "Lovelace"},
                         {"text": "Ada", "given": ["Ada"]}
                     ],
-                    "gender": "female"}),
+                    "gender": "female",
+                    "telecom": [{"system": "phone", "value": "555"}],
+                    "contact": [{"gender": "male", "name": {"text": "William King"}}]}),
             &json!({"resourceType": "Observation", "status": "final", "code": {"text": "Weight"},
                     "subject": {"reference": patient}, "effectiveDateTime": "2026-12-30T10:00:00Z",
                     "valueQuantity": {"value": 64.5, "unit": "kg"}}),

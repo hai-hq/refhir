@@ -1008,6 +1008,8 @@ mod tests {
                     ("name", &["HumanName"]),
                     ("identifier", &["Identifier"]),
                     ("telecom", &["ContactPoint"]),
+                    ("contact", &["BackboneElement"]),
+                    ("contact.gender", &["code"]),
                     ("gender", &["code"]),
                     ("birthDate", &["date"]),
                     ("maritalStatus", &["CodeableConcept"]),
@@ -1086,6 +1088,7 @@ mod tests {
                 "Patient.name",
                 "Patient.identifier",
                 "Patient.telecom",
+                "Patient.contact",
                 "Observation.derivedFrom",
                 "HumanName.given",
                 "CodeableConcept.coding",
@@ -1235,6 +1238,28 @@ mod tests {
                 "gender",
                 json!("female"),
             ),
+            // The same inside a data type and a backbone element.
+            (
+                "Patient.telecom.system",
+                "valueCoding",
+                &coding,
+                "telecom",
+                json!([{"system": "female"}]),
+            ),
+            (
+                "Patient.contact.gender",
+                "valueCoding",
+                &coding,
+                "contact",
+                json!([{"gender": "female"}]),
+            ),
+            (
+                "Patient.identifier.system",
+                "valueCoding",
+                &coding,
+                "identifier",
+                json!([{"system": "female"}]),
+            ),
             (
                 "Patient.maritalStatus",
                 "valueCoding",
@@ -1375,21 +1400,82 @@ mod tests {
                 json!({"value": "sixty"}),
             ),
         ] {
-            let type_name = path.split('.').next().unwrap();
+            let resource =
+                json!({"resourceType": path.split('.').next().unwrap(), member: expected});
+            let [answer, computed] = written(path, key, value);
+            assert_eq!(answer, resource, "{path} from {key}");
+            assert_eq!(computed, resource, "{path} from an expression, {key}");
+        }
+    }
+
+    /// The resource that one answer gives, written by the `definition` of its question and by an
+    /// expression.
+    fn written(path: &str, key: &str, value: &Json) -> [Json; 2] {
+        let extraction = extracts(path.split('.').next().unwrap());
+        [
+            json!({"linkId": "q", "type": "string", "definition": element(path),
+                   "extension": [extraction]}),
+            json!({"linkId": "q", "type": "string",
+                   "extension": [extraction, sets(path, "answer.value")]}),
+        ]
+        .map(|item| {
             let entries = typed_entries(
-                form(
-                    json!([]),
-                    json!([{"linkId": "q", "type": "string", "definition": element(path),
-                            "extension": [extracts(type_name)]}]),
-                ),
+                form(json!([]), json!([item])),
                 json!([answered("q", key, value.clone())]),
             );
+            entries[0]["resource"].clone()
+        })
+    }
+
+    /// The display of an option is not a code, so an option without a code gives none.
+    #[test]
+    fn a_coding_without_a_code_writes_no_code() {
+        let coding = json!({"system": "http://example.org", "display": "Not on the list"});
+        for (path, expected) in [
+            ("Patient.gender", json!({"resourceType": "Patient"})),
+            ("Patient.telecom.system", json!({"resourceType": "Patient"})),
+            ("Patient.contact.gender", json!({"resourceType": "Patient"})),
+            (
+                "Patient.identifier.system",
+                json!({"resourceType": "Patient"}),
+            ),
+            (
+                "Patient.maritalStatus",
+                json!({"resourceType": "Patient", "maritalStatus": {"coding": [coding]}}),
+            ),
+            (
+                "Patient.maritalStatus.text",
+                json!({"resourceType": "Patient", "maritalStatus": {"text": "Not on the list"}}),
+            ),
+        ] {
             assert_eq!(
-                entries[0]["resource"],
-                json!({"resourceType": type_name, member: expected}),
-                "{path} from {key}"
+                written(path, "valueCoding", &coding),
+                [expected.clone(), expected],
+                "{path}"
             );
         }
+    }
+
+    /// A phone number whose kind has no code is still one ContactPoint, with what it does have.
+    #[test]
+    fn a_missing_code_leaves_the_rest_of_its_element() {
+        let entries = typed_entries(
+            form(
+                json!([extracts("Patient")]),
+                json!([
+                    {"linkId": "kind", "type": "choice", "definition": element("Patient.telecom.system")},
+                    {"linkId": "number", "type": "string", "definition": element("Patient.telecom.value")}
+                ]),
+            ),
+            json!([
+                answered("kind", "valueCoding", json!({"display": "Pigeon"})),
+                answered("number", "valueString", json!("555"))
+            ]),
+        );
+        assert_eq!(
+            entries[0]["resource"],
+            json!({"resourceType": "Patient", "telecom": [{"value": "555"}]})
+        );
     }
 
     #[test]

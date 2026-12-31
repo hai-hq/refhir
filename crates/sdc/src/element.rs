@@ -29,22 +29,24 @@ impl Typed {
 
     /// This value as one of `types`: itself when it is one, and otherwise the closest form that
     /// is. A question has fewer types than an element, so an answer often needs one (SDC,
-    /// definition-based extraction). With no such form it stays as it is.
-    pub fn fitting(self, types: &[String]) -> Self {
+    /// definition-based extraction). With no such form it stays as it is. `None` when the element
+    /// holds a part that this value does not have, such as the code of a Coding without one.
+    pub fn fitting(self, types: &[String]) -> Option<Self> {
         let fits = |name: &str| types.iter().any(|item| item == name);
         let Some(from) = self.fhir_type.as_deref().filter(|from| !fits(from)) else {
-            return self;
+            return Some(self);
         };
-        let form = forms(&self.json, from)
-            .into_iter()
-            .find(|(name, _)| fits(name));
-        match form {
-            Some((name, json)) => Self {
-                json,
-                fhir_type: Some(name.into()),
-            },
-            None => self,
+        let mut forms = forms(&self.json, from);
+        forms.retain(|(name, _)| fits(name));
+        if forms.is_empty() {
+            return Some(self);
         }
+        forms.into_iter().find_map(|(name, json)| {
+            Some(Self {
+                json: json?,
+                fhir_type: Some(name.into()),
+            })
+        })
     }
 }
 
@@ -94,17 +96,17 @@ const TEXTS: &[&str] = &[
     "oid",
     "uuid",
 ];
+/// The types that take the code of a Coding. Its display is for reading, and is none of them.
+const CODES: &[&str] = &["code", "uri", "url", "canonical", "id"];
 const INTEGERS: &[&str] = &["integer", "positiveInt", "unsignedInt", "integer64"];
 const QUANTITIES: &[&str] = &["Quantity", "Age", "Count", "Distance", "Duration"];
 
-/// What `value`, of the type `from`, is as other types, the closest first.
-fn forms(value: &Json, from: &str) -> Vec<(&'static str, Json)> {
+/// What `value`, of the type `from`, is as other types, the closest first. One is `None` when it
+/// is a part of the value, and the value does not have it.
+fn forms(value: &Json, from: &str) -> Vec<(&'static str, Option<Json>)> {
     let mut forms = Vec::new();
     let mut each = |names: &[&'static str], form: Option<Json>| {
-        forms.extend(
-            form.iter()
-                .flat_map(|form| names.iter().map(|name| (*name, form.clone()))),
-        );
+        forms.extend(names.iter().map(|name| (*name, form.clone())));
     };
     let part = |node: &Json, key: &str| node.get(key).cloned();
     let label = |coding: &Json| part(coding, "display").or_else(|| part(coding, "code"));
@@ -112,13 +114,13 @@ fn forms(value: &Json, from: &str) -> Vec<(&'static str, Json)> {
     match from {
         "Coding" => {
             each(&["CodeableConcept"], Some(json!({"coding": [value]})));
-            each(&["code"], part(value, "code"));
+            each(CODES, part(value, "code"));
             each(&["string", "markdown"], label(value));
         }
         "CodeableConcept" => {
             let coding = value.pointer("/coding/0");
             each(&["Coding"], coding.cloned());
-            each(&["code"], coding.and_then(|coding| part(coding, "code")));
+            each(CODES, coding.and_then(|coding| part(coding, "code")));
             each(
                 &["string", "markdown"],
                 part(value, "text").or_else(|| coding.and_then(label)),
@@ -132,9 +134,10 @@ fn forms(value: &Json, from: &str) -> Vec<(&'static str, Json)> {
         "dateTime" | "instant" => {
             let text = value.as_str().unwrap_or_default();
             let (day, time) = text.split_once('T').unwrap_or((text, ""));
-            let instant = time.contains(['Z', '+', '-']).then(|| value.clone());
             each(&["dateTime"], Some(value.clone()));
-            each(&["instant"], instant);
+            if time.contains(['Z', '+', '-']) {
+                each(&["instant"], Some(value.clone()));
+            }
             each(&["date"], Some(json!(day)));
             each(&["string"], Some(value.clone()));
         }
@@ -145,7 +148,9 @@ fn forms(value: &Json, from: &str) -> Vec<(&'static str, Json)> {
                 .as_f64()
                 .filter(|number| number.fract() == 0.0 && number.abs() < 1e15);
             each(&["Quantity"], Some(json!({"value": value})));
-            each(INTEGERS, whole.map(|number| json!(number as i64)));
+            if let Some(number) = whole {
+                each(INTEGERS, Some(json!(number as i64)));
+            }
             each(&["string"], printed());
         }
         from if INTEGERS.contains(&from) => {
@@ -331,7 +336,8 @@ fn prune(node: &mut Json) -> bool {
 }
 
 /// Write `value` at `segments` below `node`, whose members the model looks up at `at`. False
-/// when the element there does not repeat and already holds a value.
+/// when the element there does not repeat and already holds a value. A value with nothing for the
+/// element is done with nothing written.
 fn write_segments(
     chart: &mut dyn Chart,
     model: &Model,
@@ -349,7 +355,10 @@ fn write_segments(
         Named::Plain { key, path, next } => {
             let repeats = (!at.is_empty()).then(|| chart.repeats(&path)).flatten();
             let value = if rest.is_empty() {
-                value.fitting(model.element_types(&path))
+                match value.fitting(model.element_types(&path)) {
+                    Some(value) => value,
+                    None => return true,
+                }
             } else {
                 value
             };
@@ -372,9 +381,11 @@ fn write_segments(
                     .or_else(|| types.iter().find(known).cloned());
                 (chosen, value)
             } else {
-                let value = match &chosen {
-                    Some(chosen) => value.fitting(std::slice::from_ref(chosen)),
-                    None => value.fitting(&types),
+                let types = chosen
+                    .as_ref()
+                    .map_or(types.as_slice(), std::slice::from_ref);
+                let Some(value) = value.fitting(types) else {
+                    return true;
                 };
                 let given = value.fhir_type.as_deref().map(str::to_string);
                 (chosen.or(given), value)

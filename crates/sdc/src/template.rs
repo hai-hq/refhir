@@ -85,10 +85,12 @@ impl Filler<'_, '_> {
             };
             let results = self.at.evaluate_in(scope, self.chart, language, expression);
             for result in results {
-                let value = Typed::from(result).fitting(types).json;
-                self.spend(&value)?;
+                let Some(value) = Typed::from(result).fitting(types) else {
+                    continue;
+                };
+                self.spend(&value.json)?;
                 made.push(Element {
-                    value,
+                    value: value.json,
                     beside: beside.clone(),
                 });
             }
