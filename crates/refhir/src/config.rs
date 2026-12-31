@@ -1299,7 +1299,10 @@ impl ResolvedConfig {
         for (value, slot) in [
             (file.transaction.max_rows_read, &mut limits.max_rows_read),
             (file.transaction.max_bytes_read, &mut limits.max_bytes_read),
-            (file.transaction.max_read_ranges, &mut limits.max_read_ranges),
+            (
+                file.transaction.max_read_ranges,
+                &mut limits.max_read_ranges,
+            ),
             (file.transaction.max_writes, &mut limits.max_writes),
         ] {
             if let Some(value) = value {
@@ -1798,9 +1801,18 @@ pub fn apply_env(cfg: &mut ResolvedConfig) -> Result<(), String> {
     {
         let limits = &mut cfg.transaction_limits;
         for (name, slot) in [
-            ("REFHIR_TRANSACTION_MAX_ROWS_READ", &mut limits.max_rows_read),
-            ("REFHIR_TRANSACTION_MAX_BYTES_READ", &mut limits.max_bytes_read),
-            ("REFHIR_TRANSACTION_MAX_READ_RANGES", &mut limits.max_read_ranges),
+            (
+                "REFHIR_TRANSACTION_MAX_ROWS_READ",
+                &mut limits.max_rows_read,
+            ),
+            (
+                "REFHIR_TRANSACTION_MAX_BYTES_READ",
+                &mut limits.max_bytes_read,
+            ),
+            (
+                "REFHIR_TRANSACTION_MAX_READ_RANGES",
+                &mut limits.max_read_ranges,
+            ),
             ("REFHIR_TRANSACTION_MAX_WRITES", &mut limits.max_writes),
         ] {
             if let Some(value) = env_value(name) {

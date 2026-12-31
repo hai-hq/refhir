@@ -747,7 +747,10 @@ impl Transaction {
             &DocumentId::new(tablet.clone(), id.as_bytes()),
             self.begin_ts,
         )?;
-        self.read_documents(entries.len(), entries.iter().map(|entry| entry_bytes(Some(entry))).sum())?;
+        self.read_documents(
+            entries.len(),
+            entries.iter().map(|entry| entry_bytes(Some(entry))).sum(),
+        )?;
         entries.into_iter().map(revision_from_entry).collect()
     }
 
@@ -768,7 +771,10 @@ impl Transaction {
             offset,
             limit,
         )?;
-        self.read_documents(entries.len(), entries.iter().map(|entry| entry_bytes(Some(entry))).sum())?;
+        self.read_documents(
+            entries.len(),
+            entries.iter().map(|entry| entry_bytes(Some(entry))).sum(),
+        )?;
         entries.into_iter().map(revision_from_entry).collect()
     }
 
@@ -792,7 +798,10 @@ impl Transaction {
             offset,
             limit,
         )?;
-        self.read_documents(entries.len(), entries.iter().map(|entry| entry_bytes(Some(entry))).sum())?;
+        self.read_documents(
+            entries.len(),
+            entries.iter().map(|entry| entry_bytes(Some(entry))).sum(),
+        )?;
         Ok(entries)
     }
 
@@ -807,7 +816,10 @@ impl Transaction {
             },
             Order::Desc,
         )?;
-        self.read_documents(entries.len(), entries.iter().map(|entry| entry_bytes(Some(entry))).sum())?;
+        self.read_documents(
+            entries.len(),
+            entries.iter().map(|entry| entry_bytes(Some(entry))).sum(),
+        )?;
         Ok(entries)
     }
 
@@ -1074,7 +1086,9 @@ fn diff_keys(write: &BufferedWrite) -> Vec<IndexDraft> {
 }
 
 fn entry_bytes(entry: Option<&DocumentLogEntry>) -> usize {
-    entry.and_then(|entry| entry.value.as_ref()).map_or(0, String::len)
+    entry
+        .and_then(|entry| entry.value.as_ref())
+        .map_or(0, String::len)
 }
 
 fn scan_bytes(rows: &[refhir_persistence::IndexScanRow]) -> usize {
