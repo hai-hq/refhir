@@ -185,6 +185,15 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   that changes when an expected count can change. `s3.sh dataset <scale> --put-manifest` replaces
   the copy in the bucket. When only the check fails, `prepare` keeps the database, and
   `prepare --check` checks it again without a new load.
+- **Suite B and `ingest` work when the server runs on another machine.** The `live` arm of `sync`
+  and the agents of `replay` failed at once with "refusing cleartext to a host that is not
+  loopback". `reset.sh` now writes `"cleartext": true` to the targets file, and the harness then
+  allows HTTP and WebSocket without TLS. The rest-hook receivers of `sync` and `feed` listened on
+  `127.0.0.1`, so the server could not reach them. They now listen on the address of the load
+  machine on the route to the server. An `ingest` Bundle that gets no answer in `--ingest-timeout`
+  counts as failed, and the cell is reported. Before, one client timeout stopped the workload. A
+  failed `rest` run named the backend of the `--backend` flag, which is `sqlite` on a remote run.
+  It now names the backend of the targets file.
 
 ### Changed
 

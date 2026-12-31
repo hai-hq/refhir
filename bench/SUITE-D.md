@@ -304,10 +304,12 @@ small tier and the sub-suites that finished at the medium tier.
 ## Run each sub-suite
 
 Run each command on the load machine, in the folder that `setup.sh` fills. `setup.sh` ends with the
-values for `targets.json`, `--reset`, and `--restart`. Each program writes one `run.json` for each
-arm, and writes it again after each cell. If the server stops during a cell, the program marks that
-cell, ends the arm's run, and goes on with the next arm. To make the report, give every result
-folder to `report`:
+values for `targets.json`, `--reset`, and `--restart`. `reset.sh` writes `"cleartext": true` to
+`targets.json`, so the clients use HTTP and WebSocket without TLS on the private network. The
+rest-hook receivers listen on the private address of the load machine. Each program writes one
+`run.json` for each arm, and writes it again after each cell. If the server stops during a cell, the
+program marks that cell, ends the arm's run, and goes on with the next arm. To make the report, give
+every result folder to `report`:
 
 ```bash
 go run ./report --prices infra/prices.tsv --out report-out results/*/
@@ -339,7 +341,8 @@ the prepared databases load through the API.
        --workloads search,complex,mixed,saturation --rate 500
    ```
 
-4. Run `ingest` as in Suite A, without `--tier`.
+4. Run `ingest` as in Suite A, without `--tier`. A Bundle without an answer in `--ingest-timeout`
+   (10 minutes) counts as failed, and the run goes on.
 5. Run the tenant cell at the medium tier. It writes into empty tenants, so it needs no data in them:
 
    ```bash
@@ -396,8 +399,7 @@ Run on `medium-one` with S. The consumers run on the load machine:
 ```bash
 ./feed --targets targets.json --reset ./reset.sh --restart ./restart.sh --tier medium --server-arm none
 ./feed --targets targets.json --reset ./reset.sh --restart ./restart.sh --tier medium --server-arm feed
-./feed --targets targets.json --reset ./reset.sh --restart ./restart.sh --tier medium --server-arm sub-hook \
-    --hook-listen 0.0.0.0:9090 --hook-url <load private address>:9090
+./feed --targets targets.json --reset ./reset.sh --restart ./restart.sh --tier medium --server-arm sub-hook
 ```
 
 `none` measures the commit p99 with no consumer. Each cell checks every change that a consumer
