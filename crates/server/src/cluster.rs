@@ -201,6 +201,7 @@ pub(crate) async fn healthz(
             "validate": stats.validate_ns,
             "enter_wait": stats.enter_wait_ns,
             "check": stats.check_ns,
+            "precheck": stats.precheck_ns,
             "persist": stats.persist_ns,
             "publish_wait": stats.publish_wait_ns,
             "watermark": stats.watermark_ns,

@@ -35,6 +35,10 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   `/healthz?verbose=1` shows `group_commit.writes` and `group_commit.commits`.
 - **Postgres writes several groups of commits at once,** up to half the connection pool. SQLite
   keeps one write at a time on its one writer connection.
+- **Most of the conflict check runs before the committer lock.** A commit checks its reads against
+  the published commits first, in parallel with other commits. Under the lock it checks only the
+  commits published since then and the commits on their way. `time_ns.precheck` in
+  `/healthz?verbose=1` and `precheck_ns` in the `work` trace show the time of the first check.
 - **The server refuses requests above a limit instead of running out of memory.** It answers at
   most `[server] max_requests_in_flight` requests at once (`REFHIR_MAX_REQUESTS_IN_FLIGHT`). The
   default is 8 for each database connection, so 64 with the default pool. Above the limit, a

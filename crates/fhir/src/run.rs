@@ -314,6 +314,7 @@ fn log_work(
         keys_checked = work.keys_checked,
         enter_wait_ns = work.enter_wait_ns,
         check_ns = work.check_ns,
+        precheck_ns = work.precheck_ns,
         persist_ns = work.persist_ns,
         publish_wait_ns = work.publish_wait_ns,
         pages_read = work.pages_read,
