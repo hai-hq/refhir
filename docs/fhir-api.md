@@ -1,8 +1,8 @@
 # FHIR API
 
 ReFHIR serves FHIR R4 (4.0.1). Request and response bodies are `application/fhir+json`. A request
-body can also be [XML](#xml), and so can the answer to a read, a search, or a write. Errors are
-`OperationOutcome` resources in JSON with a 4xx or 5xx status.
+body can also be [XML](#xml), and so can the answer to a read, a search, a history, or a write. Errors
+are `OperationOutcome` resources with a 4xx or 5xx status.
 `GET /metadata` returns the CapabilityStatement. The server builds it from what is installed, so it
 is the authority on what this server supports.
 
@@ -339,9 +339,15 @@ A request can send its resource as FHIR XML, with `Content-Type: application/fhi
 update, a Bundle, a FHIRPath Patch, or the `Parameters` of an operation. The server reads it as the
 same resource in JSON, and checks and stores that.
 
-Ask for an answer in XML with `Accept: application/fhir+xml`, or with `_format=xml` on a read or a
-search. These answer in XML: a read, a search of a type, a create, an update, a patch, a `batch` or
-`transaction` Bundle, and `Claim/$submit`. Everything else answers in JSON, and so does an error.
+Ask for an answer in XML with `Accept: application/fhir+xml` or with `_format=xml`. If a request has
+both, `_format` decides.
+
+- These answer in XML: a read, a read of a version, a search, a history, a create, an update, a patch,
+  a `batch` or `transaction` Bundle, `Claim/$submit`, and `GET /metadata`.
+- **An error is in XML too**, for every request, also when it is refused before it is read, for
+  example without a token.
+- Every other operation, such as `$everything` or `$validate`, answers in JSON.
+- A browser asks for XML in its `Accept`. To see JSON in one, add `_format=json`.
 
 ```bash
 curl -X PUT http://localhost:8080/Observation/temp \
@@ -376,7 +382,8 @@ curl -X PUT http://localhost:8080/Observation/temp \
   run and load nothing in it (`Content-Security-Policy: sandbox; default-src 'none'`).
 - **A type that is not installed does not stop an answer.** Its elements are written in the order that
   JSON has them, because their right order is not known, and the server refuses it when it is sent
-  back as XML. With `hl7.fhir.r4.core` this does not happen.
+  back as XML. With `hl7.fhir.r4.core` this does not happen. An `OperationOutcome` is always in the
+  right order.
 - **A character that XML does not have is written as U+FFFD**, the replacement character. These are
   the control characters other than a tab and a line break.
 - **Some requests take JSON only**: `/sync`, GraphQL, and JSON Patch.

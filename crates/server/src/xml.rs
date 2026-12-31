@@ -3,13 +3,14 @@
 use std::borrow::Cow;
 use std::collections::btree_map::{BTreeMap, Entry};
 use std::collections::BTreeSet;
+use std::sync::{Arc, OnceLock};
 
 use refhir_fhirpath::html_checks;
 use refhir_validate::{
     fhir_type, is_primitive, type_suffix, Cardinality, ElementDef, Schema, Structure,
 };
 use roxmltree::{Document, Node};
-use serde_json::{Map, Number, Value};
+use serde_json::{json, Map, Number, Value};
 
 const FHIR: &str = "http://hl7.org/fhir";
 const XHTML: &str = "http://www.w3.org/1999/xhtml";
@@ -533,7 +534,8 @@ fn primitive(code: &str, text: String) -> Value {
 ///
 /// The elements are in the order of their definitions in `schema`, as XML has to have them. Nothing
 /// is refused, since this writes answers: the elements of a type that is not installed are in the
-/// order JSON has them, and a key that cannot be the name of an element is left out.
+/// order JSON has them (an `OperationOutcome` is always in order, see [`OUTCOME`]), and a key that
+/// cannot be the name of an element is left out.
 pub fn from_json(value: &Value, schema: &Schema) -> String {
     let mut writer = Writer {
         schema,
@@ -545,12 +547,103 @@ pub fn from_json(value: &Value, schema: &Schema) -> String {
     writer.out
 }
 
+/// What an error is made of, each element with its type, as R4 has them. A server with nothing
+/// installed answers errors too, and those have their elements in order all the same.
+const OUTCOME: &[(&str, &[(&str, &str)])] = &[
+    (
+        "OperationOutcome",
+        &[
+            ("id", "string"),
+            ("meta", "Meta"),
+            ("implicitRules", "uri"),
+            ("language", "code"),
+            ("text", "Narrative"),
+            ("contained", "Resource"),
+            ("extension", "Extension"),
+            ("modifierExtension", "Extension"),
+            ("issue", "BackboneElement"),
+            ("issue.id", "string"),
+            ("issue.extension", "Extension"),
+            ("issue.modifierExtension", "Extension"),
+            ("issue.severity", "code"),
+            ("issue.code", "code"),
+            ("issue.details", "CodeableConcept"),
+            ("issue.diagnostics", "string"),
+            ("issue.location", "string"),
+            ("issue.expression", "string"),
+        ],
+    ),
+    (
+        "Narrative",
+        &[
+            ("id", "string"),
+            ("extension", "Extension"),
+            ("status", "code"),
+            ("div", "xhtml"),
+        ],
+    ),
+    (
+        "CodeableConcept",
+        &[
+            ("id", "string"),
+            ("extension", "Extension"),
+            ("coding", "Coding"),
+            ("text", "string"),
+        ],
+    ),
+    (
+        "Coding",
+        &[
+            ("id", "string"),
+            ("extension", "Extension"),
+            ("system", "uri"),
+            ("version", "string"),
+            ("code", "code"),
+            ("display", "string"),
+            ("userSelected", "boolean"),
+        ],
+    ),
+];
+
+/// [`OUTCOME`] as definitions.
+fn outcome() -> &'static Schema {
+    static SCHEMA: OnceLock<Schema> = OnceLock::new();
+    SCHEMA.get_or_init(|| {
+        let definitions: Vec<Value> = OUTCOME
+            .iter()
+            .map(|(name, elements)| {
+                let inside = elements.iter().map(|(path, code)| {
+                    json!({"path": format!("{name}.{path}"), "type": [{"code": code}]})
+                });
+                let elements: Vec<Value> = std::iter::once(json!({"path": name}))
+                    .chain(inside)
+                    .collect();
+                json!({
+                    "resourceType": "StructureDefinition",
+                    "url": format!("{FHIR}/StructureDefinition/{name}"),
+                    "type": name,
+                    "kind": if *name == "OperationOutcome" { "resource" } else { "complex-type" },
+                    "derivation": "specialization",
+                    "snapshot": {"element": elements}
+                })
+            })
+            .collect();
+        Schema::from_definitions(&definitions)
+    })
+}
+
 struct Writer<'a> {
     schema: &'a Schema,
     out: String,
 }
 
 impl Writer<'_> {
+    fn definition(&self, name: &str) -> Option<Arc<Structure>> {
+        self.schema
+            .base_type(name)
+            .or_else(|| outcome().base_type(name))
+    }
+
     /// The element with the name of its type that a resource is. `namespace` is that of the
     /// document, for the resource that is all of it.
     fn resource(&mut self, resource: &Map<String, Value>, namespace: Option<&str>) {
@@ -559,7 +652,7 @@ impl Writer<'_> {
             .and_then(Value::as_str)
             .filter(|name| is_name(name))
             .unwrap_or("Resource");
-        let installed = self.schema.base_type(name);
+        let installed = self.definition(name);
         let place = installed.as_deref().map(Place::of);
         let attributes = [("xmlns", namespace.map(Cow::Borrowed))];
         self.tag(name, &attributes, |writer| {
@@ -607,7 +700,7 @@ impl Writer<'_> {
     ) {
         match value {
             Value::Object(object) => {
-                let installed = definition.and_then(|it| self.schema.base_type(fhir_type(it.code)));
+                let installed = definition.and_then(|it| self.definition(fhir_type(it.code)));
                 let place = definition.and_then(|it| it.inside(installed.as_deref()));
                 // An `ExampleScenario.instance` has an element of this name, and is no resource.
                 let is_element = || Elements::of(place).defined("resourceType").is_some();
@@ -1030,7 +1123,7 @@ mod tests {
     fn a_type_that_is_not_installed_is_written_too() {
         // The order of its elements is not known. What is an attribute, and what is a resource, is.
         let xml = super::from_json(
-            &json!({"resourceType": "OperationOutcome",
+            &json!({"resourceType": "Encounter",
                 "contained": [{"resourceType": "Basic", "id": "b"}],
                 "issue": [{"id": "i", "code": "invalid", "_code": {"id": "c",
                     "extension": [{"url": "u", "valueDecimal": 1}]}, "expression": ["a", null, "b"]}]}),
@@ -1038,7 +1131,7 @@ mod tests {
         );
         assert_eq!(
             xml,
-            "<OperationOutcome xmlns=\"http://hl7.org/fhir\"><contained><Basic><id value=\"b\"/></Basic></contained><issue id=\"i\"><code id=\"c\" value=\"invalid\"><extension url=\"u\"><valueDecimal value=\"1\"/></extension></code><expression value=\"a\"/><expression value=\"b\"/></issue></OperationOutcome>"
+            "<Encounter xmlns=\"http://hl7.org/fhir\"><contained><Basic><id value=\"b\"/></Basic></contained><issue id=\"i\"><code id=\"c\" value=\"invalid\"><extension url=\"u\"><valueDecimal value=\"1\"/></extension></code><expression value=\"a\"/><expression value=\"b\"/></issue></Encounter>"
         );
         assert_eq!(
             super::from_json(
@@ -1046,6 +1139,47 @@ mod tests {
                 &Schema::from_definitions(&[])
             ),
             "<Basic xmlns=\"http://hl7.org/fhir\"/>"
+        );
+    }
+
+    #[test]
+    fn an_error_is_in_order_with_nothing_installed() {
+        // What the writer knows of itself is what R4 says.
+        for (name, elements) in super::OUTCOME {
+            let path = refhir_fhir::r4_dir().join(format!("StructureDefinition-{name}.json"));
+            let definition: Value =
+                serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+            let published: Vec<(&str, &str)> = definition["snapshot"]["element"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .skip(1)
+                .map(|it| {
+                    let path = it["path"].as_str().unwrap();
+                    let code = it["type"][0]["code"].as_str().unwrap();
+                    (
+                        path.split_once('.').unwrap().1,
+                        refhir_validate::fhir_type(code),
+                    )
+                })
+                .collect();
+            assert_eq!(published, elements.to_vec(), "{name}");
+        }
+        let coding = json!({"system": "s", "version": "v", "code": "c", "display": "d"});
+        let outcome = json!({"resourceType": "OperationOutcome", "id": "o",
+            "text": {"status": "generated", "div": "<div xmlns=\"http://www.w3.org/1999/xhtml\">x</div>"},
+            "issue": [{"severity": "error", "code": "invalid", "details": {"coding": [coding], "text": "t"},
+                "diagnostics": "d", "location": ["l"], "expression": ["e"]}]});
+        let xml = super::from_json(&outcome, &Schema::from_definitions(&[]));
+        assert_eq!(
+            xml,
+            "<OperationOutcome xmlns=\"http://hl7.org/fhir\"><id value=\"o\"/><text><status value=\"generated\"/><div xmlns=\"http://www.w3.org/1999/xhtml\">x</div></text><issue><severity value=\"error\"/><code value=\"invalid\"/><details><coding><system value=\"s\"/><version value=\"v\"/><code value=\"c\"/><display value=\"d\"/></coding><text value=\"t\"/></details><diagnostics value=\"d\"/><location value=\"l\"/><expression value=\"e\"/></issue></OperationOutcome>"
+        );
+        // It is not a definition that a resource is read by.
+        let error = super::to_json(&xml, &Schema::from_definitions(&[])).unwrap_err();
+        assert!(
+            error.contains("OperationOutcome is not installed"),
+            "{error}"
         );
     }
 }

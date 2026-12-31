@@ -32,6 +32,7 @@ macro_rules! example {
 fn install(store: &SqlitePersistence, db: &Arc<Database>, catalog: &Arc<RwLock<Catalog>>) {
     const RESOURCES: &[&str] = &[
         "Bundle",
+        "CapabilityStatement",
         "DomainResource",
         "Medication",
         "Observation",
@@ -683,4 +684,299 @@ async fn a_narrative_keeps_all_that_it_has() {
         xml.contains("<text id=\"n\"><extension url=\"http://example.org/e\"><valueBoolean value=\"true\"/></extension><status id=\"s\" value=\"extensions\"/><div xmlns=\"http://www.w3.org/1999/xhtml\" lang=\"en\">a <b>b</b>&#160;c\n</div></text>"),
         "{xml}"
     );
+}
+
+/// A request to `app`, and all of what it is answered.
+pub(crate) async fn ask(
+    app: &axum::Router,
+    method: &str,
+    uri: &str,
+    headers: &[(&str, &str)],
+    body: &str,
+) -> (StatusCode, axum::http::HeaderMap, String) {
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+    let mut request = axum::http::Request::builder().method(method).uri(uri);
+    for (name, value) in headers {
+        request = request.header(*name, *value);
+    }
+    let request = request.body(axum::body::Body::from(body.to_string()));
+    let answer = app.clone().oneshot(request.unwrap()).await.unwrap();
+    let (status, headers) = (answer.status(), answer.headers().clone());
+    let bytes = answer.into_body().collect().await.unwrap().to_bytes();
+    (status, headers, String::from_utf8(bytes.to_vec()).unwrap())
+}
+
+#[track_caller]
+pub(crate) fn assert_is_xml(headers: &axum::http::HeaderMap, text: &str) {
+    assert_eq!(headers["content-type"], "application/fhir+xml", "{text}");
+    assert_eq!(headers["x-content-type-options"], "nosniff");
+    assert_eq!(
+        headers["content-security-policy"],
+        "sandbox; default-src 'none'"
+    );
+}
+
+#[tokio::test]
+async fn versions_and_histories_can_be_xml() {
+    for family in ["First", "Second", "Third"] {
+        let patient =
+            json!({"resourceType": "Patient", "id": "versions", "name": [{"family": family}]});
+        let put = send(&server(), "PUT", "/Patient/versions", Some(patient), None).await;
+        assert!(put.status.is_success(), "{}", put.body);
+    }
+    let gone = send(&server(), "DELETE", "/Patient/versions", None, None).await;
+    assert!(gone.status.is_success(), "{}", gone.body);
+
+    let history = stored("/Patient/versions/_history").await;
+    let (_, headers, xml) = ask(&server(), "GET", "/Patient/versions/_history", AS_XML, "").await;
+    assert_is_xml(&headers, &xml);
+    assert_eq!(json_of(&xml), history, "{xml}");
+
+    let first = &history["entry"].as_array().unwrap().last().unwrap()["resource"];
+    let version = first["meta"]["versionId"].as_str().unwrap();
+    let uri = format!("/Patient/versions/_history/{version}?_format=xml");
+    let (status, headers, xml) = ask(&server(), "GET", &uri, &[], "").await;
+    assert_eq!(status, StatusCode::OK, "{xml}");
+    assert_is_xml(&headers, &xml);
+    assert_eq!(headers["etag"], format!("W/\"{version}\"").as_str());
+    assert_eq!(json_of(&xml), *first, "{xml}");
+
+    // Whoever asked with `_format` gets every page in XML by following the links.
+    let mut next = Some("Patient/versions/_history?_count=2&_format=xml".to_string());
+    let mut versions = 0;
+    while let Some(uri) = next {
+        let (status, headers, xml) = ask(&server(), "GET", &format!("/{uri}"), &[], "").await;
+        assert_eq!(status, StatusCode::OK, "{uri}: {xml}");
+        assert_is_xml(&headers, &xml);
+        let page = json_of(&xml);
+        versions += page["entry"].as_array().unwrap().len();
+        let links = page["link"].as_array().unwrap();
+        let link = links.iter().find(|link| link["relation"] == "next");
+        next = link.map(|link| link["url"].as_str().unwrap().to_string());
+    }
+    assert_eq!(versions, 4);
+    let links =
+        stored("/Patient/versions/_history?_count=2&_format=json").await["link"].to_string();
+    assert!(!links.contains("_format"), "{links}");
+
+    // Other tests write meanwhile, so only one of each is asked for.
+    for uri in ["/Patient/_history", "/_history"] {
+        let xml = read_as_xml(uri).await;
+        assert_eq!(json_of(&xml)["type"], "history", "{uri}: {xml}");
+    }
+}
+
+/// `value` without its empty arrays, which XML has no way to write.
+fn without_empty(value: &Value) -> Value {
+    match value {
+        Value::Object(object) => object
+            .iter()
+            .filter(|(_, value)| **value != json!([]))
+            .map(|(key, value)| (key.clone(), without_empty(value)))
+            .collect(),
+        Value::Array(items) => items.iter().map(without_empty).collect(),
+        value => value.clone(),
+    }
+}
+
+#[tokio::test]
+async fn the_capability_statement_can_be_xml_and_says_so() {
+    let statement = stored("/metadata").await;
+    for (uri, headers) in [("/metadata", AS_XML), ("/metadata?_format=xml", &[])] {
+        let (status, headers, xml) = ask(&server(), "GET", uri, headers, "").await;
+        assert_eq!(status, StatusCode::OK, "{xml}");
+        assert_is_xml(&headers, &xml);
+        assert_eq!(json_of(&xml), without_empty(&statement), "{xml}");
+    }
+    let formats = json!([
+        "json",
+        "application/fhir+json",
+        "xml",
+        "application/fhir+xml"
+    ]);
+    assert_eq!(statement["format"], formats);
+}
+
+#[tokio::test]
+async fn an_error_is_in_xml_when_the_answer_would_be() {
+    let made = r#"{"resourceType": "Patient", "id": "deleted"}"#;
+    ask(&server(), "PUT", "/Patient/deleted", &[], made).await;
+    ask(&server(), "DELETE", "/Patient/deleted", &[], "").await;
+    let colour = r#"{"resourceType": "Patient", "colour": "red"}"#;
+    for (method, uri, body, expected) in [
+        ("GET", "/Patient/there-is-none", "", StatusCode::NOT_FOUND),
+        ("GET", "/Patient/deleted", "", StatusCode::NOT_FOUND),
+        (
+            "GET",
+            "/Patient/deleted/_history/0",
+            "",
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            "GET",
+            "/Patient?birthdate=soon",
+            "",
+            StatusCode::BAD_REQUEST,
+        ),
+        ("GET", "/Spaceship/1", "", StatusCode::NOT_FOUND),
+        (
+            "GET",
+            "/Patient/there-is-none/$everything",
+            "",
+            StatusCode::NOT_FOUND,
+        ),
+        ("POST", "/Patient", colour, StatusCode::BAD_REQUEST),
+        ("POST", "/Patient", "<Patient", StatusCode::BAD_REQUEST),
+        ("POST", "/", "{}", StatusCode::BAD_REQUEST),
+    ] {
+        let (status, headers, json) = ask(&server(), method, uri, &[], body).await;
+        assert_eq!(status, expected, "{method} {uri}: {json}");
+        assert_eq!(
+            headers["content-type"], "application/fhir+json",
+            "{method} {uri}"
+        );
+        let json: Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            json["resourceType"], "OperationOutcome",
+            "{method} {uri}: {json}"
+        );
+        let with_format = format!(
+            "{uri}{}_format=xml",
+            if uri.contains('?') { "&" } else { "?" }
+        );
+        for (uri, headers) in [(uri, AS_XML), (with_format.as_str(), &[][..])] {
+            let (status, headers, xml) = ask(&server(), method, uri, headers, body).await;
+            assert_eq!(status, expected, "{method} {uri}: {xml}");
+            assert_is_xml(&headers, &xml);
+            assert_eq!(json_of(&xml), json, "{method} {uri}: {xml}");
+        }
+        // `_format` wins over `Accept`.
+        let with_format = with_format.replace("_format=xml", "_format=json");
+        let (_, headers, _) = ask(&server(), method, &with_format, AS_XML, body).await;
+        assert_eq!(
+            headers["content-type"], "application/fhir+json",
+            "{with_format}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_error_before_a_handler_runs_is_in_xml_too() {
+    use crate::tenancy::{HostConfig, Routing, TenantHost};
+    use crate::ServerConfig;
+    // Nothing is installed: an error has its elements in order all the same.
+    let outcome = |code: &str, diagnostics: &str| {
+        format!("<OperationOutcome xmlns=\"http://hl7.org/fhir\"><issue><severity value=\"error\"/><code value=\"{code}\"/><diagnostics value=\"{diagnostics}\"/></issue></OperationOutcome>")
+    };
+    let empty = |config: ServerConfig| {
+        let store = Arc::new(SqlitePersistence::open_in_memory().unwrap());
+        let db = Arc::new(Database::open(store.clone()).unwrap());
+        crate::app_with(db, Arc::new(RwLock::new(Catalog::empty())), store, config)
+    };
+    let app = empty(ServerConfig::default());
+    let (status, headers, xml) = ask(&app, "GET", "/Patient/1", AS_XML, "").await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{xml}");
+    assert_is_xml(&headers, &xml);
+    assert!(xml.starts_with("<OperationOutcome xmlns=\"http://hl7.org/fhir\"><issue><severity value=\"error\"/><code value="), "{xml}");
+
+    // No token.
+    let app = empty(ServerConfig {
+        auth: true,
+        smart: Some(Arc::new(crate::auth::SmartStore::with_defaults())),
+        ..ServerConfig::default()
+    });
+    let (status, headers, xml) = ask(&app, "GET", "/Patient/1", AS_XML, "").await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{xml}");
+    assert_is_xml(&headers, &xml);
+    assert!(headers.contains_key("www-authenticate"), "{headers:?}");
+    assert_eq!(xml, outcome("login", "a bearer token is required"));
+
+    // Not from the gateway.
+    let tokens = crate::GatewayTokens::new(&["gateway-token-of-the-test"]).unwrap();
+    let app = empty(ServerConfig {
+        gateway_tokens: Some(tokens),
+        ..ServerConfig::default()
+    });
+    let (status, headers, xml) = ask(&app, "GET", "/Patient/1", AS_XML, "").await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{xml}");
+    assert_is_xml(&headers, &xml);
+    assert!(headers.contains_key("www-authenticate"), "{headers:?}");
+    assert_eq!(
+        xml,
+        outcome(
+            "login",
+            "this server answers only its gateway: the request has no right X-Refhir-Gateway-Token"
+        )
+    );
+
+    // A tenant that is not there.
+    let host = TenantHost::new(HostConfig {
+        routing: Routing {
+            path_prefix: Some("/t".into()),
+            ..Routing::default()
+        },
+        ..HostConfig::default()
+    });
+    let (status, headers, xml) = ask(
+        &host.router(),
+        "GET",
+        "/t/none/Patient/1?_format=xml",
+        &[],
+        "",
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{xml}");
+    assert_is_xml(&headers, &xml);
+    assert_eq!(xml, outcome("not-found", "there is no tenant `none` here"));
+}
+
+#[tokio::test]
+async fn every_interaction_is_asked_for_xml_in_the_same_ways() {
+    let patient = |id: &str| {
+        format!(
+            r#"{{"resourceType": "Patient", "id": "{id}", "identifier": [{{"system": "http://example.org/asked", "value": "{id}"}}]}}"#
+        )
+    };
+    ask(&server(), "PUT", "/Patient/asked", &[], &patient("asked")).await;
+    let batch = r#"{"resourceType": "Bundle", "type": "batch", "entry": [{"request": {"method": "GET", "url": "Patient/asked"}}]}"#;
+    let conditional = "/Patient?identifier=http://example.org/asked%7Casked";
+    for (method, uri, body) in [
+        ("GET", "/Patient/asked", String::new()),
+        ("GET", "/Patient?_id=asked", String::new()),
+        ("GET", "/Patient/asked/Observation", String::new()),
+        ("PUT", "/Patient/asked", patient("asked")),
+        ("PUT", conditional, patient("asked")),
+        ("POST", "/Patient", patient("created")),
+        (
+            "PATCH",
+            "/Patient/asked",
+            r#"[{"op": "add", "path": "/active", "value": true}]"#.into(),
+        ),
+        ("POST", "/", batch.into()),
+    ] {
+        let sent = match method {
+            "PATCH" => "application/json-patch+json",
+            _ => "application/fhir+json",
+        };
+        let and = if uri.contains('?') { "&" } else { "?" };
+        for (format, accept) in [
+            ("", "application/fhir+xml"),
+            ("xml", "*/*"),
+            ("text/xml", "application/fhir+json"),
+            ("application%2Ffhir%2Bxml", "*/*"),
+            // A `+` that is not escaped is a space in a query.
+            ("application/fhir+xml", "*/*"),
+        ] {
+            let uri = match format {
+                "" => uri.to_string(),
+                format => format!("{uri}{and}_format={format}"),
+            };
+            let headers = [("content-type", sent), ("accept", accept)];
+            let (status, headers, text) = ask(&server(), method, &uri, &headers, &body).await;
+            assert!(status.is_success(), "{method} {uri}: {status} {text}");
+            assert_is_xml(&headers, &format!("{method} {uri}: {text}"));
+            json_of(&text);
+        }
+    }
 }

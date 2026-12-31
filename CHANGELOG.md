@@ -77,6 +77,14 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   - A narrative with markup that FHIR does not allow is still written as text.
   - An XML answer has `X-Content-Type-Options: nosniff` and a `Content-Security-Policy` that lets a
     browser run and load nothing in it.
+- **More answers can be XML.** A read of a version, a history, a conditional update, a search in a
+  compartment, `GET /metadata`, and every error were JSON whatever was asked for. The
+  CapabilityStatement lists XML in `format`.
+  - A write takes `_format` too. It looked only at `Accept`.
+  - `_format=application/fhir+xml` works without escaping the `+`. It answered in JSON.
+  - The links of a history that was asked for with `_format=xml` ask for XML too.
+  - **A browser now shows `/metadata`, a history and an error in XML**, as it did a read, because it
+    asks for XML in its `Accept`. Add `_format=json` to see JSON.
 - **FHIRPath reads the decimals of a resource as decimals.** `Observation.value.value.toString()` and
   `toDecimal()` gave nothing, and `valueDecimal = 38.6` was not true of a `38.6` read from a
   resource. Division keeps the digits it works out, so `1/8` is `0.125` and not `0.1`. `round()`
