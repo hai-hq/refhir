@@ -1,8 +1,8 @@
 # FHIR API
 
 ReFHIR serves FHIR R4 (4.0.1). Request and response bodies are `application/fhir+json`. A request
-body can also be [XML](#xml), and a read can come back as XML with `_format=xml` or
-`Accept: application/fhir+xml`. Errors are `OperationOutcome` resources with a 4xx or 5xx status.
+body can also be [XML](#xml), and so can the answer to a read, a search, or a write. Errors are
+`OperationOutcome` resources in JSON with a 4xx or 5xx status.
 `GET /metadata` returns the CapabilityStatement. The server builds it from what is installed, so it
 is the authority on what this server supports.
 
@@ -337,8 +337,11 @@ is until it is written again, because the digits are gone.
 
 A request can send its resource as FHIR XML, with `Content-Type: application/fhir+xml`: a create, an
 update, a Bundle, a FHIRPath Patch, or the `Parameters` of an operation. The server reads it as the
-same resource in JSON, and checks and stores that. The answer is JSON unless the request asks for
-XML.
+same resource in JSON, and checks and stores that.
+
+Ask for an answer in XML with `Accept: application/fhir+xml`, or with `_format=xml` on a read or a
+search. These answer in XML: a read, a search of a type, a create, an update, a patch, a `batch` or
+`transaction` Bundle, and `Claim/$submit`. Everything else answers in JSON, and so does an error.
 
 ```bash
 curl -X PUT http://localhost:8080/Observation/temp \
@@ -365,10 +368,14 @@ curl -X PUT http://localhost:8080/Observation/temp \
   validate. The server does not check the order of the elements.
 - **Write a character as XML has it.** XML has no `&nbsp;`: write `&#160;`. A line break inside a
   `value` is read as a space: write `&#10;`.
-- **Send JSON to change a resource that you have read.** An XML answer does not write extensions,
-  narratives, contained resources, and the ids of elements as a request needs them, so the server
-  refuses it when you send it back. It also writes a line break in a value as it is, which XML reads
-  as a space.
+- **An answer can be sent back.** It has the elements in the order of the StructureDefinition, and a
+  request that sends it stores the same resource. To change a resource, read it as XML, change that,
+  and send it. The next two points have the exceptions.
+- **A narrative is markup when it is one that FHIR allows.** Any other narrative, such as one with a
+  script or with `&nbsp;`, is written as text inside its `div`. An XML answer also tells a browser to
+  run and load nothing in it (`Content-Security-Policy: sandbox; default-src 'none'`).
+- **A character that XML does not have is written as U+FFFD**, the replacement character. These are
+  the control characters other than a tab and a line break.
 - **Some requests take JSON only**: `/sync`, GraphQL, and JSON Patch.
 
 ### Pages of a history

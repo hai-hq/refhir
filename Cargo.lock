@@ -2267,6 +2267,7 @@ dependencies = [
  "rand 0.8.8",
  "refhir-database",
  "refhir-fhir",
+ "refhir-fhirpath",
  "refhir-persistence",
  "refhir-postgres",
  "refhir-search",

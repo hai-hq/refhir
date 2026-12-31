@@ -67,6 +67,16 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   - `Patient/$match`, `RelatedPerson/$match` and `ChargeItemDefinition/$apply` take XML. It was a `415`.
   - An element that the type does not have, a second value of an element that does not repeat, an empty
     element, and an element in another namespace are a `400` with the line and the column.
+- **An answer in XML is valid FHIR XML, and can be sent back.** `_format=xml` was right only for a
+  resource made of simple elements. The elements are now in the order of the StructureDefinition,
+  where they were in alphabetical order. A `contained` resource and the resource of a Bundle entry are
+  in an element with the name of their type, so a search can be read as XML. The `id` of an element
+  and the `url` of an extension are attributes. The extensions of a primitive value are inside its
+  element, where they were in one called `_birthDate`. A narrative keeps its `status` and its markup,
+  and a line break in a value stays a line break.
+  - A narrative with markup that FHIR does not allow is still written as text.
+  - An XML answer has `X-Content-Type-Options: nosniff` and a `Content-Security-Policy` that lets a
+    browser run and load nothing in it.
 - **FHIRPath reads the decimals of a resource as decimals.** `Observation.value.value.toString()` and
   `toDecimal()` gave nothing, and `valueDecimal = 38.6` was not true of a `38.6` read from a
   resource. Division keeps the digits it works out, so `1/8` is `0.125` and not `0.1`. `round()`

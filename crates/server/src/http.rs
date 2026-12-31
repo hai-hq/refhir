@@ -1746,7 +1746,12 @@ async fn bundle_post(
         limit_to_patient(&app, &headers, uri.query(), object);
     }
     match execute_write(&app, &headers, uri.query(), path, args).await {
-        Ok(result) => render(StatusCode::OK, result.value, prefer_xml(&headers, &[])),
+        Ok(result) => render(
+            &app,
+            StatusCode::OK,
+            result.value,
+            prefer_xml(&headers, &[]),
+        ),
         Err(err) => error_response(err),
     }
 }
@@ -1796,6 +1801,7 @@ async fn create(
                 StatusCode::CREATED
             };
             resource_response(
+                &app,
                 status,
                 with_content(result, raw),
                 Some(location),
@@ -2113,6 +2119,7 @@ async fn submit_op(
     .await
     {
         Ok(result) => resource_response(
+            &app,
             StatusCode::OK,
             result.value,
             None,
@@ -2250,6 +2257,7 @@ async fn read(
             binary_content(result.value)
         }
         Ok(result) => resource_response(
+            &app,
             StatusCode::OK,
             result.value,
             None,
@@ -2386,6 +2394,7 @@ async fn update(
                 StatusCode::OK
             };
             resource_response(
+                &app,
                 status,
                 with_content(result, raw),
                 Some(location),
@@ -2448,7 +2457,7 @@ async fn search(
     )
     .await;
     let response = match outcome {
-        Ok(result) => note_handling(render(StatusCode::OK, result.value, xml), lenient),
+        Ok(result) => note_handling(render(&app, StatusCode::OK, result.value, xml), lenient),
         Err(err) => note_handling(error_response(err), lenient),
     };
     with_search_work(with_search_path(response, answered), work)
@@ -2563,7 +2572,7 @@ async fn vread(
         Ok(result) if wants_binary_content(&resource_type, &headers, &params) => {
             binary_content(result.value)
         }
-        Ok(result) => resource_response(StatusCode::OK, result.value, None, false),
+        Ok(result) => resource_response(&app, StatusCode::OK, result.value, None, false),
         Err(err) => error_response(err),
     }
 }
@@ -2659,7 +2668,7 @@ async fn conditional_update(
             } else {
                 StatusCode::OK
             };
-            resource_response(status, result.value, None, false)
+            resource_response(&app, status, result.value, None, false)
         }
         Err(err) => error_response(err),
     }
@@ -2715,6 +2724,7 @@ async fn patch_op(
     .await
     {
         Ok(result) => resource_response(
+            &app,
             StatusCode::OK,
             result.value,
             None,
@@ -3939,14 +3949,7 @@ fn binary_response(value: &Value, body: axum::body::Body) -> Response {
     // HTML or SVG Binary would run its script with the reader's session, so content is never
     // sniffed into something else, runs in a sandbox with nothing allowed, and a type a browser
     // would render as a page is downloaded instead.
-    headers.insert(
-        header::X_CONTENT_TYPE_OPTIONS,
-        axum::http::HeaderValue::from_static("nosniff"),
-    );
-    headers.insert(
-        header::CONTENT_SECURITY_POLICY,
-        axum::http::HeaderValue::from_static("sandbox; default-src 'none'"),
-    );
+    run_nothing(headers);
     if renders_as_page(content_type.to_str().unwrap_or("")) {
         headers.insert(
             header::CONTENT_DISPOSITION,
@@ -3965,6 +3968,18 @@ fn binary_response(value: &Value, body: axum::body::Body) -> Response {
         headers.insert("x-security-context", context);
     }
     response
+}
+
+/// Has a browser take the answer for the type it says it is, and run and load nothing in it.
+fn run_nothing(headers: &mut HeaderMap) {
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        axum::http::HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        axum::http::HeaderValue::from_static("sandbox; default-src 'none'"),
+    );
 }
 
 /// Whether a browser shown `content_type` would render it as a page that can run script.
@@ -4005,27 +4020,30 @@ fn prefer_xml(headers: &HeaderMap, params: &[(String, String)]) -> bool {
         })
 }
 
-fn render(status: StatusCode, value: Value, xml: bool) -> Response {
-    if xml {
-        let text = crate::xml::from_json(&value);
-        return (
-            status,
-            [(header::CONTENT_TYPE, "application/fhir+xml")],
-            text,
-        )
-            .into_response();
+fn render(app: &AppState, status: StatusCode, value: Value, xml: bool) -> Response {
+    if !xml {
+        return fhir_json(status, value);
     }
-    fhir_json(status, value)
+    let text = {
+        let catalog = app.catalog.read().expect("catalog");
+        crate::xml::from_json(&value, catalog.schema())
+    };
+    let content_type = [(header::CONTENT_TYPE, "application/fhir+xml")];
+    let mut response = (status, content_type, text).into_response();
+    // A browser shows the narratives in it as the markup they are.
+    run_nothing(response.headers_mut());
+    response
 }
 
 fn resource_response(
+    app: &AppState,
     status: StatusCode,
     value: Value,
     location: Option<String>,
     xml: bool,
 ) -> Response {
     let etag = version_etag(&value);
-    let mut response = render(status, value, xml);
+    let mut response = render(app, status, value, xml);
     let headers = response.headers_mut();
     if let Some(location) = location.and_then(|value| value.parse().ok()) {
         headers.insert(header::LOCATION, location);

@@ -1,4 +1,4 @@
-//! A resource sent as XML is the resource sent as JSON.
+//! A resource sent as XML is the resource sent as JSON, and an answer in XML is the answer in JSON.
 //!
 //! The files in `testdata/xml` are examples of the R4 specification (which is in the public
 //! domain, CC0), each in the XML and the JSON that the specification publishes it in.
@@ -15,6 +15,7 @@ use serde_json::{json, Value};
 use crate::tests::{send, send_text};
 
 const XML: &[(&str, &str)] = &[("content-type", "application/fhir+xml")];
+const AS_XML: &[(&str, &str)] = &[("accept", "application/fhir+xml")];
 
 macro_rules! example {
     ($name:literal) => {
@@ -34,6 +35,7 @@ fn install(store: &SqlitePersistence, db: &Arc<Database>, catalog: &Arc<RwLock<C
         "DomainResource",
         "Medication",
         "Observation",
+        "OperationOutcome",
         "Organization",
         "Parameters",
         "Patient",
@@ -69,19 +71,67 @@ fn install(store: &SqlitePersistence, db: &Arc<Database>, catalog: &Arc<RwLock<C
     std::fs::remove_dir_all(&package).unwrap();
 }
 
-/// One server for the module. Every test writes under ids of its own.
+/// One server for the module, and its catalog. Every test writes under ids of its own.
+fn served() -> &'static (axum::Router, Arc<RwLock<Catalog>>) {
+    static SERVER: OnceLock<(axum::Router, Arc<RwLock<Catalog>>)> = OnceLock::new();
+    SERVER.get_or_init(|| {
+        let store = Arc::new(SqlitePersistence::open_in_memory().unwrap());
+        let db = Arc::new(Database::open(store.clone()).unwrap());
+        let catalog = Arc::new(RwLock::new(Catalog::empty()));
+        install(store.as_ref(), &db, &catalog);
+        catalog.write().unwrap().set_update_create(true);
+        (crate::app(db, catalog.clone(), store), catalog)
+    })
+}
+
 fn server() -> axum::Router {
-    static SERVER: OnceLock<axum::Router> = OnceLock::new();
-    SERVER
-        .get_or_init(|| {
-            let store = Arc::new(SqlitePersistence::open_in_memory().unwrap());
-            let db = Arc::new(Database::open(store.clone()).unwrap());
-            let catalog = Arc::new(RwLock::new(Catalog::empty()));
-            install(store.as_ref(), &db, &catalog);
-            catalog.write().unwrap().set_update_create(true);
-            crate::app(db, catalog, store)
-        })
-        .clone()
+    served().0.clone()
+}
+
+/// The answer to a `GET` in XML.
+async fn read_as_xml(uri: &str) -> String {
+    let (status, text) = send_text(&server(), "GET", uri, "", AS_XML).await;
+    assert_eq!(status, StatusCode::OK, "{uri}: {text}");
+    text
+}
+
+/// The JSON of an answer in XML, which has to be XML that a request could send.
+#[track_caller]
+fn json_of(xml: &str) -> Value {
+    crate::xml::to_json(xml, served().1.read().unwrap().schema())
+        .unwrap_or_else(|err| panic!("{err}: {xml}"))
+}
+
+/// What a document says, one line for each element, attribute and text, in order: without its
+/// comments, the space between its elements, and the `meta` that the server adds to a resource.
+fn said(xml: &str) -> String {
+    fn add(node: roxmltree::Node, depth: usize, out: &mut String) {
+        let indent = "  ".repeat(depth);
+        if node.is_text() {
+            let text = node.text().unwrap();
+            let xhtml = node.parent().unwrap().tag_name().namespace();
+            if xhtml == Some("http://www.w3.org/1999/xhtml") || !text.trim().is_empty() {
+                out.push_str(&format!("{indent}{text:?}\n"));
+            }
+        }
+        if !node.is_element() || (depth == 1 && node.has_tag_name(("http://hl7.org/fhir", "meta")))
+        {
+            return;
+        }
+        let mut attributes: Vec<_> = node
+            .attributes()
+            .map(|it| (it.name(), it.value()))
+            .collect();
+        attributes.sort();
+        out.push_str(&format!("{indent}{:?} {attributes:?}\n", node.tag_name()));
+        for child in node.children() {
+            add(child, depth + 1, out);
+        }
+    }
+    let document = roxmltree::Document::parse(xml).unwrap_or_else(|err| panic!("{err}: {xml}"));
+    let mut out = String::new();
+    add(document.root_element(), 0, &mut out);
+    out
 }
 
 async fn stored(uri: &str) -> Value {
@@ -95,7 +145,8 @@ fn without_meta(mut resource: Value) -> Value {
     resource
 }
 
-/// Puts `json` and then `xml` at the id both have, and checks that each is stored as `json`.
+/// Puts `json` and then `xml` at the id both have, and checks that each is stored as `json`. Then
+/// reads it as XML, which has to be `xml` with its elements in the same order, and puts that.
 #[track_caller]
 fn same_when_put(xml: &str, json: Value) -> impl std::future::Future<Output = ()> + '_ {
     let at = std::panic::Location::caller();
@@ -109,6 +160,11 @@ fn same_when_put(xml: &str, json: Value) -> impl std::future::Future<Output = ()
         assert_eq!(sent.status, StatusCode::CREATED, "{at}: {}", sent.body);
         assert_eq!(without_meta(stored(&uri).await), json, "{at}");
         let (status, answer) = send_text(&server(), "PUT", &uri, xml, XML).await;
+        assert_eq!(status, StatusCode::OK, "{at}: {answer}");
+        assert_eq!(without_meta(stored(&uri).await), json, "{at}");
+        let read = read_as_xml(&uri).await;
+        assert_eq!(said(&read), said(xml), "{at}: {read}");
+        let (status, answer) = send_text(&server(), "PUT", &uri, &read, XML).await;
         assert_eq!(status, StatusCode::OK, "{at}: {answer}");
         assert_eq!(without_meta(stored(&uri).await), json, "{at}");
     }
@@ -161,7 +217,7 @@ async fn values_have_the_type_of_their_element_and_decimals_keep_their_digits() 
         <component><code><text value="n"/></code><valueInteger value="12"/></component>
         <component><code><text value="b"/></code><valueBoolean value="true"/></component>
         <component><code><text value="d"/></code><valueQuantity><value value="3.14159265358979323846"/></valueQuantity></component>
-        <component><code><text value="e"/></code><valueQuantity><value value="1e2"/></valueQuantity></component>
+        <component><code><text value="e"/></code><valueQuantity><value value="1e+2"/></valueQuantity></component>
         <component><code><text value="z"/></code><valueQuantity><value value="-0.010"/></valueQuantity></component>
     </Observation>"#;
     let json = r#"{"resourceType":"Observation","id":"typed","status":"final",
@@ -481,4 +537,84 @@ async fn a_byte_order_mark_and_space_before_the_xml_are_passed_over() {
         let (status, text) = send_text(&server(), "PUT", "/Patient/marked", &body, XML).await;
         assert_eq!(status, expected, "{body}: {text}");
     }
+}
+
+#[tokio::test]
+async fn a_search_answers_in_xml_what_it_answers_in_json() {
+    let organization = json!({"resourceType": "Organization", "id": "listing", "name": "Listing"});
+    let patients = ["Ann", "Bea"].map(|given| {
+        json!({"resourceType": "Patient", "id": format!("listed-{given}"),
+            "contained": [{"resourceType": "Organization", "id": "c", "name": "Inside"}],
+            "identifier": [{"system": "http://example.org/listed", "value": "same"}],
+            "name": [{"given": [given], "family": "Listed"}],
+            "managingOrganization": {"reference": "Organization/listing"},
+            "generalPractitioner": [{"reference": "#c"}]})
+    });
+    for resource in [vec![organization], patients.to_vec()].concat() {
+        let uri = format!(
+            "/{}/{}",
+            resource["resourceType"].as_str().unwrap(),
+            resource["id"].as_str().unwrap()
+        );
+        let made = send(&server(), "PUT", &uri, Some(resource), None).await;
+        assert_eq!(made.status, StatusCode::CREATED, "{uri}: {}", made.body);
+    }
+    let uri = "/Patient?identifier=http://example.org/listed%7Csame&_total=accurate";
+    let xml = read_as_xml(uri).await;
+    assert_eq!(json_of(&xml), stored(uri).await, "{xml}");
+    // The resource is in an element with the name of its type, before what the search says of it.
+    let document = roxmltree::Document::parse(&xml).unwrap();
+    let names = |name: &str| -> Vec<String> {
+        let parent = document
+            .descendants()
+            .find(|it| it.has_tag_name(("http://hl7.org/fhir", name)));
+        let children = parent.unwrap_or_else(|| panic!("{name}: {xml}")).children();
+        children
+            .map(|it| it.tag_name().name().to_string())
+            .collect()
+    };
+    assert_eq!(names("entry"), ["resource", "search"], "{xml}");
+    assert_eq!(names("resource"), ["Patient"], "{xml}");
+    assert_eq!(names("contained"), ["Organization"], "{xml}");
+    let all = names("Bundle");
+    let at = |name: &str| all.iter().position(|it| it == name).unwrap();
+    assert!(
+        at("type") < at("total") && at("total") < at("link") && at("link") < at("entry"),
+        "{all:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_batch_is_answered_in_xml_when_asked() {
+    let batch = json!({"resourceType": "Bundle", "type": "batch", "entry": [
+        {"request": {"method": "GET", "url": "Patient?identifier=http://example.org/none%7C0"}},
+        {"request": {"method": "GET", "url": "Patient/there-is-none"}}
+    ]});
+    let mut json = send(&server(), "POST", "/", Some(batch.clone()), None).await;
+    assert_eq!(json.status, StatusCode::OK, "{}", json.body);
+    // The search finds nothing. JSON has an empty array for that, and XML has no element.
+    let search = json.body["entry"][0]["resource"].as_object_mut().unwrap();
+    assert_eq!(search.remove("entry"), Some(json!([])));
+    let headers = [("content-type", "application/fhir+json"), AS_XML[0]];
+    let (status, xml) = send_text(&server(), "POST", "/", &batch.to_string(), &headers).await;
+    assert_eq!(status, StatusCode::OK, "{xml}");
+    assert_eq!(json_of(&xml), json.body, "{xml}");
+}
+
+#[tokio::test]
+async fn a_browser_runs_nothing_in_an_answer_in_xml() {
+    use tower::ServiceExt;
+    let made = send(&server(), "PUT", "/Patient/shown", Some(json!({"resourceType": "Patient", "id": "shown",
+        "text": {"status": "generated", "div": "<div xmlns=\"http://www.w3.org/1999/xhtml\"><p>Shown</p></div>"}})), None).await;
+    assert_eq!(made.status, StatusCode::CREATED, "{}", made.body);
+    let request =
+        axum::http::Request::get("/Patient/shown?_format=xml").body(axum::body::Body::empty());
+    let answer = server().oneshot(request.unwrap()).await.unwrap();
+    let headers = answer.headers();
+    assert_eq!(headers["content-type"], "application/fhir+xml");
+    assert_eq!(headers["x-content-type-options"], "nosniff");
+    assert_eq!(
+        headers["content-security-policy"],
+        "sandbox; default-src 'none'"
+    );
 }

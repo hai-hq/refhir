@@ -1,8 +1,10 @@
 //! FHIR XML at the edges of the document log. The engine stays JSON.
 
+use std::borrow::Cow;
 use std::collections::btree_map::{BTreeMap, Entry};
 use std::collections::BTreeSet;
 
+use refhir_fhirpath::html_checks;
 use refhir_validate::{fhir_type, is_primitive, type_suffix, Cardinality, Schema, Structure};
 use roxmltree::{Document, Node};
 use serde_json::{Map, Number, Value};
@@ -104,7 +106,14 @@ struct Place<'s> {
     path: &'s str,
 }
 
-impl Place<'_> {
+impl<'s> Place<'s> {
+    fn of(structure: &'s Structure) -> Self {
+        Place {
+            structure,
+            path: structure.root_path(),
+        }
+    }
+
     fn is_resource(&self) -> bool {
         self.structure.kind == "resource" && self.path == self.structure.root_path()
     }
@@ -121,6 +130,17 @@ struct Definition<'s> {
     /// The code of its type; empty for one that is defined by reference to another element.
     code: &'s str,
     repeats: bool,
+}
+
+impl<'s> Definition<'s> {
+    /// Where the elements inside the element are defined: beside it, for a backbone element, or by
+    /// its type, when that is `installed`.
+    fn inside(&self, installed: Option<&'s Structure>) -> Option<Place<'s>> {
+        let inline = matches!(fhir_type(self.code), "" | "Element" | "BackboneElement");
+        self.place
+            .filter(|_| inline)
+            .or_else(|| installed.map(Place::of))
+    }
 }
 
 /// The elements with one name inside an element.
@@ -146,11 +166,7 @@ impl<'a> Reader<'a> {
         }
         let mut object = self.attributes(node, &[])?;
         object.insert("resourceType".into(), Value::String(name.into()));
-        let place = Place {
-            structure: &structure,
-            path: structure.root_path(),
-        };
-        self.members(node, Some(place), depth, &mut object)?;
+        self.members(node, Some(Place::of(&structure)), depth, &mut object)?;
         Ok(Value::Object(object))
     }
 
@@ -245,7 +261,6 @@ impl<'a> Reader<'a> {
             self.nests(node, depth + 1)?;
             return Ok((value, Value::Object(extra)));
         }
-        let inline = matches!(code, "" | "Element" | "BackboneElement");
         let installed = self.schema.base_type(code);
         if code == "Resource" || installed.as_ref().is_some_and(|it| it.kind == "resource") {
             self.attributes(node, &[])?;
@@ -254,16 +269,9 @@ impl<'a> Reader<'a> {
                 _ => Err(self.at(node, format!("{} holds one resource", label()))),
             };
         }
-        let place = match (&installed, definition.place) {
-            (_, Some(place)) if inline => place,
-            (Some(structure), _) => Place {
-                structure,
-                path: structure.root_path(),
-            },
-            _ => {
-                let message = format!("the definition of {code} is not installed");
-                return Err(self.at(node, format!("{}: {message}", label())));
-            }
+        let Some(place) = definition.inside(installed.as_deref()) else {
+            let message = format!("the definition of {code} is not installed");
+            return Err(self.at(node, format!("{}: {message}", label())));
         };
         let allowed: &[&str] = match place.is_extension() {
             true => &["id", "url"],
@@ -363,8 +371,9 @@ impl<'a> Reader<'a> {
                 Some(XML) => "xml:",
                 Some(_) => continue,
             };
-            let (name, value) = (attribute.name(), escape(attribute.value()));
-            out.push_str(&format!(" {prefix}{name}=\"{value}\""));
+            out.push_str(&format!(" {prefix}{}=\"", attribute.name()));
+            escape(attribute.value(), true, out);
+            out.push('"');
         }
         if !node.has_children() {
             out.push_str("/>");
@@ -375,7 +384,7 @@ impl<'a> Reader<'a> {
             if child.is_element() {
                 self.write_xhtml(child, depth + 1, out)?;
             } else if child.is_text() {
-                out.push_str(&escape(child.text().unwrap_or("")));
+                escape(child.text().unwrap_or(""), false, out);
             }
         }
         out.push_str(&format!("</{name}>"));
@@ -492,73 +501,220 @@ fn primitive(code: &str, text: String) -> Value {
     read.unwrap_or(Value::String(text))
 }
 
-pub fn from_json(value: &Value) -> String {
-    let Some(object) = value.as_object() else {
-        return String::new();
+/// The XML of the resource that `value` is the JSON of (R4 xml.html), which [`to_json`] reads.
+///
+/// The elements are in the order of their definitions in `schema`, as XML has to have them. Nothing
+/// is refused, since this writes answers: the elements of a type that is not installed are in the
+/// order JSON has them, and a key that cannot be the name of an element is left out.
+pub fn from_json(value: &Value, schema: &Schema) -> String {
+    let mut writer = Writer {
+        schema,
+        out: String::new(),
     };
-    let name = object
-        .get("resourceType")
-        .and_then(|item| item.as_str())
-        .filter(|name| is_name(name))
-        .unwrap_or("Resource");
-    let mut out = format!("<{name} xmlns=\"http://hl7.org/fhir\">");
-    for (key, child) in object {
-        if key == "resourceType" {
-            continue;
-        }
-        write_child(&mut out, key, child);
+    if let Value::Object(resource) = value {
+        writer.resource(resource, Some(FHIR));
     }
-    out.push_str(&format!("</{name}>"));
-    out
+    writer.out
 }
 
-fn write_child(out: &mut String, name: &str, value: &Value) {
-    if !is_name(name) {
-        return;
+struct Writer<'a> {
+    schema: &'a Schema,
+    out: String,
+}
+
+impl Writer<'_> {
+    /// The element with the name of its type that a resource is. `namespace` is that of the
+    /// document, for the resource that is all of it.
+    fn resource(&mut self, resource: &Map<String, Value>, namespace: Option<&str>) {
+        let name = resource
+            .get("resourceType")
+            .and_then(Value::as_str)
+            .filter(|name| is_name(name))
+            .unwrap_or("Resource");
+        let installed = self.schema.base_type(name);
+        let place = installed.as_deref().map(Place::of);
+        let attributes = [("xmlns", namespace.map(Cow::Borrowed))];
+        self.tag(name, &attributes, |writer| {
+            writer.members(resource, place, &["resourceType"]);
+        });
     }
+
+    /// The elements inside an element, without those that are `written` as something else.
+    fn members(&mut self, object: &Map<String, Value>, place: Option<Place<'_>>, written: &[&str]) {
+        let mut members = Vec::with_capacity(object.len());
+        for key in object.keys() {
+            let name = match key.strip_prefix('_') {
+                Some(name) if object.contains_key(name) => continue,
+                Some(name) => name,
+                None => key,
+            };
+            if written.contains(&name) || !is_name(name) {
+                continue;
+            }
+            let definition = definition(place, name);
+            let position = definition
+                .as_ref()
+                .and_then(|definition| definition.place)
+                .and_then(|at| at.structure.position(at.path));
+            members.push((position.unwrap_or(usize::MAX), name, definition));
+        }
+        members.sort_by_key(|(position, ..)| *position);
+        for (_, name, definition) in members {
+            let values = items(object.get(name));
+            let extras = items(object.get(&format!("_{name}")));
+            for index in 0..values.len().max(extras.len()) {
+                let value = values.get(index).unwrap_or(&Value::Null);
+                self.element(name, value, extras.get(index), definition.as_ref());
+            }
+        }
+    }
+
+    /// One element. `extra` is what a primitive has besides its value.
+    fn element(
+        &mut self,
+        name: &str,
+        value: &Value,
+        extra: Option<&Value>,
+        definition: Option<&Definition<'_>>,
+    ) {
+        match value {
+            Value::Object(object) => {
+                let installed = definition.and_then(|it| self.schema.base_type(fhir_type(it.code)));
+                let place = definition.and_then(|it| it.inside(installed.as_deref()));
+                // An `ExampleScenario.instance` has an element of this name, and is no resource.
+                let is_element = place.is_some_and(|at| defined(at, "resourceType").is_some());
+                if !is_element && object.get("resourceType").is_some_and(Value::is_string) {
+                    return self.tag(name, &[], |writer| writer.resource(object, None));
+                }
+                let written: &[&str] = match name {
+                    "extension" | "modifierExtension" => &["id", "url"],
+                    _ => &["id"],
+                };
+                let attributes: Vec<_> = written
+                    .iter()
+                    .map(|name| (*name, object.get(*name).and_then(scalar)))
+                    .collect();
+                self.tag(name, &attributes, |writer| {
+                    writer.members(object, place, written);
+                });
+            }
+            Value::String(div)
+                if name == "div" && definition.is_none_or(|it| fhir_type(it.code) == "xhtml") =>
+            {
+                self.narrative(div);
+            }
+            _ => {
+                let extra = extra.and_then(Value::as_object);
+                if value.is_null() && extra.is_none() {
+                    return;
+                }
+                let id = extra.and_then(|extra| extra.get("id")).and_then(scalar);
+                self.tag(name, &[("id", id), ("value", scalar(value))], |writer| {
+                    if let Some(extra) = extra {
+                        writer.members(extra, None, &["id"]);
+                    }
+                });
+            }
+        }
+    }
+
+    /// The `div` of a narrative: as it was stored, when it is [`markup`] that a document can have,
+    /// or else as the text of one. What a client stored is never the markup of anything else.
+    fn narrative(&mut self, div: &str) {
+        if let Some(markup) = markup(div) {
+            return self.out.push_str(markup);
+        }
+        let attributes = [("xmlns", Some(Cow::Borrowed(XHTML)))];
+        self.tag("div", &attributes, |writer| {
+            escape(div_content(div), false, &mut writer.out);
+        });
+    }
+
+    fn tag(
+        &mut self,
+        name: &str,
+        attributes: &[(&str, Option<Cow<'_, str>>)],
+        inside: impl FnOnce(&mut Self),
+    ) {
+        self.out.push('<');
+        self.out.push_str(name);
+        for (name, value) in attributes {
+            if let Some(value) = value {
+                self.out.push_str(&format!(" {name}=\""));
+                escape(value, true, &mut self.out);
+                self.out.push('"');
+            }
+        }
+        self.out.push('>');
+        let start = self.out.len();
+        inside(self);
+        if self.out.len() == start {
+            self.out.pop();
+            self.out.push_str("/>");
+        } else {
+            self.out.push_str(&format!("</{name}>"));
+        }
+    }
+}
+
+/// The repetitions of an element, which is an array in JSON only when it can repeat.
+fn items(value: Option<&Value>) -> &[Value] {
     match value {
-        Value::Array(items) => {
-            for item in items {
-                write_child(out, name, item);
-            }
-        }
-        Value::Object(map) => {
-            if let Some(div) = map.get("div").and_then(|item| item.as_str()) {
-                // As text: markup a client stored is never written into the document as markup.
-                out.push_str(&format!(
-                    "<{name}><div xmlns=\"http://www.w3.org/1999/xhtml\">{}</div></{name}>",
-                    escape(div_content(div))
-                ));
-                return;
-            }
-            out.push('<');
-            out.push_str(name);
-            out.push('>');
-            for (key, child) in map {
-                write_child(out, key, child);
-            }
-            out.push_str("</");
-            out.push_str(name);
-            out.push('>');
-        }
-        Value::String(text) => {
-            out.push_str(&format!("<{name} value=\"{}\"/>", escape(text)));
-        }
-        Value::Bool(value) => {
-            out.push_str(&format!("<{name} value=\"{value}\"/>"));
-        }
-        Value::Number(value) => {
-            out.push_str(&format!("<{name} value=\"{value}\"/>"));
-        }
-        Value::Null => {}
+        None => &[],
+        Some(Value::Array(items)) => items,
+        Some(item) => std::slice::from_ref(item),
     }
 }
 
-fn escape(text: &str) -> String {
-    text.replace('&', "&amp;")
-        .replace('"', "&quot;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
+/// The text of a value that is not an array or an object.
+fn scalar(value: &Value) -> Option<Cow<'_, str>> {
+    match value {
+        Value::String(text) => Some(Cow::Borrowed(text)),
+        Value::Bool(_) | Value::Number(_) => Some(Cow::Owned(value.to_string())),
+        Value::Null | Value::Array(_) | Value::Object(_) => None,
+    }
+}
+
+/// The element that `div` is, when it is one that FHIR allows and can be put in a document as it is.
+///
+/// `html_checks` holds it to the elements of a narrative, with no script. It reads names as HTML
+/// has them, so the namespaces are checked here: `<a xmlns="http://www.w3.org/2000/svg">` is a link
+/// too, whose address is in another attribute.
+fn markup(div: &str) -> Option<&str> {
+    let div = div.trim();
+    if !html_checks(div) || check_cost(div).is_err() {
+        return None;
+    }
+    let document = Document::parse(div).ok()?;
+    let root = document.root_element();
+    let allowed = |node: Node| {
+        let known = |namespace: Option<&str>| matches!(namespace, None | Some(XML));
+        !node.is_pi()
+            && (!node.is_element()
+                || (node.tag_name().namespace() == Some(XHTML)
+                    && node.attributes().all(|it| known(it.namespace()))))
+    };
+    (root.tag_name().name() == "div" && root.descendants().all(allowed)).then(|| &div[root.range()])
+}
+
+/// Adds `text` to `out` with what XML would read as something else escaped. In an `attribute` that
+/// includes line breaks and tabs, which are read as spaces there. A character that XML cannot have
+/// in any form becomes U+FFFD.
+fn escape(text: &str, attribute: bool, out: &mut String) {
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' if attribute => out.push_str("&quot;"),
+            '\n' if attribute => out.push_str("&#10;"),
+            '\t' if attribute => out.push_str("&#9;"),
+            '\r' => out.push_str("&#13;"),
+            '\n' | '\t' => out.push(ch),
+            '\0'..='\u{1f}' | '\u{fffe}' | '\u{ffff}' => out.push('\u{fffd}'),
+            _ => out.push(ch),
+        }
+    }
 }
 
 /// What is inside a narrative's outer `<div>`.
@@ -573,7 +729,7 @@ fn div_content(div: &str) -> &str {
     }
 }
 
-/// Whether `name` can be written as an element name. A JSON key that cannot is left out.
+/// Whether `name` can be the name of an element.
 fn is_name(name: &str) -> bool {
     let mut chars = name.chars();
     chars
@@ -592,6 +748,7 @@ mod tests {
         let definitions: Vec<Value> = [
             "Bundle",
             "Element",
+            "ExampleScenario",
             "Extension",
             "Narrative",
             "Observation",
@@ -727,14 +884,98 @@ mod tests {
 
     #[test]
     fn narrative_and_names_cannot_write_markup() {
-        let xml = super::from_json(&json!({
-            "resourceType": "Patient",
-            "text": {"status": "generated", "div": "<div xmlns=\"http://www.w3.org/1999/xhtml\"><script>x()</script></div>"},
-            "a><script>y()</script><b": "z",
-            "name": [{"family": "O'Neil <b>"}]
-        }));
-        assert!(!xml.contains("<script"), "{xml}");
-        assert!(xml.contains("&lt;script&gt;x()&lt;/script&gt;"), "{xml}");
-        assert!(xml.contains("O'Neil &lt;b&gt;"), "{xml}");
+        let written = |div: &str| {
+            let patient = json!({
+                "resourceType": "Patient",
+                "text": {"status": "generated", "div": div},
+                "a><script>y()</script><b": "z",
+                "name": [{"family": "O'Neil <b>"}]
+            });
+            super::from_json(&patient, &schema())
+        };
+        let xhtml =
+            |inside: &str| format!("<div xmlns=\"http://www.w3.org/1999/xhtml\">{inside}</div>");
+        // A narrative that FHIR allows is markup, as it was written.
+        let fine = xhtml("<p class='a'>1 &lt; 2<br/></p><!-- c -->");
+        let xml = written(&fine);
+        assert!(
+            xml.contains(&format!("<text><status value=\"generated\"/>{fine}</text>")),
+            "{xml}"
+        );
+        assert!(
+            xml.contains("O'Neil &lt;b&gt;") && !xml.contains("script"),
+            "{xml}"
+        );
+        // Any other is the text of one, so that nothing in it is an element of the document.
+        for (inside, escaped) in [
+            ("<script>x()</script>", "&lt;script&gt;x()&lt;/script&gt;"),
+            // Its name is that of a link of XHTML, but in SVG another attribute has the address.
+            (
+                "<a xmlns=\"http://www.w3.org/2000/svg\" xmlns:x=\"http://www.w3.org/1999/xlink\" x:href=\"javascript:y()\">z</a>",
+                "&lt;a xmlns=",
+            ),
+            // Not XML: an entity of HTML, an attribute that is there twice.
+            ("a&nbsp;b", "a&amp;nbsp;b"),
+            ("<p id=\"a\" id=\"b\">c</p>", "&lt;p id="),
+            // The end of the div, and what would be the document's after it.
+            ("a</div></text><active value=\"true\"/><text><div>b", "a&lt;/div&gt;&lt;/text&gt;"),
+        ] {
+            let xml = written(&xhtml(inside));
+            let document = roxmltree::Document::parse(&xml).unwrap_or_else(|err| panic!("{err}: {xml}"));
+            let is_div = |it: &roxmltree::Node| it.tag_name().name() == "div";
+            let div = document.descendants().find(is_div).unwrap();
+            assert_eq!(div.text(), Some(inside), "{xml}");
+            assert_eq!(div.children().count(), 1, "{xml}");
+            assert!(xml.contains(escaped), "{xml}");
+        }
+    }
+
+    #[test]
+    fn a_value_is_read_from_xml_as_it_was() {
+        let schema = schema();
+        let patient = json!({"resourceType": "Patient", "active": true,
+            "extension": [{"url": "http://example.org/a?b=1&c=\"2\"", "valueString": "one\ntwo\r\n\tthree  <four> & 'five'"}]});
+        let xml = super::from_json(&patient, &schema);
+        assert_eq!(super::to_json(&xml, &schema), Ok(patient), "{xml}");
+        // XML has no way to write these characters.
+        let control = json!({"resourceType": "Patient", "language": "a\u{1}b\u{ffff}c"});
+        let xml = super::from_json(&control, &schema);
+        assert!(xml.contains("\"a\u{fffd}b\u{fffd}c\""), "{xml}");
+    }
+
+    #[test]
+    fn an_element_can_be_called_resource_type() {
+        let schema = schema();
+        let scenario = json!({"resourceType": "ExampleScenario", "status": "draft",
+            "instance": [{"resourceId": "a", "resourceType": "Patient", "name": "A"}]});
+        let xml = super::from_json(&scenario, &schema);
+        assert!(
+            xml.contains("<instance><resourceId value=\"a\"/><resourceType value=\"Patient\"/><name value=\"A\"/></instance>"),
+            "{xml}"
+        );
+        assert_eq!(super::to_json(&xml, &schema), Ok(scenario));
+    }
+
+    #[test]
+    fn a_type_that_is_not_installed_is_written_too() {
+        // The order of its elements is not known. What is an attribute, and what is a resource, is.
+        let xml = super::from_json(
+            &json!({"resourceType": "OperationOutcome",
+                "contained": [{"resourceType": "Basic", "id": "b"}],
+                "issue": [{"id": "i", "code": "invalid", "_code": {"id": "c",
+                    "extension": [{"url": "u", "valueDecimal": 1}]}, "expression": ["a", null, "b"]}]}),
+            &Schema::from_definitions(&[]),
+        );
+        assert_eq!(
+            xml,
+            "<OperationOutcome xmlns=\"http://hl7.org/fhir\"><contained><Basic><id value=\"b\"/></Basic></contained><issue id=\"i\"><code id=\"c\" value=\"invalid\"><extension url=\"u\"><valueDecimal value=\"1\"/></extension></code><expression value=\"a\"/><expression value=\"b\"/></issue></OperationOutcome>"
+        );
+        assert_eq!(
+            super::from_json(
+                &json!({"resourceType": "Basic"}),
+                &Schema::from_definitions(&[])
+            ),
+            "<Basic xmlns=\"http://hl7.org/fhir\"/>"
+        );
     }
 }
