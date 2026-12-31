@@ -232,6 +232,15 @@ approval = true
 # [deidentify.types.Observation]
 # free_text = "keep"
 
+[transaction]
+# The most one FHIR request may read and write. Past a limit, the request gets 422 with an
+# OperationOutcome (`too-costly`). 0 turns a limit off. refhir import has no limits.
+# REFHIR_TRANSACTION_MAX_ROWS_READ, _MAX_BYTES_READ, _MAX_READ_RANGES, _MAX_WRITES.
+# max_rows_read = 100000
+# max_bytes_read = 67108864
+# max_read_ranges = 16384
+# max_writes = 10000
+
 [search]
 # Word and trigram rows for _text and :contains. See docs/configuration.md.
 text_rows = false

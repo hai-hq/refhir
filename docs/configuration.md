@@ -148,6 +148,19 @@ delivery guarantees, see [Subscriptions](fhir-api.md#subscriptions).
 The notifications that come after a failed one wait for it, so a high value delays the
 Subscription that fails. Other Subscriptions do not wait.
 
+## Transaction limits (`[transaction]`)
+
+Each FHIR request runs in one transaction. A transaction `Bundle` is one transaction, and each entry of a `batch` is one. These limits stop one request from reading or writing without end. `refhir import` has no limits: it writes in batches of its own.
+
+| Setting | Environment variable | Default | What it limits |
+| --- | --- | --- | --- |
+| `max_rows_read` | `REFHIR_TRANSACTION_MAX_ROWS_READ` | `100000` | Index rows and documents read from storage. |
+| `max_bytes_read` | `REFHIR_TRANSACTION_MAX_BYTES_READ` | `67108864` (64 MiB) | Bytes of resource JSON read from storage. |
+| `max_read_ranges` | `REFHIR_TRANSACTION_MAX_READ_RANGES` | `16384` | Index ranges that the request read, after the server merges ranges that touch. |
+| `max_writes` | `REFHIR_TRANSACTION_MAX_WRITES` | `10000` | Resources that the request creates, updates, or deletes. |
+
+`0` turns a limit off. A request that goes over a limit stops at once and gets `422` with an `OperationOutcome`. The issue code is `too-costly`, and the diagnostics name the limit. To get a large result, page the search with `_count`, or split a large `Bundle`.
+
 ## Search (`[search]`)
 
 | Setting | Default | Meaning |

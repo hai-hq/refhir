@@ -39,6 +39,11 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   the published commits first, in parallel with other commits. Under the lock it checks only the
   commits published since then and the commits on their way. `time_ns.precheck` in
   `/healthz?verbose=1` and `precheck_ns` in the `work` trace show the time of the first check.
+- **One request has limits on what it reads and writes.** `[transaction]` sets `max_rows_read`
+  (100,000), `max_bytes_read` (64 MiB), `max_read_ranges` (16,384), and `max_writes` (10,000).
+  Past a limit, the request gets `422` with an `OperationOutcome` (`too-costly`) that names the
+  limit. `refhir import` has no limits. See
+  [Transaction limits](docs/configuration.md#transaction-limits-transaction).
 - **The server refuses requests above a limit instead of running out of memory.** It answers at
   most `[server] max_requests_in_flight` requests at once (`REFHIR_MAX_REQUESTS_IN_FLIGHT`). The
   default is 8 for each database connection, so 64 with the default pool. Above the limit, a

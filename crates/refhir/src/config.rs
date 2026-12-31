@@ -47,6 +47,8 @@ pub struct FileConfig {
     pub search: SearchSection,
     #[serde(default)]
     pub events: EventsSection,
+    #[serde(default)]
+    pub transaction: TransactionSection,
     /// Sections nothing here reads. A misspelt `[rate_limt]` would otherwise leave the server
     /// without the limit its operator thinks it has, so they are named at start-up.
     #[serde(flatten)]
@@ -664,6 +666,16 @@ pub struct EventsSection {
     pub view: Option<String>,
 }
 
+/// The most one API transaction may read and write. `0` is no limit.
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct TransactionSection {
+    pub max_rows_read: Option<usize>,
+    pub max_bytes_read: Option<usize>,
+    pub max_read_ranges: Option<usize>,
+    pub max_writes: Option<usize>,
+}
+
 /// How search reads the index, and where searches are answered. See `refhir_server::SearchConfig`.
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
@@ -818,6 +830,14 @@ pub enum PackagePlan {
     Bundled(FhirRelease, Vec<String>),
 }
 
+fn no_limit_at_zero(value: usize) -> usize {
+    if value == 0 {
+        usize::MAX
+    } else {
+        value
+    }
+}
+
 /// Requests in flight for each database connection, unless `max_requests_in_flight` says.
 pub const REQUESTS_PER_CONNECTION: usize = 8;
 
@@ -913,6 +933,8 @@ pub struct ResolvedConfig {
     /// The change feed at `GET /$changes`.
     pub events: refhir_server::EventsConfig,
     pub search: refhir_server::SearchConfig,
+    /// The limits of an API transaction.
+    pub transaction_limits: refhir_database::TransactionLimits,
 }
 
 impl ResolvedConfig {
@@ -993,6 +1015,7 @@ impl ResolvedConfig {
             mcp: refhir_server::McpConfig::default(),
             events: refhir_server::EventsConfig::default(),
             search: refhir_server::SearchConfig::default(),
+            transaction_limits: refhir_database::TransactionLimits::default(),
         }
     }
 
@@ -1272,6 +1295,17 @@ impl ResolvedConfig {
         self.apply_mcp(&file.mcp)?;
         self.apply_events(&file.events)?;
         self.apply_search(&file.search)?;
+        let limits = &mut self.transaction_limits;
+        for (value, slot) in [
+            (file.transaction.max_rows_read, &mut limits.max_rows_read),
+            (file.transaction.max_bytes_read, &mut limits.max_bytes_read),
+            (file.transaction.max_read_ranges, &mut limits.max_read_ranges),
+            (file.transaction.max_writes, &mut limits.max_writes),
+        ] {
+            if let Some(value) = value {
+                *slot = no_limit_at_zero(value);
+            }
+        }
         self.apply_governance(file)
     }
 
@@ -1760,6 +1794,22 @@ pub fn apply_env(cfg: &mut ResolvedConfig) -> Result<(), String> {
                 "REFHIR_MAX_COMMITS_IN_PROGRESS must be a number (0 for no limit), not `{count}`"
             )
         })?);
+    }
+    {
+        let limits = &mut cfg.transaction_limits;
+        for (name, slot) in [
+            ("REFHIR_TRANSACTION_MAX_ROWS_READ", &mut limits.max_rows_read),
+            ("REFHIR_TRANSACTION_MAX_BYTES_READ", &mut limits.max_bytes_read),
+            ("REFHIR_TRANSACTION_MAX_READ_RANGES", &mut limits.max_read_ranges),
+            ("REFHIR_TRANSACTION_MAX_WRITES", &mut limits.max_writes),
+        ] {
+            if let Some(value) = env_value(name) {
+                let value = value.parse::<usize>().map_err(|_| {
+                    format!("{name} must be a number (0 for no limit), not `{value}`")
+                })?;
+                *slot = no_limit_at_zero(value);
+            }
+        }
     }
     if let Some(size) = env_value("REFHIR_DEFAULT_PAGE_SIZE") {
         cfg.default_page_size = size.parse::<usize>().map_err(|_| {
@@ -2587,6 +2637,24 @@ mod tests {
         assert!(refused.unwrap_err().contains("REFHIR_MAX_BLOCKING_THREADS"));
         let file: FileConfig = toml::from_str("[server]\nmax_blocking_threads = 0\n").unwrap();
         assert!(ResolvedConfig::defaults().apply_file(&file).is_err());
+    }
+
+    #[test]
+    fn transaction_limits_have_defaults_and_can_be_set() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let cfg = ResolvedConfig::defaults();
+        assert_eq!(
+            cfg.transaction_limits,
+            refhir_database::TransactionLimits::default()
+        );
+        let mut cfg = resolved("[transaction]\nmax_writes = 5\nmax_rows_read = 0\n");
+        assert_eq!(cfg.transaction_limits.max_writes, 5);
+        assert_eq!(cfg.transaction_limits.max_rows_read, usize::MAX);
+        std::env::set_var("REFHIR_TRANSACTION_MAX_READ_RANGES", "7");
+        let applied = apply_env(&mut cfg);
+        std::env::remove_var("REFHIR_TRANSACTION_MAX_READ_RANGES");
+        applied.unwrap();
+        assert_eq!(cfg.transaction_limits.max_read_ranges, 7);
     }
 
     #[test]
