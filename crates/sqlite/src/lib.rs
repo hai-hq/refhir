@@ -62,8 +62,8 @@ pub struct SqlitePersistence {
     readers: Option<Arc<Pool<Inner>>>,
     lease: Arc<lease::LeaseState>,
     path: Option<Arc<PathBuf>>,
-    /// The writer's `synchronous` and `cache_size` before a bulk load changed them.
-    bulk: Arc<std::sync::Mutex<Option<bulk::Saved>>>,
+    /// The state of a bulk load, while one runs.
+    bulk: Arc<std::sync::Mutex<Option<bulk::State>>>,
 }
 
 impl SqlitePersistence {
@@ -900,9 +900,12 @@ impl Persistence for SqlitePersistence {
     }
 
     fn begin_bulk_load(&self) -> Result<(), PersistError> {
+        let Some(path) = &self.path else {
+            return Ok(());
+        };
         let guard = self.inner.lock()?;
-        let saved = bulk::begin(&guard.connection)?;
-        self.bulk.lock().expect("bulk").get_or_insert(saved);
+        let state = bulk::begin(&guard.connection, path)?;
+        *self.bulk.lock().expect("bulk") = Some(state);
         Ok(())
     }
 
@@ -911,24 +914,75 @@ impl Persistence for SqlitePersistence {
         documents: &[DocumentLogEntry],
         indexes: &[PersistenceIndexEntry],
     ) -> Result<(), PersistError> {
+        let mut bulk = self.bulk.lock().expect("bulk");
+        let Some(state) = bulk.as_mut() else {
+            return self.write(documents, indexes, ConflictStrategy::Error);
+        };
         // In primary-key order, so each insert lands next to the one before it.
         let mut documents = documents.to_vec();
         documents.sort_by(|left, right| {
             (left.ts, &left.id.tablet, &left.id.id).cmp(&(right.ts, &right.id.tablet, &right.id.id))
         });
-        let mut indexes = indexes.to_vec();
-        indexes.sort_by(|left, right| {
+        let (mut direct, held) = state.split(indexes);
+        direct.sort_by(|left, right| {
             (&left.index_id, &left.key, left.ts).cmp(&(&right.index_id, &right.key, right.ts))
         });
-        self.write(&documents, &indexes, ConflictStrategy::Error)
+        let direct: Vec<PersistenceIndexEntry> = direct.into_iter().cloned().collect();
+        let mut guard = Counted::new(self.inner.lock()?);
+        let tx = guard
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(definite)?;
+        let mut written = match self.lease.epoch() {
+            Some(epoch) => lease::check_epoch(&tx, epoch),
+            None => Ok(()),
+        };
+        if written.is_ok() {
+            written = write_in_tx(&tx, &documents, &direct, ConflictStrategy::Error);
+        }
+        if written.is_ok() && documents.is_empty() && direct.is_empty() && !held.is_empty() {
+            written = write_max_repeatable(&tx, indexes);
+        }
+        if written.is_ok() {
+            written = state.hold(&tx, &held);
+        }
+        if let Err(err) = written {
+            let _ = tx.rollback();
+            return Err(err);
+        }
+        tx.commit().map_err(uncertain)
+    }
+
+    fn reveal_bulk_rows(&self, index_ids: Option<&[IndexId]>) -> Result<(), PersistError> {
+        let mut bulk = self.bulk.lock().expect("bulk");
+        let Some(state) = bulk.as_mut() else {
+            return Ok(());
+        };
+        let mut guard = self.inner.lock()?;
+        let all: Vec<Vec<u8>>;
+        let ids: Vec<&[u8]> = match index_ids {
+            Some(ids) => ids.iter().map(|id| id.as_bytes()).collect(),
+            None => {
+                all = guard
+                    .connection
+                    .prepare("SELECT DISTINCT index_id FROM bulk.held")
+                    .and_then(|mut stmt| {
+                        stmt.query_map([], |row| row.get(0))?
+                            .collect::<Result<_, _>>()
+                    })
+                    .map_err(definite)?;
+                all.iter().map(Vec::as_slice).collect()
+            }
+        };
+        state.reveal(&mut guard.connection, &ids)
     }
 
     fn end_bulk_load(&self) -> Result<(), PersistError> {
-        let Some(saved) = self.bulk.lock().expect("bulk").take() else {
+        let Some(state) = self.bulk.lock().expect("bulk").take() else {
             return Ok(());
         };
-        let guard = self.inner.lock()?;
-        bulk::end(&guard.connection, saved)
+        let mut guard = self.inner.lock()?;
+        state.end(&mut guard.connection)
     }
 
     fn discard_after(&self, ts: Timestamp) -> Result<(), PersistError> {
@@ -937,6 +991,9 @@ impl Persistence for SqlitePersistence {
         let after = i64_ts(ts)?;
         tx.execute("DELETE FROM documents WHERE ts > ?1", params![after])
             .map_err(definite)?;
+        if let Some(path) = &self.path {
+            bulk::discard(path)?;
+        }
         tx.execute("DELETE FROM indexes WHERE ts > ?1", params![after])
             .map_err(definite)?;
         tx.commit().map_err(uncertain)
@@ -1289,22 +1346,31 @@ fn write_in_tx(
     // As on Postgres: `max_ts` finds a commit with documents by `MAX(documents.ts)`, so only an
     // index-only commit needs the global, and one statement keeps the larger value.
     if documents.is_empty() {
-        if let Some(ts) = commit_timestamp(documents, indexes) {
-            tx.prepare_cached(
-                "INSERT INTO persistence_globals (key, json_value) VALUES (?1, ?2)
-                 ON CONFLICT (key) DO UPDATE SET json_value = CASE
-                     WHEN json_value GLOB '[0-9]*'
-                          AND CAST(json_value AS INTEGER) > CAST(excluded.json_value AS INTEGER)
-                     THEN json_value ELSE excluded.json_value END",
-            )
-            .and_then(|mut stmt| {
-                stmt.execute(params![
-                    PersistenceGlobalKey::MaxRepeatableTimestamp.as_str(),
-                    ts.as_u64().to_string()
-                ])
-            })
-            .map_err(definite)?;
-        }
+        write_max_repeatable(tx, indexes)?;
+    }
+    Ok(())
+}
+
+/// The newest index-only commit, for `max_ts`.
+fn write_max_repeatable(
+    tx: &Transaction<'_>,
+    indexes: &[PersistenceIndexEntry],
+) -> Result<(), PersistError> {
+    if let Some(ts) = commit_timestamp(&[], indexes) {
+        tx.prepare_cached(
+            "INSERT INTO persistence_globals (key, json_value) VALUES (?1, ?2)
+             ON CONFLICT (key) DO UPDATE SET json_value = CASE
+                 WHEN json_value GLOB '[0-9]*'
+                      AND CAST(json_value AS INTEGER) > CAST(excluded.json_value AS INTEGER)
+                 THEN json_value ELSE excluded.json_value END",
+        )
+        .and_then(|mut stmt| {
+            stmt.execute(params![
+                PersistenceGlobalKey::MaxRepeatableTimestamp.as_str(),
+                ts.as_u64().to_string()
+            ])
+        })
+        .map_err(definite)?;
     }
     Ok(())
 }
@@ -1363,7 +1429,7 @@ fn clamp_i64(value: usize) -> i64 {
     i64::try_from(value).unwrap_or(i64::MAX)
 }
 
-fn i64_ts(ts: Timestamp) -> Result<i64, PersistError> {
+pub(crate) fn i64_ts(ts: Timestamp) -> Result<i64, PersistError> {
     ts.to_i64()
         .map_err(|_| PersistError::Definite(format!("timestamp {ts} does not fit in i64")))
 }

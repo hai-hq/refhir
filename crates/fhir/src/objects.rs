@@ -1530,6 +1530,10 @@ impl Persistence for ObjectsPersistence {
         self.inner.write_bulk(documents, indexes)
     }
 
+    fn reveal_bulk_rows(&self, index_ids: Option<&[IndexId]>) -> Result<(), PersistError> {
+        self.inner.reveal_bulk_rows(index_ids)
+    }
+
     fn end_bulk_load(&self) -> Result<(), PersistError> {
         self.inner.end_bulk_load()
     }

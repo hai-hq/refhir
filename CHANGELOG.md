@@ -184,6 +184,12 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   resource when nobody filled it in, and a value set by an extension on a question was written
   without its answer. An extraction on the Questionnaire itself always gives a resource, and the
   values set there are now written.
+- **`refhir import` into SQLite keeps its rate as the database grows.** The import holds the
+  search index rows in a file beside the database, `<database>-bulk`, in the order they arrive.
+  At the end, it sorts them and writes them to the index in key order, then removes the file. It
+  moves the rows of an index earlier if the import reads that index. Before, each commit wrote
+  pages all over the index, and a large import was limited by the write IOPS of the disk. During
+  the import, the disk needs room for the held rows, about the size of the index.
 - **`CodeSystem/$lookup` of an unknown code answers `404`.** It answered `200` with an
   `OperationOutcome` as the body, so a client that read only the status took it for a concept. An
   unknown code system, or a version of one that is not installed, answers `404` too, and the
