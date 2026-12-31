@@ -266,7 +266,8 @@ export const sidebar = [
       'docs/reference/changelog',
     ],
   },
-  { label: 'Articles', items: ['docs/articles', ...articleSlugs()] },
+  // The Articles group appears once there is an article to list.
+  ...(articleSlugs().length > 0 ? [{ label: 'Articles', items: ['docs/articles', ...articleSlugs()] }] : []),
   {
     label: 'Project',
     collapsed: true,

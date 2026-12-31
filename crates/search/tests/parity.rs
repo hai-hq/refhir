@@ -224,6 +224,10 @@ fn answered_cases() -> Vec<(&'static str, Value)> {
         ("Patient", json!({"identifier": "urn:mrn|mrn-7"})),
         (
             "Patient",
+            json!({"identifier": "urn:mrn|", "gender": "male", "_count": "20"}),
+        ),
+        (
+            "Patient",
             json!({"active": "true", "general-practitioner": "Practitioner/g3"}),
         ),
         (
@@ -337,6 +341,8 @@ fn database_cases() -> Vec<(&'static str, Value)> {
             "Patient",
             json!({"_has:Condition:patient:code": "38341003"}),
         ),
+        // The index has the value of an identifier in any system, and does not say which have none.
+        ("Patient", json!({"identifier": "|mrn-7"})),
         ("Patient", json!({"family:exact": "Smith"})),
         ("Patient", json!({"gender:not": "male"})),
         ("Patient", json!({"birthdate": "1950"})),

@@ -44,6 +44,10 @@ type Run struct {
 	Tier  string `json:"tier,omitempty"`
 	Setup string `json:"setup,omitempty"`
 	Arm   *Arm   `json:"arm,omitempty"`
+	// Unfinished is true until the harness has run every cell. StopReason says why a run stopped
+	// before its end.
+	Unfinished bool   `json:"unfinished,omitempty"`
+	StopReason string `json:"stop_reason,omitempty"`
 	// Problems are the shared rules this run broke. A run with any is not published.
 	Problems []string `json:"problems"`
 }
@@ -152,6 +156,8 @@ type Cell struct {
 	Samples []Sample           `json:"samples,omitempty"`
 	Files   []string           `json:"files,omitempty"`
 	Notes   []string           `json:"notes,omitempty"`
+	// Problem says why the cell is not a result, such as a server that stopped during it.
+	Problem string `json:"problem,omitempty"`
 }
 
 // Op is the result of one kind of request in the measured window.
@@ -197,16 +203,21 @@ type Process struct {
 	RSSBytes   int64   `json:"rss_bytes"`
 }
 
-// New starts a run and makes its folder: <results>/<date>-<suite>-<short commit>, with a number
-// after it when that folder is taken.
-func New(results, suite string) (*Run, string, error) {
+// New starts a run and makes its folder: <results>/<date>-<suite>-<tag>-<short commit>, with a
+// number after it when that folder is taken. The tag names the setup or the backend, so that runs of
+// one day on other machines get other names. It may be empty.
+func New(results, suite, tag string) (*Run, string, error) {
 	h := harness()
 	now := time.Now().UTC()
 	short := h.Commit
 	if len(short) > 7 {
 		short = short[:7]
 	}
-	base := fmt.Sprintf("%s-%s-%s", now.Format("2006-01-02"), suite, short)
+	parts := []string{now.Format("2006-01-02"), suite}
+	if tag = cleanTag(tag); tag != "" {
+		parts = append(parts, tag)
+	}
+	base := strings.Join(append(parts, short), "-")
 	for n := 1; ; n++ {
 		id := base
 		if n > 1 {
@@ -225,13 +236,57 @@ func New(results, suite string) (*Run, string, error) {
 		}
 		return &Run{
 			SchemaVersion: SchemaVersion, ID: id, Suite: suite, StartedAt: now, Harness: h,
-			Settings: map[string]any{}, Problems: []string{},
+			Settings: map[string]any{}, Problems: []string{}, Unfinished: true,
 		}, dir, nil
 	}
 }
 
-// Save checks the shared rules and writes run.json.
+// Tag is the part of a run's name that tells its machines apart: the setup, then the backend when
+// the setup does not end with it.
+func Tag(setup, backend string) string {
+	switch {
+	case setup == "":
+		return backend
+	case backend == "" || setup == backend || strings.HasSuffix(setup, "-"+backend):
+		return setup
+	}
+	return setup + "-" + backend
+}
+
+func cleanTag(tag string) string {
+	tag = strings.Map(func(r rune) rune {
+		switch {
+		case r >= 'a' && r <= 'z', r >= '0' && r <= '9', r == '-':
+			return r
+		case r >= 'A' && r <= 'Z':
+			return r - 'A' + 'a'
+		}
+		return '-'
+	}, tag)
+	return strings.Trim(tag, "-")
+}
+
+// Save checks the shared rules and writes run.json as a finished run.
 func (r *Run) Save(dir string) error {
+	r.Unfinished, r.StopReason = false, ""
+	return r.write(dir)
+}
+
+// Checkpoint writes run.json as an unfinished run, after each cell, so that a run that stops keeps
+// the cells it finished.
+func (r *Run) Checkpoint(dir string) error {
+	r.Unfinished = true
+	return r.write(dir)
+}
+
+// Stop writes run.json as a run that stopped before its end, for the reason given.
+func (r *Run) Stop(dir, reason string) error {
+	r.StopReason = reason
+	return r.Checkpoint(dir)
+}
+
+// write writes run.json through a temporary file, so that a reader never sees part of it.
+func (r *Run) write(dir string) error {
 	r.EndedAt = time.Now().UTC()
 	r.Problems = append([]string{}, r.Check()...)
 	data, err := json.MarshalIndent(r, "", " ")
@@ -243,6 +298,11 @@ func (r *Run) Save(dir string) error {
 		return err
 	}
 	return os.Rename(tmp, filepath.Join(dir, "run.json"))
+}
+
+// Measured is the cells that are results: every cell without a problem.
+func (r *Run) Measured() []*Cell {
+	return slices.DeleteFunc(slices.Clone(r.Cells), func(c *Cell) bool { return c.Problem != "" })
 }
 
 // Load reads <dir>/run.json.
@@ -274,6 +334,18 @@ func (r *Run) Check() []string {
 	if r.NotRun() {
 		// It measured nothing: the report lists it with its reason.
 		return out
+	}
+	if r.Unfinished {
+		if r.StopReason != "" {
+			add("the run stopped before its end: %s", r.StopReason)
+		} else {
+			add("the run is not finished")
+		}
+	}
+	for _, c := range r.Cells {
+		if c.Problem != "" {
+			add("cell %s #%d is not a result: %s", c.Name, c.Repeat, c.Problem)
+		}
 	}
 	if r.Local {
 		add("the run is local: the server, the database and the load generator shared a machine")

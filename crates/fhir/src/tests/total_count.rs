@@ -180,6 +180,7 @@ fn a_transaction_that_has_written_lists_the_range() {
         model,
         observation("staged", COMMON),
         crate::ops::IdPolicy::Keep,
+        crate::ops::Checks::Now,
     )
     .unwrap();
     let (bundle, work) = search_counted(

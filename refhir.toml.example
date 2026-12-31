@@ -39,7 +39,8 @@ bind = "0.0.0.0:8080"
 # max_assumptions = 16
 # The most entries one transaction or batch Bundle may hold. A larger Bundle is refused (400,
 # `too-costly`) before any entry runs. Each entry counts against the rate limit and the quotas.
-# A batch also stops running entries once its response is past 64 MiB.
+# A batch also stops running entries once its response is past 64 MiB. The fields of one GraphQL
+# request are held to the same.
 # max_bundle_entries = 10000
 # Without SMART, a bind other than loopback lets anyone who reaches the server read, change and
 # delete every resource, so the server refuses to start that way unless this says a gateway in
@@ -51,13 +52,21 @@ bind = "0.0.0.0:8080"
 # X-Refhir-Gateway-Token header, or it is refused with 401, whatever tenant it names and SMART or
 # not. Only /livez, /readyz and /healthz need none. Each has 16 characters or more
 # (`openssl rand -hex 32`). List two while you replace one. A replica sends the first to its primary,
-# so give every process the same ones. Prefer REFHIR_GATEWAY_TOKENS (comma-separated).
+# so give every process the same ones. Prefer REFHIR_GATEWAY_TOKENS (comma-separated). The gateway
+# can hold a caller to less than everything with the X-Refhir-Access header (docs/sync-protocol.md).
 # gateway_tokens = ["..."]
 # The most threads that run database and engine work at once, and how long an idle one waits for
 # work before it stops. Run a load test before you lower the cap. REFHIR_MAX_BLOCKING_THREADS,
 # REFHIR_BLOCKING_KEEP_ALIVE_SECONDS.
 # max_blocking_threads = 512
 # blocking_keep_alive_seconds = 60
+# The most requests the server answers at once. Above it, a request gets 503 at once, with
+# Retry-After: 1 and an OperationOutcome (`transient`), and holds no memory while it waits. The
+# default is 8 for each database connection ([cluster] db_pool): 64 with the default pool of 8.
+# 0 turns the limit off. /livez, /readyz and /healthz are outside it. A websocket counts only until
+# its upgrade is answered. A tenant host has one limit for every tenant.
+# REFHIR_MAX_REQUESTS_IN_FLIGHT.
+# max_requests_in_flight = 64
 
 [database]
 kind = "sqlite" # sqlite | memory | postgres

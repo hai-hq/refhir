@@ -79,7 +79,7 @@ console.log(await watch.next());  // the next committed result
 In React, `useFHIRQuery` from `@haihq/refhir/react` does the same and re-renders on every
 change. A Go client is in [`clients/go`](clients/go/README.md). Both share the
 [`/sync` wire protocol](docs/sync-protocol.md), so a client in another language is small. The Go
-client is published (`go get github.com/hai-hq/refhir/clients/go@v0.2.1`), and so is the
+client is published (`go get github.com/hai-hq/refhir/clients/go@v0.3.0`), and so is the
 TypeScript client (`npm install @haihq/refhir`).
 
 ## What is in it
@@ -106,7 +106,7 @@ TypeScript client (`npm install @haihq/refhir`).
 | [Live sync protocol](docs/sync-protocol.md) | The `/sync` WebSocket, for client authors |
 | [MCP](docs/mcp.md) | Connect an AI client to `/mcp`, and [try a first query](docs/mcp-first-query.md) |
 | [SMART on FHIR](docs/smart.md) | Authorization, sign-in, [SMART support](docs/smart-compliance.md) |
-| [Rate limits, quotas, metering and audit](docs/governance.md) | Governing and recording access |
+| [Rate limits, quotas, metering, and audit](docs/governance.md) | Governing and recording access |
 | [Operations](docs/operations.md) | Health probes, Postgres and TLS, export jobs |
 | [Several processes](docs/clustering.md) | Failover and read replicas on one database |
 | [Production deployment](deploy/production.md) | Postgres, secrets, Helm, a reverse proxy |

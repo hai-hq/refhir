@@ -1,4 +1,5 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use refhir_database::Transaction;
 use refhir_types::{valid_id, Timestamp};
@@ -10,8 +11,8 @@ use crate::ops;
 
 /// One FHIR transaction Bundle is one engine transaction: one begin timestamp, one commit.
 ///
-/// An Observation may name a Patient that another entry in this bundle writes.
-/// That Patient entry is applied first. The response entries stay in request order.
+/// What comes of it does not depend on the order its entries are listed in: they are processed in
+/// the order R4 gives (see [`apply_order`]). The response entries stay in request order.
 pub fn transaction(
     tx: &mut Transaction,
     catalog: &Catalog,
@@ -24,29 +25,88 @@ pub fn transaction(
     if bundle.get("type").and_then(|value| value.as_str()) != Some("transaction") {
         return Err(FhirError::Invalid("Bundle.type must be transaction".into()));
     }
+    process(tx, catalog, bundle, args, Repeats::Refused)
+}
+
+/// Whether two entries may write one resource.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Repeats {
+    /// R4's rule for a transaction: when the resources that its entries write overlap, it fails.
+    Refused,
+    /// For what is not one client's transaction but several Bundles stored as one, which may each
+    /// bring the same Patient. The one listed last is what is stored.
+    Allowed,
+}
+
+/// Processes the entries of `bundle` as those of a transaction.
+pub(crate) fn process(
+    tx: &mut Transaction,
+    catalog: &Catalog,
+    bundle: &Value,
+    args: &Value,
+    repeats: Repeats,
+) -> Result<Value, FhirError> {
     let mut entries = bundle
         .get("entry")
         .and_then(|value| value.as_array())
         .cloned()
         .unwrap_or_default();
     assign_ids(&mut entries);
-    resolve_conditional_references(tx, catalog, args, &mut entries)?;
+    let mut writers = Writers::new(repeats);
+    for (index, entry) in entries.iter().enumerate() {
+        if let Some(resource) = written_resource(entry) {
+            writers.add(resource, index)?;
+        }
+    }
+    let mut resolved = HashMap::new();
+    let later = resolve_settled_references(tx, catalog, args, &mut resolved, &mut entries)?;
     let references: Vec<Vec<(String, String)>> = entries
         .iter()
         .map(|entry| referenced_resources(catalog, entry))
         .collect();
     prefetch(tx, catalog, &entries, &references)?;
+    hold_to_patient(tx, catalog, args, &entries, &writers)?;
     let mut response_entries = vec![Value::Null; entries.len()];
-    for index in apply_order(&entries, &references) {
-        let response =
-            apply_entry(tx, catalog, args, &entries[index]).map_err(|err| annotate(index, err))?;
+    // What was stored before all that it refers to was, and the resources that conditional entries
+    // found in place of those they would have made.
+    let mut unsettled = Vec::new();
+    let mut moved = BTreeMap::new();
+    for (index, refers_ahead) in write_order(&entries, &writers, &references) {
+        let checks = match refers_ahead || later[index] {
+            true => ops::Checks::Later,
+            false => ops::Checks::Now,
+        };
+        let (response, written) = apply_entry(tx, catalog, args, &entries[index], checks)
+            .map_err(|err| annotate(index, err))?;
+        if let Some(resource) = written {
+            if checks == ops::Checks::Later {
+                unsettled.push((index, resource.clone()));
+            }
+            writers.add(resource, index)?;
+        }
         // A conditional entry that matched an existing resource did not create the id it was
         // given up front; what refers to it must now refer to the one it matched.
         if let Some(matched) = matched_instead(&entries[index], &response) {
             for entry in entries.iter_mut() {
                 replace_urns(entry, &matched);
             }
+            moved.extend(matched);
         }
+        response_entries[index] = response;
+    }
+    settle(
+        tx,
+        catalog,
+        args,
+        &mut resolved,
+        &moved,
+        &unsettled,
+        &mut response_entries,
+    )?;
+    // The reads answer what the transaction leaves.
+    for (index, entry) in entries.iter().enumerate().filter(|(_, entry)| reads(entry)) {
+        let (response, _) = apply_entry(tx, catalog, args, entry, ops::Checks::Now)
+            .map_err(|err| annotate(index, err))?;
         response_entries[index] = response;
     }
     Ok(json!({
@@ -56,32 +116,175 @@ pub fn transaction(
     }))
 }
 
-/// Points every conditional reference (`Practitioner?identifier=...`) in the entries' resources at
-/// the one resource its search finds, as R4 defines for a transaction. The searches see what was
-/// stored before the transaction, not what its own entries write: those are named by `fullUrl`. A
-/// search that finds nothing, or more than one resource, fails the transaction.
+/// The entry that writes or deletes each resource, by type and id.
+struct Writers {
+    entries: HashMap<(String, String), usize>,
+    repeats: Repeats,
+}
+
+impl Writers {
+    fn new(repeats: Repeats) -> Self {
+        Self {
+            entries: HashMap::new(),
+            repeats,
+        }
+    }
+
+    /// Notes that the entry at `index` writes `resource`. What a URL names is known before anything
+    /// is applied, and what a conditional update or delete finds when it has.
+    fn add(&mut self, resource: (String, String), index: usize) -> Result<(), FhirError> {
+        match self.entries.entry(resource) {
+            Entry::Vacant(free) => {
+                free.insert(index);
+                Ok(())
+            }
+            Entry::Occupied(taken) if *taken.get() != index && self.repeats == Repeats::Refused => {
+                let (type_name, id) = taken.key();
+                let (first, second) = (index.min(*taken.get()), index.max(*taken.get()));
+                Err(annotate(
+                    second,
+                    FhirError::Invalid(format!(
+                        "{type_name}/{id} is what entry {first} writes or deletes too, and a \
+                         transaction may do that to a resource once"
+                    )),
+                ))
+            }
+            Entry::Occupied(_) => Ok(()),
+        }
+    }
+}
+
+/// Finishes the resources that were stored before all that they refer to was: `unsettled` holds the
+/// entry that wrote each, with its type and id. Their conditional references are resolved, they are
+/// checked, and their search keys are worked out, as those can depend on what they refer to.
 ///
-/// A reference tells the caller whether something matches, so it needs what the search itself
-/// would: a scope that reaches all of the type. A caller limited to one patient, or to the
-/// de-identified view, is refused, as it is for the other conditional requests of a transaction.
-fn resolve_conditional_references(
+/// `moved` holds the addresses that no resource has, as a conditional entry found another. The
+/// answers in `responses` get the resources as they are stored.
+fn settle(
     tx: &mut Transaction,
     catalog: &Catalog,
     args: &Value,
-    entries: &mut [Value],
+    resolved: &mut HashMap<String, String>,
+    moved: &BTreeMap<String, String>,
+    unsettled: &[(usize, (String, String))],
+    responses: &mut [Value],
 ) -> Result<(), FhirError> {
-    // Many entries name the same few resources, so each search runs once.
-    let mut resolved = HashMap::new();
-    for (index, entry) in entries.iter_mut().enumerate() {
-        let Some(resource) = entry.get_mut("resource") else {
-            continue;
-        };
-        resolve_in(tx, catalog, args, &mut resolved, resource)
-            .map_err(|err| annotate(index, err))?;
+    // All the searches run before any resource changes, so that none depends on which is first.
+    let mut resources = Vec::with_capacity(unsettled.len());
+    for (index, (type_name, id)) in unsettled {
+        let model = catalog.get(type_name)?;
+        let mut resource = ops::read(tx, model, id)?;
+        replace_urns(&mut resource, moved);
+        resolve_in(tx, catalog, args, resolved, &mut resource)
+            .map_err(|err| annotate(*index, err))?;
+        resources.push((*index, model, resource));
+    }
+    for (_, model, resource) in &resources {
+        ops::store_again(tx, catalog, model, resource.clone(), ops::Checks::Later)?;
+    }
+    let scopes = crate::scopes::caller_scopes(args);
+    let mut settled = HashMap::new();
+    for (index, model, resource) in resources {
+        let stored = (|| {
+            if let Some(scopes) = &scopes {
+                crate::run::context_within_scopes(tx, catalog, scopes, &resource, "update")?;
+            }
+            let resource = crate::sdc::prepare_store(tx, catalog, args, resource)?;
+            let stored = ops::store_again(tx, catalog, model, resource, ops::Checks::Now)?;
+            answer_in_patient(tx, catalog, args, &stored, ops::Checks::Now)?;
+            Ok(stored)
+        })()
+        .map_err(|err| annotate(index, err))?;
+        settled.insert(address(&stored), stored);
+    }
+    for response in responses {
+        if let Some(resource) = response.get_mut("resource") {
+            if let Some(stored) = settled.get(&address(resource)) {
+                *resource = stored.clone();
+            }
+        }
     }
     Ok(())
 }
 
+/// The type and the id in `resource` itself.
+fn address(resource: &Value) -> (String, String) {
+    let text = |name: &str| resource[name].as_str().unwrap_or_default().to_string();
+    (text("resourceType"), text("id"))
+}
+
+/// R4 resolves the conditional references (`Practitioner?identifier=...`) of a transaction after it
+/// has processed the entries, so their searches see what the transaction leaves: what it created or
+/// changed, and not what it deleted. A search that finds nothing, or more than one resource, fails
+/// the transaction.
+///
+/// Where no entry writes a type that the search reads, it finds the same at any time, and it runs
+/// here. This says of each entry whether it has other conditional references, which [`settle`]
+/// resolves. It says so of a PATCH too: what that stores is not known before it is applied.
+fn resolve_settled_references(
+    tx: &mut Transaction,
+    catalog: &Catalog,
+    args: &Value,
+    resolved: &mut HashMap<String, String>,
+    entries: &mut [Value],
+) -> Result<Vec<bool>, FhirError> {
+    let written: BTreeSet<String> = entries.iter().filter_map(written_type).collect();
+    // Many entries name the same few resources.
+    let mut known = HashMap::new();
+    let mut later = Vec::with_capacity(entries.len());
+    for (index, entry) in entries.iter_mut().enumerate() {
+        let waits = request_method(entry) == Some("PATCH")
+            || stored_resource(entry)
+                .is_some_and(|resource| searches_any(catalog, &written, &mut known, resource));
+        if !waits && stored_resource(entry).is_some() {
+            resolve_in(tx, catalog, args, resolved, &mut entry["resource"])
+                .map_err(|err| annotate(index, err))?;
+        }
+        later.push(waits);
+    }
+    Ok(later)
+}
+
+/// Whether a conditional reference in `value` searches one of the types in `written`, at any link
+/// of a chain or behind a `_has` too. `known` holds the answer for each reference seen.
+fn searches_any(
+    catalog: &Catalog,
+    written: &BTreeSet<String>,
+    known: &mut HashMap<String, bool>,
+    value: &Value,
+) -> bool {
+    match value {
+        Value::Array(items) => items
+            .iter()
+            .any(|item| searches_any(catalog, written, known, item)),
+        Value::Object(map) => map.iter().any(|(key, item)| {
+            let Value::String(text) = item else {
+                return searches_any(catalog, written, known, item);
+            };
+            let Some((type_name, query)) = conditional_reference(key, text) else {
+                return false;
+            };
+            *known.entry(text.clone()).or_insert_with(|| {
+                // A search that cannot be run is refused when it is.
+                let read = catalog.get(type_name).and_then(|model| {
+                    let params = crate::patch::parse_query(query);
+                    crate::search::reached_types(catalog, model, &params)
+                });
+                written.contains(type_name)
+                    || read.is_ok_and(|read| read.iter().any(|name| written.contains(name)))
+            })
+        }),
+        _ => false,
+    }
+}
+
+/// Points every conditional reference in `value` at the one resource its search finds, among what
+/// is stored and what the transaction has written so far. `resolved` holds what each search found:
+/// many entries name the same few resources, so each runs once.
+///
+/// A reference tells the caller whether something matches, so it needs what the search itself
+/// would: a scope that reaches all of the type. A caller limited to one patient, or to the
+/// de-identified view, is refused, as it is for the other conditional requests of a transaction.
 fn resolve_in(
     tx: &mut Transaction,
     catalog: &Catalog,
@@ -148,8 +351,9 @@ fn find_referenced(
             "a conditional reference searches the whole server, which this token may not do".into(),
         ));
     }
-    if let Some(scopes) = crate::scopes::caller_scopes(args) {
-        let reach = crate::scopes::reach(&scopes, type_name, "search")?;
+    let scopes = crate::scopes::caller_scopes(args);
+    if let Some(scopes) = &scopes {
+        let reach = crate::scopes::reach(scopes, type_name, "search")?;
         if type_name == "Binary" || reach != crate::scopes::Reach::All {
             return Err(FhirError::Forbidden(format!(
                 "a conditional reference needs a scope that may search every {type_name}"
@@ -162,6 +366,10 @@ fn find_referenced(
         )));
     }
     let model = catalog.get(type_name)?;
+    if let Some(scopes) = &scopes {
+        let params = crate::patch::parse_query(query);
+        crate::search::linked_within_scopes(catalog, model, &params, scopes)?;
+    }
     let found = ops::search_ids(tx, catalog, model, query)?;
     match found.as_slice() {
         [id] => Ok(format!("{type_name}/{id}")),
@@ -198,66 +406,175 @@ fn prefetch(
     Ok(())
 }
 
-/// Writes come before entries that reference them. Every other entry keeps its place.
-/// `references` holds what each entry refers to, as `referenced_resources` reads it.
-fn apply_order(entries: &[Value], references: &[Vec<(String, String)>]) -> Vec<usize> {
-    let writers = resource_writers(entries);
+/// Refuses the transaction of a caller limited to one patient when an entry names, by its id, a
+/// resource that is not that patient's. The server judges this too before it runs the transaction,
+/// but in an earlier snapshot: a resource moved to another patient since then is caught only here,
+/// where it is read in the snapshot the entries run in.
+///
+/// Every entry is judged before any is applied. A Binary is the patient's while the resource that
+/// its `securityContext` names is, and one transaction may delete both.
+///
+/// An id with nothing under it is refused as another patient's resource is, in the words the server
+/// uses and with no entry number, so that the answer does not say which of the two it was. Left to
+/// the entry are an id that another entry writes, and one that a PUT may create: that it succeeds
+/// says the id was free, which nothing here can hide.
+fn hold_to_patient(
+    tx: &mut Transaction,
+    catalog: &Catalog,
+    args: &Value,
+    entries: &[Value],
+    writers: &Writers,
+) -> Result<(), FhirError> {
+    let Some(patient) = crate::run::caller_patient(args, None)? else {
+        return Ok(());
+    };
+    for entry in entries {
+        let (Some(method), Some(url)) = (request_method(entry), request_url(entry)) else {
+            continue;
+        };
+        // A search is held to the patient as it runs.
+        if url.contains('?') {
+            continue;
+        }
+        // A read of one version is judged on that version, when it is read. Any other URL that
+        // `parse_url` does not take is refused when its entry is applied.
+        let Ok((type_name, Some(id))) = parse_url(url) else {
+            continue;
+        };
+        let Ok(model) = catalog.get(&type_name) else {
+            continue;
+        };
+        match ops::read(tx, model, &id) {
+            Ok(stored) => crate::run::require_in_patient(tx, catalog, &stored, patient)?,
+            Err(FhirError::NotFound(_) | FhirError::Gone(_)) => {
+                let may_be_written = match answered_as(method) {
+                    "PUT" => catalog.update_create(),
+                    "GET" => writers.entries.contains_key(&(type_name, id)),
+                    _ => false,
+                };
+                if !may_be_written {
+                    return Err(crate::run::outside_patient());
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
+/// Refuses the transaction of a caller limited to one patient when what an entry stored, or found in
+/// place of it, is not that patient's. It is judged as it is stored, with the id the server gave it
+/// and the references to other entries resolved: the body may name the patient's own id, which a
+/// create does not keep. With [`ops::Checks::Later`] it is not yet what will be stored, and what it
+/// refers to may not be there: [`settle`] judges it.
+fn answer_in_patient(
+    tx: &mut Transaction,
+    catalog: &Catalog,
+    args: &Value,
+    resource: &Value,
+    checks: ops::Checks,
+) -> Result<(), FhirError> {
+    if checks == ops::Checks::Later {
+        return Ok(());
+    }
+    match crate::run::caller_patient(args, None)? {
+        Some(patient) => crate::run::require_in_patient(tx, catalog, resource, patient),
+        None => Ok(()),
+    }
+}
+
+/// Where R4 has a transaction process an entry that writes (http.html#trules): deletes, then
+/// creates, then updates and patches.
+///
+/// Of one method, an entry whose search says what it writes is on its own side of those whose URL
+/// does, so that what it finds does not depend on which is listed first. A conditional delete comes
+/// before the plain ones, as it would otherwise take the one match they leave of several. A
+/// conditional create or update comes after them, and finds what they wrote.
+fn step(entry: &Value) -> u8 {
+    let by_search = request_url(entry).is_some_and(|url| url.contains('?'))
+        || entry
+            .pointer("/request/ifNoneExist")
+            .is_some_and(|query| !query.is_null());
+    match (request_method(entry), by_search) {
+        (Some("DELETE"), true) => 0,
+        (Some("DELETE"), false) => 1,
+        (Some("POST"), false) => 2,
+        (Some("POST"), true) => 3,
+        (_, false) => 4,
+        (_, true) => 5,
+    }
+}
+
+/// Whether an entry reads: R4 processes those after all that write.
+fn reads(entry: &Value) -> bool {
+    matches!(request_method(entry), Some("GET" | "HEAD"))
+}
+
+/// The order in which the entries that write are applied: that of their [`step`], and in one step
+/// the order they are listed in. But a resource is written before the entries that refer to it,
+/// whatever their methods. `references` holds what each entry refers to, as `referenced_resources`
+/// reads it.
+///
+/// Entries may refer to one another in a circle, or to themselves. Where only those are left, the
+/// first of them goes ahead, and this says of it that it refers to what is not written yet.
+fn write_order(
+    entries: &[Value],
+    writers: &Writers,
+    references: &[Vec<(String, String)>],
+) -> Vec<(usize, bool)> {
+    // How many references each entry has to what is not written yet, and which entries those that
+    // each writes are in.
     let mut waiting = vec![0usize; entries.len()];
-    let mut after: Vec<Vec<usize>> = vec![Vec::new(); entries.len()];
-    for (index, dependencies) in references.iter().enumerate() {
-        for dependency in dependencies {
-            let Some(&writer) = writers.get(dependency) else {
-                continue;
-            };
-            if writer == index {
-                continue;
+    let mut referrers: Vec<Vec<usize>> = vec![Vec::new(); entries.len()];
+    let writes = || (0..entries.len()).filter(|&index| !reads(&entries[index]));
+    for index in writes() {
+        for dependency in &references[index] {
+            if let Some(&writer) = writers.entries.get(dependency) {
+                referrers[writer].push(index);
+                waiting[index] += 1;
             }
-            after[writer].push(index);
-            waiting[index] += 1;
         }
     }
-    let mut ready: VecDeque<usize> = (0..entries.len())
-        .filter(|&index| waiting[index] == 0)
-        .collect();
+    let place = |index: usize, waiting: usize| (waiting > 0, step(&entries[index]), index);
+    let mut queue: BTreeSet<_> = writes().map(|index| place(index, waiting[index])).collect();
     let mut order = Vec::with_capacity(entries.len());
-    while let Some(index) = ready.pop_front() {
-        order.push(index);
-        let mut unlocked = Vec::new();
-        for &dependent in &after[index] {
-            waiting[dependent] -= 1;
-            if waiting[dependent] == 0 {
-                unlocked.push(dependent);
+    while let Some((refers_ahead, _, index)) = queue.pop_first() {
+        order.push((index, refers_ahead));
+        for &referrer in &referrers[index] {
+            waiting[referrer] -= 1;
+            if waiting[referrer] == 0 && queue.remove(&place(referrer, 1)) {
+                queue.insert(place(referrer, 0));
             }
         }
-        unlocked.sort_unstable();
-        ready.extend(unlocked);
     }
-    // Entries in a cycle of references were never ready; they follow, in their own order.
-    let mut placed = vec![false; entries.len()];
-    for &index in &order {
-        placed[index] = true;
-    }
-    order.extend((0..entries.len()).filter(|&index| !placed[index]));
     order
 }
 
-fn resource_writers(entries: &[Value]) -> HashMap<(String, String), usize> {
-    let mut writers = HashMap::new();
-    for (index, entry) in entries.iter().enumerate() {
-        let Some(key) = written_resource(entry) else {
-            continue;
-        };
-        writers.entry(key).or_insert(index);
-    }
-    writers
-}
-
-fn written_resource(entry: &Value) -> Option<(String, String)> {
-    let method = request_method(entry)?;
-    if method != "POST" && method != "PUT" {
+/// The type an entry writes or deletes a resource of.
+fn written_type(entry: &Value) -> Option<String> {
+    if !matches!(request_method(entry)?, "POST" | "PUT" | "PATCH" | "DELETE") {
         return None;
     }
-    let (type_name, id) = parse_url(request_url(entry)?.split('?').next()?).ok()?;
+    let (type_name, _) = parse_url(request_url(entry)?.split('?').next()?).ok()?;
+    Some(type_name)
+}
+
+/// The resource that `entry` asks to be stored. The body of a read or a delete means nothing, and
+/// that of a PATCH is what to change.
+fn stored_resource(entry: &Value) -> Option<&Value> {
+    if matches!(
+        request_method(entry),
+        Some("GET" | "HEAD" | "DELETE" | "PATCH")
+    ) {
+        return None;
+    }
+    entry.get("resource")
+}
+
+/// The resource an entry writes or deletes, when its URL names it or it was assigned an id.
+fn written_resource(entry: &Value) -> Option<(String, String)> {
+    let type_name = written_type(entry)?;
+    let (_, id) = parse_url(request_url(entry)?.split('?').next()?).ok()?;
     if let Some(id) = id {
         return Some((type_name, id));
     }
@@ -268,7 +585,7 @@ fn written_resource(entry: &Value) -> Option<(String, String)> {
 
 fn referenced_resources(catalog: &Catalog, entry: &Value) -> Vec<(String, String)> {
     let mut keys = Vec::new();
-    if request_method(entry) == Some("GET") {
+    if reads(entry) {
         if let Some(url) = request_url(entry) {
             if let Ok((type_name, Some(id))) = parse_url(url) {
                 keys.push((type_name, id));
@@ -276,29 +593,27 @@ fn referenced_resources(catalog: &Catalog, entry: &Value) -> Vec<(String, String
         }
         return keys;
     }
-    let Some(resource) = entry.get("resource") else {
+    let Some(resource) = stored_resource(entry) else {
         return keys;
     };
-    let Some(type_name) = resource
-        .get("resourceType")
-        .and_then(|value| value.as_str())
-    else {
-        return keys;
-    };
-    let Ok(model) = catalog.get(type_name) else {
-        return keys;
-    };
-    for element in &model.references {
-        // The path may go through repeating elements (`participant.individual`), which is why
-        // it is followed rather than read as a single key.
-        for reference in ops::reference_strings(resource, &element.path) {
-            let Some((target_type, id)) = reference.split_once('/') else {
-                continue;
-            };
-            if reference.contains("://") || !valid_id(id) {
-                continue;
+    let contained = resource.get("contained").and_then(Value::as_array);
+    for holder in std::iter::once(resource).chain(contained.into_iter().flatten()) {
+        let type_name = holder.get("resourceType").and_then(Value::as_str);
+        let Some(model) = type_name.and_then(|name| catalog.get(name).ok()) else {
+            continue;
+        };
+        for element in &model.references {
+            // The path may go through repeating elements (`participant.individual`), which is why
+            // it is followed rather than read as a single key.
+            for reference in ops::reference_strings(holder, &element.path) {
+                let Some((target_type, id)) = reference.split_once('/') else {
+                    continue;
+                };
+                if reference.contains("://") || !valid_id(id) {
+                    continue;
+                }
+                keys.push((target_type.to_string(), id.to_string()));
             }
-            keys.push((target_type.to_string(), id.to_string()));
         }
     }
     keys
@@ -316,20 +631,18 @@ fn request_url(entry: &Value) -> Option<&str> {
         .and_then(|value| value.as_str())
 }
 
-/// `entry.request.ifMatch`: the entry's If-Match, which a version-aware PUT, PATCH or DELETE
-/// checks against the version the resource has now.
-fn request_if_match(entry: &Value) -> Option<&str> {
-    entry
-        .pointer("/request/ifMatch")
-        .and_then(|value| value.as_str())
-}
+/// An entry of the response, and the type and id of the resource that was written or deleted.
+type Applied = (Value, Option<(String, String)>);
 
+/// Applies one entry. With [`ops::Checks::Later`], what it stores is held to nothing yet, as it
+/// refers to what is not there: [`settle`] does that.
 fn apply_entry(
     tx: &mut Transaction,
     catalog: &Catalog,
     args: &Value,
     entry: &Value,
-) -> Result<Value, FhirError> {
+    checks: ops::Checks,
+) -> Result<Applied, FhirError> {
     let request = entry
         .get("request")
         .ok_or_else(|| FhirError::Invalid("entry.request is required".into()))?;
@@ -337,10 +650,23 @@ fn apply_entry(
         .get("method")
         .and_then(|value| value.as_str())
         .ok_or_else(|| FhirError::Invalid("entry.request.method is required".into()))?;
+    let method = answered_as(method);
     let url = request
         .get("url")
         .and_then(|value| value.as_str())
         .ok_or_else(|| FhirError::Invalid("entry.request.url is required".into()))?;
+    if method == "GET" && version_url(url).is_some() {
+        // Nothing the other entries write changes a stored version, so this is the read a client
+        // would send by itself, run as that one is and held to all that it is held to.
+        let (path, mut call) = batch_call(method, url, entry)?;
+        as_caller(&mut call, args);
+        let resource = crate::run::dispatch(tx, catalog, &path, &call)?;
+        let response = json!({
+            "response": {"status": "200 OK", "etag": etag_of(&resource)},
+            "resource": resource
+        });
+        return Ok((response, None));
+    }
     if let Some(scopes) = crate::scopes::caller_scopes(args) {
         authorize_entry(catalog, &scopes, entry, method, url)?;
         let (path, query) = match url.split_once('?') {
@@ -377,7 +703,9 @@ fn apply_entry(
                     call["id"] = Value::String(id);
                 }
                 if let Some(resource) = entry.get("resource") {
-                    call["resource"] = resource.clone();
+                    if checks == ops::Checks::Now {
+                        call["resource"] = resource.clone();
+                    }
                 }
                 let model = catalog.get("Binary")?;
                 crate::run::binary_within_scopes(tx, catalog, model, &scopes, op, &call)?;
@@ -385,7 +713,7 @@ fn apply_entry(
         }
     }
     if let Some((path, query)) = url.split_once('?') {
-        return conditional_entry(tx, catalog, args, entry, method, path, query);
+        return conditional_entry(tx, catalog, args, entry, method, path, query, checks);
     }
     let (type_name, id) = parse_url(url)?;
     let model = catalog.get(&type_name)?;
@@ -397,10 +725,12 @@ fn apply_entry(
                 ));
             }
             let assigned = entry.get(ASSIGNED).and_then(|value| value.as_str());
-            if let Some(query) = request.get("ifNoneExist").and_then(|value| value.as_str()) {
+            if let Some(query) = if_none_exist(request)? {
                 let resource = entry.get("resource").cloned().unwrap_or(Value::Null);
                 let resource = with_assigned_id(resource, assigned);
-                let resource = crate::sdc::prepare_store(tx, catalog, args, resource)?;
+                let resource = prepare(tx, catalog, args, resource, checks)?;
+                // `authorize_entry` let the entry through, so its scopes reach all of the type.
+                let limits = crate::run::caller_limits(args, &crate::scopes::Reach::All);
                 let (created, status) = ops::conditional_create_with(
                     tx,
                     catalog,
@@ -408,21 +738,37 @@ fn apply_entry(
                     resource,
                     query,
                     ops::IdPolicy::Keep,
+                    &limits,
+                    checks,
                 )?;
+                // `settle` does not see one that was found.
+                let judged = match status {
+                    201 => checks,
+                    _ => ops::Checks::Now,
+                };
+                answer_in_patient(tx, catalog, args, &created, judged)?;
                 let code = if status == 201 {
                     "201 Created"
                 } else {
                     "200 OK"
                 };
-                let id = created["id"].as_str().unwrap_or("");
-                return Ok(json!({
+                let id = created["id"].as_str().unwrap_or("").to_string();
+                // One that was found is at the version it is stored at, and not at that of this
+                // commit, unless this transaction wrote it.
+                let version = match status {
+                    201 => None,
+                    _ => ops::read_at(tx, model, &id)?.1,
+                }
+                .unwrap_or(Timestamp::ZERO);
+                let response = json!({
                     "response": {
                         "status": code,
-                        "location": format!("{}/{id}/_history/0", model.name),
-                        "etag": "W/\"0\""
+                        "location": format!("{}/{id}/_history/{version}", model.name),
+                        "etag": format!("W/\"{version}\"")
                     },
                     "resource": created
-                }));
+                });
+                return Ok((response, (status == 201).then_some((type_name, id))));
             }
             let resource = entry
                 .get("resource")
@@ -430,17 +776,20 @@ fn apply_entry(
                 .ok_or_else(|| FhirError::Invalid("POST entry requires a resource".into()))?;
             // Whatever id the client put in the resource is not the id it gets.
             let resource = with_assigned_id(resource, assigned);
-            let resource = crate::sdc::prepare_store(tx, catalog, args, resource)?;
-            let created = ops::create_with(tx, catalog, model, resource, ops::IdPolicy::Keep)?;
+            let resource = prepare(tx, catalog, args, resource, checks)?;
+            let keep = ops::IdPolicy::Keep;
+            let created = ops::create_with(tx, catalog, model, resource, keep, checks)?;
+            answer_in_patient(tx, catalog, args, &created, checks)?;
             let id = created["id"].as_str().unwrap_or("").to_string();
-            Ok(json!({
+            let response = json!({
                 "response": {
                     "status": "201 Created",
                     "location": format!("{}/{id}/_history/0", model.name),
-                    "etag": "W/\"0\""
+                    "etag": UNCOMMITTED
                 },
                 "resource": created
-            }))
+            });
+            Ok((response, Some((type_name, id))))
         }
         "PUT" => {
             let id = id.ok_or_else(|| FhirError::Invalid("PUT url requires an id".into()))?;
@@ -448,46 +797,125 @@ fn apply_entry(
                 .get("resource")
                 .cloned()
                 .ok_or_else(|| FhirError::Invalid("PUT entry requires a resource".into()))?;
-            let resource = crate::sdc::prepare_store(tx, catalog, args, resource)?;
+            let resource = prepare(tx, catalog, args, resource, checks)?;
+            let when = ops::Preconditions::of(request)?;
             let (updated, status) =
-                ops::update_status(tx, catalog, model, &id, resource, request_if_match(entry))?;
-            Ok(json!({
+                ops::update_with(tx, catalog, model, &id, resource, &when, checks)?;
+            answer_in_patient(tx, catalog, args, &updated, checks)?;
+            let response = json!({
                 "response": {
                     "status": if status == 201 { "201 Created" } else { "200 OK" },
                     "location": format!("{}/{id}/_history/0", model.name),
-                    "etag": "W/\"0\""
+                    "etag": UNCOMMITTED
                 },
                 "resource": updated
-            }))
+            });
+            Ok((response, Some((type_name, id))))
+        }
+        // `settle` holds what this stores to all that the same request by itself is held to.
+        "PATCH" => {
+            let id = id.ok_or_else(|| FhirError::Invalid("PATCH url requires an id".into()))?;
+            let patch = entry
+                .get("resource")
+                .ok_or_else(|| FhirError::Invalid("PATCH entry requires a resource".into()))?;
+            let scopes = crate::scopes::caller_scopes(args);
+            let patient = crate::run::caller_patient(args, scopes.as_deref())?;
+            let resource = crate::run::patched(tx, catalog, model, &id, patch, patient)?;
+            if let Some(patient) = patient {
+                crate::run::require_in_patient(tx, catalog, &resource, patient)?;
+            }
+            let when = ops::Preconditions::of(request)?;
+            let later = ops::Checks::Later;
+            let (updated, _) = ops::update_with(tx, catalog, model, &id, resource, &when, later)?;
+            let response = json!({
+                "response": {
+                    "status": "200 OK",
+                    "location": format!("{}/{id}/_history/0", model.name),
+                    "etag": UNCOMMITTED
+                },
+                "resource": updated
+            });
+            Ok((response, Some((type_name, id))))
         }
         "DELETE" => {
             let id = id.ok_or_else(|| FhirError::Invalid("DELETE url requires an id".into()))?;
-            ops::delete(tx, catalog, model, &id, request_if_match(entry))?;
-            Ok(json!({
-                "response": {"status": "204 No Content"}
-            }))
+            ops::delete(tx, catalog, model, &id, &ops::Preconditions::of(request)?)?;
+            Ok((deleted(), Some((type_name, id))))
         }
         "GET" => {
             let id = id.ok_or_else(|| FhirError::Invalid("GET url requires an id".into()))?;
             catalog.deny_response_read(&model.name)?;
-            let resource = ops::read(tx, model, &id)?;
+            let (resource, version) = ops::read_at(tx, model, &id)?;
             crate::run::context_readable(tx, catalog, args, &resource)?;
-            let version = resource
-                .pointer("/meta/versionId")
-                .and_then(|value| value.as_str())
-                .unwrap_or("0");
-            Ok(json!({
+            // What this transaction wrote gets its version when it commits (see `finalize`).
+            let version = version.unwrap_or(Timestamp::ZERO);
+            let response = json!({
                 "response": {
                     "status": "200 OK",
                     "etag": format!("W/\"{version}\"")
                 },
                 "resource": resource
-            }))
+            });
+            Ok((response, None))
         }
         other => Err(FhirError::Unsupported(format!(
             "bundle method {other} is not supported"
         ))),
     }
+}
+
+/// The method that says what an entry does. A HEAD is answered as the GET is (R4 http.html#head),
+/// and what serves the Bundle leaves out the body, as it does for a HEAD request by itself: it has
+/// first to record whose resource was read (see [`head_entries`]).
+fn answered_as(method: &str) -> &str {
+    match method {
+        "HEAD" => "GET",
+        other => other,
+    }
+}
+
+/// The entries of the Bundle that the operation at `path` takes in `args` which are a HEAD, by
+/// index. [`drop_bodies`] takes them out of the answer.
+pub fn head_entries(path: &str, args: &Value) -> Vec<usize> {
+    if !matches!(path, "Bundle/transaction" | "Bundle/batch") {
+        return Vec::new();
+    }
+    let bundle = args.get("resource").unwrap_or(args);
+    let entries = bundle.get("entry").and_then(Value::as_array);
+    let entries = entries.into_iter().flatten().enumerate();
+    entries
+        .filter(|(_, entry)| request_method(entry) == Some("HEAD"))
+        .map(|(index, _)| index)
+        .collect()
+}
+
+/// Takes the resources out of the `entries` of a response Bundle, and leaves the status and etag.
+pub fn drop_bodies(response: &mut Value, entries: &[usize]) {
+    for &index in entries {
+        let entry = response.pointer_mut(&format!("/entry/{index}"));
+        if let Some(entry) = entry.and_then(Value::as_object_mut) {
+            entry.remove("resource");
+        }
+    }
+}
+
+/// What an entry stores of `resource`, when it can be judged (see [`crate::sdc::prepare_store`]).
+fn prepare(
+    tx: &mut Transaction,
+    catalog: &Catalog,
+    args: &Value,
+    resource: Value,
+    checks: ops::Checks,
+) -> Result<Value, FhirError> {
+    match checks {
+        ops::Checks::Now => crate::sdc::prepare_store(tx, catalog, args, resource),
+        ops::Checks::Later => Ok(resource),
+    }
+}
+
+/// The entry of the response for a resource that was deleted.
+fn deleted() -> Value {
+    json!({"response": {"status": "204 No Content"}})
 }
 
 /// Refuse a transaction entry the caller's scopes do not allow. The type is the one the URL
@@ -508,11 +936,11 @@ fn authorize_entry(
     let if_none_exist = entry
         .pointer("/request/ifNoneExist")
         .and_then(|value| value.as_str())
-        .is_some_and(|query| !query.trim().is_empty());
+        .filter(|query| !query.trim().is_empty());
     for interaction in crate::scopes::entry_interactions(
         method,
         query,
-        if_none_exist,
+        if_none_exist.is_some(),
         id.is_some(),
         catalog.update_create(),
     ) {
@@ -523,7 +951,44 @@ fn authorize_entry(
             )));
         }
     }
+    // What the entry searches by can read other types.
+    if let Ok(model) = catalog.get(&type_name) {
+        for query in [query, if_none_exist].into_iter().flatten() {
+            let params = crate::patch::parse_query(query);
+            crate::search::linked_within_scopes(catalog, model, &params, scopes)?;
+        }
+    }
     Ok(())
+}
+
+/// The `ifNoneExist` of a Bundle entry's `request`. One that is not a string is refused, not left
+/// out: without it, the entry would create a second of what the client asked to have once.
+fn if_none_exist(request: &Value) -> Result<Option<&str>, FhirError> {
+    match request.get("ifNoneExist") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(query)) => Ok(Some(query)),
+        Some(_) => Err(FhirError::Invalid(
+            "invalid ifNoneExist: it is a search, such as identifier=http://example.org|1".into(),
+        )),
+    }
+}
+
+/// The type, the id and the version that `Type/id/_history/version` names, for a `GET` entry that
+/// reads one version (FHIR R4 http.html#vread). `None` for any other URL. A query is left aside, as
+/// it is when the read is sent by itself.
+///
+/// Only a read may name a version. A write is left to [`parse_url`], which refuses the URL.
+pub fn version_url(url: &str) -> Option<(&str, &str, &str)> {
+    let path = url.split_once('?').map_or(url, |(path, _)| path);
+    let mut parts = path.trim_start_matches('/').split('/');
+    let (type_name, id) = (parts.next()?, parts.next()?);
+    let (history, version) = (parts.next()?, parts.next()?);
+    let named = history == "_history"
+        && !type_name.is_empty()
+        && valid_id(id)
+        && !version.is_empty()
+        && parts.next().is_none();
+    named.then_some((type_name, id, version))
 }
 
 fn parse_url(url: &str) -> Result<(String, Option<String>), FhirError> {
@@ -554,6 +1019,7 @@ fn parse_url(url: &str) -> Result<(String, Option<String>), FhirError> {
     Ok((type_name, id))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn conditional_entry(
     tx: &mut Transaction,
     catalog: &Catalog,
@@ -562,34 +1028,39 @@ fn conditional_entry(
     method: &str,
     path: &str,
     query: &str,
-) -> Result<Value, FhirError> {
+    checks: ops::Checks,
+) -> Result<Applied, FhirError> {
     let (type_name, _) = parse_url(path)?;
     let model = catalog.get(&type_name)?;
     let resource = entry.get("resource").cloned().unwrap_or(Value::Null);
     match method {
         "POST" | "PUT" => {
+            let when = ops::Preconditions::by_search(&entry["request"])?;
             let assigned = entry.get(ASSIGNED).and_then(|value| value.as_str());
-            let resource = crate::sdc::prepare_store(tx, catalog, args, resource)?;
-            let (updated, status) =
-                ops::conditional_update_with(tx, catalog, model, resource, query, assigned)?;
+            let resource = prepare(tx, catalog, args, resource, checks)?;
+            let (updated, status) = ops::conditional_update_with(
+                tx, catalog, model, resource, query, &when, assigned, checks,
+            )?;
             let code = if status == 201 {
                 "201 Created"
             } else {
                 "200 OK"
             };
-            let id = updated["id"].as_str().unwrap_or("");
-            Ok(json!({
+            let id = updated["id"].as_str().unwrap_or("").to_string();
+            let response = json!({
                 "response": {
                     "status": code,
                     "location": format!("{type_name}/{id}/_history/0"),
-                    "etag": "W/\"0\""
+                    "etag": UNCOMMITTED
                 },
                 "resource": updated
-            }))
+            });
+            Ok((response, Some((type_name, id))))
         }
         "DELETE" => {
-            ops::conditional_delete(tx, catalog, model, query)?;
-            Ok(json!({"response": {"status": "204 No Content"}}))
+            let when = ops::Preconditions::by_search(&entry["request"])?;
+            let id = ops::conditional_delete(tx, catalog, model, query, &when)?;
+            Ok((deleted(), Some((type_name, id))))
         }
         "GET" => {
             let mut params = crate::patch::parse_query(query);
@@ -607,11 +1078,13 @@ fn conditional_entry(
                     &mut bundle,
                 )?;
             }
-            Ok(json!({
+            let response = json!({
                 "response": {"status": "200 OK"},
                 "resource": bundle
-            }))
+            });
+            Ok((response, None))
         }
+        "PATCH" => Err(conditional_patch()),
         other => Err(FhirError::Unsupported(format!(
             "bundle method {other} is not supported"
         ))),
@@ -630,7 +1103,7 @@ const ASSIGNED: &str = "_assignedId";
 /// use that. The id the server picks for the entry replaces the `urn:uuid:` wherever it appears,
 /// and the same id is what the create then uses, so the references resolve.
 fn assign_ids(entries: &mut [Value]) {
-    let mut assigned = std::collections::BTreeMap::new();
+    let mut assigned = BTreeMap::new();
     for entry in entries.iter_mut() {
         if let Some(object) = entry.as_object_mut() {
             object.remove(ASSIGNED);
@@ -654,7 +1127,7 @@ fn assign_ids(entries: &mut [Value]) {
             let id = uuid::Uuid::new_v4().to_string();
             entry[ASSIGNED] = json!(id);
             Some(id)
-        } else if method == "PUT" {
+        } else if method == "PUT" || method == "PATCH" {
             url_id
         } else {
             None
@@ -670,10 +1143,13 @@ fn assign_ids(entries: &mut [Value]) {
         let Some(id) = id else {
             continue;
         };
-        if let Some(resource) = entry.get_mut("resource") {
-            if resource.get("resourceType").is_none() {
-                resource["resourceType"] = json!(type_name);
-            }
+        // The body of a PATCH is a patch, and not a resource of the type.
+        if let Some(Value::Object(resource)) =
+            entry.get_mut("resource").filter(|_| method != "PATCH")
+        {
+            resource
+                .entry("resourceType")
+                .or_insert_with(|| json!(type_name));
         }
         assigned.insert(full, format!("{type_name}/{id}"));
     }
@@ -687,15 +1163,12 @@ fn assign_ids(entries: &mut [Value]) {
 
 /// `Type/assigned` to `Type/actual`, when the entry's result is a resource other than the one
 /// whose id the server assigned to it.
-fn matched_instead(
-    entry: &Value,
-    response: &Value,
-) -> Option<std::collections::BTreeMap<String, String>> {
+fn matched_instead(entry: &Value, response: &Value) -> Option<BTreeMap<String, String>> {
     let assigned = entry.get(ASSIGNED).and_then(|value| value.as_str())?;
     let type_name = response.pointer("/resource/resourceType")?.as_str()?;
     let actual = response.pointer("/resource/id")?.as_str()?;
     (actual != assigned).then(|| {
-        std::collections::BTreeMap::from([(
+        BTreeMap::from([(
             format!("{type_name}/{assigned}"),
             format!("{type_name}/{actual}"),
         )])
@@ -709,7 +1182,7 @@ fn with_assigned_id(mut resource: Value, assigned: Option<&str>) -> Value {
     resource
 }
 
-fn replace_urns(value: &mut Value, assigned: &std::collections::BTreeMap<String, String>) {
+fn replace_urns(value: &mut Value, assigned: &BTreeMap<String, String>) {
     match value {
         Value::String(text) => {
             if let Some(resolved) = assigned.get(text) {
@@ -816,26 +1289,33 @@ fn batch_entry(
     let method = request_method(entry).unwrap_or("");
     let url = request_url(entry).unwrap_or("");
     let (path, mut args) = batch_call(method, url, entry).map_err(crate::run::RunError::Fhir)?;
-    if let Some(object) = args.as_object_mut() {
-        // What the URL put under a control argument's name is not the server's word, so it is
-        // dropped before the server's own are copied in.
-        for name in crate::run::CONTROL_ARGS {
-            object.remove(name);
-        }
-        for name in [
-            "_readScopes",
-            crate::search::PATIENT_COMPARTMENT,
-            crate::deidentify::DEIDENTIFY,
-            crate::deidentify::PSEUDONYM_KEY,
-        ] {
-            if let Some(value) = controls.get(name) {
-                object.insert(name.into(), value.clone());
-            }
-        }
-    }
+    as_caller(&mut args, controls);
     let result = crate::run::run(db, catalog, &path, &args)?;
     let value = bundle_response(&result);
     Ok(crate::run::RunResult { value, ..result })
+}
+
+/// Makes the operation of an entry the caller's: what the server said of who asks for the Bundle
+/// (`controls`) is said of the entry too.
+fn as_caller(args: &mut Value, controls: &Value) {
+    let Some(object) = args.as_object_mut() else {
+        return;
+    };
+    // What the URL put under a control argument's name is not the server's word, so it is
+    // dropped before the server's own are copied in.
+    for name in crate::run::CONTROL_ARGS {
+        object.remove(name);
+    }
+    for name in [
+        "_readScopes",
+        crate::search::PATIENT_COMPARTMENT,
+        crate::deidentify::DEIDENTIFY,
+        crate::deidentify::PSEUDONYM_KEY,
+    ] {
+        if let Some(value) = controls.get(name) {
+            object.insert(name.into(), value.clone());
+        }
+    }
 }
 
 fn batch_failure(err: &crate::run::RunError) -> Value {
@@ -909,59 +1389,89 @@ fn bundle_response(result: &crate::run::RunResult) -> Value {
         "200 OK"
     };
     let mut entry = json!({"response": {"status": status}});
+    if let Some(etag) = etag_of(&result.value) {
+        entry["response"]["etag"] = json!(etag);
+    }
     if !result.value.is_null() {
         entry["resource"] = result.value.clone();
     }
     entry
 }
 
+/// The ETag of a resource at a version. What has no version, such as the page of a search, has none.
+fn etag_of(resource: &Value) -> Option<String> {
+    let version = resource.pointer("/meta/versionId")?.as_str()?;
+    Some(format!("W/\"{version}\""))
+}
+
+fn conditional_patch() -> FhirError {
+    FhirError::Unsupported(
+        "a PATCH names its resource by id, and a conditional PATCH is not supported".into(),
+    )
+}
+
 fn batch_call(method: &str, url: &str, entry: &Value) -> Result<(String, Value), FhirError> {
+    let method = answered_as(method);
+    if let Some((type_name, id, version)) = version_url(url).filter(|_| method == "GET") {
+        return Ok((
+            format!("{type_name}/vread"),
+            json!({"id": id, "versionId": version}),
+        ));
+    }
     let (path, query) = url.split_once('?').unwrap_or((url, ""));
     let (type_name, id) = parse_url(path)?;
     let resource = entry.get("resource").cloned();
-    // As the If-Match header is passed on for a plain PUT, PATCH or DELETE; null when absent.
-    let if_match = request_if_match(entry);
+    // Passed on for a PUT, PATCH or DELETE as the headers are; null when absent.
+    let given = |name: &str| entry["request"][name].clone();
     match method {
-        "POST" if !query.is_empty() || entry.pointer("/request/ifNoneExist").is_some() => {
-            let query = if query.is_empty() {
-                entry
-                    .pointer("/request/ifNoneExist")
-                    .and_then(|value| value.as_str())
-                    .unwrap_or("")
+        "POST" => {
+            let condition = if query.is_empty() {
+                if_none_exist(&entry["request"])?
             } else {
-                query
+                Some(query)
             };
-            Ok((
-                format!("{type_name}/conditional-create"),
-                json!({
-                    "resource": resource.unwrap_or(Value::Null),
-                    "ifNoneExist": query
-                }),
-            ))
+            let resource = resource.unwrap_or(Value::Null);
+            Ok(match condition {
+                Some(query) => (
+                    format!("{type_name}/conditional-create"),
+                    json!({"resource": resource, "ifNoneExist": query}),
+                ),
+                None => (format!("{type_name}/create"), json!({"resource": resource})),
+            })
         }
-        "POST" => Ok((
-            format!("{type_name}/create"),
-            json!({"resource": resource.unwrap_or(Value::Null)}),
-        )),
         "PUT" if !query.is_empty() => Ok((
             format!("{type_name}/conditional-update"),
-            json!({"resource": resource.unwrap_or(Value::Null), "query": query}),
+            json!({
+                "resource": resource.unwrap_or(Value::Null),
+                "query": query,
+                "ifMatch": given("ifMatch"),
+                "ifNoneMatch": given("ifNoneMatch")
+            }),
         )),
         "PUT" => Ok((
             format!("{type_name}/update"),
             json!({
                 "id": id.unwrap_or_default(),
                 "resource": resource.unwrap_or(Value::Null),
-                "ifMatch": if_match
+                "ifMatch": given("ifMatch"),
+                "ifNoneMatch": given("ifNoneMatch")
             }),
         )),
         "DELETE" if !query.is_empty() => Ok((
             format!("{type_name}/conditional-delete"),
-            json!({"query": query}),
+            json!({
+                "query": query,
+                "ifMatch": given("ifMatch"),
+                "ifNoneMatch": given("ifNoneMatch")
+            }),
         )),
         "DELETE" => Ok((
             format!("{type_name}/delete"),
-            json!({"id": id.unwrap_or_default(), "ifMatch": if_match}),
+            json!({
+                "id": id.unwrap_or_default(),
+                "ifMatch": given("ifMatch"),
+                "ifNoneMatch": given("ifNoneMatch")
+            }),
         )),
         "GET" if id.is_some() => Ok((
             format!("{type_name}/read"),
@@ -974,12 +1484,14 @@ fn batch_call(method: &str, url: &str, entry: &Value) -> Result<(String, Value),
             }
             Ok((format!("{type_name}/search"), Value::Object(args)))
         }
+        "PATCH" if id.is_none() => Err(conditional_patch()),
         "PATCH" => Ok((
             format!("{type_name}/patch"),
             json!({
                 "id": id.unwrap_or_default(),
                 "patch": resource.unwrap_or(Value::Null),
-                "ifMatch": if_match
+                "ifMatch": given("ifMatch"),
+                "ifNoneMatch": given("ifNoneMatch")
             }),
         )),
         other => Err(FhirError::Unsupported(format!(
@@ -987,6 +1499,9 @@ fn batch_call(method: &str, url: &str, entry: &Value) -> Result<(String, Value),
         ))),
     }
 }
+
+/// The ETag of what a transaction wrote, until its commit gives the version.
+const UNCOMMITTED: &str = "W/\"0\"";
 
 pub fn finalize(value: &mut Value, written: &[refhir_database::WrittenId], ts: Timestamp) {
     let written: HashSet<(&str, &str)> = written
@@ -1016,6 +1531,12 @@ fn stamp_tree(value: &mut Value, written: &HashSet<(&str, &str)>, ts: Timestamp)
         .and_then(|entry| entry.as_array_mut())
     {
         for entry in entries {
+            // An entry that already says which version it holds read it from what was stored
+            // before: the version this commit made of that resource is another.
+            let etag = entry.pointer("/response/etag").and_then(Value::as_str);
+            if etag.is_some_and(|etag| etag != UNCOMMITTED) {
+                continue;
+            }
             if let Some(resource) = entry.get_mut("resource") {
                 stamp_tree(resource, written, ts);
             }
@@ -1038,7 +1559,7 @@ fn rewrite_placeholders(value: &mut Value, ts: Timestamp) {
                 }
             }
             if let Some(Value::String(etag)) = map.get_mut("etag") {
-                if etag == "W/\"0\"" {
+                if etag == UNCOMMITTED {
                     *etag = format!("W/\"{ts}\"");
                 }
             }

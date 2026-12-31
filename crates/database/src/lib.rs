@@ -686,6 +686,8 @@ impl Database {
         if self.mode == Mode::Reader {
             return Err(CommitError::ReadOnly);
         }
+        tx.require_indexed()
+            .map_err(|err| CommitError::Persist(err.to_string()))?;
         let _prepared = match self.before_commit.get() {
             Some(hook) => Some(hook.before_commit(&mut tx)?),
             None => None,
@@ -1257,6 +1259,38 @@ mod tests {
             prev_ts: prev,
         })
         .unwrap();
+    }
+
+    /// A document staged without its search keys would be missing from every search, without a sign.
+    #[test]
+    fn a_document_without_its_search_keys_is_neither_searched_nor_committed() {
+        let db = memory_db();
+        let unindexed = || {
+            let mut tx = db.begin();
+            tx.stage_unindexed(Put {
+                tablet: tablet(),
+                id: "a".into(),
+                json: json!({"id": "a"}),
+                new_keys: vec![],
+                old_keys: vec![],
+                prev_ts: None,
+            })
+            .unwrap();
+            tx
+        };
+        let mut tx = unindexed();
+        assert!(tx.index_range(&by_id(), Interval::all()).is_err());
+        assert!(tx.index_range_entries(&by_id(), Interval::all()).is_err());
+        assert!(tx.index_ranges_text(&by_id(), &[Interval::all()]).is_err());
+        assert!(matches!(db.commit(tx), Err(CommitError::Persist(_))));
+        assert!(db.begin().get(&tablet(), "a", &by_id()).unwrap().is_none());
+
+        let mut tx = unindexed();
+        put_doc(&mut tx, "a", "x", None);
+        assert_eq!(tx.index_range(&by_id(), Interval::all()).unwrap().len(), 1);
+        db.commit(tx).unwrap();
+        let mut tx = db.begin();
+        assert_eq!(tx.index_range(&by_id(), Interval::all()).unwrap().len(), 1);
     }
 
     /// `begin` while commits run: `cargo test -p refhir-database --release -- --ignored

@@ -3,6 +3,7 @@
 # setup.sh copies it to the machines. It reads BENCH_BUCKET from machine.env.
 #
 #   s3.sh dataset S                   load machine, as root: gets or builds the data set
+#   s3.sh dataset S --put-manifest    the same, and puts manifests it writes again in the bucket
 #   s3.sh fetch KEY refhir.sqlite     server or database machine: one prepared database
 #   s3.sh results results/<folder>    copies a results folder to the bucket
 #
@@ -24,6 +25,8 @@ build=$dir/build.sh
 [ -e "$build" ] || build=$here/../data/build.sh
 # The files of a prepared key. The Synthea key holds every other file of the data set.
 prepared_files=(refhir.sqlite refhir.sqlite.packages refhir.dump refhir.dump.packages load-sqlite.json load-postgres.json manifest.sha256)
+# Files of the load machine only.
+local_files=(prepared.sha256 refhir.sqlite.unchecked refhir.dump.unchecked)
 
 die() { echo "s3.sh: $*" >&2; exit 1; }
 
@@ -62,8 +65,36 @@ check() { # folder, sums file, names to leave out...
     die "$folder does not match $file"
 }
 
+# describe FOLDER: writes the manifests again when they are missing or from an older harness, whose
+# expected counts can be wrong. Sets described=1 when it wrote one, and same_counts to the checksum of
+# the old manifest.json when the new one differs from it in its version only.
+describe() {
+  local folder=$1 stale old='' sum=''
+  stale=$(run_out manifest.json "$dir/data" stale --dir "$folder")
+  if grep -qx manifest.json <<< "$stale"; then
+    echo "$folder/manifest.json is missing or from an older harness: describing the data set again"
+    if [ "$DRY_RUN" != 1 ] && [ -e "$folder/manifest.json" ]; then
+      old=$(jq -S 'del(.version)' "$folder/manifest.json")
+      sum=$(sha256sum "$folder/manifest.json" | cut -d' ' -f1)
+    fi
+    run "$dir/data" manifest --dir "$folder"
+    if [ -n "$old" ] && [ "$(jq -S 'del(.version)' "$folder/manifest.json")" = "$old" ]; then same_counts=$sum; fi
+    described=1
+  elif grep -qx manifest-d.json <<< "$stale"; then
+    run "$dir/data" manifest-d --dir "$folder"
+    described=1
+  fi
+}
+
+put_synthea() { # folder, key
+  local leave=() name
+  for name in SHA256SUMS "${local_files[@]}" "${prepared_files[@]}"; do leave+=(--exclude "$name"); done
+  run aws s3 sync "$1/" "$s3/$2/" --only-show-errors "${leave[@]}"
+  run aws s3 cp "$1/SHA256SUMS" "$s3/$2/SHA256SUMS" --only-show-errors
+}
+
 dataset() {
-  local scale=$1 set=$dir/dataset settings synthea version packages manifest prepared name leave=()
+  local scale=$1 put=${2:-} set=$dir/dataset settings synthea version packages manifest prepared name described=0 same_counts=
   run apt-get install -y -q openjdk-17-jre-headless docker.io jq > /dev/null
   run systemctl enable --now docker
   need_aws
@@ -77,22 +108,32 @@ dataset() {
   synthea=bench/datasets/synthea/$scale/$(jq -r '.synthea + "-seed-" + (.seed | tostring)' <<< "$settings")
   if complete "$synthea"; then
     echo "Synthea data from $s3/$synthea"
-    run aws s3 sync "$s3/$synthea/" "$set/" --only-show-errors
+    # A file that an earlier describe wrote again has another time, so it comes from the bucket again.
+    run aws s3 sync "$s3/$synthea/" "$set/" --only-show-errors --exact-timestamps
     check "$set" SHA256SUMS
+    describe "$set"
+    if [ "$described" = 1 ]; then
+      sums "$set" SHA256SUMS "${local_files[@]}" "${prepared_files[@]}"
+      if [ "$put" = --put-manifest ]; then
+        # Without SHA256SUMS the key is not complete while the new files go up.
+        run aws s3 rm "$s3/$synthea/SHA256SUMS" --only-show-errors
+        put_synthea "$set" "$synthea"
+        echo "new manifests in $s3/$synthea"
+      else
+        echo "$s3/$synthea keeps its manifests: give --put-manifest to replace them"
+      fi
+    fi
   else
     if [ ! -e "$set/manifest.json" ]; then
       run env BENCH_SET_DIR="$set" BENCH_DATA_TOOL="$dir/data" "$build" "$scale" --no-prepare --jobs "$(nproc)"
     fi
     [ "$DRY_RUN" = 1 ] || same_settings "$set/settings.json" "$settings" || die "$set was not made with the settings of $build $scale"
-    sums "$set" SHA256SUMS prepared.sha256 "${prepared_files[@]}"
-    for name in prepared.sha256 "${prepared_files[@]}"; do leave+=(--exclude "$name"); done
-    run aws s3 sync "$set/" "$s3/$synthea/" --only-show-errors --exclude SHA256SUMS "${leave[@]}"
-    run aws s3 cp "$set/SHA256SUMS" "$s3/$synthea/SHA256SUMS" --only-show-errors
+    describe "$set"
+    sums "$set" SHA256SUMS "${local_files[@]}" "${prepared_files[@]}"
+    put_synthea "$set" "$synthea"
     echo "Synthea data in $s3/$synthea"
   fi
   [ "$DRY_RUN" = 1 ] || same_settings "$set/settings.json" "$settings" || die "$s3/$synthea was made with other settings than $build"
-  # The cases of Suite D come from the Synthea output, so a key made before them gets them here.
-  [ -e "$set/manifest-d.json" ] || run "$dir/data" manifest-d --dir "$set"
 
   version=$(run_out 'refhir 0.2.1' "$dir/refhir" --version | awk '{print $NF}')
   [[ $version =~ ^[0-9A-Za-z.+-]+$ ]] || die "no version from $dir/refhir --version"
@@ -107,24 +148,35 @@ dataset() {
     run aws s3 sync "$s3/$prepared/" "$set/" --only-show-errors --exclude SHA256SUMS --exclude refhir.sqlite --exclude refhir.dump
     run aws s3 cp "$s3/$prepared/SHA256SUMS" "$set/prepared.sha256" --only-show-errors
     check "$set" prepared.sha256 refhir.sqlite refhir.dump
+    # A key prepared from the old manifest.json is used when describe changed only its version.
     [ "$DRY_RUN" = 1 ] || [ "$(cat "$set/manifest.sha256")" = "$manifest" ] ||
+      { [ -n "$same_counts" ] && [ "$(cat "$set/manifest.sha256")" = "$same_counts" ]; } ||
       die "$s3/$prepared was prepared from another manifest.json: remove that key to prepare it again"
   else
-    # A database that an earlier prepare finished is kept: its .packages file is written last.
-    local backend file todo=()
+    # A database that an earlier prepare saved is kept: its .packages file is written last. It is
+    # checked again when it failed its check, or when manifest.json is newer.
+    local backend file todo=() recheck=() flags=(--refhir-bin "$dir/refhir" --package-bundle "$dir/refhir-packages.bundle")
     for backend in sqlite postgres; do
       file=refhir.sqlite
       [ "$backend" = sqlite ] || file=refhir.dump
-      if [ "$DRY_RUN" != 1 ] && [ "$set/$file.packages" -nt "$set/manifest.json" ] && [ "$(cat "$set/$file.packages")" = "$packages" ]; then
-        echo "$file from an earlier prepare"
+      if [ "$DRY_RUN" != 1 ] && [ -e "$set/$file.packages" ] && [ "$(cat "$set/$file.packages")" = "$packages" ]; then
+        if [ -e "$set/$file.unchecked" ] || [ ! "$set/$file.packages" -nt "$set/manifest.json" ]; then
+          echo "$file from an earlier prepare: checking it against manifest.json again"
+          recheck+=("$backend")
+        else
+          echo "$file from an earlier prepare"
+        fi
       else
-        run rm -f "$set/$file" "$set/$file.packages" "$set/load-$backend.json"
+        run rm -f "$set/$file" "$set/$file.packages" "$set/$file.unchecked" "$set/load-$backend.json"
         todo+=("$backend")
       fi
     done
     run rm -f "$set/manifest.sha256" "$set/prepared.sha256"
+    if [ ${#recheck[@]} -gt 0 ]; then
+      run "$dir/data" prepare --check --dir "$set" --backends "$(IFS=,; echo "${recheck[*]}")" "${flags[@]}"
+    fi
     if [ ${#todo[@]} -gt 0 ]; then
-      run "$dir/data" prepare --dir "$set" --backends "$(IFS=,; echo "${todo[*]}")" --refhir-bin "$dir/refhir" --package-bundle "$dir/refhir-packages.bundle"
+      run "$dir/data" prepare --dir "$set" --backends "$(IFS=,; echo "${todo[*]}")" "${flags[@]}"
     fi
     if [ "$DRY_RUN" = 1 ]; then
       shown sha256sum "${prepared_files[@]}" ">" "$set/prepared.sha256"
@@ -164,18 +216,38 @@ fetch() {
   echo "$file from $s3/$key"
 }
 
+# The id and start time of a run.json: two runs of one name on other machines differ in the second.
+run_of() { # file
+  jq -r '[.id, .started_at] | join(" ")' "$1"
+}
+
+# results refuses a key that holds the run.json of another run.
 results() {
-  local folder=${1%/} name
+  local folder=${1%/} name key found theirs ours
   [ -d "$folder" ] || [ "$DRY_RUN" = 1 ] || die "no folder $folder"
   name=$(basename "$folder")
+  key=bench/results/$name
   need_aws
-  run aws s3 sync "$folder/" "$s3/bench/results/$name/" --only-show-errors
-  echo "$folder is in $s3/bench/results/$name/"
+  found=None
+  [ "${DRY_RUN_FOUND:-0}" = 1 ] && found=$key/run.json
+  found=$(run_out "$found" aws s3api list-objects-v2 --bucket "$BENCH_BUCKET" --prefix "$key/run.json" \
+    --max-items 1 --query 'Contents[0].Key' --output text)
+  if [ "$found" = "$key/run.json" ] && [ "$DRY_RUN" != 1 ]; then
+    theirs=$(mktemp)
+    aws s3 cp "$s3/$key/run.json" "$theirs" --only-show-errors
+    ours='no run.json'
+    [ ! -e "$folder/run.json" ] || ours=$(run_of "$folder/run.json")
+    found=$(run_of "$theirs")
+    rm -f "$theirs"
+    [ "$found" = "$ours" ] || die "$s3/$key/ holds another run ($found): rename $folder, then upload it again"
+  fi
+  run aws s3 sync "$folder/" "$s3/$key/" --only-show-errors
+  echo "$folder is in $s3/$key/"
 }
 
 case "${1:-}" in
-  dataset) [ $# = 2 ] || die "dataset SCALE"; dataset "$2" ;;
+  dataset) [ $# = 2 ] || { [ $# = 3 ] && [ "$3" = --put-manifest ]; } || die "dataset SCALE [--put-manifest]"; dataset "$2" "${3:-}" ;;
   fetch) [ $# = 3 ] || die "fetch KEY FILE"; fetch "$2" "$3" ;;
   results) [ $# = 2 ] || die "results FOLDER"; results "$2" ;;
-  *) sed -n '2,10p' "$0" | cut -c3- >&2; exit 2 ;;
+  *) sed -n '2,11p' "$0" | cut -c3- >&2; exit 2 ;;
 esac

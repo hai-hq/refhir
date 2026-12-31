@@ -9,7 +9,7 @@ use crate::outcome::{Issue, Outcome, Severity};
 use crate::primitive::{check_primitive, is_primitive, type_suffix};
 use crate::schema::{Cardinality, DiscriminatorKind, ElementDef, Native, Schema, Structure};
 use crate::slice::{self, pattern_match};
-use crate::terminology::{TermAnswer, Terminology};
+use crate::terminology::{CodeDescription, Judgement, TermAnswer, Terminology};
 
 const INFRASTRUCTURE: &[&str] = &[
     "resourceType",
@@ -750,6 +750,9 @@ impl State<'_> {
         }
     }
 
+    /// R4 (terminologies.html, "Binding Strengths") asks a `CodeableConcept` for one coding from
+    /// the value set, and lets others stand beside it: a hospital's own code beside the standard
+    /// one. A `Coding` or a `code` is the only one there is, so the same rule judges it.
     fn binding(&self, element: &ElementDef, value: &Json, type_code: Option<&str>) {
         let Some(binding) = &element.binding else {
             return;
@@ -757,79 +760,94 @@ impl State<'_> {
         if !binding.is_checked() {
             return;
         }
-        for bound in bound_codes(value, type_code.unwrap_or("")) {
-            match self
-                .terms
-                .contains(&binding.value_set, bound.system.as_deref(), &bound.code)
-            {
-                TermAnswer::Yes => self.bound_concept(
-                    element,
+        let required = binding.strength == "required";
+        let judged: Vec<(BoundCode, Judgement)> = bound_codes(value, type_code.unwrap_or(""))
+            .into_iter()
+            .map(|bound| {
+                let judgement = self.terms.judge(
                     &binding.value_set,
-                    binding.strength.as_str(),
-                    &bound,
-                ),
-                TermAnswer::No if binding.strength == "required" => self.issue(
+                    bound.system.as_deref(),
+                    bound.version.as_deref(),
+                    &bound.code,
+                );
+                (bound, judgement)
+            })
+            .collect();
+        // `text` is "not an acceptable substitute for the required code". An `extensible` binding
+        // allows it alone, where no code applies, which only a person can tell.
+        if judged.is_empty() {
+            if required && type_code == Some("CodeableConcept") && value.is_object() {
+                self.issue(
                     Severity::Error,
-                    "code-invalid",
+                    "required",
                     format!(
-                        "{} code {} is not in {}",
-                        element.path, bound.code, binding.value_set
+                        "{} requires a code from {}",
+                        element.path, binding.value_set
                     ),
                     &element.path,
-                ),
-                TermAnswer::No => self.issue(
-                    Severity::Warning,
-                    "code-invalid",
-                    format!(
-                        "{} code {} is not in {}",
-                        element.path, bound.code, binding.value_set
-                    ),
-                    &element.path,
-                ),
-                TermAnswer::Unknown => {
-                    let diagnostics = match self.terms.expansion_problem(&binding.value_set) {
-                        Some(reason) => format!(
-                            "{} value set {} cannot be expanded: {reason}",
-                            element.path, binding.value_set
-                        ),
-                        None => format!(
-                            "{} value set {} is not loaded",
-                            element.path, binding.value_set
-                        ),
-                    };
+                );
+            }
+            return;
+        }
+        let inactive = |described: &Option<CodeDescription>| {
+            required && described.as_ref().is_some_and(|code| code.inactive)
+        };
+        let met = judged.iter().any(
+            |(_, judgement)| matches!(judgement, Judgement::In(described) if !inactive(described)),
+        );
+        // One that cannot be judged may be the one that is asked for.
+        let unsure = judged
+            .iter()
+            .any(|(_, judgement)| matches!(judgement, Judgement::Unknown(_)));
+        let severity = if required && !met && !unsure {
+            Severity::Error
+        } else {
+            Severity::Warning
+        };
+        for (bound, judgement) in &judged {
+            match judgement {
+                Judgement::In(described) => {
+                    if inactive(described) {
+                        self.issue(
+                            severity,
+                            "code-invalid",
+                            format!("{} code {} is inactive", element.path, bound.code),
+                            &element.path,
+                        );
+                    }
+                    self.bound_display(element, bound, described.as_ref());
+                }
+                Judgement::Out(_) if met => {}
+                Judgement::Out(why) => {
+                    let why = why.as_ref().map_or(String::new(), |why| format!(": {why}"));
                     self.issue(
-                        Severity::Warning,
-                        "not-supported",
-                        diagnostics,
+                        severity,
+                        "code-invalid",
+                        format!(
+                            "{} code {} is not in {}{why}",
+                            element.path, bound.code, binding.value_set
+                        ),
                         &element.path,
                     );
                 }
+                Judgement::Unknown(why) => self.issue(
+                    Severity::Warning,
+                    "not-supported",
+                    format!("{} {why}", element.path),
+                    &element.path,
+                ),
             }
         }
     }
 
-    fn bound_concept(
+    fn bound_display(
         &self,
         element: &ElementDef,
-        value_set: &str,
-        strength: &str,
         bound: &BoundCode,
+        described: Option<&CodeDescription>,
     ) {
-        let Some(described) =
-            self.terms
-                .describe_bound(value_set, bound.system.as_deref(), &bound.code)
-        else {
-            return;
-        };
-        if described.inactive && strength == "required" {
-            self.issue(
-                Severity::Error,
-                "code-invalid",
-                format!("{} code {} is inactive", element.path, bound.code),
-                &element.path,
-            );
-        }
-        if let (Some(given), Some(expected)) = (&bound.display, &described.display) {
+        let expected = described.and_then(|described| described.display.as_ref());
+        if let (Some(given), Some(expected)) = (&bound.display, expected) {
             if given != expected {
                 self.issue(
                     Severity::Warning,
@@ -1162,6 +1180,8 @@ fn bare_contained(path: &str) -> ElementDef {
 
 struct BoundCode {
     system: Option<String>,
+    /// The version of the system that a Coding says its code is from.
+    version: Option<String>,
     code: String,
     display: Option<String>,
 }
@@ -1171,6 +1191,7 @@ fn bound_codes(value: &Json, type_code: &str) -> Vec<BoundCode> {
         if type_code == "code" || type_code.is_empty() || is_primitive(type_code) {
             return vec![BoundCode {
                 system: None,
+                version: None,
                 code: text.to_string(),
                 display: None,
             }];
@@ -1189,17 +1210,15 @@ fn bound_codes(value: &Json, type_code: &str) -> Vec<BoundCode> {
 }
 
 fn coding(value: &Json) -> Option<BoundCode> {
-    let code = value.get("code").and_then(|item| item.as_str())?;
+    let text = |name: &str| {
+        let text = value.get(name).and_then(|item| item.as_str());
+        text.map(str::to_string)
+    };
     Some(BoundCode {
-        system: value
-            .get("system")
-            .and_then(|item| item.as_str())
-            .map(|system| system.to_string()),
-        code: code.to_string(),
-        display: value
-            .get("display")
-            .and_then(|item| item.as_str())
-            .map(|display| display.to_string()),
+        code: text("code")?,
+        system: text("system"),
+        version: text("version"),
+        display: text("display"),
     })
 }
 
@@ -1222,8 +1241,19 @@ fn native_holds(native: Native, focus: &Json, resource: &Json) -> Option<bool> {
     }
 }
 
+/// Whether a member holds an element by its value. `None` where it does not, and its `_` member
+/// may hold one with an extension and no value: a null, or an array of nulls.
+fn holds_value(value: &Json) -> Option<bool> {
+    match value {
+        Json::Null => None,
+        Json::Array(items) if items.is_empty() => Some(false),
+        Json::Array(items) if items.iter().all(Json::is_null) => None,
+        _ => Some(true),
+    }
+}
+
 /// `ele-1` as the evaluator reads it: a primitive has a value, and an object has a member other
-/// than `id`, `resourceType`, and the `_` members. Each array item counts, null or not.
+/// than `id` and `resourceType`. `None` where only a `_` member could be one.
 fn has_value_or_children(focus: &Json) -> Option<bool> {
     let object = match focus {
         Json::Null => return Some(false),
@@ -1234,26 +1264,52 @@ fn has_value_or_children(focus: &Json) -> Option<bool> {
     if object.get("id").is_some_and(|id| !id.is_string()) {
         return None;
     }
-    Some(object.iter().any(|(key, value)| {
-        !key.starts_with('_')
-            && key != "id"
-            && key != "resourceType"
-            && value.as_array().is_none_or(|items| !items.is_empty())
-    }))
+    let mut sure = true;
+    for (key, value) in object {
+        if key == "id" || key == "resourceType" {
+            continue;
+        }
+        if key.starts_with('_') {
+            sure = false;
+            continue;
+        }
+        match holds_value(value) {
+            Some(true) => return Some(true),
+            Some(false) => {}
+            None => sure = false,
+        }
+    }
+    sure.then_some(false)
 }
 
-/// `ext-1` on an Extension object: it has nested extensions or a `value[x]`, not both.
+/// `ext-1` on an Extension object: it has nested extensions or a `value[x]`, not both. `None`
+/// where only a `_value[x]` member could be the value.
 fn value_or_extensions(focus: &Json) -> Option<bool> {
     let object = focus.as_object()?;
-    let present = |value: &Json| value.as_array().is_none_or(|items| !items.is_empty());
-    let extensions = object.get("extension").is_some_and(present);
-    let value = object.iter().any(|(key, item)| {
-        key.strip_prefix("value")
+    let extensions = match object.get("extension") {
+        Some(value) => holds_value(value)?,
+        None => false,
+    };
+    let mut value = false;
+    let mut sure = true;
+    for (key, item) in object {
+        let (name, beside) = match key.strip_prefix('_') {
+            Some(name) => (name, true),
+            None => (key.as_str(), false),
+        };
+        let choice = name
+            .strip_prefix("value")
             .and_then(|suffix| suffix.chars().next())
-            .is_some_and(char::is_uppercase)
-            && present(item)
-    });
-    Some(extensions != value)
+            .is_some_and(char::is_uppercase);
+        if !choice {
+            continue;
+        }
+        match holds_value(item) {
+            Some(held) if !beside => value |= held,
+            _ => sure = false,
+        }
+    }
+    (value || sure).then_some(extensions != value)
 }
 
 /// Whether `dom-3` holds by the `reference` members alone: each contained resource with an id is
@@ -1299,7 +1355,7 @@ fn references_below<'a>(value: &'a Json, found: &mut HashSet<&'a str>) {
     }
 }
 
-/// The members `children()` reads: all but `resourceType` and the `_` members.
+/// The members `children()` reads, without the `_` ones: what only they hold, the evaluator finds.
 fn push_children<'a>(value: &'a Json, pending: &mut Vec<&'a Json>) {
     if let Json::Object(object) = value {
         pending.extend(
@@ -1430,12 +1486,15 @@ mod native_tests {
         );
         assert_eq!(has_value_or_children(&json!({"coding": []})), Some(false));
         assert_eq!(
-            has_value_or_children(&json!({"coding": [null]})),
+            has_value_or_children(&json!({"text": "t", "_text": {"id": "a"}})),
             Some(true)
         );
+        // What only a `_` member could hold is the evaluator's to tell.
+        assert_eq!(has_value_or_children(&json!({"coding": [null]})), None);
+        assert_eq!(has_value_or_children(&json!({"_text": {"id": "a"}})), None);
         assert_eq!(
-            has_value_or_children(&json!({"_text": {"id": "a"}})),
-            Some(false)
+            value_or_extensions(&json!({"url": "u", "_valueString": {"id": "a"}})),
+            None
         );
         assert_eq!(has_value_or_children(&json!({"id": 1})), None);
         assert_eq!(
@@ -1471,7 +1530,14 @@ mod native_tests {
             json!({"coding": [null]}),
             json!({"_text": {"id": "a"}}),
             json!({"resourceType": "Patient"}),
+            json!({"text": "t", "_text": {"id": "a"}}),
+            json!({"id": "a", "_id": {"id": "b"}}),
             json!({"url": "u", "valueString": "x"}),
+            json!({"url": "u", "valueString": "x", "_valueString": {"id": "a"}}),
+            json!({"url": "u", "_valueString": {"id": "a"}}),
+            json!({"url": "u", "_valueString": {"id": "a"}, "extension": [{"url": "v"}]}),
+            json!({"url": "u", "valueString": null}),
+            json!({"url": "u", "valueString": null, "_valueString": {"id": "a"}}),
             json!({"url": "u", "valueCoding": {"code": "c"}}),
             json!({"url": "u", "extension": [{"url": "v", "valueString": "y"}]}),
             json!({"url": "u", "valueString": "x", "extension": [{"url": "v"}]}),

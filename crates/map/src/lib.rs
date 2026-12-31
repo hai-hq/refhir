@@ -379,7 +379,8 @@ fn apply_target(
             let focus = vars.get(context).cloned().unwrap_or(Json::Null);
             let answer = evaluate_owned(expression, &focus).unwrap_or_default();
             answer
-                .first()
+                .iter()
+                .find(|item| !item.lacks_value())
                 .map(|item| json!(item.render()))
                 .unwrap_or(Json::Null)
         }

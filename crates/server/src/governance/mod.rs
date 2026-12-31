@@ -1434,22 +1434,7 @@ pub(crate) fn admit_operation(path: &str, args: &serde_json::Value) -> Result<Ch
             .get("entry")
             .and_then(serde_json::Value::as_array)
             .map_or(&[][..], Vec::as_slice);
-        let most = scope.as_ref().map_or(DEFAULT_MAX_BUNDLE_ENTRIES, |scope| {
-            scope.governance().config.max_bundle_entries
-        });
-        if most > 0 && entries.len() > most {
-            return Err(RunError::Fhir(refhir_fhir::FhirError::Outcome(json!({
-                "resourceType": "OperationOutcome",
-                "issue": [{
-                    "severity": "error",
-                    "code": "too-costly",
-                    "diagnostics": format!(
-                        "a Bundle may hold at most {most} entries, and this one holds {}",
-                        entries.len()
-                    )
-                }]
-            }))));
-        }
+        within_cap(scope.as_deref(), "a Bundle", "entries", entries.len())?;
         if let Some(scope) = &scope {
             scope.governance().charge_entries(scope, entries)?;
         }
@@ -1472,6 +1457,48 @@ pub(crate) fn admit_operation(path: &str, args: &serde_json::Value) -> Result<Ch
         return Ok(Charge { scope: None });
     }
     Ok(Charge { scope: Some(scope) })
+}
+
+/// What a GraphQL request with several fields costs beyond the one request it was admitted as, and
+/// whether it may run: its fields are held to what the entries of a Bundle are.
+pub(crate) fn admit_fields(paths: &[&str]) -> Result<(), RunError> {
+    if paths.len() < 2 {
+        return Ok(());
+    }
+    let scope = current();
+    within_cap(scope.as_deref(), "a GraphQL request", "fields", paths.len())?;
+    let Some(scope) = scope else {
+        return Ok(());
+    };
+    let classes = paths.iter().map(|path| classify_operation(path)).collect();
+    scope
+        .governance()
+        .charge_parts(&scope, Class::Operation, classes)
+}
+
+/// Refuse a request that holds more parts than `max_bundle_entries`.
+fn within_cap(
+    scope: Option<&RequestScope>,
+    whole: &str,
+    parts: &str,
+    count: usize,
+) -> Result<(), RunError> {
+    let most = scope.map_or(DEFAULT_MAX_BUNDLE_ENTRIES, |scope| {
+        scope.governance().config.max_bundle_entries
+    });
+    if most == 0 || count <= most {
+        return Ok(());
+    }
+    Err(RunError::Fhir(refhir_fhir::FhirError::Outcome(json!({
+        "resourceType": "OperationOutcome",
+        "issue": [{
+            "severity": "error",
+            "code": "too-costly",
+            "diagnostics": format!(
+                "{whole} may hold at most {most} {parts}, and this one holds {count}"
+            )
+        }]
+    }))))
 }
 
 /// A write refused because its audit rows could not be kept.
@@ -1501,16 +1528,13 @@ impl Charge {
 }
 
 impl Governance {
-    /// Charge a Bundle's entries: each one to the rate limit at the cost of the request it
-    /// stands for, and each one to the quotas as a request.
+    /// Charge a Bundle's entries.
     fn charge_entries(
         &self,
         scope: &RequestScope,
         entries: &[serde_json::Value],
     ) -> Result<(), RunError> {
-        let mut cost: u64 = 0;
-        let mut writes = false;
-        for entry in entries {
+        let classes = entries.iter().map(|entry| {
             let method = entry
                 .pointer("/request/method")
                 .and_then(serde_json::Value::as_str)
@@ -1519,18 +1543,30 @@ impl Governance {
                 .pointer("/request/url")
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("");
-            let class = entry_class(method, url);
-            writes |= class.is_write();
-            cost += u64::from(self.config.rate_limit.costs.of(class));
-        }
+            entry_class(method, url)
+        });
+        self.charge_parts(scope, Class::Bundle, classes.collect())
+    }
+
+    /// Charge the parts of a request admitted as one of class `paid`: each one to the rate limit
+    /// at the cost of the request it stands for, and each one to the quotas as a request.
+    fn charge_parts(
+        &self,
+        scope: &RequestScope,
+        paid: Class,
+        parts: Vec<Class>,
+    ) -> Result<(), RunError> {
+        let costs = &self.config.rate_limit.costs;
+        let cost: u64 = parts.iter().map(|class| u64::from(costs.of(*class))).sum();
+        let writes = parts.iter().any(|class| class.is_write());
         if writes && self.audit_full() {
             return Err(audit_backlog());
         }
-        let units = entries.len().max(1) as u64;
+        let units = parts.len().max(1) as u64;
         let class = if writes { Class::Bundle } else { Class::Search };
         if self.config.rate_limit.enabled {
             let (rate, burst) = scope.with_identity(|identity| self.limits_for(identity));
-            let paid = u64::from(self.config.rate_limit.costs.of(Class::Bundle));
+            let paid = u64::from(costs.of(paid));
             let owed = u32::try_from(cost.saturating_sub(paid)).unwrap_or(u32::MAX);
             if rate > 0.0 && owed > 0 {
                 self.limiter

@@ -12,6 +12,332 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
 
 ### Added
 
+- **The server refuses requests above a limit instead of running out of memory.** It answers at
+  most `[server] max_requests_in_flight` requests at once (`REFHIR_MAX_REQUESTS_IN_FLIGHT`). The
+  default is 8 for each database connection, so 64 with the default pool. Above the limit, a
+  request gets `503` at once, with `Retry-After: 1` and an `OperationOutcome` (`transient`). The
+  probes are outside the limit, and an open `/sync` or `$websocket` connection does not count. See
+  [Overload](deploy/production.md#overload).
+- **A `batch` or a `transaction` takes a read of one version.** An entry can be
+  `GET [type]/[id]/_history/[vid]`, as FHIR R4 allows, and answers the resource at that version with
+  its `etag`. Before, such an entry was a `400`. It needs what the same request needs by itself: the
+  scope, and the patient that a token is limited to, which is judged on the version and not on the
+  resource as it is now. The audit trail has it as a `vread`.
+- **A `transaction` takes `PATCH` and `HEAD`**, and a `batch` takes `HEAD`. A patch is a
+  `Parameters` of FHIRPath Patch operations or a JSON Patch array. It runs with the `PUT`s, and its
+  result is checked as an update is. A `HEAD` answers the status and the `etag` with no resource.
+- **An entry of a `batch` says its `etag`** when it answers a resource, as an entry of a
+  `transaction` did.
+- **FHIRPath has `join()`**, which makes one string of a collection, as in
+  `name.given.join(' ')`.
+- **`ValueSet/$expand` and `ValueSet/$validate-code` take `valueSetVersion`.** It was ignored. It
+  means the same as `url|version`, and a `url` that names another version is refused.
+
+### Fixed
+
+- **A `transaction` does the same whatever the order of its entries.** It processes `DELETE`, then
+  `POST`, then `PUT` and `PATCH`, then `GET`, then conditional references, as FHIR R4 says, and
+  answers in the order of the request. Before, most entries ran where they were listed. A search
+  listed before a create did not find what it created, a read listed before a conditional update had
+  the old content, and a read listed before a delete answered the resource. See
+  [Interactions](docs/fhir-api.md#interactions).
+- **A conditional reference finds what the same `transaction` writes.** `Patient?identifier=...` can
+  name a Patient that another entry creates or updates, and no longer finds one that an entry deletes.
+  Before, it saw only what was stored before the transaction, so the first was a `412`.
+- **The entries of a `transaction` can refer to each other.** FHIR R4 allows two Observations that
+  each name the other in `hasMember`, or an entry that names itself. With the `strict` reference
+  policy, the entry stored first was refused as naming a resource that does not exist. Now the server
+  stores them all, and then checks and indexes each. A reference inside a `contained` resource can
+  also name an entry that is listed later.
+- **A conditional create that finds a resource says the version of that resource.** In a
+  `transaction`, the `etag` and the `location` of such an entry had the version of the commit, which
+  the resource was never at, or version 0 when the transaction wrote nothing. A client that sent the
+  `etag` as `If-Match` got a `412`.
+- **A `batch` sent over `/sync` with a token takes FHIRPath Patch.** A `PATCH` entry with a
+  `Parameters` was refused, because its URL names another type. Over HTTP it was taken.
+- **A live search no longer keeps showing a resource that has left it.** When a resource left a
+  sorted live search while another write was on its way to storage, the server held the new result
+  back for a moment and could then forget to send it. The client kept the old result until the next
+  change to that search. The same could happen to a resource that was added or changed.
+- **A read in a `transaction` that also writes the resource says the right version.** When the
+  body of the `PUT` had a `meta.versionId`, the `etag` of the read was the version before the write.
+- **A token that may only read can send a batch of reads.** With SMART on, or with
+  `X-Refhir-Access`, `POST /` needed the scope to create every type, whatever the Bundle held. A
+  token with `patient/*.read` got a `403` for a batch of reads that it could send one by one, and
+  one with `system/Patient.cruds` could not send a Bundle of Patients. A batch or a transaction now
+  needs only what its entries need. If the scopes do not allow an entry, the whole Bundle is a
+  `403` that names the entry's method and type, and none of it runs, as over `/sync`. A token that
+  may create every type is let in as before, and a Bundle with no entries still needs that scope.
+  See [Bundles](docs/smart.md#bundles).
+- **A token that may only read can query GraphQL.** `POST /graphql` needed the scope to create every
+  type too, and refused a patient-scoped token whatever its scopes. It now needs what the fields of
+  the request need, each on its own type, and a patient-scoped token reaches its own patient's
+  records. If the scopes do not allow one field, the request is a `403` whose `errors` name it, and
+  none of it runs. This changes one thing for a token that was let in before, one that may create
+  every type but not read them all: a request with a field it may not run answered the others, and
+  is now refused whole. See [GraphQL](docs/smart.md#graphql).
+- **`QuestionnaireResponse/$extract` gives a resource for each entry of a repeating group.** Two
+  entries in a group of medicines with a `definitionExtract` came back as one MedicationStatement
+  with both names in one element, which is not valid FHIR. Now each repetition gives its own
+  resource, filled from that repetition alone, as SDC says. The same holds for `templateExtract`,
+  which took only the first entry, and for the answers to a repeating question that extracts.
+  Groups that extract the same type no longer mix, and a value named for one type is no longer
+  written into a resource of another.
+- **The resources that `$extract` gives can refer to each other.** An id from `extractAllocateId` is
+  now a `urn:uuid:`, so the server resolves it when the Bundle is written. One on the Questionnaire
+  is the same for the whole Bundle, and one on a repeating item is new for each repetition. The
+  `fullUrl` of a `definitionExtract` or a `templateExtract` is read as the FHIRPath string that SDC
+  defines, and before it was ignored. Every entry they give has a `fullUrl` of its own.
+- **`$extract` writes each value as the type of its element.** The answer to a choice question went
+  into a `code` such as `Patient.gender` as a whole Coding, which is not valid FHIR. Now the code is
+  written there, a CodeableConcept where the element is one, and the display where it is a string. An
+  option with no code writes no code. A number becomes a Quantity, a dateTime a date, and an id from
+  `extractAllocateId` a Reference, where the element needs that. A value that has no such form stays
+  as it is.
+- **A `definition` can name a choice element in each way that SDC does.** `Observation.value` and
+  `Observation.value[x]` take the type of the answer, and `Observation.value[x]:valueQuantity.value`
+  is the same as `Observation.valueQuantity.value`. Before, these were written as members with those
+  names.
+- **A group with a `definition` gives a new element for each repetition.** Two entries in a group of
+  names with `Patient.name` could end up in one HumanName, with the given names of both.
+- **The `fixed-value` of a `definitionExtractValue` is written.** It was ignored.
+- **`ifNoneExist`, `ifMatch`, `ifNoneMatch` and `ifModifiedSince` of an extraction go into the entry's
+  `request`**, and the `resourceId` of a `templateExtract` is the id of the resource, which makes the
+  entry a `PUT`. They were ignored, so a form that was sent twice created its patient twice.
+- **Templates are filled as SDC says.** The FHIRPath string of a `templateExtractContext` or a
+  `templateExtractValue` is evaluated, where only an `Expression` was. An element with a context is
+  repeated for each result, or removed when there is none, and what is inside it starts from that
+  result. The value of a primitive replaces the one in the template, and no longer stays in `_text`.
+  All the results of a value are written where the template has an array.
+- **An `include.valueSet` that names a version is that version.** `url|version` in an include or an
+  exclude was read as the version in use, unless its own package held the one named beside it. It is
+  now the version named, from any installed package. When none holds it, the value set cannot be
+  expanded: `$expand` answers `422`, and says which include failed and which versions are installed.
+  **A value set that includes a version you have not installed had an expansion of another version,
+  and has none after the upgrade.** Install that version to get it back. No value set in HL7's R4
+  package or in IPS 2.0.1 is such. A database that stores an expansion of a value set with a
+  versioned include has its expansions made again at the first start, once. The others are stored
+  exactly as they were. See [Terminology](docs/fhir-api.md#terminology).
+- **`:in`, `:not-in`, `:above` and `:below` read a code in its own system.** They also read it as a
+  code of any system. So `:in` found a resource with a code of your own that HL7 happens to use too,
+  `:not-in` did not find it, and `:above` and `:below` placed it in the hierarchy of the system in
+  the query.
+- **A search that carries a warning is answered for a caller with several scopes limited by a
+  search.** It was refused with `400` (`unsupported search parameter name on OperationOutcome`).
+  With `handling=lenient` such a caller got that too.
+- **FHIRPath's `memberOf` reads a `CodeableConcept`.** It answered `false` for every one, so a
+  constraint that asks it of a `CodeableConcept` refused each resource that has one. It is now
+  `true` when any of the codings is in the value set, as R4 defines it.
+- **An include with several conditions lists only the codes that meet all of them.** An include that
+  names a `system` and a `valueSet` listed codes of other systems that the value set holds, and
+  listed the whole system when the value set held no codes. One that names several value sets
+  listed the codes of any of them, where R4 has a code be in all. So `$expand` offered, and
+  `$validate-code` and bindings accepted, codes that are not in the value set. An `exclude` was
+  read in the same way, and removed too much. A value set that relied on one include to join two
+  value sets now needs an include for each. In R4 itself only `action-participant-role` is composed
+  in this way, and it expands only where SNOMED CT is installed. A database that stores an
+  expansion of such a value set has its expansions made again at the first start after the upgrade,
+  once. The ones that do not depend on such a value set are stored exactly as they were, so tenants
+  that share a package go on sharing them. See [Terminology](docs/fhir-api.md#terminology).
+- **An `exclude` of a value set that holds only a sample of a code system is not passed off as
+  complete.** When the value set includes a whole system of which the server holds only a few
+  concepts (`content` is `example`), the exclude removed those few and said nothing of the rest. So
+  `$expand` could list, and `$validate-code` accept, a code that is excluded. Where that leaves a
+  code undecided, the value set is now refused with `422` and the reason `code-system-incomplete`,
+  as an exclude that names the system itself already was. Where nothing of the system is left, it is
+  expanded as before. No value set of R4 is composed in this way. A database that stores the
+  expansion of one that excludes a value set has its expansions made again at the first start after
+  the upgrade, once.
+- **`ValueSet/$validate-code` and `CodeSystem/$validate-code` take a `codeableConcept`.** The
+  documentation said so, and the request was refused with "code is required". The concept is valid
+  when one of its codings is, each judged at its own `version`. When none is, the `message` says why
+  for each. When none is and one cannot be judged, the answer is an `OperationOutcome`, as it is for
+  that `coding` by itself. See [Terminology](docs/fhir-api.md#terminology).
+- **`ConceptMap/$translate` takes a `codeableConcept`, and `CodeSystem/$subsumes` takes `codingA`
+  and `codingB`**, as R4 has them. They were refused with "code is required" and "codeA is
+  required". A concept is translated by each of its codings. Two codings are compared in the
+  version they come with, unless the request names one.
+- **A package keeps every version of a code system it holds.** Two versions of one CodeSystem in a
+  package were stored under the same key, so only the first one read was kept, and a request that
+  named the other was refused. Each is now stored under `url|version`, as one written through the
+  API was. Several versions of a ValueSet in one package are kept as well: a reference that names no
+  version gets the newest. What a server stored before still answers. A version that was lost comes
+  back when a version of the package that this release has not stored yet is installed. On a database
+  that tenants share, the first tenant to install a package after the upgrade stores a new shared
+  copy of it.
+- **A link host sweeps a Postgres schema without waiting for hosts on other schemas.** The lock that
+  lets one copy of the host sweep at a time held for the whole database. A host on another schema of
+  that database then skipped its sweep, and kept the files of expired links. The lock now names the
+  schema.
+- **A benchmark run stops when the server stops.** After a cell with requests that got no answer,
+  `rest`, `sync`, `feed`, and `replay` check the server with hostd and `/readyz`. If it is down, the
+  cell gets a `problem` in `run.json`, and the run stops. Before, every later cell recorded refused
+  connections as results.
+- **A stopped benchmark run keeps its cells.** The harness writes `run.json` after each cell, through
+  a temporary file and a rename. The file says `"unfinished": true` until the last cell.
+- **Benchmark results folders name their setup.** A folder is `<date>-<suite>-<setup>-<commit>`,
+  with the backend when the setup does not name it. `s3.sh results` refuses a key that holds the
+  `run.json` of another run.
+- **The benchmark harness writes a data set's manifests again when an older harness wrote them.**
+  `s3.sh dataset` used the `manifest.json` of the research bucket as it was. A manifest from before
+  quantity searches compared in UCUM units expected 36 matches for one search. The server gives
+  131,516, so `prepare` failed its check after a 1 h 42 min import. Each manifest now has a version
+  that changes when an expected count can change. `s3.sh dataset <scale> --put-manifest` replaces
+  the copy in the bucket. When only the check fails, `prepare` keeps the database, and
+  `prepare --check` checks it again without a new load.
+
+### Changed
+
+- **An expression in `definitionExtractValue` starts from the item it is on**, as SDC says, and not
+  from the whole response. `%resource` is the whole response, in a template too, where it was the
+  item. A form whose expression on an item reads another part of the response must now say so: write
+  `%resource.item.where(linkId='date').answer.value` for `item.where(linkId='date').answer.value`.
+  An expression can also read `%questionnaire` and `%qitem`.
+- **An expression inside a `templateExtractContext` starts from the result of that context**, as SDC
+  says, and not from the item. In a context of `item.where(linkId='phone')`, write `answer.value`
+  for `item.where(linkId='phone').answer.value`, or give the context a `name` and use that.
+- **The templates of one `$extract` make at most 100,000 elements.** One that makes more is refused.
+- **`$extract` gives nothing for an item that has no answer.** A group that extracts gave an empty
+  resource when nobody filled it in, and a value set by an extension on a question was written
+  without its answer. An extraction on the Questionnaire itself always gives a resource, and the
+  values set there are now written.
+- **A request waits at most 5 seconds for a database connection.** The default of
+  `REFHIR_DB_CHECKOUT_TIMEOUT` was 30 seconds. After the wait, the request gets `503` with
+  `Retry-After: 1`.
+- **Work stops when its client goes away.** A request whose client closed the connection stops
+  at its next wait for a database connection, or before its next retry of a conflicting write.
+- **`refhir import` into SQLite keeps its rate as the database grows.** The import holds the
+  search index rows in a file beside the database, `<database>-bulk`, in the order they arrive.
+  At the end, it sorts them and writes them to the index in key order, then removes the file. It
+  moves the rows of an index earlier if the import reads that index. Before, each commit wrote
+  pages all over the index, and a large import was limited by the write IOPS of the disk. During
+  the import, the disk needs room for the held rows, about the size of the index.
+- **`refhir import` into Postgres keeps its rate as the database grows.** The import copies the
+  search index rows to an unlogged table of their own, `indexes_held`, in the order they arrive.
+  At the end, it writes them to the index in key order and drops the table. It moves the rows of
+  an index earlier if the import reads that index. Before, each commit read and wrote pages all
+  over the index, and a large import was limited by the IOPS of the disk.
+- **`CodeSystem/$lookup` of an unknown code answers `404`.** It answered `200` with an
+  `OperationOutcome` as the body, so a client that read only the status took it for a concept. An
+  unknown code system, or a version of one that is not installed, answers `404` too, and the
+  diagnostics list the versions that are installed. Over `/sync` and MCP the operation now fails
+  with `not-found` where it returned the outcome as its value.
+- **`ValueSet/$validate-code` judges a code at the version it comes with.** It ignored the `version`
+  of a `coding`, and used `systemVersion` only to check that the version was installed. A version
+  that the value set does not include now answers `result` false, with a `message` that names the
+  versions it does include. A value set that names no version is read at the version of the code, as
+  R4 has it. A client that sends a `coding` with a version that this server does not hold can now
+  get an `OperationOutcome` where it got `result` true. See [Terminology](docs/fhir-api.md#terminology).
+- **`$validate-code` refuses a request with more than one of `code`, `coding` and
+  `codeableConcept`**, with `400`. R4 allows only one. The `code` was used, and the others were
+  ignored.
+- **`CodeSystem/$validate-code` reads the `system` of a `coding`.** When the request also named the
+  code system, a `coding` from another one was answered as if it were from the one named, so
+  `result` was true for a code that both have. It is now false, with a `message` that names the two.
+- **`CodeSystem/$subsumes` answers `404` for a code, a code system or a version that the server does
+  not hold.** It answered `not-subsumed`, or `equivalent` when the two codes were the same. R4 asks
+  for an error when the relationship cannot be determined.
+- **`ConceptMap/$translate` answers `result` true only when a match is a translation.** It was true
+  as well when the map lists the code only as `disjoint` or `unmatched`. The matches are still
+  listed. A request with both a `code` and a `coding` is refused with `400`, because R4 allows only
+  one.
+- **`$validate` and the check on a write judge a code at the version it comes with**, as
+  `ValueSet/$validate-code` does. The `version` of a `Coding` was ignored. A record coded with an
+  older version of a code system is now valid beside a newer one, where it was refused for a code
+  the newer one dropped. **This can refuse a write that was accepted:** a `Coding` at an installed
+  version that a `required` binding does not include is an error. A version that is not installed
+  refuses nothing that was accepted: it is a warning that the code cannot be checked. `memberOf` in
+  a constraint, and `answerValueSet` in a form, read the `version` too. See
+  [Terminology](docs/fhir-api.md#terminology).
+- **A `CodeableConcept` under a `required` binding needs one coding from the value set**, as R4 has
+  it. Every coding was checked by itself, so a write was refused for a local code beside a standard
+  one. It is now refused only when none of its codings is in the value set. Where one is, nothing is
+  said of the others, under an `extensible` binding too, which gave a warning for each. A coding
+  that cannot be checked refuses nothing. **This can refuse a write that was accepted:** a concept
+  with no code, only `text`, is an error under a `required` binding, because R4 does not take text
+  in place of the code. `Condition.clinicalStatus` is one such element. See
+  [Terminology](docs/fhir-api.md#terminology).
+- **A value set named by `url|version` is that version.** A binding, a constraint and a search lost
+  the version, and a version that the server does not hold was answered by the one in use. Each
+  version that an installed package holds now answers for itself. For one that none holds, `$expand`
+  answers `422`, `ValueSet/$validate-code` a `not-found` `OperationOutcome`, and a search with `:in`
+  or `:not-in` answers `400`. A binding to one gives a warning. HL7's R4 bindings to
+  `v3-NullFlavor|4.0.1` and `v3-EntityNameUseR2|4.0.1` are such, because those value sets give
+  themselves another version, so codes in them are no longer checked.
+- **A search with `:in` or `:not-in` answers `400` when the value set cannot answer it.** With a value
+  set that is not loaded, or that cannot be expanded, `:in` found nothing and `:not-in` found every
+  resource, and neither said so. The `OperationOutcome` now says why. This holds behind a chain or
+  `_has`, in a live query and in a conditional request too. A stored Subscription with such criteria
+  gets `status` `error` at the first start after the upgrade. With `Prefer: handling=lenient` the
+  parameter is left out, and the Bundle says so. See
+  [Search](docs/fhir-api.md#search).
+- **A search with `:not-in` finds only what is known not to be in the value set.** Some value sets
+  list only a sample of a code system, such as HL7's `service-type` and `service-category`. A code of
+  that system that is not in the sample may be in the value set or not. `:not-in` found such a
+  resource, and did not say that it could not tell. It no longer finds it, so a conditional delete
+  or a scope limited by such a search does not reach it either. A search by such a value set, with
+  `:in` too, now has an `OperationOutcome` entry (`search.mode` `outcome`) in its Bundle, with a
+  warning that says what is left out. A client that reads every entry as a match must skip it, as
+  it does with `handling=lenient`. See [Search](docs/fhir-api.md#search).
+- **A search with `:in` or `:not-in` judges a code at the version it comes with**, as
+  `ValueSet/$validate-code` does. It ignored the `version` of a `Coding`. So `:in` did not find a
+  record with a code that a newer version of its system dropped, and found one coded in a version
+  that the value set does not include. A code whose version is not installed is judged as before, as
+  one that comes with none. See [Search](docs/fhir-api.md#search).
+- **`ValueSet/$expand` says which version of its code system each code is from**, in
+  `expansion.contains.version`, and names each version it used in a `version` parameter of
+  `expansion.parameter`. A code that a value set includes in two versions of its system is two
+  entries, where it was one. `CodeSystem/$lookup` returns the `version` its answer is from.
+- **A `transaction` that writes one resource twice is a `400`**, and nothing is written, as FHIR R4
+  says. This holds for any two of `DELETE`, `POST`, `PUT` and `PATCH`, and for the resource that a
+  conditional update or delete finds. Before, the entry that ran last won. Send one entry for each
+  resource. `$submit` still takes Bundles that each `PUT` the same resource.
+- **A `transaction` with a resource that refers to one it deletes is a `400`** with the `strict`
+  reference policy, in any order. Before, it was accepted when the delete was listed last.
+- **The benchmark data sets load with `refhir import` at every scale.** `prepare` in `bench/data`
+  used the import only for scales M and L. It loaded S through the API, which took hours.
+  `--import off` loads through the API.
+
+### Security
+
+- **A Bundle does not tell a patient token which Patients there are.** A batch that read
+  `Patient/[id]` of another patient was a `403` if that Patient existed and a `404` for the entry if
+  not. Both are now a `403`, as they are when the read is sent by itself.
+- **A write refused inside a batch is in the audit trail.** The batch was recorded as answered, and
+  nothing said that the caller had tried a write and was refused it. The entry now leaves a row with
+  its own status, as an entry that reads did.
+- **A `transaction` holds each entry to the patient that its token is limited to, while it runs.** An
+  entry that names a resource by id was checked just before the transaction, and not in it. A resource
+  that moved to another patient between the two could be read, changed or deleted. Now the check is
+  part of the transaction, which is a `403` as a whole when the resource is not the patient's. An id
+  with nothing under it is the same `403`. Before, it was a `404`, or a `405` for a `PUT`, which told
+  it from the id of another patient's resource. A `PUT` can still create a resource where the server
+  allows that.
+- **A `POST` in a `transaction` cannot create a second Patient for a token limited to one.** A token
+  that may create Patients could send its own patient's id in the body, and the server stored a new
+  Patient under another id. Now what a `POST` stores must be the patient's, as for a create sent by
+  itself, or the transaction is a `403`.
+
+## [0.3.0] - 2026-12-30
+
+### Added
+
+- **A read answers `304` for a version the client has.** `GET [type]/[id]`, or a version of it, with
+  an `If-None-Match` that names its version (or `*`) answers `304 Not Modified` with the `ETag` and
+  no body, as FHIR R4's conditional read. `/metadata` says `conditionalRead: not-match`. See
+  [Create only where nothing is](docs/fhir-api.md#create-only-where-nothing-is-if-none-match).
+- **A gateway can say what a connection or a request may do.** `X-Refhir-Access` on the `/sync`
+  upgrade names the SMART scopes the connection is held to for as long as it is open:
+  `system/*.rs` lets it read and refuses every write, entries of `Bundle/batch` and
+  `Bundle/transaction` included, with `forbidden`. It is for a server that runs without SMART behind
+  a gateway that knows its callers. Before, such a server let every connection do everything, and
+  the gateway had to read each message exactly as ReFHIR does to keep a caller from writing. The
+  header can limit types too (`system/Patient.rs`). It holds in the same way for REST, GraphQL, MCP
+  and `$websocket`, and a replica passes it on to the primary. With SMART on it takes away from what
+  the token allows and never adds to it. A value that is not understood, or a header sent twice, is
+  refused with `400`. Without the header nothing changes. Only a gateway that nothing else can go
+  around may be trusted to send it
+  ([Held to what a gateway says](docs/sync-protocol.md#held-to-what-a-gateway-says)).
 - **A gateway in front can prove itself with a token.** With `[server] gateway_tokens` (or
   `REFHIR_GATEWAY_TOKENS`) set, every request to the FHIR listener must carry one of them in the
   `X-Refhir-Gateway-Token` header: REST, `/metadata`, GraphQL, MCP, `/sync`, Subscription WebSockets,
@@ -137,6 +463,9 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
 - **`REFHIR_DB_CHECKOUT_TIMEOUT` and `REFHIR_DB_STATEMENT_TIMEOUT`.** These limit the wait for a
   free database connection (default 30 seconds) and the run time of one Postgres statement
   (default 300 seconds). See [Configuration](docs/configuration.md).
+- **A `_filter` can say `not`.** `Patient?_filter=active eq true and not(phone pr true)` finds the
+  active Patients without a phone. The parentheses are part of the R4 grammar. Before, a filter with
+  `not(…)` was a `400`.
 
 ### Changed
 
@@ -163,6 +492,17 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   gateway. With SMART off, such a host does not start without one of them.
 - **MCP without a token checks `Host`.** A request whose `Host` is not the server's own is refused
   with `403`. To serve `/mcp` without SMART on a domain name, set `public_url`.
+- **A Subscription whose criteria the server cannot search by is refused.** Such a write was accepted
+  with `201`, and the Subscription was never told of anything. Now it is a `400` with the reason the
+  same `GET` is refused with, such as an unknown parameter or a `_filter` over its limits, and
+  nothing is written. A Subscription with the `status` `off` is not checked until it is turned on
+  ([Subscriptions](docs/fhir-api.md#subscriptions)).
+- **Subscription criteria are read as a URL.** A `+` in them is now a space, and `%` with two
+  hexadecimal digits is the character it encodes, as in the same `GET`. Before, both were matched as
+  they were written. **If a Subscription you have stored has a plus or an escape in its criteria,
+  check it**: write a plus as `%2B`, and a percent sign as `%25`. A date with a time zone such as
+  `+01:00` is refused, and one that is stored goes to `error`. In a text or a code there is no error:
+  `Patient?phone=+15550100` now looks for a value that starts with a space, as the `GET` does.
 - **Searches have limits.** A `_filter` is at most 4096 bytes and 32 levels deep. A chain or `_has`
   has at most 4 links. `_offset` is at most 100000. A page includes at most 5000 resources. A
   FHIRPath expression is at most 64 KB and has a work budget. See
@@ -223,6 +563,17 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   server runs these backfills as it starts, before it answers requests. The migration is
   forward-only. Back up the database first, as for any migration
   ([Schema migrations](docs/migrations.md)).
+- **The indexing that follows an upgrade reads each resource type once, in a bounded amount of
+  memory.** Before, the server read every resource of a type again for each job that waited for it,
+  and held all the index keys of the type in memory. Now one pass does the work of all the jobs, and
+  the memory does not grow with the number of resources. A database with many resources of one type
+  is ready sooner after an upgrade. If the server stops half way, the next start continues from there,
+  as before ([The indexing after an upgrade](docs/migrations.md#the-indexing-after-an-upgrade)).
+- **A build of text rows uses a bounded amount of memory.** With `[search] text_rows = true`, a start
+  that builds the rows again held all the text rows of a resource type in memory. Now it compares
+  them 64 MB at a time. It also leaves a row that is correct as it is. Before, it wrote every text
+  row of a resource again when one of them was out of date
+  ([Search](docs/configuration.md#search-search)).
 - **A live sorted search changes only the entries that a commit wrote.** Before, each write that
   touched a live query ran the whole search again. Now the server keeps the last result of a plain
   sorted search whose page holds every match. It searches only the resources that the commits
@@ -264,6 +615,121 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
 
 ### Fixed
 
+- **A stored Subscription that the server cannot match says so.** When a new release or a package made
+  the server refuse the criteria of a Subscription, it stayed `active` and was told of nothing. Now
+  its `status` becomes `error`, and `error` has the reason. The server looks for these when it
+  starts, and when a resource is written that such a Subscription could not be told of. So a
+  Subscription with a `_filter` over the new limits goes to `error` at the upgrade
+  ([Subscriptions](docs/fhir-api.md#subscriptions)).
+- **Encoded Subscription criteria match.** `Patient?_filter=active%20eq%20true` was accepted and never
+  matched, although the same `GET` found the Patients. The same was true of `/Patient?active=true`.
+  The scopes of the token that writes a Subscription were checked for the decoded criteria, and are
+  now checked for exactly what is matched.
+- **A search in a new tenant on Postgres no longer takes minutes.** Until Postgres next counts the rows
+  of a table (`ANALYZE`), a tenant made since the last count is not in its statistics. Postgres then
+  expected it to have no rows, and could read everything the tenant had for each key a search wanted, or
+  a type's whole log for each record that was read. The statements that requests run most now plan for a
+  tenant of the average size, and the one behind a search reads each index once and looks each record up
+  by its id. Tenants that are counted get faster answers too. No setting or stored data changes.
+- **A write with `If-None-Match: *` does not replace a resource that is there.** The header, and a
+  Bundle entry's `request.ifNoneMatch`, were ignored, so a client that asked to create a resource
+  only if nothing had its id wrote over the one that did. Now such a `PUT` answers `412` and writes
+  nothing. In a `transaction` that fails the whole Bundle, and in a `batch` only that entry. A new
+  id, or a deleted one, is created. Of two requests at once for one new id, one gets `201` and the
+  other `412`. An ETag refuses the write when the resource is at that version. `PATCH`, `DELETE`, and
+  `/sync` take it too (`ifNoneMatch`). A value that cannot be read, one sent with `If-Match`, and one
+  on a conditional update or delete are a `400`. See
+  [Create only where nothing is](docs/fhir-api.md#create-only-where-nothing-is-if-none-match).
+- **A replica sends a REST batch that writes to the primary.** It ran the batch itself, and each entry
+  that writes failed with `500` inside a `200`. `/sync` already sent it on. A replica also leaves an
+  `If-Match` in a Bundle or over `/sync` to the primary, and does not judge it on a snapshot that
+  can be behind.
+- **An `If-Match` that cannot be read refuses the write.** One that is not ASCII, and an `ifMatch`
+  that is not a string in a Bundle or over `/sync`, were ignored, so the write went ahead at any
+  version. Now it is a `400`, and nothing is written.
+- **A conditional update or delete with `If-Match` changes only the version it names.** On
+  `PUT [type]?...` and `DELETE [type]?...`, the header, a Bundle entry's `request.ifMatch`, and the
+  `ifMatch` of a `/sync` mutation were ignored, so the write changed what the search found at any
+  version. Now it answers `412` and writes nothing when that resource is at another version. A search
+  that finds none is a `412` as well: an update with `If-Match` creates nothing, and a delete with it
+  is no longer a `404`. See [Interactions](docs/fhir-api.md#interactions).
+- **A create with an `If-None-Exist` that cannot be read is refused.** A header that is not ASCII, and
+  an `ifNoneExist` that is not a string in a `transaction`, were ignored, so the create made a second
+  resource. Now it is a `400`, and nothing is written. So is a conditional create, update or delete
+  with no search in it: it matched every resource of the type, so when there was only one, the create
+  answered with it, the update changed it, and the delete deleted it. See
+  [Interactions](docs/fhir-api.md#interactions).
+- **A conditional write finds a name with an accent.** The search of a conditional create, update or
+  delete, and of a `GET` entry in a `batch`, was not read as UTF-8, so `name=Zo%C3%AB` found nobody,
+  and a create or an update made a second resource.
+- **A conditional update or delete searches for the value that was sent.** The search of
+  `PUT [type]?...` and `DELETE [type]?...` was decoded twice, so a phone number sent as `%2B234...`
+  was searched with a space for its `+` and found nobody, and the update made a second resource. An
+  `&` in a value (`%26`) cut the search in two.
+- **A token in the URL of a conditional update or delete is not kept in the audit trail.** With
+  `?access_token=...`, `PUT [type]?...` and `DELETE [type]?...` took the token for a part of the
+  search: they answered `400`, and the audit trail kept the token with the rest of the search. Now
+  the token is left out of the search, as it is for a `GET`, and the write is made. Tokens kept by
+  such requests before are still in the trail until its rows are deleted: revoke any that can still
+  be used.
+- **A replica refuses an `X-Refhir-Assumptions` header that is not ASCII.** It sent the write to the
+  primary without the header, and the primary wrote it with nothing checked. Now the replica answers
+  `400`, as the primary does.
+- **A token's limits hold over `/sync` whatever the arguments are.** A message whose `args` were not
+  an object, such as `[]` or `null`, ran without the token's scopes. `{Type}/history` then answered
+  with every resource of the type to a token that may read only some of them, by a scope with a
+  query (`user/Observation.rs?category=vital-signs`) or by a Binary's `securityContext`. Now such a
+  message is refused with `forbidden`. A type that the token's scopes do not name was refused before
+  too, and so was a history for a token bound to one patient.
+- **A chain or `_has` needs the scope for every type it reads, wherever the search runs.** With SMART
+  scopes, a search could depend on a type that the token may not search. Now every link of a chain
+  or a `_has` is checked, also in a conditional create, update or delete, in a conditional reference
+  and in a transaction entry, and is a `403` without the scope. A query in a Questionnaire finds
+  nothing without it. The de-identified view checks every link too. See
+  [Search](docs/fhir-api.md#search).
+- **A token limited to one patient stays limited through every link.** The limit now holds for all
+  that a chain, a `_has`, `_include` or `_revinclude` reaches, and in a query in a Questionnaire. See
+  [Search](docs/fhir-api.md#search).
+- **The scope check of a chain with no types stays short.** It follows each type once for each link of
+  the chain, however many links the name has.
+- **The whole name of a `_has` is read.** What came after the fourth part of the name was ignored, so
+  `_has:Encounter:subject:service-provider:Organization.name:exact` was not exact, and a `_has` that
+  leads to another `_has` was a `400`.
+- **A chain with no type works when the parameter and its element have different names.**
+  `Patient?general-practitioner.identifier=urn:x|abc` was a `400` that named AdverseEvent, because
+  the server looked for an element called `general-practitioner`. Now the server takes the types from
+  the `SearchParameter`. A type that does not have the chained parameter is left out, so
+  `Observation?subject.name=ann` works too: it was refused because a Group has no `name`. The search
+  is a `400` only when no type has the parameter, and the message names the types. A chain that leads
+  to more than 2,000 types is also a `400`. Chains that name their type, and `_has`, are unchanged.
+  See [Search](docs/fhir-api.md#search).
+- **A token search that names a system and no code finds every element of that system.**
+  `Practitioner?identifier=http://example.org/licence|` found nothing. Now it finds each Practitioner
+  with an identifier in that system, as R4 says. It works for an `Identifier`, a `Coding`, a
+  `CodeableConcept` and a `ContactPoint`, with `:not`, in a comma list with other values, through a
+  chain and `_has`, and in a live query, a Subscription's criteria and the query of a SMART scope.
+  `Task?owner:identifier=http://example.org/staff|` finds the Tasks whose owner has an identifier in
+  that system. Every `:identifier` search now reads index rows. Before, it read every resource of the
+  type. A write makes one more index row for each system in a token parameter, and up to three for
+  each reference that holds an identifier. **Schema migration 11 (16 in the shared tenant layout)
+  makes the first start after an upgrade add these rows for the resources that are stored.** The
+  server does this as it starts, before it answers requests. The migration is forward-only. Back up
+  the database first ([Schema migrations](docs/migrations.md)). A Tantivy search index is built again
+  ([Search](docs/fhir-api.md#search)).
+- **A token search that names a code and no system (`|[code]`) finds the elements that have no
+  system.** `Practitioner?identifier=|abc` found nothing. Now it finds each Practitioner with an
+  identifier `abc` that has no `system`, as R4 says, and not one whose `abc` is in a system.
+  `Task?owner:identifier=|u1` did the opposite: it found `u1` in any system. Now it finds only an
+  identifier with no system. **A client that wrote `owner:identifier=|u1` to find the value in any
+  system must write `owner:identifier=u1`.** It works wherever `[system]|` does. A conditional create
+  or update with `identifier=|abc` now finds the resource that is there. The index rows do not change.
+  See [Search](docs/fhir-api.md#search).
+- **A search for a phone number finds it however it is written.** `Patient?phone=08031234567` missed a
+  number stored as `0803 123 4567`. A token search on a `ContactPoint` that is dialled (`phone`, `fax`,
+  `pager`, `sms`) now ignores spaces and punctuation, as R4 allows, also in a live query, through a
+  chain and with `:not`. It adds two index rows for each such number, which the same first start adds
+  for the resources that are stored. `RelatedPerson/$match` finds a carer by a number stored with
+  spaces. See [Search](docs/fhir-api.md#search).
 - **A full tenant refuses writes over `/sync` too.** A tenant over its `storage_bytes` limit refused
   REST writes with `507`, but took every write a `/sync` socket sent. Now such a mutation fails with
   a `too-costly` outcome, also on a socket that was open before. Reads and deletes go on. See
@@ -308,6 +774,41 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   comparisons of such quantities gave wrong answers. With canonical quantity search (above), a
   search in `mg/dL` also found values in `g/L` that are smaller. A database indexed by an earlier
   build of this release holds wrong quantity keys: build it again.
+- **`and` and `or` in a `_filter` are read left to right.** `and` was read before `or`, and R4 gives
+  neither precedence. So `active eq true or active eq false and active pr false` is
+  `(active eq true or active eq false) and active pr false`, which matches nothing, and no longer
+  finds the active Patients. **The answer of a filter that mixes `and` and `or` without parentheses
+  changes** when an `and` comes after an `or`. That holds for a search, a Subscription's criteria
+  and a live query: add parentheses to keep the old answer. Parentheses group as before.
+- **`pr` in a `_filter` answers the right way round.** `RelatedPerson?_filter=phone pr true` found the
+  people without a phone, and `phone pr false` those with one. Now `pr true` finds the resources that
+  have a value and `pr false` those that have none, as R4 says. **The answer to every `pr` changes**, so
+  a search, a Subscription's criteria or a live query that was written the wrong way round to get the
+  right answer must swap `true` and `false`. `pr TRUE` is read too, since R4 says that case does not
+  matter in a filter's values. `:missing` was right and is as before.
+- **`near:missing` finds the places without a position.** `Location?near:missing=true` found every
+  Location, and `near:missing=false` found none. Now `true` finds those without a position and `false`
+  those with one. `near pr` in a `_filter`, which asks the opposite, had the same fault. A position
+  without both a latitude and a longitude counts as none, as no `near` search can find it. The same is
+  fixed for a composite parameter of your own whose first component is a number or a quantity.
+- **A composite parameter that begins with a number or a quantity finds its matches.** A search by a
+  composite `SearchParameter` of your own, such as `quantity-code=gt5$72514-3`, found nothing when its
+  first component was a number or a quantity: it read index rows that are never written. It now checks
+  each resource instead. No re-index is needed. No R4 parameter is like this.
+- **A composite parameter in a package can be made of another package's parameters.** A package with a
+  composite `SearchParameter` whose components are parameters of R4, such as
+  `Observation-value-quantity` and `clinical-code`, installed without an error. A search by it then
+  answered `unsupported search parameter`, and installing the package again did not help. Now the
+  search works once both packages are installed, whichever came first. A database that has such a
+  parameter builds its index the next time the server starts, before it answers requests. A composite
+  that you write as a resource worked before, and does not change.
+- **A package's search parameter on `DomainResource` or `Resource` is searched.** A package that holds
+  such a `SearchParameter` and no resource types of its own installed without an error, and a search by
+  it answered `unsupported search parameter` on every type. Now it is searched on each type that is
+  installed, whichever package came first. A type that already has a parameter by that code keeps its
+  own. A database that has such a package builds the indexes the next time the server starts, before it
+  answers requests. A new version of the package builds them again. A parameter that you write as a
+  resource worked before, and does not change.
 - **`component-value-quantity` finds a blood pressure.** On an `Observation` with two or more
   components, the search found nothing. The expression `Observation.component.value as Quantity`
   failed on more than one value. A search expression now applies `as` to each value. This also
@@ -359,6 +860,47 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   (8 patients, 7,224 Observations), it decodes 476 of the 24,378.
 - **A chain compares the type of a reference, not only its id.** A chain that found `Patient/1` also
   matched a reference to `Group/1`. Now it matches `Patient/1` only.
+- **A Subscription's `$websocket` needs the scope for every type its criteria reach.** Opening one is
+  a `403` unless the token may search, without a query limit, the type of the criteria and the types
+  behind each `_has` and chain, as for a token that writes the Subscription. See
+  [Subscriptions](docs/fhir-api.md#subscriptions).
+- **An element with an extension and no value exists.** FHIR writes such an element only as its `_name`
+  member, for example a phone number whose `_system` holds a `data-absent-reason`. FHIRPath took it for
+  absent, so an invariant that asks for the element refused the resource: `cpt-2` for that phone
+  number, `ext-1` for an extension with only `_valueString`. Now `exists()`, `count()`, `children()`
+  and `descendants()` find it, `hasValue()` is false, and an operator that needs its value gets
+  nothing. This holds for choice elements (`_valueString`) and for `null` in an array too. The
+  extensions of any primitive are also read as a member (`birthDate.extension`), and `dom-3` accepts a
+  contained resource that only such an extension refers to. Two things follow:
+  - A rule that compares an element if it exists is not met by one with no value: `tim-4`, `tim-5` and
+    `ras-2` now refuse a duration, a period or a probability that has only an extension.
+  - A search treats the element as missing, as before. One parameter reads it differently: a Patient
+    whose `_deceasedBoolean` or `_deceasedDateTime` has no value was found by `deceased=false`, and now
+    by `deceased:missing=true`. The first start after an upgrade corrects the index entry of a Patient
+    stored before, as schema migration 11 indexes it again.
+- **A quoted value in a GraphQL query is read whole.** The arguments of a field ended at the first
+  `)`, also inside quotes. So `{ PatientList(name: "Ann (Bee)") { id } }` searched for `Ann (Bee` and
+  returned whole resources, and a mutation whose `resource` held a `)` was a `400`. Now a `)`, a
+  brace, a comma or an escaped quote inside a quoted value reaches the search or the write as it is.
+  The escapes of a GraphQL string are read (`\"`, `\\`, `\n`, `\u00e9`), so a resource can be sent as
+  one, and arguments need no comma between them. A query with a quoted value or a parenthesis that is
+  not closed was answered as something else, and is now a `400`. Values in single quotes and values
+  with no quotes are read as before.
+- **GraphQL queries read their `variables`.** They were ignored, so `PatientList(name: $name)`
+  searched for the text `$name` and found nothing. Now a variable is the value the request sends for
+  it, or its default. One that is `null` or left out leaves its argument out, as GraphQL says, so
+  declare it `String!` where the search must not run without it: a request without a value for such a
+  variable is a `400`, as is a variable the query does not declare. A resource can be sent as the JSON
+  object it is.
+- **A GraphQL request answers every field it asks for.** Only the first field was answered, and the
+  rest were left out without a word: a mutation with two writes made one. Now each field is answered
+  under its name, or its alias (`old: PatientList(active: false)`), and mutations run in order. A field
+  that fails is `null` beside the others, with an entry in `errors` whose `path` names it, and what the
+  others wrote stays written: use a transaction Bundle where it must be all or nothing. When every
+  field fails, the status is the failure's, as for one field. A request that cannot be read as a whole
+  is a `400` that runs nothing: an argument that is missing, two fields with one name, a directive on a
+  field, or several operations with no `operationName`. The fields are capped by `max_bundle_entries`
+  and count against the rate limit and the quotas as the entries of a batch do.
 
 ### Security
 
@@ -1873,7 +2415,8 @@ The first release. Everything below is new.
   Docker Compose cluster behind HAProxy, and an Inferno profile for SMART conformance runs.
 - `refhir --version`.
 
-[Unreleased]: https://github.com/hai-hq/refhir/compare/v0.2.1...HEAD
+[Unreleased]: https://github.com/hai-hq/refhir/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/hai-hq/refhir/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/hai-hq/refhir/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/hai-hq/refhir/compare/v0.1.2...v0.2.0
 [0.1.2]: https://github.com/hai-hq/refhir/compare/v0.1.1...v0.1.2

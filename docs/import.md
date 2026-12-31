@@ -41,7 +41,7 @@ not build them when it starts ([Configuration](configuration.md)).
 | `--batch n` | The number of resources in one commit | 10000 |
 | `--jobs n` | The number of files that are read and parsed at the same time | The number of cores, at most 8 |
 
-The import writes its progress to standard error every 5 seconds. At the end it writes the total
+The import writes its progress to standard error every 5 seconds. At the end, it writes the total
 number of resources and the rate to standard output.
 
 ## Rules
@@ -110,7 +110,8 @@ An import that stops before its end cannot continue from where it stopped. To lo
 1. Correct the cause, for example the bad input.
 2. Run the same `refhir import` command again.
 
-The new run removes every row that the stopped import wrote. Then it loads all the files again.
+The new run removes every row that the stopped import wrote, the `<database>-bulk` file on
+SQLite, and the `indexes_held` table on Postgres. Then it loads all the files again.
 Objects that the stopped import sent to the store stay there. The sweep deletes them after
 `sweep_grace`.
 While an unfinished import is in the database, the server does not start. It shows this message:
@@ -123,9 +124,15 @@ file.
 ## Speed
 
 - On Postgres, the import writes each commit with `COPY` and does not wait for the log to reach
-  the disk at each commit. At the end it runs `ANALYZE` on the document and index tables.
+  the disk at each commit. At the end, it runs `ANALYZE` on the document and index tables.
 - On Postgres, a role that row-level security binds cannot use `COPY`. That role writes with
   `INSERT` statements.
-- On SQLite, the import turns off `synchronous` and uses a larger page cache. At the end it
+- On SQLite, the import turns off `synchronous` and uses a larger page cache. At the end, it
   restores the settings and checkpoints the log.
+- On SQLite, the import keeps the search index rows in a file beside the database,
+  `<database>-bulk`. At the end, it sorts the rows, writes them to the index in key order, and
+  removes the file. The disk needs free space for this file, about the size of the index.
+- On Postgres, the import keeps the search index rows in an unlogged table, `indexes_held`, or
+  `indexes_held_<tenant>` for a tenant. At the end, it writes the rows to the index in key order
+  and drops the table. The database needs free space for this table, about the size of the index.
 - The commits run one after another on one thread. Other threads read and parse the files.

@@ -130,6 +130,10 @@ pub struct ServerConfig {
     pub events: crate::feed::EventsConfig,
     /// Where searches are answered (`[search]`).
     pub search: crate::search::SearchConfig,
+    /// The most requests answered at once; above it a request gets `503` with `Retry-After`.
+    /// The probes are outside it, and a websocket counts only until its upgrade is answered.
+    /// `None` has no limit.
+    pub request_limit: Option<crate::RequestLimit>,
     /// How a test holds Subscription delivery back, and knows when it is done.
     #[cfg(test)]
     pub(crate) delivery: crate::jobs::DeliveryProbe,
@@ -206,6 +210,7 @@ impl Default for ServerConfig {
             smart_trust: None,
             events: crate::feed::EventsConfig::default(),
             search: crate::search::SearchConfig::default(),
+            request_limit: None,
             #[cfg(test)]
             delivery: Default::default(),
         }
@@ -603,9 +608,9 @@ pub fn tenant_app(
     let delivery_health = state.delivery_health.clone();
     let public_url = state.public_url.clone();
     let trust = state.trust.clone();
-    // Outermost first: cors, the legacy request line (silent once governance logs instead),
-    // governance's scope, authentication, the caller's own limits, and then what a replica does
-    // with a request it cannot serve. The limits come before that, so that a request is turned
+    // Outermost first: cors, the legacy request line (silent once governance logs instead), the
+    // limit on requests in flight, governance's scope, authentication, the caller's own limits,
+    // and then what a replica does with a request it cannot serve. The limits come before that, so that a request is turned
     // away before a replica buffers its body to forward it or waits for a snapshot.
     let router = router
         // Innermost, so it covers each handler and nothing that only forwards a request.
@@ -628,7 +633,17 @@ pub fn tenant_app(
         .layer(middleware::from_fn_with_state(
             state.clone(),
             crate::governance::govern,
-        ))
+        ));
+    // Outside everything that authenticates, meters or reads the body, so that a request above
+    // the limit costs next to nothing. Inside CORS, so that a browser can read the 503.
+    let router = match config.request_limit.clone() {
+        Some(limit) => router.layer(middleware::from_fn_with_state(
+            limit,
+            crate::overload::limit,
+        )),
+        None => router,
+    };
+    let router = router
         .layer(middleware::from_fn_with_state(state.clone(), request_log))
         .layer(middleware::from_fn_with_state(state.clone(), cors))
         // After every layer, on purpose: `layer` wraps only the routes added before it, so the
@@ -814,15 +829,7 @@ async fn execute_write(
             "X-Refhir-Assumptions is sent once, with every assumption in its array".into(),
         )));
     }
-    // A replica hands a write it cannot commit to the primary with its headers, and a header that
-    // is not ASCII cannot be sent on. Taken here, it would reach the primary without its
-    // assumptions and commit unchecked; refused here, it is refused wherever it lands.
-    if value.to_str().is_err() {
-        return Err(RunError::Fhir(FhirError::Invalid(
-            "X-Refhir-Assumptions must be ASCII: write other characters as JSON escapes, such as \\u00e9"
-                .into(),
-        )));
-    }
+    assumptions_are_ascii(headers)?;
     let assumptions: Value = serde_json::from_slice(value.as_bytes()).map_err(|err| {
         RunError::Fhir(FhirError::Invalid(format!(
             "X-Refhir-Assumptions must be a JSON array: {err}"
@@ -841,6 +848,20 @@ async fn execute_write(
         app.config.max_assumptions,
     )
     .await
+}
+
+/// Refuses an [`ASSUMPTIONS_HEADER`] that is not ASCII. A replica hands a write to the primary with
+/// its headers, and such a header cannot be sent on: the write would reach the primary without its
+/// assumptions and commit unchecked. Refused by every process, it is refused wherever it lands.
+pub(crate) fn assumptions_are_ascii(headers: &HeaderMap) -> Result<(), RunError> {
+    let mut values = headers.get_all(ASSUMPTIONS_HEADER).iter();
+    if values.all(|value| value.to_str().is_ok()) {
+        return Ok(());
+    }
+    Err(RunError::Fhir(FhirError::Invalid(
+        "X-Refhir-Assumptions must be ASCII: write other characters as JSON escapes, such as \\u00e9"
+            .into(),
+    )))
 }
 
 /// The operation at `path`, as the engine answers it.
@@ -872,6 +893,7 @@ async fn run_engine(
     // The pseudonym key is the server's; see `crate::view`.
     crate::view::stamp(&mut args);
     let charge = crate::governance::admit_operation(path, &args)?;
+    let heads = refhir_fhir::head_entries(path, &args);
     // Whoever is running this is attributed in the audit trail by what the engine reports it
     // did, not by what the request said it would.
     let mut audit = crate::governance::begin_audit(path, &args);
@@ -885,7 +907,7 @@ async fn run_engine(
     let store = store.clone();
     let path = path.to_string();
     let raw = RAW_BODY.try_with(Arc::clone).ok();
-    let outcome = match tokio::task::spawn_blocking(move || {
+    let outcome = match crate::overload::blocking(move || {
         let commit = || refhir_fhir::commit_operation(store.as_ref(), &db, &catalog, &path, &args);
         let run = || match &raw {
             Some(raw) => refhir_fhir::with_raw_binary(raw.clone(), commit),
@@ -930,7 +952,11 @@ async fn run_engine(
         audit.finish(&outcome);
     }
     charge.settle(&outcome);
-    outcome
+    // The audit has read whose the resources were, which a HEAD does not answer.
+    outcome.map(|mut result| {
+        refhir_fhir::drop_bodies(&mut result.value, &heads);
+        result
+    })
 }
 
 async fn metadata(State(app): State<AppState>, headers: HeaderMap) -> Response {
@@ -1265,27 +1291,24 @@ async fn smart_guard(
             Err(response) => return response,
         }
     };
-    let record = match &resolved {
-        crate::auth::Caller::Known { record, .. } => record.clone(),
-        crate::auth::Caller::Refused(why) if path == "/mcp" => {
-            return crate::mcp::unauthorized(
-                &app,
-                request.headers(),
-                crate::auth::unauthorized(why),
-            );
+    let scopes = match resolved.scopes() {
+        Ok(Some(scopes)) => Arc::new(scopes.to_vec()),
+        Ok(None) => return crate::auth::unauthorized("a bearer token is required"),
+        Err(refusal) if path == "/mcp" => {
+            return crate::mcp::unauthorized(&app, request.headers(), refusal);
         }
-        crate::auth::Caller::Refused(why) => return crate::auth::unauthorized(why),
-        crate::auth::Caller::Open => {
-            return crate::auth::unauthorized("a bearer token is required")
-        }
+        Err(refusal) => return refusal,
     };
     // A caller refused for want of scope is still known, and the refusal is attributed to them.
-    if let Some(scope) = crate::governance::current() {
-        scope.set_identity(crate::auth::identity_of(&record));
+    // One that only a gateway vouches for has no identity.
+    if let (Some(scope), crate::auth::Caller::Known { record, .. }) =
+        (crate::governance::current(), &resolved)
+    {
+        scope.set_identity(crate::auth::identity_of(record));
     }
     let caller = Arc::new(crate::auth::RequestCaller::new(resolved));
     if path == "/sync" || path == "/mcp" {
-        match crate::auth::open_sync_session_for(&app, caller.caller.clone()) {
+        match crate::auth::open_sync_session_for(&app, request.headers(), caller.caller.clone()) {
             Ok(session) => {
                 request.extensions_mut().insert(session);
             }
@@ -1299,28 +1322,45 @@ async fn smart_guard(
             .await;
     }
     let resource = fhir_type_from_path(&path);
-    if let Some(response) =
+    let mut bundle = None;
+    // The path of a GraphQL request says nothing of what it does, so its handler judges each
+    // field before any runs, as an operation over `/sync` is judged, by the session put here.
+    let by_fields = method == "POST" && path == "/graphql";
+    if by_fields {
+        match crate::auth::open_sync_session_for(&app, request.headers(), caller.caller.clone()) {
+            Ok(session) => {
+                request.extensions_mut().insert(session);
+            }
+            Err(response) => return response,
+        }
+    } else if let Some(refusal) =
         crate::auth::check_caller(&app, &caller.caller, &method, &resource, &path)
     {
-        return response;
+        // The path of a Bundle says nothing of what it does, so it is not refused by that alone.
+        if method != "POST" || path != "/" {
+            return refusal;
+        }
+        match bundle_within_scopes(&app, &scopes, refusal, &mut request).await {
+            Ok(body) => bundle = Some(body),
+            Err(refusal) => return refusal,
+        }
     }
     // What is not answered by the engine is not de-identified, so a token held to that view may
     // not ask for it.
-    if crate::view::is_deidentified(&record.scopes) {
+    if crate::view::is_deidentified(&scopes) {
         if let Some(why) = crate::view::refused_path(&path) {
             return forbidden_response(&format!(
                 "this token is limited to the de-identified view, and {why}"
             ));
         }
     }
-    if let Some(patient) = caller.patient.clone() {
+    if let Some(patient) = caller.patient.clone().filter(|_| !by_fields) {
         if let Some(response) =
-            reject_patient_http(&app, &patient, &method, &path, &mut request).await
+            reject_patient_http(&app, &patient, &method, &path, bundle, &mut request).await
         {
             return response;
         }
     }
-    let scopes = Arc::new(record.scopes.clone());
     crate::auth::REQUEST_CALLER
         .scope(
             caller,
@@ -1329,14 +1369,67 @@ async fn smart_guard(
         .await
 }
 
+/// Judge what was sent to `POST /` by its entries, as `/sync` judges a Bundle, for a caller whose
+/// scopes do not let them create every type. The body comes back parsed, when each of its entries
+/// may run; the engine checks each again as it runs it. What has no entries to be judged by, as a
+/// batch or a transaction has, gets the `refusal` its path was given.
+async fn bundle_within_scopes(
+    app: &AppState,
+    scopes: &[String],
+    refusal: Response,
+    request: &mut Request<Body>,
+) -> Result<Value, Response> {
+    admit_before_reading(app, "POST", "/").await?;
+    let Some(body) = buffered_body(app, request).await? else {
+        return Err(refusal);
+    };
+    let entries = body.get("entry").and_then(Value::as_array);
+    let kind = match body.get("type").and_then(Value::as_str) {
+        Some(kind @ ("batch" | "transaction"))
+            if body["resourceType"] == "Bundle"
+                && entries.is_some_and(|entries| !entries.is_empty()) =>
+        {
+            kind
+        }
+        _ => return Err(refusal),
+    };
+    let update_create = app.catalog.read().expect("catalog").update_create();
+    match crate::auth::authorize_bundle(scopes, update_create, &body) {
+        Ok(()) => Ok(body),
+        Err(reason) => {
+            // Recorded as a refusal over `/sync` is, with the entry that was refused.
+            if let Some(scope) = crate::governance::current() {
+                let path = format!("Bundle/{kind}");
+                crate::governance::audit_denied(&scope, &path, &Value::Null, 403, &reason);
+            }
+            Err(forbidden_response(&reason))
+        }
+    }
+}
+
+/// Apply the caller's limits before the guard reads and parses a body: a refusal must not cost the
+/// work it is meant to spare. The limiting layer does not charge the request again.
+async fn admit_before_reading(app: &AppState, method: &str, path: &str) -> Result<(), Response> {
+    let Some(scope) = crate::governance::current() else {
+        return Ok(());
+    };
+    let class = crate::governance::classify(method, path);
+    app.governance
+        .admit_once(&scope, class)
+        .await
+        .map_err(|rejection| rejection.into_response())
+}
+
 /// Refuse what a patient-scoped token may not send. The engine holds every resource the request
 /// reads or writes to the patient; this refuses the request shapes that reach across patients, and
-/// checks the entries of a Bundle, which a transaction runs outside the engine's checks.
+/// checks the entries of a Bundle, which a transaction runs outside the engine's checks. `sent` is
+/// the Bundle, where the guard has read it already.
 async fn reject_patient_http(
     app: &AppState,
     patient: &str,
     method: &str,
     path: &str,
+    sent: Option<Value>,
     request: &mut Request<Body>,
 ) -> Option<Response> {
     let if_none_exist = request.headers().contains_key("if-none-exist");
@@ -1347,18 +1440,18 @@ async fn reject_patient_http(
     if !bundle {
         return None;
     }
-    // The body is read and parsed below, so the caller's limits come first: a refusal must not
-    // cost the work it is meant to spare.
-    if let Some(scope) = crate::governance::current() {
-        let class = crate::governance::classify(method, path);
-        if let Err(rejection) = app.governance.admit_once(&scope, class).await {
-            return Some(rejection.into_response());
+    let body = match sent {
+        Some(body) => body,
+        None => {
+            if let Err(refusal) = admit_before_reading(app, method, path).await {
+                return Some(refusal);
+            }
+            match buffered_body(app, request).await {
+                Ok(Some(body)) => body,
+                Ok(None) => return Some(forbidden_response("request body is required")),
+                Err(response) => return Some(response),
+            }
         }
-    }
-    let body = match buffered_body(app, request).await {
-        Ok(Some(body)) => body,
-        Ok(None) => return Some(forbidden_response("request body is required")),
-        Err(response) => return Some(response),
     };
     let operation = if body.get("type").and_then(Value::as_str) == Some("batch") {
         "Bundle/batch"
@@ -1586,6 +1679,7 @@ async fn sync_ws(
             .map(|base| sync::Upstream {
                 url: crate::cluster::sync_url(base),
                 bearer: crate::auth::resolve_token(&headers, query.as_deref()),
+                access: headers.get(crate::auth::ACCESS_HEADER).cloned(),
                 tenant: app.config.tenant.clone(),
                 gateway_tokens: app.config.gateway_tokens.clone(),
                 max_message: app.config.max_request_bytes,
@@ -1676,10 +1770,11 @@ async fn create(
         Err(response) => return response,
     };
     let raw = raw.then_some(&body);
-    let if_none_exist = headers
-        .get("if-none-exist")
-        .and_then(|value| value.to_str().ok());
-    let (path, mut args) = if let Some(query) = if_none_exist {
+    let condition = match if_none_exist(&headers) {
+        Ok(condition) => condition,
+        Err(err) => return error_response(err),
+    };
+    let (path, mut args) = if let Some(query) = condition {
         (
             format!("{resource_type}/conditional-create"),
             json!({"resource": resource, "ifNoneExist": query}),
@@ -2154,7 +2249,7 @@ async fn read(
     if let Some(objects) = &app.config.objects {
         if wants_binary_content(&resource_type, &headers, &params) {
             let path = format!("{resource_type}/read");
-            return binary_file(&app, objects, &path, json!({"id": id})).await;
+            return binary_file(&app, objects, &path, json!({"id": id}), &headers).await;
         }
     }
     match execute(
@@ -2166,6 +2261,7 @@ async fn read(
     )
     .await
     {
+        Ok(result) if caller_has(&headers, &result.value) => not_modified(&result.value),
         Ok(result) if wants_binary_content(&resource_type, &headers, &params) => {
             binary_content(result.value)
         }
@@ -2177,6 +2273,99 @@ async fn read(
         ),
         Err(err) => error_response(err),
     }
+}
+
+/// Whether the `If-None-Match` of a read names the version of `resource` it found, or any (`*`).
+/// The read has run, so whoever may not read the resource is refused before this. A tag that is
+/// not a version of this server's is one the resource does not have, and the read is answered.
+fn caller_has(headers: &HeaderMap, resource: &Value) -> bool {
+    let Some(version) = resource.pointer("/meta/versionId").and_then(Value::as_str) else {
+        return false;
+    };
+    headers
+        .get_all(header::IF_NONE_MATCH)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|tags| tags.split(','))
+        .map(str::trim)
+        .any(|tag| {
+            let opaque = tag.strip_prefix("W/").unwrap_or(tag);
+            tag == "*" || opaque.trim_matches('"') == version
+        })
+}
+
+/// The answer to a conditional read of a version the caller has: `304`, its `ETag`, and no body.
+fn not_modified(resource: &Value) -> Response {
+    let mut response = StatusCode::NOT_MODIFIED.into_response();
+    if let Some(etag) = version_etag(resource) {
+        response.headers_mut().insert(header::ETAG, etag);
+    }
+    response
+}
+
+/// The `ETag` of a resource: its `meta.versionId`, as FHIR has it.
+fn version_etag(resource: &Value) -> Option<header::HeaderValue> {
+    let version = resource.pointer("/meta/versionId")?.as_str()?;
+    format!("W/\"{version}\"").parse().ok()
+}
+
+/// Puts the `If-Match` and `If-None-Match` of a request that writes on its arguments, where the
+/// engine checks them in the write's own transaction.
+fn stamp_preconditions(headers: &HeaderMap, args: &mut Value) -> Result<(), RunError> {
+    if let Some(tag) = if_match(headers)? {
+        args["ifMatch"] = json!(tag);
+    }
+    if let Some(tags) = none_match(headers)? {
+        args["ifNoneMatch"] = json!(tags);
+    }
+    Ok(())
+}
+
+/// The `If-Match` of a request that writes. One that cannot be read is refused, not left out:
+/// without it, the write would go over a version the client has not seen.
+pub(crate) fn if_match(headers: &HeaderMap) -> Result<Option<&str>, RunError> {
+    headers
+        .get(header::IF_MATCH)
+        .map(|value| value.to_str())
+        .transpose()
+        .map_err(|_| {
+            RunError::Fhir(FhirError::Invalid(
+                "invalid If-Match: it is the ETag of a version, such as W/\"3\"".into(),
+            ))
+        })
+}
+
+/// The `If-None-Exist` of a create. One that cannot be read is refused, not left out: without it,
+/// the create would make a second of what the client asked to have once. So is one sent twice, of
+/// which a replica would send the primary only the last.
+pub(crate) fn if_none_exist(headers: &HeaderMap) -> Result<Option<&str>, RunError> {
+    let mut values = headers.get_all("if-none-exist").iter();
+    let first = values.next().map(|value| value.to_str()).transpose();
+    match (first, values.next()) {
+        (Ok(query), None) => Ok(query),
+        _ => Err(RunError::Fhir(FhirError::Invalid(
+            "invalid If-None-Exist: it is sent once, and is a search with characters that are not \
+             ASCII percent-encoded, such as name=Zo%C3%AB"
+                .into(),
+        ))),
+    }
+}
+
+/// The `If-None-Match` of a request that writes, sent once or more (a list, RFC 9110 section 5.3).
+/// One that cannot be read is refused, not left out: without it, the write would go over what the
+/// client asked to have kept.
+pub(crate) fn none_match(headers: &HeaderMap) -> Result<Option<String>, RunError> {
+    let tags = headers
+        .get_all(header::IF_NONE_MATCH)
+        .iter()
+        .map(|value| value.to_str())
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| {
+            RunError::Fhir(FhirError::Invalid(
+                "invalid If-None-Match: it is * or the ETags of versions, such as W/\"3\"".into(),
+            ))
+        })?;
+    Ok((!tags.is_empty()).then(|| tags.join(", ")))
 }
 
 async fn update(
@@ -2199,11 +2388,8 @@ async fn update(
     };
     let raw = raw.then_some(&body);
     let mut args = json!({"id": id, "resource": resource});
-    if let Some(tag) = headers
-        .get(header::IF_MATCH)
-        .and_then(|value| value.to_str().ok())
-    {
-        args["ifMatch"] = json!(tag);
+    if let Err(err) = stamp_preconditions(&headers, &mut args) {
+        return error_response(err);
     }
     stamp_sdc(&app, &headers, &mut args);
     let path = format!("{resource_type}/update");
@@ -2233,11 +2419,8 @@ async fn remove(
     uri: axum::http::Uri,
 ) -> Response {
     let mut args = json!({"id": id});
-    if let Some(tag) = headers
-        .get(header::IF_MATCH)
-        .and_then(|value| value.to_str().ok())
-    {
-        args["ifMatch"] = json!(tag);
+    if let Err(err) = stamp_preconditions(&headers, &mut args) {
+        return error_response(err);
     }
     match execute_write(
         &app,
@@ -2380,7 +2563,7 @@ async fn vread(
         if wants_binary_content(&resource_type, &headers, &params) {
             let path = format!("{resource_type}/vread");
             let args = json!({"id": id, "versionId": vid});
-            return binary_file(&app, objects, &path, args).await;
+            return binary_file(&app, objects, &path, args, &headers).await;
         }
     }
     match execute(
@@ -2392,6 +2575,7 @@ async fn vread(
     )
     .await
     {
+        Ok(result) if caller_has(&headers, &result.value) => not_modified(&result.value),
         Ok(result) if wants_binary_content(&resource_type, &headers, &params) => {
             binary_content(result.value)
         }
@@ -2449,10 +2633,20 @@ async fn system_history(
     run_read(&app, "system/history", Value::Object(query_object(params))).await
 }
 
+/// The search of a conditional update or delete, as it was sent: the engine decodes it. A token in
+/// the URL says who asks and is no part of it, and what is searched for is kept in the audit trail.
+fn conditional_search(uri: &axum::http::Uri) -> String {
+    uri.query()
+        .unwrap_or("")
+        .split('&')
+        .filter(|pair| pair.split('=').next() != Some("access_token"))
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
 async fn conditional_update(
     State(app): State<AppState>,
     Path(resource_type): Path<String>,
-    Query(params): Query<Vec<(String, String)>>,
     headers: HeaderMap,
     uri: axum::http::Uri,
     body: Bytes,
@@ -2467,17 +2661,17 @@ async fn conditional_update(
         Ok(value) => value,
         Err(response) => return response,
     };
-    let query = search_object(params)
-        .iter()
-        .map(|(key, value)| format!("{key}={}", value.as_str().unwrap_or("")))
-        .collect::<Vec<_>>()
-        .join("&");
+    let query = conditional_search(&uri);
+    let mut args = json!({"resource": resource, "query": query});
+    if let Err(err) = stamp_preconditions(&headers, &mut args) {
+        return error_response(err);
+    }
     match execute_write(
         &app,
         &headers,
         uri.query(),
         &format!("{resource_type}/conditional-update"),
-        json!({"resource": resource, "query": query}),
+        args,
     )
     .await
     {
@@ -2496,21 +2690,20 @@ async fn conditional_update(
 async fn conditional_delete(
     State(app): State<AppState>,
     Path(resource_type): Path<String>,
-    Query(params): Query<Vec<(String, String)>>,
     headers: HeaderMap,
     uri: axum::http::Uri,
 ) -> Response {
-    let query = search_object(params)
-        .iter()
-        .map(|(key, value)| format!("{key}={}", value.as_str().unwrap_or("")))
-        .collect::<Vec<_>>()
-        .join("&");
+    let query = conditional_search(&uri);
+    let mut args = json!({"query": query});
+    if let Err(err) = stamp_preconditions(&headers, &mut args) {
+        return error_response(err);
+    }
     match execute_write(
         &app,
         &headers,
         uri.query(),
         &format!("{resource_type}/conditional-delete"),
-        json!({"query": query}),
+        args,
     )
     .await
     {
@@ -2531,11 +2724,8 @@ async fn patch_op(
         Err(response) => return response,
     };
     let mut args = json!({"id": id, "patch": patch});
-    if let Some(tag) = headers
-        .get(header::IF_MATCH)
-        .and_then(|value| value.to_str().ok())
-    {
-        args["ifMatch"] = json!(tag);
+    if let Err(err) = stamp_preconditions(&headers, &mut args) {
+        return error_response(err);
     }
     match execute_write(
         &app,
@@ -2609,21 +2799,14 @@ async fn subscription_socket(
                 "a token limited to one patient cannot listen to a Subscription",
             );
         }
-        let criteria_type = criteria
-            .split('?')
-            .next()
-            .unwrap_or("")
-            .trim_start_matches('/');
-        if !criteria_type.is_empty() {
-            let scopes = crate::auth::token_scopes(&app, &headers, query).unwrap_or_default();
-            let whole = scopes.iter().any(|scope| {
-                !scope.contains('?') && refhir_fhir::scope_allows(scope, criteria_type, "search")
-            });
-            if !whole {
-                return forbidden_response(&format!(
-                    "scope does not allow search of all {criteria_type}, which this Subscription sends"
-                ));
-            }
+        let scopes = crate::auth::token_scopes(&app, &headers, query).unwrap_or_default();
+        let allowed = refhir_fhir::criteria_within_scopes(
+            &app.catalog.read().expect("catalog"),
+            &scopes,
+            &criteria,
+        );
+        if let Err(err) = allowed {
+            return error_response(RunError::Fhir(err));
         }
         session = match crate::auth::open_sync_session(&app, &headers, query) {
             Ok(session) => Some(session),
@@ -3211,7 +3394,7 @@ async fn run_blocking_with<T: Send + 'static>(
 ) -> Result<T, Response> {
     // A task-local does not cross into a blocking thread, so the scope goes along with the work.
     let scope = crate::governance::current();
-    tokio::task::spawn_blocking(move || crate::governance::in_blocking(scope, work))
+    crate::overload::blocking(move || crate::governance::in_blocking(scope, work))
         .await
         .map_err(|_| {
             (
@@ -3244,8 +3427,19 @@ async fn oauth_style() -> Response {
     crate::auth::style()
 }
 
-async fn graphql_route(State(app): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
-    crate::graphql::handle(&app, &headers, &body).await
+async fn graphql_route(
+    State(app): State<AppState>,
+    session: Option<axum::Extension<crate::auth::SyncSession>>,
+    headers: HeaderMap,
+    uri: axum::http::Uri,
+    body: Bytes,
+) -> Response {
+    let session = session.map(|axum::Extension(session)| session);
+    // The guard gives one to every request that is held to scopes.
+    if session.is_none() && crate::auth::enforced(&app, &headers, uri.query()) {
+        return crate::auth::unauthorized("a bearer token is required");
+    }
+    crate::graphql::handle(&app, &headers, session.as_ref(), &body).await
 }
 
 async fn export_system(
@@ -3687,6 +3881,7 @@ async fn binary_file(
     objects: &Arc<refhir_fhir::Objects>,
     path: &str,
     args: Value,
+    headers: &HeaderMap,
 ) -> Response {
     let read = execute_reading(
         &app.db,
@@ -3698,6 +3893,7 @@ async fn binary_file(
     )
     .await;
     let value = match read {
+        Ok(result) if caller_has(headers, &result.value) => return not_modified(&result.value),
         Ok(result) => result.value,
         Err(err) => return error_response(err),
     };
@@ -3771,11 +3967,7 @@ fn binary_response(value: &Value, body: axum::body::Body) -> Response {
         );
     }
     headers.insert(header::CONTENT_TYPE, content_type);
-    if let Some(etag) = value
-        .pointer("/meta/versionId")
-        .and_then(Value::as_str)
-        .and_then(|version| format!("W/\"{version}\"").parse().ok())
-    {
+    if let Some(etag) = version_etag(value) {
         headers.insert(header::ETAG, etag);
     }
     if let Some(context) = value
@@ -3845,16 +4037,13 @@ fn resource_response(
     location: Option<String>,
     xml: bool,
 ) -> Response {
-    let etag = value
-        .pointer("/meta/versionId")
-        .and_then(|item| item.as_str())
-        .map(|version| format!("W/\"{version}\""));
+    let etag = version_etag(&value);
     let mut response = render(status, value, xml);
     let headers = response.headers_mut();
     if let Some(location) = location.and_then(|value| value.parse().ok()) {
         headers.insert(header::LOCATION, location);
     }
-    if let Some(etag) = etag.and_then(|value| value.parse().ok()) {
+    if let Some(etag) = etag {
         headers.insert(header::ETAG, etag);
     }
     response

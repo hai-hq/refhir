@@ -150,8 +150,19 @@ async fn settle(
     }
 }
 
-fn drain(receiver: &mut tokio::sync::mpsc::UnboundedReceiver<Invalidation>) -> Vec<Timestamp> {
+/// What a live query was told, up to the commit at `last`: a replica tells its live queries of a
+/// commit just after the commit becomes visible.
+async fn told_up_to(
+    receiver: &mut tokio::sync::mpsc::UnboundedReceiver<Invalidation>,
+    last: Timestamp,
+) -> Vec<Timestamp> {
     let mut seen = Vec::new();
+    while seen.last() < Some(&last) {
+        let event = tokio::time::timeout(Duration::from_secs(10), receiver.recv())
+            .await
+            .unwrap_or_else(|_| panic!("never told of {last}: {seen:?}"));
+        seen.push(event.expect("the subscription is open").write_ts);
+    }
     while let Ok(event) = receiver.try_recv() {
         seen.push(event.write_ts);
     }
@@ -183,7 +194,10 @@ async fn a_replica_applies_notes_from_the_socket_without_reading_the_log() {
         }
     }
     replica.reach(last).await;
-    assert_eq!(drain(&mut watched), expected);
+    assert_eq!(
+        told_up_to(&mut watched, *expected.last().unwrap()).await,
+        expected
+    );
     assert_eq!(
         replica.db.stats().log_reads,
         before,
@@ -285,7 +299,10 @@ async fn a_replica_reads_the_log_while_the_stream_is_away_and_misses_nothing_acr
         expected.push(primary.put("a", body));
     }
     replica.reach(*expected.last().unwrap()).await;
-    assert_eq!(drain(&mut watched), expected);
+    assert_eq!(
+        told_up_to(&mut watched, *expected.last().unwrap()).await,
+        expected
+    );
     let status = replica.db.commit_stream_status().unwrap();
     assert!(
         status["source"]["connection"]["connects"].as_u64() >= Some(2),

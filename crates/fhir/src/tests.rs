@@ -11,6 +11,7 @@ use serde_json::{json, Value};
 use refhir_sdc::Chart;
 use refhir_validate::{TermAnswer, Terminology};
 
+use crate::backfill::run_backfills;
 use crate::catalog::{Catalog, ReferencePolicy};
 use crate::conform::{commit_operation, repair_conformance};
 use crate::error::FhirError;
@@ -19,8 +20,8 @@ use crate::npm::{install_package, install_with, PackageFetcher};
 use crate::package::{
     cards_dir, collect_superseded, cross_version_dir, expression_clash_dir, extension_copies_dir,
     extra_dir, finish_install, install_package_dir, ips_package, minir4_dir, newer_terminology_dir,
-    publish, r4_dir, r4_examples_dir, run_backfills, sdc_dir, stage_package_deferred,
-    stage_package_dir, version_clash_dir,
+    publish, r4_dir, r4_examples_dir, sdc_dir, stage_package_deferred, stage_package_dir,
+    version_clash_dir,
 };
 use crate::run::{run, RunError};
 
@@ -74,21 +75,31 @@ fn unprocessable<T: std::fmt::Debug>(result: Result<T, RunError>) -> Value {
 }
 
 mod assumptions;
+mod backfills;
 mod basis;
+mod bundle_circles;
 mod bundle_if_match;
+mod bundle_order;
+mod bundle_patch;
+mod bundle_patient;
 mod bundle_reads;
+mod bundle_versions;
 mod cached_rows;
+mod chains;
 mod composite_search;
 mod criteria;
 mod date_search;
 mod driving_index;
 mod history_pages;
+mod if_none_match;
 mod ingest_work;
+mod no_value;
 mod page_reads;
 mod quantity_units;
 mod reference_reads;
 mod search_caps;
 mod specialized_unions;
+mod token_systems;
 mod total_count;
 
 fn patient(id: &str, active: bool, family: &str) -> Value {
@@ -436,7 +447,7 @@ fn transaction_bundle_is_one_commit() {
 }
 
 /// R4 lets a transaction name a resource by a search (`Patient?identifier=...`). It stands for the
-/// one resource the search finds among what was stored before.
+/// one resource the search finds. (`bundle_order` has what it finds of the transaction's own.)
 #[test]
 fn a_transaction_resolves_conditional_references() {
     let db = ready();
@@ -474,7 +485,7 @@ fn a_transaction_resolves_conditional_references() {
     let count = || apply(&db, "Observation/search", json!({}))["total"].clone();
     assert_eq!(count(), 2);
 
-    // No match, several matches, a match that only this transaction makes: nothing is stored.
+    // No match, or several: nothing is stored.
     let creates = json!({
         "request": {"method": "POST", "url": "Patient"},
         "resource": patient("new", true, "Cam")
@@ -482,7 +493,6 @@ fn a_transaction_resolves_conditional_references() {
     for (reference, matched) in [
         ("Patient?identifier=http://hospital.example|none", "0"),
         ("Patient?name=Bea", "2"),
-        ("Patient?name=Cam", "0"),
     ] {
         let err = run_op(
             &db,
@@ -2895,7 +2905,10 @@ fn write_terms_package(dir: &std::path::Path) {
             "group": [{
                 "source": "http://example.org/animals",
                 "target": "http://example.org/dst",
-                "element": [{"code": "dog", "target": [{"code": "canine", "equivalence": "equivalent"}]}]
+                "element": [
+                    {"code": "dog", "target": [{"code": "canine", "equivalence": "equivalent"}]},
+                    {"code": "mammal", "target": [{"code": "plant", "equivalence": "disjoint"}]}
+                ]
             }]
         }"#,
     )
@@ -2960,6 +2973,44 @@ fn terminology_operations_read_the_installed_expansion() {
         json!({"url": "http://example.org/animals", "code": "fish"}),
     );
     assert_eq!(invalid["parameter"][0]["valueBoolean"], false);
+    // A concept is valid by one of its codings, and `text` is not a code.
+    let (dog, fish) = (
+        json!({"system": "http://example.org/animals", "code": "dog", "display": "Dog"}),
+        json!({"system": "http://example.org/animals", "code": "fish"}),
+    );
+    for (operation, url) in [
+        ("ValueSet/$validate-code", "http://example.org/pets"),
+        ("CodeSystem/$validate-code", "http://example.org/animals"),
+    ] {
+        for (concept, valid) in [
+            (json!({"coding": [fish, dog]}), true),
+            (json!({"coding": [fish, {"display": "Dog"}]}), false),
+            (json!({"text": "Dog"}), false),
+        ] {
+            let args = json!({"url": url, "codeableConcept": concept});
+            let checked = apply(&harness, operation, args);
+            assert_eq!(checked["parameter"][0]["valueBoolean"], valid, "{checked}");
+            let says_why = checked["parameter"][1]["name"] == "message";
+            assert_eq!(says_why, !valid, "{checked}");
+        }
+        // R4 takes one of the three, and what describes a `code` does not describe a concept.
+        let concept = json!({"coding": [dog]});
+        for args in [
+            json!({"url": url, "code": "dog", "codeableConcept": concept}),
+            json!({"url": url, "coding": dog, "codeableConcept": concept}),
+            json!({"url": url, "code": "dog", "coding": dog}),
+            json!({"url": url, "display": "Dog", "codeableConcept": concept}),
+            json!({"url": url, "codeableConcept": "dog"}),
+            json!({"url": url, "codeableConcept": {"coding": dog}}),
+            json!({"url": url}),
+        ] {
+            let refused = run_op(&harness, operation, &args).map(|result| result.value);
+            assert!(
+                matches!(refused, Err(RunError::Fhir(FhirError::Invalid(_)))),
+                "{operation} {args}: {refused:?}"
+            );
+        }
+    }
 
     let looked = apply(
         &harness,
@@ -2988,6 +3039,113 @@ fn terminology_operations_read_the_installed_expansion() {
         translated["parameter"][1]["part"][1]["valueCoding"]["code"],
         "canine"
     );
+    // A concept is translated by each of its codings, and says each match once. R4 has the result
+    // true only for a match that is one: a map may say that two codes have nothing in common.
+    let animal = |code: &str| json!({"system": "http://example.org/animals", "code": code});
+    let elsewhere = json!({"system": "http://example.org/plants", "code": "dog"});
+    let found = |equivalence: &str, code: &str| {
+        json!({"name": "match", "part": [
+            {"name": "equivalence", "valueCode": equivalence},
+            {"name": "concept",
+             "valueCoding": {"system": "http://example.org/dst", "code": code}}
+        ]})
+    };
+    let (canine, plant) = (found("equivalent", "canine"), found("disjoint", "plant"));
+    for (codings, result, matches) in [
+        (json!([animal("dog")]), true, vec![&canine]),
+        (json!([animal("mammal")]), false, vec![&plant]),
+        (
+            json!([elsewhere, animal("mammal"), animal("dog"), animal("dog")]),
+            true,
+            vec![&plant, &canine],
+        ),
+        (json!([elsewhere, {"code": "dog"}]), false, vec![]),
+    ] {
+        let concept = json!({"coding": codings, "text": "Dog"});
+        let answer = apply(
+            &harness,
+            "ConceptMap/$translate",
+            json!({"resourceType": "Parameters", "parameter": [
+                {"name": "url", "valueUri": "http://example.org/map"},
+                {"name": "codeableConcept", "valueCodeableConcept": concept}
+            ]}),
+        );
+        let mut expected = vec![json!({"name": "result", "valueBoolean": result})];
+        expected.extend(matches.into_iter().cloned());
+        assert_eq!(answer["parameter"], json!(expected), "{concept}");
+    }
+    let only_text = apply(
+        &harness,
+        "ConceptMap/$translate",
+        json!({"url": "http://example.org/map", "codeableConcept": {"text": "Dog"}}),
+    );
+    assert_eq!(only_text["parameter"][0]["valueBoolean"], false);
+    assert_eq!(only_text["parameter"][1]["name"], "message");
+    for args in [
+        json!({"code": "dog", "system": "http://example.org/animals", "coding": animal("dog")}),
+        json!({"coding": animal("dog"), "codeableConcept": {"coding": [animal("dog")]}}),
+        json!({"system": "http://example.org/animals",
+               "codeableConcept": {"coding": [animal("dog")]}}),
+        json!({"coding": {"code": "dog"}}),
+        json!({}),
+    ] {
+        let refused = run_op(&harness, "ConceptMap/$translate", &args).map(|result| result.value);
+        assert!(
+            matches!(refused, Err(RunError::Fhir(FhirError::Invalid(_)))),
+            "{args}: {refused:?}"
+        );
+    }
+
+    // Each of the two codes that `$subsumes` compares is a code or a coding. What it cannot tell is
+    // an error, as R4 has it, and not "not-subsumed".
+    let compare = |mut args: Value| {
+        args["system"] = json!("http://example.org/animals");
+        match run_op(&harness, "CodeSystem/$subsumes", &args) {
+            Ok(answer) => Ok(answer.value["parameter"][0]["valueCode"]
+                .as_str()
+                .unwrap()
+                .to_string()),
+            Err(RunError::Fhir(why)) => Err(why),
+            Err(other) => panic!("{args}: {other:?}"),
+        }
+    };
+    let (mammal, dog, fish) = (animal("mammal"), animal("dog"), animal("fish"));
+    for (args, outcome) in [
+        (json!({"codingA": mammal, "codingB": dog}), "subsumes"),
+        (json!({"codingA": dog, "codingB": mammal}), "subsumed-by"),
+        (json!({"codeA": "dog", "codingB": dog}), "equivalent"),
+    ] {
+        assert_eq!(compare(args.clone()).unwrap(), outcome, "{args}");
+    }
+    let mut unheld = dog.clone();
+    unheld["version"] = json!("9");
+    for args in [
+        json!({"codingA": fish, "codingB": dog}),
+        json!({"codingA": mammal, "codingB": unheld}),
+        json!({"codeA": "fish", "codeB": "fish"}),
+    ] {
+        let refused = compare(args.clone());
+        assert!(
+            matches!(refused, Err(FhirError::NotFound(_))),
+            "{args}: {refused:?}"
+        );
+    }
+    let refused = compare(json!({"codingA": mammal, "codingB": elsewhere}));
+    assert!(
+        matches!(refused, Err(FhirError::Unsupported(_))),
+        "{refused:?}"
+    );
+    for args in [
+        json!({"codeA": "mammal", "codingA": mammal, "codingB": dog}),
+        json!({"codingA": mammal}),
+        json!({"codingA": {"display": "Mammal"}, "codingB": dog}),
+    ] {
+        let refused = compare(args.clone());
+        assert!(
+            matches!(refused, Err(FhirError::Invalid(_))),
+            "{args}: {refused:?}"
+        );
+    }
     let unsupported = run_op(
         &harness,
         "Patient/$expand",
@@ -4093,6 +4251,27 @@ fn patch_conditional_history_batch_and_urn_references() {
     .unwrap();
     assert_eq!(again.status, 200);
     assert_eq!(again.value["id"], "p1");
+    // Without a search it can read, a conditional write neither makes a resource nor hands back,
+    // changes, or deletes the only one there is.
+    for (op, given) in [
+        ("conditional-create", json!({})),
+        ("conditional-create", json!({"ifNoneExist": 3})),
+        ("conditional-create", json!({"ifNoneExist": "&"})),
+        ("conditional-create", json!({"ifNoneExist": "name=Ann%E9"})),
+        ("conditional-update", json!({})),
+        ("conditional-delete", json!({"query": 3})),
+    ] {
+        let mut args = given.clone();
+        args["resource"] = patient("p1", false, "Changed");
+        let refused = run_op(&harness, &format!("Patient/{op}"), &args);
+        assert!(
+            matches!(refused, Err(RunError::Fhir(FhirError::Invalid(_)))),
+            "{op} {given}"
+        );
+    }
+    let all = apply(&harness, "Patient/search", json!({}));
+    assert_eq!(all["total"], 1);
+    assert_eq!(all["entry"][0]["resource"]["name"][0]["family"], "Ann");
 
     apply(
         &harness,
@@ -4908,6 +5087,353 @@ fn sdc_resolves_versioned_canonicals_and_extracts_repeating_elements() {
     assert_eq!(found["total"], 1, "{found}");
 }
 
+/// SDC definition-based `$extract` on the R4 definitions: a repeating group with a
+/// `definitionExtract` gives a resource for each entry, filled from that entry alone, and all of
+/// them refer to the Patient of the page through an id allocated at the root. The Bundle can be
+/// written as it is.
+#[test]
+fn sdc_extracts_a_resource_for_each_entry_of_a_repeating_group() {
+    let harness = empty();
+    install_package_dir(&harness.store, &harness.db, &harness.catalog, r4_dir()).unwrap();
+    install_package_dir(&harness.store, &harness.db, &harness.catalog, sdc_dir()).unwrap();
+    let url = "https://forms.example.org/Questionnaire/paper-page";
+    let sdc = |name: &str| {
+        format!("http://hl7.org/fhir/uv/sdc/StructureDefinition/sdc-questionnaire-{name}")
+    };
+    let element = |path: &str| {
+        let type_name = path.split('.').next().unwrap();
+        format!("http://hl7.org/fhir/StructureDefinition/{type_name}#{path}")
+    };
+    let extracts = |type_name: &str| {
+        json!({"url": sdc("definitionExtract"), "extension": [
+            {"url": "definition",
+             "valueCanonical": format!("http://hl7.org/fhir/StructureDefinition/{type_name}")}
+        ]})
+    };
+    let sets = |path: &str, expression: &str| {
+        json!({"url": sdc("definitionExtractValue"), "extension": [
+            {"url": "definition", "valueUri": element(path)},
+            {"url": "expression",
+             "valueExpression": {"language": "text/fhirpath", "expression": expression}}
+        ]})
+    };
+    let mut patient = extracts("Patient");
+    patient["extension"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"url": "fullUrl", "valueString": "%patientId"}));
+    let page_date = "%resource.item.where(linkId='page-date').answer.value";
+    apply(
+        &harness,
+        "Questionnaire/create",
+        json!({"resource": {
+            "resourceType": "Questionnaire",
+            "url": url,
+            "status": "active",
+            "extension": [{"url": sdc("extractAllocateId"), "valueString": "patientId"}],
+            "item": [
+                {"linkId": "page-date", "type": "date"},
+                {"linkId": "who", "type": "group", "extension": [patient], "item": [
+                    {"linkId": "family", "type": "string", "definition": element("Patient.name.family")}
+                ]},
+                {"linkId": "medicines", "type": "group", "repeats": true,
+                 "extension": [
+                     extracts("MedicationStatement"),
+                     sets("MedicationStatement.status", "'active'"),
+                     sets("MedicationStatement.subject.reference", "%patientId"),
+                     sets("MedicationStatement.dateAsserted", page_date),
+                     sets("MedicationStatement.note.text",
+                          "item.where(linkId='medicine').answer.value & ' as written'")
+                 ],
+                 "item": [{"linkId": "medicine", "type": "string",
+                           "definition": element("MedicationStatement.medicationCodeableConcept.text")}]},
+                {"linkId": "readings", "type": "group", "repeats": true,
+                 "extension": [
+                     extracts("Observation"),
+                     sets("Observation.status", "'final'"),
+                     sets("Observation.subject.reference", "%patientId"),
+                     sets("Observation.valueQuantity.unit", "'kg'")
+                 ],
+                 "item": [
+                     {"linkId": "what", "type": "string", "definition": element("Observation.code.text")},
+                     {"linkId": "value", "type": "decimal",
+                      "definition": element("Observation.valueQuantity.value")}
+                 ]}
+            ]
+        }}),
+    );
+    let medicine = |name: &str| {
+        json!({"linkId": "medicines", "item": [
+            {"linkId": "medicine", "answer": [{"valueString": name}]}
+        ]})
+    };
+    let reading = |what: &str, value: f64| {
+        json!({"linkId": "readings", "item": [
+            {"linkId": "what", "answer": [{"valueString": what}]},
+            {"linkId": "value", "answer": [{"valueDecimal": value}]}
+        ]})
+    };
+    let extracted = apply(
+        &harness,
+        "QuestionnaireResponse/$extract",
+        json!({"resource": {
+            "resourceType": "QuestionnaireResponse",
+            "questionnaire": url,
+            "status": "completed",
+            "item": [
+                {"linkId": "page-date", "answer": [{"valueDate": "2026-11-05"}]},
+                {"linkId": "who", "item": [
+                    {"linkId": "family", "answer": [{"valueString": "Lovelace"}]}
+                ]},
+                medicine("Ferrous sulfate"),
+                medicine("Amlodipine"),
+                reading("Weight at booking", 64.0),
+                reading("Weight today", 66.5)
+            ]
+        }}),
+    );
+    let entries = extracted["entry"].as_array().unwrap();
+    let patient = entries[0]["fullUrl"].as_str().unwrap();
+    assert!(patient.starts_with("urn:uuid:"), "{extracted}");
+    let resources: Vec<Value> = entries
+        .iter()
+        .map(|entry| entry["resource"].clone())
+        .collect();
+    let statement = |name: &str| {
+        json!({"resourceType": "MedicationStatement", "status": "active",
+               "medicationCodeableConcept": {"text": name},
+               "subject": {"reference": patient}, "dateAsserted": "2026-11-05",
+               "note": [{"text": format!("{name} as written")}]})
+    };
+    let observation = |what: &str, value: f64| {
+        json!({"resourceType": "Observation", "status": "final", "code": {"text": what},
+               "subject": {"reference": patient}, "valueQuantity": {"value": value, "unit": "kg"}})
+    };
+    assert_eq!(
+        resources,
+        [
+            json!({"resourceType": "Patient", "name": [{"family": "Lovelace"}]}),
+            statement("Ferrous sulfate"),
+            statement("Amlodipine"),
+            observation("Weight at booking", 64.0),
+            observation("Weight today", 66.5),
+        ]
+    );
+    let full_urls: std::collections::BTreeSet<&str> = entries
+        .iter()
+        .map(|entry| entry["fullUrl"].as_str().unwrap())
+        .collect();
+    assert_eq!(full_urls.len(), entries.len(), "{extracted}");
+
+    let written = apply(
+        &harness,
+        "Bundle/transaction",
+        json!({"resource": extracted}),
+    );
+    let location = written["entry"][0]["response"]["location"]
+        .as_str()
+        .expect("location");
+    let patient = location.split("/_history").next().unwrap();
+    for type_name in ["MedicationStatement", "Observation"] {
+        let found = apply(
+            &harness,
+            &format!("{type_name}/search"),
+            json!({"subject": patient}),
+        );
+        assert_eq!(found["total"], 2, "{type_name}: {found}");
+    }
+}
+
+/// What `$extract` writes is what R4 has for the element: a code for a chosen option, one HumanName
+/// for each entry of a group, the typed member of a choice element, and a template filled in. The
+/// Bundle is written twice, and `ifNoneExist` keeps the second from adding the patient again.
+#[test]
+fn sdc_extracts_elements_as_r4_types_them() {
+    let harness = empty();
+    install_package_dir(&harness.store, &harness.db, &harness.catalog, r4_dir()).unwrap();
+    install_package_dir(&harness.store, &harness.db, &harness.catalog, sdc_dir()).unwrap();
+    let url = "https://forms.example.org/Questionnaire/booking";
+    let sdc = |name: &str| {
+        format!("http://hl7.org/fhir/uv/sdc/StructureDefinition/sdc-questionnaire-{name}")
+    };
+    let element = |path: &str| {
+        let type_name = path.split('.').next().unwrap();
+        format!("http://hl7.org/fhir/StructureDefinition/{type_name}#{path}")
+    };
+    let value = |path: &str, part: Value| {
+        json!({"url": sdc("definitionExtractValue"),
+               "extension": [{"url": "definition", "valueUri": element(path)}, part]})
+    };
+    let fixed = |path: &str, key: &str, fixed: Value| {
+        value(path, json!({"url": "fixed-value", key: fixed}))
+    };
+    let sets = |path: &str, expression: &str| {
+        value(
+            path,
+            json!({"url": "expression",
+                   "valueExpression": {"language": "text/fhirpath", "expression": expression}}),
+        )
+    };
+    let from = |expression: &str| json!({"extension": [{"url": sdc("templateExtractValue"), "valueString": expression}]});
+    apply(
+        &harness,
+        "Questionnaire/create",
+        json!({"resource": {
+            "resourceType": "Questionnaire",
+            "url": url,
+            "status": "active",
+            "contained": [{
+                "resourceType": "Condition",
+                "id": "complaint",
+                "code": {"_text": from("item.where(linkId='complaint').answer.value")},
+                "subject": {"_reference": from("%patientId")},
+                "recordedDate": "1900-01-01",
+                "_recordedDate": from("%resource.authored"),
+                "note": [{
+                    "extension": [{"url": sdc("templateExtractContext"),
+                                   "valueString": "item.where(linkId='remark')"}],
+                    "_text": from("answer.value")
+                }]
+            }],
+            "extension": [{"url": sdc("extractAllocateId"), "valueString": "patientId"}],
+            "item": [
+                {"linkId": "who", "type": "group",
+                 "extension": [{"url": sdc("definitionExtract"), "extension": [
+                     {"url": "definition",
+                      "valueCanonical": "http://hl7.org/fhir/StructureDefinition/Patient"},
+                     {"url": "fullUrl", "valueString": "%patientId"},
+                     {"url": "ifNoneExist", "valueString":
+                      "'identifier=http://example.org/hospital|' & item.where(linkId='number').answer.value"}
+                 ]}],
+                 "item": [
+                    {"linkId": "number", "type": "string",
+                     "definition": element("Patient.identifier.value"),
+                     "extension": [fixed("Patient.identifier.system", "valueUri",
+                                         json!("http://example.org/hospital"))]},
+                    {"linkId": "name", "type": "group", "repeats": true,
+                     "definition": element("Patient.name"),
+                     "extension": [sets("Patient.name.text",
+                         "item.where(linkId='given' or linkId='family').answer.value.join(' ')")],
+                     "item": [
+                        {"linkId": "given", "type": "string", "repeats": true,
+                         "definition": element("Patient.name.given")},
+                        {"linkId": "family", "type": "string",
+                         "definition": element("Patient.name.family")}
+                     ]},
+                    {"linkId": "gender", "type": "choice", "definition": element("Patient.gender")},
+                    {"linkId": "kind", "type": "choice", "definition": element("Patient.telecom.system")},
+                    {"linkId": "phone", "type": "string", "definition": element("Patient.telecom.value")},
+                    {"linkId": "kin-gender", "type": "choice",
+                     "definition": element("Patient.contact.gender")},
+                    {"linkId": "kin", "type": "string", "definition": element("Patient.contact.name.text")}
+                 ]},
+                {"linkId": "weight", "type": "decimal",
+                 "definition": element("Observation.value[x]:valueQuantity.value"),
+                 "extension": [
+                    {"url": sdc("definitionExtract"), "extension": [
+                        {"url": "definition",
+                         "valueCanonical": "http://hl7.org/fhir/StructureDefinition/Observation"}
+                    ]},
+                    fixed("Observation.status", "valueCode", json!("final")),
+                    fixed("Observation.code", "valueCodeableConcept", json!({"text": "Weight"})),
+                    fixed("Observation.value[x]:valueQuantity.unit", "valueString", json!("kg")),
+                    sets("Observation.subject", "%patientId"),
+                    sets("Observation.effective", "%resource.authored")
+                 ]},
+                {"linkId": "problem", "type": "group", "repeats": true,
+                 "extension": [{"url": sdc("templateExtract"), "extension": [
+                     {"url": "template", "valueReference": {"reference": "#complaint"}}
+                 ]}],
+                 "item": [{"linkId": "complaint", "type": "string"},
+                          {"linkId": "remark", "type": "string"}]}
+            ]
+        }}),
+    );
+    let answer = |link_id: &str, values: Value| json!({"linkId": link_id, "answer": values});
+    let coded = |link_id: &str, system: &str, code: &str| {
+        let system = format!("http://hl7.org/fhir/{system}");
+        answer(
+            link_id,
+            json!([{"valueCoding": {"system": system, "code": code, "display": "As printed"}}]),
+        )
+    };
+    let response = json!({"resource": {
+        "resourceType": "QuestionnaireResponse",
+        "questionnaire": url,
+        "status": "completed",
+        "authored": "2026-12-30T10:00:00Z",
+        "item": [
+            {"linkId": "who", "item": [
+                answer("number", json!([{"valueString": "H1"}])),
+                {"linkId": "name", "item": [
+                    answer("given", json!([{"valueString": "Ada"}, {"valueString": "Augusta"}])),
+                    answer("family", json!([{"valueString": "Lovelace"}]))
+                ]},
+                {"linkId": "name", "item": [answer("given", json!([{"valueString": "Ada"}]))]},
+                coded("gender", "administrative-gender", "female"),
+                coded("kind", "contact-point-system", "phone"),
+                answer("phone", json!([{"valueString": "555"}])),
+                coded("kin-gender", "administrative-gender", "male"),
+                answer("kin", json!([{"valueString": "William King"}]))
+            ]},
+            answer("weight", json!([{"valueDecimal": 64.5}])),
+            {"linkId": "problem", "item": [
+                answer("complaint", json!([{"valueString": "Headache"}])),
+                answer("remark", json!([{"valueString": "since Monday"}]))
+            ]},
+            {"linkId": "problem", "item": [answer("complaint", json!([{"valueString": "Cough"}]))]}
+        ]
+    }});
+    let extracted = apply(&harness, "QuestionnaireResponse/$extract", response.clone());
+    let patient = extracted["entry"][0]["fullUrl"].as_str().unwrap();
+    let resources: Vec<&Value> = extracted["entry"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| &entry["resource"])
+        .collect();
+    assert_eq!(
+        resources,
+        [
+            &json!({"resourceType": "Patient",
+                    "identifier": [{"system": "http://example.org/hospital", "value": "H1"}],
+                    "name": [
+                        {"text": "Ada Augusta Lovelace", "given": ["Ada", "Augusta"], "family": "Lovelace"},
+                        {"text": "Ada", "given": ["Ada"]}
+                    ],
+                    "gender": "female",
+                    "telecom": [{"system": "phone", "value": "555"}],
+                    "contact": [{"gender": "male", "name": {"text": "William King"}}]}),
+            &json!({"resourceType": "Observation", "status": "final", "code": {"text": "Weight"},
+                    "subject": {"reference": patient}, "effectiveDateTime": "2026-12-30T10:00:00Z",
+                    "valueQuantity": {"value": 64.5, "unit": "kg"}}),
+            &json!({"resourceType": "Condition", "code": {"text": "Headache"},
+                    "subject": {"reference": patient}, "recordedDate": "2026-12-30T10:00:00Z",
+                    "note": [{"text": "since Monday"}]}),
+            &json!({"resourceType": "Condition", "code": {"text": "Cough"},
+                    "subject": {"reference": patient}, "recordedDate": "2026-12-30T10:00:00Z"}),
+        ]
+    );
+    apply(
+        &harness,
+        "Bundle/transaction",
+        json!({"resource": extracted}),
+    );
+    let again = apply(&harness, "QuestionnaireResponse/$extract", response);
+    apply(&harness, "Bundle/transaction", json!({"resource": again}));
+    let patients = apply(&harness, "Patient/search", json!({"identifier": "H1"}));
+    assert_eq!(patients["total"], 1, "{patients}");
+    let id = patients["entry"][0]["resource"]["id"].as_str().unwrap();
+    for (type_name, total) in [("Observation", 2), ("Condition", 4)] {
+        let found = apply(
+            &harness,
+            &format!("{type_name}/search"),
+            json!({"subject": format!("Patient/{id}")}),
+        );
+        assert_eq!(found["total"], total, "{type_name}: {found}");
+    }
+}
+
 /// `$behavior` on the R4 model: a calculatedExpression reads `answer.value` as the choice element
 /// `value[x]`, through `%resource` as well as from the response, and SDC `weight()` reads each
 /// answer option's R4 `ordinalValue`.
@@ -5464,11 +5990,13 @@ mod takeover {
     use refhir_persistence::Persistence as _;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    /// A store that behaves like the real one until it has been asked to move a backfill's
-    /// cursor `updates` times, then fails every later update: the process died there.
-    struct DiesAfter {
-        inner: SqlitePersistence,
-        updates_left: AtomicUsize,
+    /// A store that behaves like the real one until it has moved a backfill's cursor
+    /// `updates_left` times, or finished `completions_left` of them, then fails every later one:
+    /// the process died there.
+    pub(super) struct DiesAfter {
+        pub(super) inner: Arc<dyn rp::ConformanceStore>,
+        pub(super) updates_left: AtomicUsize,
+        pub(super) completions_left: AtomicUsize,
     }
 
     impl rp::ConformanceStore for DiesAfter {
@@ -5573,6 +6101,10 @@ mod takeover {
             package_id: i64,
             base: &str,
         ) -> Result<(), rp::PersistError> {
+            if self.completions_left.load(Ordering::SeqCst) == 0 {
+                return Err(rp::PersistError::Definite("the process died".into()));
+            }
+            self.completions_left.fetch_sub(1, Ordering::SeqCst);
             self.inner.complete_backfill(backfill_id, package_id, base)
         }
         fn set_search_parameter_status(
@@ -5668,8 +6200,9 @@ mod takeover {
             publish(&store, &catalog).unwrap();
             pending.create(&store, &db).unwrap();
             let crashing = DiesAfter {
-                inner: store.clone(),
+                inner: Arc::new(store.clone()),
                 updates_left: AtomicUsize::new(2),
+                completions_left: AtomicUsize::new(usize::MAX),
             };
             let died = run_backfills(&crashing, &db, &catalog);
             assert!(died.is_err(), "the backfill was meant to be interrupted");
@@ -7174,7 +7707,7 @@ mod unreadable_values {
             .collect()
     }
 
-    const UNREADABLE: [(&str, &str, &str); 10] = [
+    const UNREADABLE: [(&str, &str, &str); 13] = [
         ("Patient", "birthdate", "notadate"),
         ("Patient", "birthdate", "1990-02-30"),
         ("Observation", "date", "gtlater"),
@@ -7185,6 +7718,14 @@ mod unreadable_values {
         ("Patient", "identifier:of-type", "mrn|1"),
         ("Observation", "subject:Patient.birthdate", "bad"),
         ("Patient", "_has:Observation:patient:date", "bad"),
+        // A value set that is not loaded: `:not-in` would find everything.
+        ("Observation", "code:not-in", "http://example.org/nowhere"),
+        ("Observation", "subject:Patient.gender:not-in", "ValueSet/1"),
+        (
+            "Patient",
+            "_has:Observation:patient:code:in",
+            "http://a.org/b",
+        ),
     ];
 
     #[test]
@@ -7758,14 +8299,18 @@ fn a_value_set_over_a_whole_example_system_expands_and_says_it_is_not_complete()
     assert_eq!(page["expansion"]["total"], 3);
     assert_eq!(expansion_summary(&page).1.len(), 1);
 
-    // A value set whose code systems are complete carries no such flag.
+    // A value set whose code systems are complete carries no such flag, only the version it read.
     let complete = apply(
         &harness,
         "ValueSet/$expand",
         json!({"url": "http://hl7.org/fhir/ValueSet/organization-type"}),
     );
     assert_eq!(complete["expansion"]["total"], 12);
-    assert!(complete["expansion"].get("parameter").is_none());
+    let organization_types = "http://terminology.hl7.org/CodeSystem/organization-type";
+    assert_eq!(
+        complete["expansion"]["parameter"],
+        json!([{"name": "version", "valueUri": format!("{organization_types}|4.0.1")}])
+    );
 
     // `$validate-code` agrees with `$expand`: a code it lists is in, and one it does not is out.
     let in_set = |code: &str| {
@@ -7798,6 +8343,8 @@ fn a_value_set_over_a_whole_example_system_expands_and_says_it_is_not_complete()
     assert!(!found);
     assert_eq!(message.as_deref(), Some("code is not in the value set"));
 
+    a_search_by_a_sample_finds_what_it_can_tell_and_says_so(&harness);
+
     // The expansion was stored with its flag, so a server that reads it back says the same.
     let before = expansion_summary(&apply(
         &harness,
@@ -7812,6 +8359,128 @@ fn a_value_set_over_a_whole_example_system_expands_and_says_it_is_not_complete()
     ));
     assert_eq!(before, after);
     assert_eq!(after.1.len(), 1);
+}
+
+/// A code of a system that is only partly installed, and that is not among its codes, may be in a
+/// value set of it or not. A search by that value set finds it with neither `:in` nor `:not-in`, and
+/// the Bundle says that it leaves such codes out.
+fn a_search_by_a_sample_finds_what_it_can_tell_and_says_so(harness: &Harness) {
+    const SET: &str = "http://hl7.org/fhir/ValueSet/service-category";
+    let hl7 = "http://terminology.hl7.org/CodeSystem/service-category";
+    let own = "http://example.org/codes";
+    let coding = |system: &str, code: &str| json!({"system": system, "code": code});
+    for (id, codings) in [
+        ("listed", json!([coding(hl7, "17")])),
+        ("unlisted", json!([coding(hl7, "999")])),
+        // HL7 has a 17 too, and this is not it.
+        ("own", json!([coding(own, "17")])),
+        ("both", json!([coding(own, "x"), coding(hl7, "999")])),
+    ] {
+        let organization = json!({"resourceType": "Organization", "id": id, "name": id});
+        let service = json!({"resourceType": "HealthcareService", "id": id, "name": id,
+            "category": [{"coding": codings}],
+            "providedBy": {"reference": format!("Organization/{id}")}});
+        apply(
+            harness,
+            "Organization/create",
+            json!({"resource": organization}),
+        );
+        apply(
+            harness,
+            "HealthcareService/create",
+            json!({"resource": service}),
+        );
+    }
+    // The ids found, and what the Bundle says of the search.
+    let search = |type_name: &str, args: Value| {
+        let bundle = apply(harness, &format!("{type_name}/search"), args);
+        let (mut found, mut said) = (Vec::new(), Vec::new());
+        for entry in bundle["entry"].as_array().unwrap() {
+            if entry["search"]["mode"] == "outcome" {
+                said.extend(entry["resource"]["issue"].as_array().unwrap().clone());
+            } else {
+                found.push(entry["resource"]["id"].as_str().unwrap().to_string());
+            }
+        }
+        found.sort();
+        assert_eq!(bundle["total"], found.len(), "{bundle}");
+        (found, said)
+    };
+    let has = "_has:HealthcareService:organization:service-category";
+    for (type_name, key, expected) in [
+        (
+            "HealthcareService",
+            "service-category:in".to_string(),
+            "listed",
+        ),
+        (
+            "HealthcareService",
+            "service-category:not-in".to_string(),
+            "own",
+        ),
+        ("Organization", format!("{has}:in"), "listed"),
+        ("Organization", format!("{has}:not-in"), "own"),
+    ] {
+        let (found, said) = search(type_name, json!({&key: SET}));
+        assert_eq!(found, [expected], "{key}");
+        assert_eq!(said.len(), 1, "{key}: {said:?}");
+        assert_eq!(
+            (&said[0]["severity"], &said[0]["expression"]),
+            (&json!("warning"), &json!([key]))
+        );
+        let text = said[0]["diagnostics"].as_str().unwrap();
+        assert!(
+            text.contains(SET) && text.contains(&format!("code system {hl7}|4.0.1")),
+            "{text}"
+        );
+    }
+    // A value set that lists every code has nothing to say, nor has a search by none.
+    let complete = "http://hl7.org/fhir/ValueSet/organization-type";
+    for args in [json!({"type:not-in": complete}), json!({})] {
+        let (found, said) = search("Organization", args);
+        assert_eq!((found.len(), said.len()), (4, 0));
+    }
+
+    // What may be in the set is not taken for a match where no Bundle could say so: it is not read
+    // with a scope that leaves the set out, and not deleted.
+    let query = format!("service-category:not-in={SET}");
+    let read = |id: &str| {
+        let scopes = json!([format!("user/HealthcareService.rs?{query}")]);
+        let args = json!({"id": id, "_readScopes": scopes});
+        run_op(harness, "HealthcareService/read", &args).is_ok()
+    };
+    assert_eq!(
+        [read("own"), read("unlisted"), read("listed")],
+        [true, false, false]
+    );
+    let deleted = |id: &str| {
+        let delete = json!({"query": format!("name={id}&{query}")});
+        let _ = run_op(harness, "HealthcareService/conditional-delete", &delete);
+        run_op(harness, "HealthcareService/read", &json!({"id": id})).is_err()
+    };
+    assert!(!deleted("unlisted"));
+    // A page that is held to several such scopes still says it.
+    let scopes = json!([
+        "user/HealthcareService.rs?name=own",
+        "user/HealthcareService.rs?name=listed"
+    ]);
+    let args = json!({"service-category:not-in": SET, "_readScopes": scopes});
+    let (found, said) = search("HealthcareService", args);
+    assert_eq!((found, said.len()), (vec!["own".to_string()], 1));
+    assert!(deleted("own"));
+
+    // A code is below another in its own system, and not in one that has the same code.
+    let acts = "http://terminology.hl7.org/CodeSystem/v3-ActCode";
+    for (id, system) in [("hl7", acts), ("own", own)] {
+        let class = coding(system, "AMB");
+        let encounter =
+            json!({"resourceType": "Encounter", "id": id, "status": "finished", "class": class});
+        apply(harness, "Encounter/create", json!({"resource": encounter}));
+    }
+    for (key, code) in [("class:below", "_ActEncounterCode"), ("class:above", "AMB")] {
+        let (found, _) = search("Encounter", json!({key: format!("{acts}|{code}")}));
+        assert_eq!(found, ["hl7"], "{key}");
+    }
 }
 
 #[test]
@@ -8877,8 +9546,13 @@ fn an_expansion_says_which_value_set_status_it_has_which_expansion_it_is_and_wha
         narrower["expansion"]["identifier"],
         plain["expansion"]["identifier"]
     );
-    // Nothing was asked, so nothing is listed as asked.
-    assert!(plain["expansion"].get("parameter").is_none());
+    // Nothing was asked, so nothing is listed as asked: only the version of the code system that
+    // the codes are from, which R4 requires of an expansion.
+    let version = json!({
+        "name": "version",
+        "valueUri": "http://terminology.hl7.org/CodeSystem/organization-type|4.0.1"
+    });
+    assert_eq!(plain["expansion"]["parameter"], json!([version]));
 
     // What was asked that shaped the expansion is listed, as R4 says it should be, and a page
     // says its offset and count.
@@ -8893,13 +9567,14 @@ fn an_expansion_says_which_value_set_status_it_has_which_expansion_it_is_and_wha
         json!({"name": "activeOnly", "valueBoolean": true}),
         json!({"name": "count", "valueInteger": 1}),
         json!({"name": "offset", "valueInteger": 0}),
+        version,
     ] {
         assert!(
             parameters.contains(&expected),
             "{expected} in {parameters:?}"
         );
     }
-    assert_eq!(parameters.len(), 4);
+    assert_eq!(parameters.len(), 5);
     // `activeOnly` only says that inactive codes were left out, and none of these is inactive.
     let all = apply(
         &harness,
@@ -8971,6 +9646,20 @@ fn an_answer_outside_a_sample_value_set_is_not_refused_but_one_outside_a_complet
         "not-a-type",
     );
     assert!(refused.is_err(), "{refused:?}");
+    // An answer that says which version it was chosen from is judged at that one: here, one that
+    // the server does not hold, so it cannot say that the code was not in it.
+    let system = "http://terminology.hl7.org/CodeSystem/organization-type";
+    let mut other = json!({"resourceType": "QuestionnaireResponse", "status": "completed",
+        "questionnaire": "http://example.org/Questionnaire/complete",
+        "item": [{"linkId": "a", "answer": [{"valueCoding":
+            {"system": system, "version": "4.0.1", "code": "not-a-type"}}]}]});
+    let create = |response: &Value| {
+        let args = json!({"resource": response});
+        run_op(&harness, "QuestionnaireResponse/create", &args)
+    };
+    assert!(create(&other).is_err());
+    other["item"][0]["answer"][0]["valueCoding"]["version"] = json!("9.9.9");
+    create(&other).unwrap();
     // A code that is in the sample, and one in the complete set, are both fine.
     assert!(answer(
         "sample",
@@ -9181,6 +9870,115 @@ fn a_database_made_under_the_previous_rules_gains_the_value_sets_that_now_expand
     let stored: Value = serde_json::from_str(&stored_rows(&harness, categories)[0].json).unwrap();
     assert_eq!(stored["rules"], 4);
     assert_eq!(stored["incomplete"][0]["content"], "example");
+    publish(&harness.store, &harness.catalog).unwrap();
+    assert!(!harness.catalog.read().unwrap().expansions_stale());
+}
+
+#[test]
+fn a_value_set_that_an_older_release_read_as_a_union_is_corrected_at_the_next_start_and_no_other() {
+    // `shared` names two value sets in one include, so its codes are the ones in both. Up to
+    // rules 4 it was stored with the codes of either.
+    let harness = empty();
+    let package = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/rows-format"));
+    install_package_dir(&harness.store, &harness.db, &harness.catalog, package).unwrap();
+    let url = "http://example.org/ValueSet/shared";
+    let rows = || -> BTreeMap<String, (i64, String)> {
+        let rows = harness.store.load_expansions().unwrap().into_iter();
+        rows.map(|row| (row.url, (row.package_id, row.json)))
+            .collect()
+    };
+    let installed = rows();
+    let (package_id, stored) = &installed[url];
+    let mut either: Value = serde_json::from_str(stored).unwrap();
+    // Only the older version of the code system, which one of the two names, has this code.
+    let system = either["contains"][0]["system"].clone();
+    let only_in_one = json!({"system": system, "code": "extractionExpressionLanguage"});
+    let listed = either["contains"].as_array_mut().unwrap();
+    assert_eq!(listed.len(), 2);
+    listed.push(only_in_one);
+    either["rules"] = json!(4);
+    harness
+        .store
+        .apply_expansions(&[refhir_persistence::ExpansionChange {
+            package_id: *package_id,
+            url: url.to_string(),
+            json: Some(either.to_string()),
+        }])
+        .unwrap();
+
+    publish(&harness.store, &harness.catalog).unwrap();
+    assert!(harness.catalog.read().unwrap().expansions_stale());
+    repair_conformance(&harness.store, &harness.db, &harness.catalog).unwrap();
+    // Every row is what installing the package gives, to the letter. Those of the other value sets
+    // still say rules 4: tenants that share the package's expansions go on sharing them, and
+    // store only what differs.
+    assert_eq!(rows(), installed);
+    // A second start finds nothing to do.
+    assert!(!harness.catalog.read().unwrap().expansions_stale());
+    publish(&harness.store, &harness.catalog).unwrap();
+    assert!(!harness.catalog.read().unwrap().expansions_stale());
+}
+
+#[test]
+fn an_expansion_an_older_release_stored_is_dropped_at_the_next_start_where_it_is_now_refused() {
+    // `without` excludes a value set of a whole system of which the package holds only a sample,
+    // and lists a code that the sample lacks. Up to rules 4 that code was stored as if the
+    // exclude had been weighed.
+    let system = "http://example.org/sampled";
+    let url = |id: &str| format!("http://example.org/ValueSet/{id}");
+    let dir = dep_package("example.sampled", "1.0.0", &[]);
+    let write = |file: &str, resource: Value| {
+        std::fs::write(dir.join(file), resource.to_string()).unwrap();
+    };
+    write(
+        "CodeSystem-sampled.json",
+        json!({"resourceType": "CodeSystem", "url": system, "status": "active",
+               "content": "example", "concept": [{"code": "a"}]}),
+    );
+    write(
+        "ValueSet-whole.json",
+        json!({"resourceType": "ValueSet", "url": url("whole"), "status": "active",
+               "compose": {"include": [{"system": system}]}}),
+    );
+    write(
+        "ValueSet-without.json",
+        json!({"resourceType": "ValueSet", "url": url("without"), "status": "active",
+               "compose": {"include": [{"system": system,
+                                        "concept": [{"code": "a"}, {"code": "z"}]}],
+                           "exclude": [{"valueSet": [url("whole")]}]}}),
+    );
+    let harness = empty();
+    install_package_dir(&harness.store, &harness.db, &harness.catalog, &dir).unwrap();
+    let whole = stored_rows(&harness, &url("whole"));
+    assert_eq!(whole.len(), 1);
+    assert!(stored_rows(&harness, &url("without")).is_empty());
+    let older = json!({"url": url("without"), "systems": [{"url": system, "version": ""}],
+                       "contains": [{"system": system, "code": "z"}], "rules": 4,
+                       "status": "active"});
+    harness
+        .store
+        .apply_expansions(&[refhir_persistence::ExpansionChange {
+            package_id: whole[0].package_id,
+            url: url("without"),
+            json: Some(older.to_string()),
+        }])
+        .unwrap();
+
+    publish(&harness.store, &harness.catalog).unwrap();
+    assert!(harness.catalog.read().unwrap().expansions_stale());
+    repair_conformance(&harness.store, &harness.db, &harness.catalog).unwrap();
+    assert!(stored_rows(&harness, &url("without")).is_empty());
+    assert_eq!(
+        stored_rows(&harness, &url("whole"))[0].json,
+        whole[0].json,
+        "the sample itself is stored as it was"
+    );
+    unprocessable(run_op(
+        &harness,
+        "ValueSet/$expand",
+        &json!({"url": url("without")}),
+    ));
+    assert!(!harness.catalog.read().unwrap().expansions_stale());
     publish(&harness.store, &harness.catalog).unwrap();
     assert!(!harness.catalog.read().unwrap().expansions_stale());
 }
@@ -11540,6 +12338,9 @@ mod or_and_iterate {
             crate::patch::parse_query("status=free,busy&status=free&_include=a&_include=b");
         assert_eq!(params["status"], "free,busy\u{1f}free");
         assert_eq!(params["_include"], "a,b");
+        // A `%` that begins no escape is itself, as it is in a `GET`.
+        let params = crate::patch::parse_query("code=5%25&name=5%a\u{eb}");
+        assert_eq!((&*params["code"], &*params["name"]), ("5%", "5%a\u{eb}"));
     }
 
     fn entries(harness: &Harness, type_name: &str, args: Value) -> Vec<(String, String)> {
@@ -12998,6 +13799,36 @@ mod near_search {
             assert_eq!(found(&harness, query), want, "near={query}");
         }
         assert!(hits > 20_000, "the queries find something: {hits}");
+
+        // The places with no value are those that no `near` finds, at any distance: a position
+        // without both of its coordinates is not a place, and one that is off the map is.
+        let unplaced = ["half", "nowhere", "text"];
+        let placed: Vec<&str> = places
+            .iter()
+            .map(|place| place["id"].as_str().unwrap())
+            .filter(|id| !unplaced.contains(id))
+            .collect();
+        for (name, value, has_position) in [
+            ("near:missing", "true", false),
+            ("near:missing", "false", true),
+            ("_filter", "near pr true", true),
+            ("_filter", "near pr false", false),
+        ] {
+            let mut got = ids(&search(&harness, &[(name, value)]).0);
+            got.sort();
+            let mut want = if has_position {
+                placed.clone()
+            } else {
+                unplaced.to_vec()
+            };
+            want.sort();
+            assert!(
+                got == want,
+                "{name}={value}: {} found, {} expected",
+                got.len(),
+                want.len()
+            );
+        }
     }
 
     #[test]

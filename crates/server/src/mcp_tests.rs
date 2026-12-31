@@ -1419,20 +1419,26 @@ async fn a_page_that_rebinds_its_name_to_the_server_is_refused() {
         "protocolVersion": "2025-11-25", "capabilities": {},
         "clientInfo": {"name": "test", "version": "1"}
     }});
-    for (host, expected) in [
-        ("rebound.example", StatusCode::FORBIDDEN),
-        ("localhost:8080", StatusCode::OK),
-        ("127.0.0.1:8080", StatusCode::OK),
+    // The page can send the header a gateway sends, which must not stand in for a token.
+    let access = "system/*.cruds";
+    for (host, access, expected) in [
+        ("rebound.example", None, StatusCode::FORBIDDEN),
+        ("rebound.example", Some(access), StatusCode::FORBIDDEN),
+        ("localhost:8080", None, StatusCode::OK),
+        ("localhost:8080", Some(access), StatusCode::OK),
+        ("127.0.0.1:8080", None, StatusCode::OK),
     ] {
-        let request = Request::builder()
-            .method("POST")
-            .uri("/mcp")
+        let mut request = Request::builder().method("POST").uri("/mcp");
+        if let Some(access) = access {
+            request = request.header(crate::auth::ACCESS_HEADER, access);
+        }
+        let request = request
             .header("host", host)
             .header("accept", "application/json, text/event-stream")
             .header("content-type", "application/json")
             .body(Body::from(initialize.to_string()))
             .unwrap();
         let response = app.clone().oneshot(request).await.unwrap();
-        assert_eq!(response.status(), expected, "{host}");
+        assert_eq!(response.status(), expected, "{host} {access:?}");
     }
 }

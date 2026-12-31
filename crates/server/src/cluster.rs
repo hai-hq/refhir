@@ -460,6 +460,25 @@ fn forward_agent() -> &'static ureq::Agent {
     })
 }
 
+/// The `If-None-Match` to send to the primary, if every condition the request puts on its write can
+/// be sent there. [`forward`] leaves out a header that is not ASCII, and of one sent twice only the
+/// last goes on. A condition lost that way would let the primary make the write unchecked, so the
+/// request is refused here instead. A read has no write to protect, and goes on without its tags.
+fn conditions(
+    method: &Method,
+    headers: &HeaderMap,
+) -> Result<Option<String>, refhir_fhir::RunError> {
+    crate::http::assumptions_are_ascii(headers)?;
+    if matches!(*method, Method::GET | Method::HEAD) {
+        return Ok(crate::http::none_match(headers).unwrap_or(None));
+    }
+    crate::http::if_match(headers)?;
+    if *method == Method::POST {
+        crate::http::if_none_exist(headers)?;
+    }
+    crate::http::none_match(headers)
+}
+
 /// Replays a request on the primary and returns what it says.
 pub(crate) async fn forward(
     app: &AppState,
@@ -470,6 +489,10 @@ pub(crate) async fn forward(
 ) -> Response {
     let Some(base) = app.config.primary_url.clone() else {
         return read_only_response(READ_ONLY_MESSAGE);
+    };
+    let none_match = match conditions(&method, &headers) {
+        Ok(tags) => tags,
+        Err(err) => return crate::http::error_response(err),
     };
     let target = format!(
         "{}{}",
@@ -488,7 +511,12 @@ pub(crate) async fn forward(
         let mut request = forward_agent().request(method.as_str(), &target);
         for (name, value) in &headers {
             let name = name.as_str();
-            if is_hop_by_hop(name) || name == MIN_TS || name == FORWARDED || name == TENANT {
+            if is_hop_by_hop(name)
+                || name == MIN_TS
+                || name == FORWARDED
+                || name == TENANT
+                || name == header::IF_NONE_MATCH
+            {
                 continue;
             }
             if let Ok(value) = value.to_str() {
@@ -496,6 +524,9 @@ pub(crate) async fn forward(
             }
         }
         request = request.set(FORWARDED, "1");
+        if let Some(tags) = &none_match {
+            request = request.set(header::IF_NONE_MATCH.as_str(), tags);
+        }
         if let Some(tenant) = &tenant {
             request = request.set(TENANT, tenant);
         }

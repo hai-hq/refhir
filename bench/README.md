@@ -24,7 +24,7 @@ data/build.sh XS
 go run ./rest --local --dataset data/sets/XS --repeats 1 --window 10s --rate 50
 ```
 
-The program prints one line for each cell and writes `results/<date>-rest-<commit>/run.json`. To turn a result into tables and charts:
+The program prints one line for each cell and writes `results/<date>-rest-sqlite-<commit>/run.json`. To turn a result into tables and charts:
 
 ```bash
 go run ./report --draft --out report-out results/<folder>
@@ -69,7 +69,11 @@ The data comes from [Synthea](https://github.com/synthetichealth/synthea) at a f
 - `refhir.sqlite` and `refhir.dump`: a prepared database for each backend, checked against the manifest. A `.packages` file beside each one names the FHIR packages it holds. A run has to use the same packages.
 - `load-<backend>.json`: how the load went, with every Bundle the server refused and why. ReFHIR refuses none.
 
-A patient is about 1,400 resources and 2 MB. Through the API, a load takes the number of resources divided by the ingest rate that Suite A reports, so a large set needs days. For each scale whose name starts with M or L, `prepare` loads each database with [`refhir import`](../docs/import.md) and then starts the server on it. `--import on` uses the import at any scale, and `--import off` uses the API at any scale. `load-<backend>.json` says which method made the database. `--no-prepare` makes the data without the databases, and `--jobs` sets how many shards are generated at once. `--settings` prints the settings of a build and builds nothing. To pass options to the server that prepares the databases, put them after `--`, such as `-- --package-bundle refhir-packages.bundle`.
+A patient is about 1,400 resources and 2 MB. Through the API, a load takes the number of resources divided by the ingest rate that Suite A reports, so a large set needs days. `prepare` loads each database with [`refhir import`](../docs/import.md) and then starts the server on it. `--import off` loads through the API, and `--import auto` uses the import only for scales whose name starts with M or L. `load-<backend>.json` says which method made the database. `--no-prepare` makes the data without the databases, and `--jobs` sets how many shards are generated at once. `--settings` prints the settings of a build and builds nothing. To pass options to the server that prepares the databases, put them after `--`, such as `-- --package-bundle refhir-packages.bundle`.
+
+Each manifest has a `version`, which changes when a change to the harness can change an expected number of matches. `go run ./data stale --dir data/sets/<scale>` lists the manifests that are missing or have another version. To write them again, run `go run ./data manifest --dir data/sets/<scale>`.
+
+When a database does not give the numbers of matches in `manifest.json`, `prepare` keeps the database and writes `<database>.unchecked` beside it. The error gives the path of the database. To check it again without a new load, correct `manifest.json`, then run `go run ./data prepare --check --dir data/sets/<scale>` with the same `--backends`.
 
 ## Set up the machines
 
@@ -154,7 +158,9 @@ If the connection stops, run `setup.sh` again. It uses each part that is already
 - A key is complete when it holds `SHA256SUMS`. An upload writes that file last, so a stopped upload is not used.
 - Each download is checked against `SHA256SUMS`. A file that does not match stops the setup.
 - The setup compares the `settings.json` of the Synthea key with the output of `build.sh <scale> --settings`. If the date or the zone is different, the setup stops.
-- `manifest.sha256` is the SHA-256 of the `manifest.json` that the databases were prepared from. If it does not match the Synthea key, the setup stops.
+- If the manifests of the Synthea key are missing or from an older harness, the load machine writes them again. It also writes its own `SHA256SUMS` again. The bucket keeps its copy. To replace the copy in the bucket, run `s3.sh dataset <scale> --put-manifest` as root on the load machine.
+- `manifest.sha256` is the SHA-256 of the `manifest.json` that the databases were prepared from. If it does not match the Synthea key, the setup stops. A key prepared from a manifest that differs from the new one in its version only is used.
+- A database that the load machine saved earlier, but did not check against the current `manifest.json`, is checked again. It is not loaded again.
 - `<refhir-version>` comes from `refhir --version`. A build between two releases reports the last release, so use a release build. A release that adds a migration, such as 0.2.1, gets a new key, and the load machine prepares the databases again.
 - `<packages-sha256>` is the SHA-256 of the packages bundle. It is the same value as the `.packages` files.
 
@@ -171,6 +177,8 @@ aws s3 rm --recursive s3://haihq-research-<account-id>/bench/datasets/prepared/S
 ```bash
 ./s3.sh results results/<folder>
 ```
+
+`s3.sh results` refuses a key that holds the `run.json` of another run, with another `id` or `started_at`. To upload that folder, rename it, then run the command again.
 
 To get a results folder on your own machine:
 
@@ -401,13 +409,20 @@ The manual job `bench-smoke` runs a small part of every suite from an empty chec
 
 ## Results
 
-Each run makes a folder `results/<date>-<suite>-<commit>/`. The folder is not committed. `run.json` holds everything, so that a result can be read without a monitoring system. This is **schema version 1**:
+Each run makes a folder `results/<date>-<suite>-<tag>-<commit>/`, such as `results/2026-12-30-rest-small-postgres-6da3a14/`. The tag is the setup (`BENCH_SETUP`, `--setup`, or the `setup` of the targets file) and the backend, so that runs of one day on other machines get other names. Suite C names its folder without the tag. The folder is not committed. `run.json` holds everything, so that a result can be read without a monitoring system.
+
+The harness writes `run.json` after each cell, through a temporary file and a rename, so that a reader never sees part of the file. Until the last cell, `unfinished` is `true`. If a run stops, for example on an error or on `systemctl stop`, `run.json` keeps the cells that finished.
+
+After a cell with requests that got no answer, the harness checks that the server still runs. It asks the hostd of each server machine whether the `refhir` process runs, and waits up to two minutes for `/readyz`. If the server is down, the harness gives the cell a `problem`, writes `run.json`, and stops the run with an error. In Suite D, the next arm then starts a server of its own. The report leaves out the numbers of a cell with a `problem`, and lists the cell as a reason not to publish.
+
+This is **schema version 1**:
 
 | Field | Meaning |
 | --- | --- |
 | `schema_version`, `id`, `suite`, `started_at`, `ended_at` | What the file is |
 | `local` | The parts of the run shared a machine |
 | `problems` | The rules the run broke. The report checks them again from the data. |
+| `unfinished`, `stop_reason` | The harness has not run every cell, and why the run stopped before its end |
 | `harness` | The commit of this folder, and whether it had uncommitted changes (`dirty`) |
 | `server` | The version, commit, backend, variant, flags and config file of ReFHIR, with secrets removed |
 | `database` | Every Postgres setting, or SQLite's `journal_mode` and `synchronous`, and the size before and after |
@@ -432,6 +447,7 @@ In a cell:
 | `metrics` | Single numbers, each with its unit in its name |
 | `samples` | The monitors, every 5 seconds: `/healthz?verbose=1` of each server, the CPU and memory of each process, the node exporter, `pg_stat_database` with the totals of `pg_stat_statements`, and `disks`: the bytes of the database and the search index folders of each machine |
 | `notes` | Anything a reader should know |
+| `problem` | Why the cell is not a result, such as a server that stopped during it |
 
 ### Add prices to a finished run
 

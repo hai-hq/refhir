@@ -14,8 +14,7 @@ use refhir_persistence::{
 };
 use refhir_types::{exact_key, valid_id, IndexId, TabletId};
 use refhir_validate::{
-    expansion_is_current, DefinitionSource, MemoryTerminology, Schema, SchemaBuilder, TermSource,
-    TerminologyBuilder,
+    DefinitionSource, MemoryTerminology, Schema, SchemaBuilder, TermSource, TerminologyBuilder,
 };
 use serde_json::{json, Value};
 
@@ -23,6 +22,7 @@ use crate::compartment::{self, Compartment};
 use crate::error::FhirError;
 use crate::extract::{self, Extractor, SearchKind};
 use crate::lazy::StoreSource;
+use crate::package::parameter_kinds;
 
 /// Parse `rows` into JSON values, in order, spread over the available cores.
 fn parse_all<T: Sync>(
@@ -918,8 +918,8 @@ impl Catalog {
         Arc::as_ptr(&self.core) as usize
     }
 
-    /// A hash of the search parameters and compartments, the same for two catalogs that search
-    /// alike.
+    /// A hash of the search parameters and compartments, and of how values become keys, the same for
+    /// two catalogs that search alike.
     pub fn search_fingerprint(&self) -> u64 {
         use std::fmt::Write;
         use std::hash::Hasher;
@@ -931,6 +931,7 @@ impl Catalog {
             }
         }
         let mut feed = Feed(std::collections::hash_map::DefaultHasher::new());
+        let _ = write!(feed, "{}", crate::extract::KEYS);
         for model in self.core.types.values() {
             let _ = write!(feed, "{}", model.name);
             for param in &model.params {
@@ -1000,6 +1001,11 @@ impl Catalog {
         self.core.types.contains_key(name)
     }
 
+    /// The resource types that resources can have: none of them is abstract.
+    pub(crate) fn resource_types(&self) -> Vec<String> {
+        self.core.types.keys().cloned().collect()
+    }
+
     pub fn fhir_version(&self) -> &str {
         self.core.fhir_version.as_deref().unwrap_or("4.0.1")
     }
@@ -1039,6 +1045,8 @@ impl Catalog {
                     }).collect::<Vec<_>>(),
                     "versioning": "versioned",
                     "readHistory": true,
+                    // `If-None-Match` on a read answers 304; `If-Modified-Since` is not read.
+                    "conditionalRead": "not-match",
                     // The server assigns ids. A PUT to an id that does not exist is a 405 unless
                     // the deployment turned update-as-create on. The conditional interactions
                     // are implemented (`If-None-Exist`, `PUT [type]?query`, `DELETE [type]?query`
@@ -1338,12 +1346,7 @@ fn add_parameters(
     types: &mut BTreeMap<String, ResourceModel>,
     parameters: &[StoredSearchParameter],
 ) {
-    let mut component_types = BTreeMap::new();
-    for parameter in parameters {
-        component_types
-            .entry(parameter.url.clone())
-            .or_insert_with(|| parameter.param_type.clone());
-    }
+    let component_types = parameter_kinds(parameters);
     let resource_types: HashSet<String> = types.keys().cloned().collect();
     for parameter in parameters {
         if parameter.status == ParamStatus::Unsupported {
@@ -1461,11 +1464,9 @@ impl TerminologyCompiler {
                     self.compartment_definitions.push(json);
                 } else if resource_type == Some("Questionnaire") {
                     self.questionnaires.push(json);
-                } else if self.stored {
+                } else {
                     self.builder
                         .add_stored_resource(row.package_id, &row.url, json);
-                } else {
-                    self.builder.add_resource(row.package_id, json);
                 }
             }
         }
@@ -1479,7 +1480,8 @@ impl TerminologyCompiler {
         for batch in batches(rows, |row| row.json.len()) {
             let parsed = parse_all(batch, |row| &row.json, "value set expansion json")?;
             for (row, document) in batch.iter().zip(&parsed) {
-                self.stale_expansions |= !expansion_is_current(document);
+                self.stale_expansions |=
+                    !self.builder.expansion_is_current(row.package_id, document);
                 if self.stored {
                     self.builder
                         .add_stored_expansion(row.package_id, &row.url, document);
@@ -1693,9 +1695,9 @@ mod tests {
         use refhir_database::Database;
         use refhir_sqlite::SqlitePersistence;
 
+        use crate::backfill::run_backfills;
         use crate::package::{
-            extra_dir, install_package_dir, minir4_dir, publish, run_backfills,
-            stage_package_deferred,
+            extra_dir, install_package_dir, minir4_dir, publish, stage_package_deferred,
         };
 
         let store = SqlitePersistence::open_in_memory().unwrap();

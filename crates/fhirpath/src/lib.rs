@@ -14,7 +14,7 @@ mod xhtml;
 
 pub use ast::{Expr, Func};
 pub use error::{Error, ErrorKind};
-pub use eval::{days_in_month, member_values};
+pub use eval::{choice_type_name, days_in_month, evaluate_from, is_kind_of, member_values};
 pub use host::{civil_from_days, days_from_civil, EmptyHost, Host};
 pub use model::{Model, ModelBuilder};
 pub use parse::parse;
@@ -264,6 +264,32 @@ mod context_tests {
         assert!(render("{}.max()", &root).is_empty());
         assert_eq!(render("(1 | 2).avg()", &root), ["1.5"]);
         assert!(render("{}.avg()", &root).is_empty());
+    }
+
+    /// `testJoin` and `testJoinEmpty` of the HL7 suite, which has them for a later draft.
+    #[test]
+    fn join_makes_one_string() {
+        let root = json!({"name": [
+            {"given": ["Peter", "James"]}, {"given": ["Jim"]}, {"given": ["Peter", "James"]}
+        ]});
+        assert_eq!(
+            render("name.given.join(',')", &root),
+            ["Peter,James,Jim,Peter,James"]
+        );
+        assert_eq!(
+            render("name.given.take(2).join()", &root),
+            ["PeterJames"],
+            "no separator"
+        );
+        assert!(render("name.prefix.join(',')", &root).is_empty());
+        assert_eq!(render("(1 | 2.5).join(' to ')", &root), ["1 to 2.5"]);
+        assert!(evaluate_owned("name.join(',')", &root).is_err());
+        let long = json!({"text": "a".repeat(4_000)});
+        let pieces = ["text"; 40].join(".combine(") + &")".repeat(39);
+        let error = evaluate_owned(&format!("{pieces}.join('{}')", "-".repeat(30_000)), &long)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("longer than"), "{error}");
     }
 
     #[test]
@@ -551,8 +577,8 @@ mod context_tests {
             evaluate(&expr, &root, &Model::new(), &EmptyHost).map_err(|error| error.message)
         };
         assert_eq!(
-            run("Patient.join(',')").unwrap_err(),
-            "unsupported function join"
+            run("Patient.split(',')").unwrap_err(),
+            "unsupported function split"
         );
         assert_eq!(run("bogus()").unwrap_err(), "unsupported function bogus");
         assert_eq!(

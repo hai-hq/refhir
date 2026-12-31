@@ -171,19 +171,29 @@ fn add(query_id: u64, base: u64, id: &str) -> Message {
 async fn each_read_in_a_batch_leaves_an_audit_row() {
     let rig = rig(observing());
     let token = rig.token("acme");
-    let (status, _) = rig
+    let (status, stored) = rig
         .call("PUT", "/Patient/p1", Some(patient("p1")), &token)
         .await;
     assert!(status.is_success());
+    let version = stored["meta"]["versionId"].as_str().unwrap();
     let (status, body) = rig
         .call(
             "POST",
             "/",
-            Some(batch(&[("GET", "Patient/p1"), ("GET", "Patient?name=Ann")])),
+            Some(batch(&[
+                ("GET", "Patient/p1"),
+                ("GET", "Patient?name=Ann"),
+                ("GET", &format!("Patient/p1/_history/{version}")),
+                ("HEAD", "Patient/p1"),
+            ])),
             &token,
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    // A HEAD is answered without the resource, and says whose it was here all the same.
+    assert_eq!(body["entry"][0]["resource"]["id"], "p1", "{body}");
+    assert_eq!(body["entry"][3]["response"], body["entry"][0]["response"]);
+    assert!(body["entry"][3].get("resource").is_none(), "{body}");
     let rows = rig.audit().await;
     let entries: Vec<_> = rows
         .iter()
@@ -193,13 +203,18 @@ async fn each_read_in_a_batch_leaves_an_audit_row() {
                 .is_some_and(|detail| detail.starts_with("bundle entry"))
         })
         .collect();
-    assert_eq!(entries.len(), 2, "{rows:?}");
-    let read = entries
-        .iter()
-        .find(|row| row.subtype == "read")
-        .expect("read row");
-    assert_eq!(read.resource_id.as_deref(), Some("p1"));
-    assert_eq!(read.patient.as_deref(), Some("p1"));
+    assert_eq!(entries.len(), 4, "{rows:?}");
+    for (subtype, count) in [("read", 2), ("vread", 1)] {
+        let reads: Vec<_> = entries
+            .iter()
+            .filter(|row| row.subtype == subtype)
+            .collect();
+        assert_eq!(reads.len(), count, "{rows:?}");
+        for read in reads {
+            assert_eq!(read.resource_id.as_deref(), Some("p1"));
+            assert_eq!(read.patient.as_deref(), Some("p1"));
+        }
+    }
     assert!(entries.iter().any(|row| row.subtype == "search-type"));
 }
 
@@ -223,6 +238,12 @@ async fn a_bundle_over_the_entry_cap_is_refused() {
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert_eq!(body["issue"][0]["code"], "too-costly");
+    // The fields of a GraphQL request are held to the same cap.
+    let fields =
+        json!({"query": "{ a: PatientList { id } b: PatientList { id } c: PatientList { id } }"});
+    let (status, body) = rig.call("POST", "/graphql", Some(fields), &token).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.to_string().contains("at most 2 fields"), "{body}");
 }
 
 #[tokio::test]
@@ -243,6 +264,13 @@ async fn each_bundle_entry_counts_against_the_request_quota() {
     let (status, body) = rig.call("POST", "/", Some(batch(&entries)), &token).await;
     assert_ne!(status, StatusCode::OK, "{body}");
     assert_eq!(body["issue"][0]["code"], "throttled", "{body}");
+    // So does each field of a GraphQL request, and one that is over the quota runs none of them.
+    let fields = json!({"query": "{ a: PatientList { id } b: PatientList { id } c: PatientList { id }
+        d: PatientList { id } }"});
+    let (status, body) = rig.call("POST", "/graphql", Some(fields), &token).await;
+    assert_ne!(status, StatusCode::OK, "{body}");
+    assert!(body.get("data").is_none(), "{body}");
+    assert!(body.to_string().contains("quota"), "{body}");
 }
 
 #[tokio::test]

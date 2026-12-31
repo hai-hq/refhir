@@ -28,6 +28,12 @@ type bench struct {
 	repeat int
 }
 
+// add adds a finished cell to the run and writes run.json. It returns a target.DownError when the
+// server stopped during the cell.
+func (b *bench) add(ctx context.Context, c *run.Cell) error {
+	return target.Record(ctx, b.t, b.r, b.dir, c)
+}
+
 // stage is the data of a cell, stored and ready.
 type stage struct {
 	plan    *Plan
@@ -299,7 +305,9 @@ func (b *bench) cell(ctx context.Context, s spec) (*run.Cell, error) {
 			break
 		}
 	}
-	b.r.Cells = append(b.r.Cells, c)
+	if err := b.add(ctx, c); err != nil {
+		return nil, err
+	}
 	fmt.Printf("%-34s #%d  changes %6d  view p50 %8.1f  p99 %8.1f ms  stale %5.1f%%  wrong %4d  missed %3d  unseen %4d  pushes/change %.2f  settled %.1fs %v\n",
 		s.name, b.repeat, v.Changes, v.FromAck.Millis(50), v.FromAck.Millis(99), 100*c.Metrics["stale_share"], v.Wrong, v.Missed, v.Unseen, c.Metrics["pushes_per_change"], settled.Seconds(), converged)
 	return c, nil
@@ -408,7 +416,9 @@ func (b *bench) churn(ctx context.Context, s spec) error {
 	c.Metrics = target.Usage(c.Samples)
 	c.Metrics["throughput_per_s"] = float64(inWindow) / b.Window.Seconds()
 	c.Metrics["error_share"] = float64(errors) / float64(max(1, planned))
-	b.r.Cells = append(b.r.Cells, c)
+	if err := b.add(ctx, c); err != nil {
+		return err
+	}
 	fmt.Printf("%-34s #%d  %.0f/s asked  %.0f/s done  first result p50 %.1f  p99 %.1f ms  errors %.2f%%\n", s.name, b.repeat, s.adds, c.Metrics["throughput_per_s"], all.Millis(50), all.Millis(99), 100*c.Metrics["error_share"])
 	for _, op := range c.Ops {
 		if len(op.ErrorSamples) > 0 {
@@ -461,7 +471,9 @@ func (b *bench) sustained(ctx context.Context) error {
 			if failed == 0 {
 				c.Notes = append(c.Notes, fmt.Sprintf("the clients kept up at every rate up to %.0f/s", held))
 			}
-			b.r.Cells = append(b.r.Cells, c)
+			if err := b.add(ctx, c); err != nil {
+				return err
+			}
 			fmt.Printf("%-34s #%d  highest sustained rate %.0f commits/s\n", c.Name, b.repeat, held)
 		}
 	}

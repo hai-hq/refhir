@@ -1,5 +1,6 @@
 //! SMART scope checks in front of dispatch. Handlers do not see tokens.
 
+mod access;
 mod interact;
 mod oauth;
 mod oidc;
@@ -17,13 +18,14 @@ use axum::Json;
 use serde_json::{json, Value};
 
 use refhir_database::Database;
-use refhir_fhir::{resource_in_compartment, Catalog, FhirError};
+use refhir_fhir::{narrow_scopes, resource_in_compartment, Catalog, FhirError};
 
 use crate::http::AppState;
 
 use scopes::{interaction_for, scope_allows};
 use store::normalize_patient_id;
 
+pub use access::ACCESS_HEADER;
 pub use oidc::{FhirUserLookup, Oidc, OidcConfig};
 pub use store::SmartStore;
 pub use trust::SmartTrust;
@@ -58,7 +60,7 @@ pub(crate) struct RequestCaller {
 impl RequestCaller {
     pub(crate) fn new(caller: Caller) -> Self {
         let patient = match &caller {
-            Caller::Known { record, .. } => patient_of(record),
+            Caller::Known { patient, .. } => patient.clone(),
             _ => None,
         };
         Self { caller, patient }
@@ -72,13 +74,17 @@ pub(crate) fn request_patient() -> Option<Option<String>> {
         .ok()
 }
 
-/// `Patient/{id}` when `record` is patient-scoped and names a patient.
-fn patient_of(record: &Token) -> Option<String> {
-    if !record
+/// Whether `record` has a scope that is for one patient.
+fn is_patient_scoped(record: &Token) -> bool {
+    record
         .scopes
         .iter()
         .any(|scope| scope.starts_with("patient/"))
-    {
+}
+
+/// `Patient/{id}` when `record` is patient-scoped and names a patient.
+fn patient_of(record: &Token) -> Option<String> {
+    if !is_patient_scoped(record) {
         return None;
     }
     record
@@ -170,18 +176,17 @@ pub(crate) fn check_caller(
     resource_type: &str,
     path: &str,
 ) -> Option<Response> {
-    let record = match caller {
-        Caller::Open => return None,
-        Caller::Refused(why) => return Some(unauthorized(why)),
-        Caller::Known { record, .. } => record,
+    let scopes = match caller.scopes() {
+        Ok(Some(scopes)) => scopes,
+        Ok(None) => return None,
+        Err(refusal) => return Some(refusal),
     };
     let interaction = http_interaction(method, path);
     // Where a PUT may create what it names, the scope that lets it update must let it create too:
     // the request cannot be told apart beforehand from one that only updates.
     let creates = method == "PUT" && app.catalog.read().expect("catalog").update_create();
     let allowed = |interaction: &str| {
-        record
-            .scopes
+        scopes
             .iter()
             .any(|scope| scope_allows(scope, resource_type, interaction))
     };
@@ -191,7 +196,7 @@ pub(crate) fn check_caller(
     let exports =
         path.split('/').any(|segment| segment == "$export") || path.starts_with("/export/");
     let reads_something = || {
-        record.scopes.iter().any(|scope| {
+        scopes.iter().any(|scope| {
             let head = scope.split('?').next().unwrap_or(scope);
             let type_name = head
                 .split('/')
@@ -209,7 +214,7 @@ pub(crate) fn check_caller(
     let allowed_here = if exports {
         reads_something()
     } else if path == "/$changes" {
-        crate::feed::reads_some_type(&record.scopes)
+        crate::feed::reads_some_type(scopes)
     } else {
         allowed(interaction) && (!creates || allowed("create"))
     };
@@ -238,14 +243,14 @@ pub(crate) fn require_scopes(
     query: Option<&str>,
     needs: &[(String, &str)],
 ) -> Option<Response> {
-    let scopes = match caller(app, headers, query) {
+    let scopes = match caller(app, headers, query).scopes() {
+        Ok(Some(scopes)) => scopes.to_vec(),
         // The guard checked this request's token already; its scopes hold here too.
-        Caller::Open => match CALLER_SCOPES.try_with(|scopes| scopes.to_vec()) {
+        Ok(None) => match CALLER_SCOPES.try_with(|scopes| scopes.to_vec()) {
             Ok(scopes) => scopes,
             Err(_) => return None,
         },
-        Caller::Refused(why) => return Some(unauthorized(&why)),
-        Caller::Known { record, .. } => record.scopes.clone(),
+        Err(refusal) => return Some(refusal),
     };
     for (resource_type, interaction) in needs {
         if !scopes
@@ -280,47 +285,53 @@ pub fn patient_compartment(
     if let Some(patient) = request_patient() {
         return patient;
     }
-    let Caller::Known { record, .. } = caller(app, headers, query) else {
-        return None;
-    };
-    patient_of(&record)
+    match caller(app, headers, query) {
+        Caller::Known { patient, .. } => patient,
+        _ => None,
+    }
 }
 
-/// A known token may open `/sync`. Each later operation is checked with [`SyncSession::prepare`].
+/// A known token may open `/sync`, and so may a caller a gateway holds to some scopes. Each later
+/// operation is checked with [`SyncSession::prepare`].
 pub fn open_sync_session(
     app: &AppState,
     headers: &HeaderMap,
     query: Option<&str>,
 ) -> Result<SyncSession, Response> {
-    open_sync_session_for(app, caller(app, headers, query))
+    open_sync_session_for(app, headers, caller(app, headers, query))
 }
 
 /// [`open_sync_session`] for a caller already resolved.
 pub(crate) fn open_sync_session_for(
     app: &AppState,
+    headers: &HeaderMap,
     caller: Caller,
 ) -> Result<SyncSession, Response> {
-    let (token, record, trusted) = match caller {
+    let update_create = app.catalog.read().expect("catalog").update_create();
+    let without_token = |scopes| SyncSession {
+        scopes,
+        update_create,
+        ..SyncSession::default()
+    };
+    let (token, record, trusted, patient) = match caller {
         // Where SMART is off any caller with no token may do anything, as over REST.
-        Caller::Open => {
-            return Ok(SyncSession {
-                scopes: vec!["system/*.cruds".into()],
-                update_create: app.catalog.read().expect("catalog").update_create(),
-                ..SyncSession::default()
-            })
-        }
-        Caller::Refused(why) => return Err(unauthorized(&why)),
+        Caller::Open => return Ok(without_token(vec!["system/*.cruds".into()])),
+        Caller::Limited(scopes) => return Ok(without_token(scopes)),
         Caller::Known {
             token,
             record,
             trusted,
-        } => (token, record, trusted),
+            patient,
+        } => (token, record, trusted, patient),
+        refused => return Err(refused.refusal()),
     };
-    if record.scopes.is_empty() {
+    // A token whose every scope the header took away is a good token: it opens a connection that
+    // is refused each operation, and is not told to sign in again.
+    if record.scopes.is_empty() && !headers.contains_key(ACCESS_HEADER) {
         return Err(unauthorized("token has no scopes"));
     }
     Ok(SyncSession {
-        update_create: app.catalog.read().expect("catalog").update_create(),
+        update_create,
         credential: Some(Credential {
             smart: (!trusted).then(|| app.smart.clone()),
             token,
@@ -328,7 +339,7 @@ pub(crate) fn open_sync_session_for(
         }),
         recheck: app.config.sync_token_recheck,
         scopes: record.scopes.clone(),
-        patient: patient_of(&record),
+        patient,
     })
 }
 
@@ -337,7 +348,13 @@ impl SyncSession {
         self.patient.as_deref()
     }
 
-    /// The scopes of the token the session was opened with.
+    /// Whether a token that was checked opened the session, and not only what a gateway says of
+    /// its caller.
+    pub(crate) fn authenticated(&self) -> bool {
+        self.credential.is_some()
+    }
+
+    /// The scopes the session is held to.
     pub(crate) fn scopes(&self) -> &[String] {
         &self.scopes
     }
@@ -384,12 +401,18 @@ impl SyncSession {
     /// Check scopes for one operation. Subscriptions must be reads.
     /// The args come back with the controls that say who is asking, among them the compartment a
     /// patient-scoped token is limited to; whatever the client sent under those names is gone.
+    /// Args with nowhere to put them are refused: the engine takes an operation that says nothing
+    /// of its caller for the server's own.
     pub fn prepare(&self, path: &str, args: &Value, subscribe: bool) -> Result<Value, String> {
+        if !args.is_object() {
+            return Err(format!("the args of {path} must be an object"));
+        }
         if path == "Bundle/transaction" || path == "Bundle/batch" {
             if subscribe {
                 return Err("bundle cannot be subscribed".into());
             }
-            self.authorize_bundle(args)?;
+            let bundle = args.get("resource").unwrap_or(args);
+            authorize_bundle(&self.scopes, self.update_create, bundle)?;
             let mut args = args.clone();
             self.stamp_controls(&mut args);
             return Ok(args);
@@ -430,9 +453,7 @@ impl SyncSession {
     }
 
     fn stamp_controls(&self, args: &mut Value) {
-        let Some(object) = args.as_object_mut() else {
-            return;
-        };
+        let object = args.as_object_mut().expect("prepare refuses other args");
         // Whatever a client sent under these names is not the server's word about the caller.
         for name in refhir_fhir::CONTROL_ARGS {
             object.remove(name);
@@ -446,38 +467,58 @@ impl SyncSession {
     }
 
     fn allows(&self, resource_type: &str, interaction: &str) -> bool {
-        self.scopes
-            .iter()
-            .any(|scope| scope_allows(scope, resource_type, interaction))
+        allows(&self.scopes, resource_type, interaction)
     }
+}
 
-    fn authorize_bundle(&self, args: &Value) -> Result<(), String> {
-        let bundle = args.get("resource").unwrap_or(args);
-        let Some(entries) = bundle.get("entry").and_then(|value| value.as_array()) else {
-            return Ok(());
-        };
-        for entry in entries {
-            let resource_type = entry_resource_type(entry)?;
-            let method = entry
-                .pointer("/request/method")
-                .and_then(|value| value.as_str())
-                .unwrap_or("POST");
-            let url = entry
-                .pointer("/request/url")
-                .and_then(|value| value.as_str())
-                .unwrap_or("");
-            let interaction = http_interaction(method, url);
-            let creates = method == "PUT" && self.update_create;
-            if !self.allows(resource_type, interaction)
-                || (creates && !self.allows(resource_type, "create"))
-            {
-                return Err(format!(
-                    "scope does not allow {method} {resource_type} in bundle"
-                ));
-            }
+fn allows(scopes: &[String], resource_type: &str, interaction: &str) -> bool {
+    scopes
+        .iter()
+        .any(|scope| scope_allows(scope, resource_type, interaction))
+}
+
+/// Refuse a Bundle unless `scopes` allow what each of its entries asks for, by its method and its
+/// type. One entry they do not allow refuses the Bundle, so none of it runs.
+///
+/// `bundle` is the Bundle the engine will run, found as the engine finds it. The engine judges
+/// each entry again as it runs it, by all that this does not look at: the query of a scope, what a
+/// search reaches, whose a resource is.
+pub(crate) fn authorize_bundle(
+    scopes: &[String],
+    update_create: bool,
+    bundle: &Value,
+) -> Result<(), String> {
+    let Some(entries) = bundle.get("entry").and_then(|value| value.as_array()) else {
+        return Ok(());
+    };
+    for entry in entries {
+        let resource_type = entry_resource_type(entry)?;
+        let method = entry_method(entry);
+        let url = entry
+            .pointer("/request/url")
+            .and_then(|value| value.as_str())
+            .unwrap_or("");
+        // An operation is named in the path. The same text in a query is what a search looks for.
+        let path = url.split('?').next().unwrap_or(url);
+        let interaction = http_interaction(method, path);
+        let creates = method == "PUT" && update_create;
+        if !allows(scopes, resource_type, interaction)
+            || (creates && !allows(scopes, resource_type, "create"))
+        {
+            return Err(format!(
+                "scope does not allow {method} {resource_type} in bundle"
+            ));
         }
-        Ok(())
     }
+    Ok(())
+}
+
+/// The method of a Bundle entry. One that names none is judged as a write.
+fn entry_method(entry: &Value) -> &str {
+    entry
+        .pointer("/request/method")
+        .and_then(|value| value.as_str())
+        .unwrap_or("POST")
 }
 
 fn patient_args_match(patient: &str, args: &Value) -> bool {
@@ -707,10 +748,12 @@ fn guard_bundle(
                 return Err(OUTSIDE.into());
             }
         }
-        let method = entry
-            .pointer("/request/method")
-            .and_then(|value| value.as_str())
-            .unwrap_or("POST");
+        let method = entry_method(entry);
+        // Refused as a PATCH by itself is over HTTP (see [`patient_http_shape`]).
+        if method == "PATCH" {
+            return Err(OUTSIDE.into());
+        }
+        let reads = matches!(method, "GET" | "HEAD");
         // A request that finds its targets by query (a conditional create, update or delete) can
         // match what belongs to another patient, and the entry's own resource says nothing about
         // that. The direct routes refuse these for a patient-scoped token, and so does a Bundle.
@@ -726,14 +769,28 @@ fn guard_bundle(
             }
             continue;
         };
-        if method != "GET" && url.contains('?') {
+        if !reads && url.contains('?') {
             return Err(OUTSIDE.into());
+        }
+        if let Some((type_name, id, _)) = refhir_fhir::version_url(url).filter(|_| reads) {
+            // Another Patient is refused without reading it, as the read by itself is.
+            if type_name == "Patient" && id != patient_id {
+                return Err(OUTSIDE.into());
+            }
+            // Whose the resource is now says nothing of whose a version was. The engine reads the
+            // version as it does for a request of its own, and holds that version to the patient.
+            continue;
         }
         let (type_name, id) = split_request_url(url);
         if method == "POST" && id.is_none() && entry.get("resource").is_none() {
             return Err("bundle entry is missing a resource".into());
         }
         if let Some(id) = id {
+            // Another Patient is refused without reading it, as the request by itself is, so a
+            // refusal does not say it exists.
+            if type_name == "Patient" && id != patient_id {
+                return Err(OUTSIDE.into());
+            }
             match stored_in_patient(db, catalog, type_name, id, patient_id)? {
                 Some(true) => {}
                 Some(false) => return Err(OUTSIDE.into()),
@@ -821,7 +878,8 @@ fn in_patient(
 }
 
 /// The type a Bundle entry acts on: the one its URL names. A `resource` of another type does not
-/// change what the URL does, so it is refused rather than believed.
+/// change what the URL does, so it is refused rather than believed. That of a `PATCH` is the patch,
+/// whose type is not the one it changes.
 fn entry_resource_type(entry: &Value) -> Result<&str, String> {
     let url = entry
         .pointer("/request/url")
@@ -835,6 +893,7 @@ fn entry_resource_type(entry: &Value) -> Result<&str, String> {
     let from_resource = entry
         .pointer("/resource/resourceType")
         .and_then(|value| value.as_str())
+        .filter(|_| entry_method(entry) != "PATCH")
         .unwrap_or("");
     match (from_url.is_empty(), from_resource.is_empty()) {
         (true, true) => Err("bundle entry is missing a resource type".into()),
@@ -921,18 +980,62 @@ pub fn lookup_is_cheap(app: &AppState, headers: &HeaderMap, query: Option<&str>)
 pub(crate) enum Caller {
     /// SMART is off and the request carries no credential: it may do anything.
     Open,
+    /// As [`Caller::Open`], but a gateway holds the request to these scopes
+    /// ([`ACCESS_HEADER`]).
+    Limited(Vec<String>),
     /// A token that checks out: one the server issued, or one its trusted issuer did (`trusted`).
+    /// The scopes of its record are what the request may do: the token's, less what a gateway
+    /// takes away.
     Known {
         token: Arc<str>,
         record: Arc<Token>,
         trusted: bool,
+        /// `Patient/{id}` when the token is patient-scoped, whichever of its scopes are left.
+        patient: Option<String>,
     },
     /// A credential that does not check out, or none where one is needed.
     Refused(String),
+    /// An [`ACCESS_HEADER`] that is not understood. The request is not served without it.
+    Unreadable(String),
+}
+
+impl Caller {
+    fn known(token: &str, record: Arc<Token>, trusted: bool) -> Self {
+        Self::Known {
+            token: Arc::from(token),
+            patient: patient_of(&record),
+            record,
+            trusted,
+        }
+    }
+
+    /// The scopes the request is held to, or `None` when it may do anything.
+    pub(crate) fn scopes(&self) -> Result<Option<&[String]>, Response> {
+        match self {
+            Self::Open => Ok(None),
+            Self::Limited(scopes) => Ok(Some(scopes)),
+            Self::Known { record, .. } => Ok(Some(&record.scopes)),
+            refused => Err(refused.refusal()),
+        }
+    }
+
+    /// The answer to a request that is not served.
+    fn refusal(&self) -> Response {
+        match self {
+            Self::Refused(why) => unauthorized(why),
+            Self::Unreadable(why) => {
+                crate::http::outcome_response(StatusCode::BAD_REQUEST, "invalid", why)
+            }
+            // Nothing asks for the refusal of a caller that is served.
+            Self::Open | Self::Limited(_) | Self::Known { .. } => unauthorized("not authorized"),
+        }
+    }
 }
 
 /// The caller of a request. A request that carries a credential is never [`Caller::Open`]: where
-/// SMART is off but an issuer is trusted, its token is checked, and refused if it fails.
+/// SMART is off but an issuer is trusted, its token is checked, and refused if it fails. What the
+/// request may do is settled here, a gateway's word included, so nothing that asks who is calling
+/// has to look for that itself.
 pub(crate) fn caller(app: &AppState, headers: &HeaderMap, query: Option<&str>) -> Caller {
     if let Ok(resolved) = REQUEST_CALLER.try_with(|resolved| resolved.caller.clone()) {
         return resolved;
@@ -940,8 +1043,45 @@ pub(crate) fn caller(app: &AppState, headers: &HeaderMap, query: Option<&str>) -
     resolve_caller(app, headers, query)
 }
 
-/// [`caller`], read from the token without what the guard resolved.
+/// [`caller`], read from the request without what the guard resolved.
 pub(crate) fn resolve_caller(app: &AppState, headers: &HeaderMap, query: Option<&str>) -> Caller {
+    let limits = match access::limits(headers) {
+        Ok(limits) => limits,
+        Err(why) => return Caller::Unreadable(why),
+    };
+    let found = token_caller(app, headers, query);
+    let Some(limits) = limits else {
+        return found;
+    };
+    match found {
+        Caller::Open => Caller::Limited(limits),
+        Caller::Known {
+            token,
+            mut record,
+            trusted,
+            patient,
+        } => {
+            // A `patient/` scope with no patient has its token refused everything. Cutting that
+            // scope away must not leave the token's other scopes to work.
+            let scopes = if patient.is_none() && is_patient_scoped(&record) {
+                Vec::new()
+            } else {
+                narrow_scopes(&record.scopes, &limits)
+            };
+            Arc::make_mut(&mut record).scopes = scopes;
+            Caller::Known {
+                token,
+                record,
+                trusted,
+                patient,
+            }
+        }
+        refused => refused,
+    }
+}
+
+/// The caller by their token alone.
+fn token_caller(app: &AppState, headers: &HeaderMap, query: Option<&str>) -> Caller {
     let presented = resolve_token(headers, query);
     if let Some(issuer) = app.trust.get() {
         match &presented {
@@ -951,11 +1091,7 @@ pub(crate) fn resolve_caller(app: &AppState, headers: &HeaderMap, query: Option<
             Some(token) if trust::looks_like_jwt(token) => {
                 let audience = issuer.audience(app.public_url().as_deref());
                 return match issuer.verify(token, audience.as_deref()) {
-                    Ok(record) => Caller::Known {
-                        token: Arc::from(token.as_str()),
-                        record: Arc::new(record),
-                        trusted: true,
-                    },
+                    Ok(record) => Caller::known(token, Arc::new(record), true),
                     Err(why) => Caller::Refused(why),
                 };
             }
@@ -974,11 +1110,7 @@ pub(crate) fn resolve_caller(app: &AppState, headers: &HeaderMap, query: Option<
     match app.smart.token(&token) {
         None => Caller::Refused("unknown token".into()),
         Some(record) if record.exp <= now() => Caller::Refused("token expired".into()),
-        Some(record) => Caller::Known {
-            token: Arc::from(token),
-            record,
-            trusted: false,
-        },
+        Some(record) => Caller::known(&token, record, false),
     }
 }
 
@@ -1021,9 +1153,15 @@ pub(crate) fn advertised(app: &AppState) -> bool {
     app.config.auth || app.trust.get().is_some()
 }
 
+/// Whether this request is held to scopes: its token's, or those a gateway names
+/// ([`ACCESS_HEADER`]).
+pub(crate) fn enforced(app: &AppState, headers: &HeaderMap, query: Option<&str>) -> bool {
+    headers.contains_key(ACCESS_HEADER) || checks_token(app, headers, query)
+}
+
 /// Whether this request's token is checked: SMART is on, or an issuer is trusted and the request
 /// carries a credential.
-pub(crate) fn enforced(app: &AppState, headers: &HeaderMap, query: Option<&str>) -> bool {
+pub(crate) fn checks_token(app: &AppState, headers: &HeaderMap, query: Option<&str>) -> bool {
     app.config.auth
         || (app.trust.get().is_some()
             && (headers.contains_key(header::AUTHORIZATION)
@@ -1064,15 +1202,18 @@ pub(crate) fn identity_of(record: &Token) -> crate::governance::Identity {
     }
 }
 
+/// The scopes this request is held to. `None` for one that may do anything, and for one that is
+/// refused: ask only where the request was let in, or where it is [`enforced`].
 pub fn token_scopes(
     app: &AppState,
     headers: &HeaderMap,
     query: Option<&str>,
 ) -> Option<Vec<String>> {
-    match caller(app, headers, query) {
-        Caller::Known { record, .. } => Some(record.scopes.clone()),
-        _ => None,
-    }
+    caller(app, headers, query)
+        .scopes()
+        .ok()
+        .flatten()
+        .map(<[String]>::to_vec)
 }
 
 fn bearer(headers: &HeaderMap) -> Option<&str> {

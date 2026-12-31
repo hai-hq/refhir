@@ -37,6 +37,9 @@ pub struct Upstream {
     pub url: String,
     /// The caller's bearer token, so the primary applies the same scopes.
     pub bearer: Option<String>,
+    /// What a gateway holds the caller to ([`crate::auth::ACCESS_HEADER`]), so the primary holds
+    /// them to it too.
+    pub access: Option<axum::http::HeaderValue>,
     /// The tenant this replica serves, which the primary checks against its own.
     pub tenant: Option<String>,
     /// The tokens this replica holds, the first of which the primary asks for too.
@@ -102,6 +105,11 @@ impl UpstreamLink {
                 .parse()
                 .map_err(|_| "the bearer token is not a valid header value".to_string())?;
             request.headers_mut().insert("Authorization", value);
+        }
+        if let Some(access) = &upstream.access {
+            request
+                .headers_mut()
+                .insert(crate::auth::ACCESS_HEADER, access.clone());
         }
         // Says that a replica is asking and which tenant it serves, as a forwarded request does.
         request.headers_mut().insert(
@@ -306,7 +314,7 @@ const FIRST_CATCH_UP: Duration = Duration::from_millis(5);
 const LONGEST_CATCH_UP: Duration = Duration::from_millis(100);
 /// How long a client waits for the newest result before it is sent one that was overtaken.
 /// Within it, a burst is one result.
-const HOLD_BACK: Duration = Duration::from_millis(250);
+pub(crate) const HOLD_BACK: Duration = Duration::from_millis(250);
 
 impl Standing {
     /// After the first run of a query, which read `reads` at `ts`.
@@ -922,13 +930,7 @@ async fn handle_text(
             }
             // Only a replica that can reach a primary may need the arguments again, to forward.
             let replay = upstream.is_some().then(|| args.clone());
-            // A batch has no commit of its own to be refused: each entry commits, or fails, by
-            // itself, so a replica would report its refusals one entry at a time inside a
-            // success. A batch that writes belongs to the primary, like any other write.
-            let outcome = if udf_path == "Bundle/batch" && db.is_read_only() && batch_writes(&args)
-            {
-                Err(OperationError::Run(RunError::Commit(CommitError::ReadOnly)))
-            } else if let Some(resource_type) = health_cards_issue(&udf_path) {
+            let outcome = if let Some(resource_type) = health_cards_issue(&udf_path) {
                 // Signed as REST signs it, by the same function, with this server's key.
                 message
                     .run(http::issue_health_cards(
@@ -1017,22 +1019,6 @@ async fn handle_text(
     }
 }
 
-/// Whether a batch has an entry that is not a read.
-fn batch_writes(args: &Value) -> bool {
-    let bundle = args.get("resource").unwrap_or(args);
-    bundle
-        .get("entry")
-        .and_then(Value::as_array)
-        .is_some_and(|entries| {
-            entries.iter().any(|entry| {
-                entry
-                    .pointer("/request/method")
-                    .and_then(Value::as_str)
-                    .is_none_or(|method| !method.eq_ignore_ascii_case("GET"))
-            })
-        })
-}
-
 /// Why a query could not be run, or run again: the plain text a person reads, and the FHIR
 /// IssueType a program can switch on. The text is not a contract; the code is.
 struct QueryError {
@@ -1082,7 +1068,9 @@ fn throttled_outcome(message: &str) -> Value {
     http::outcome_json("throttled", message)
 }
 
-fn authorize(
+/// Judge one operation of a caller, and give its args the controls that say who asks. A `session`
+/// is held to its scopes and its patient; with none, there is no caller to hold.
+pub(crate) fn authorize(
     session: Option<&SyncSession>,
     db: &Database,
     catalog: &Arc<RwLock<Catalog>>,
@@ -1090,7 +1078,9 @@ fn authorize(
     args: &Value,
     subscribe: bool,
 ) -> Result<Value, String> {
-    if path == "ImplementationGuide/$install" && session.is_none() {
+    if path == "ImplementationGuide/$install"
+        && !session.is_some_and(crate::auth::SyncSession::authenticated)
+    {
         return Err("ImplementationGuide/$install requires authentication".into());
     }
     let Some(session) = session else {

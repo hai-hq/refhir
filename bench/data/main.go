@@ -3,19 +3,23 @@
 //	go run ./data manifest --dir sets/S           write manifest.json, manifest-d.json, and tenants/
 //	go run ./data manifest-d --dir sets/S         write manifest-d.json and the tenants' manifests
 //	go run ./data load --dir sets/S --url http://…   load a running server, and list what it refuses
-//	go run ./data prepare --dir sets/S            make the database files the suites start from
-//	go run ./data prepare --dir sets/M --import on  the same, loaded with `refhir import`
+//	go run ./data prepare --dir sets/S            make the database files the suites start from, with `refhir import`
+//	go run ./data prepare --dir sets/S --import off  the same, loaded through the API
+//	go run ./data prepare --dir sets/S --check    check the databases of an earlier prepare against manifest.json again
+//	go run ./data stale --dir sets/S              list the manifests to write again: missing, or from an older harness
 package main
 
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/hai-hq/refhir/bench/internal/dataset"
 	"github.com/hai-hq/refhir/bench/internal/fhir"
@@ -33,7 +37,7 @@ func main() {
 
 func run(ctx context.Context, args []string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("say what to do: manifest, manifest-d, load or prepare")
+		return fmt.Errorf("say what to do: manifest, manifest-d, stale, load or prepare")
 	}
 	command := args[0]
 	fs := flag.NewFlagSet("data "+command, flag.ExitOnError)
@@ -41,7 +45,8 @@ func run(ctx context.Context, args []string) error {
 	threads := fs.Int("threads", 8, "connections to load with")
 	url := fs.String("url", "http://127.0.0.1:8080", "load: the server")
 	backends := fs.String("backends", "sqlite,postgres", "prepare: which databases to make")
-	importMode := fs.String("import", "auto", "prepare: on loads with `refhir import`, off through the API, auto with import for scales that start with M or L")
+	importMode := fs.String("import", "on", "prepare: on loads with `refhir import`, off through the API, auto with import for scales that start with M or L")
+	check := fs.Bool("check", false, "prepare: check the databases of an earlier prepare against manifest.json, without a new load")
 	shared := target.Flags(fs)
 	_ = fs.Parse(args[1:])
 	if *dir == "" {
@@ -72,6 +77,12 @@ func run(ctx context.Context, args []string) error {
 			return err
 		}
 		return manifestD(*dir, m.Settings, false)
+	case "stale":
+		stale, err := dataset.Stale(*dir)
+		for _, name := range stale {
+			fmt.Println(name)
+		}
+		return err
 	case "load":
 		loaded, err := load(ctx, fhir.New(*url, []string{*url}, nil, *threads), *dir, *threads)
 		if err != nil {
@@ -82,7 +93,7 @@ func run(ctx context.Context, args []string) error {
 		}
 		return nil
 	case "prepare":
-		return prepare(ctx, shared, *dir, *threads, *backends, *importMode)
+		return prepare(ctx, shared, *dir, *threads, *backends, *importMode, *check)
 	}
 	return fmt.Errorf("no command %q", command)
 }
@@ -142,7 +153,7 @@ func load(ctx context.Context, c *fhir.Client, dir string, threads int) (*datase
 }
 
 // prepare loads the data into a server of its own for each database, and saves the database.
-func prepare(ctx context.Context, o *target.Options, dir string, threads int, backends, importMode string) error {
+func prepare(ctx context.Context, o *target.Options, dir string, threads int, backends, importMode string, check bool) error {
 	m, err := dataset.Read(dir)
 	if err != nil {
 		return err
@@ -157,7 +168,13 @@ func prepare(ctx context.Context, o *target.Options, dir string, threads int, ba
 		if !ok {
 			return fmt.Errorf("no database %q", backend)
 		}
-		if err := prepareOne(ctx, *o, backend, dir, filepath.Join(dir, name), threads, m, useImport); err != nil {
+		out := filepath.Join(dir, name)
+		if check {
+			err = checkOne(ctx, *o, backend, out, m)
+		} else {
+			err = prepareOne(ctx, *o, backend, dir, out, threads, m, useImport)
+		}
+		if err != nil {
 			return fmt.Errorf("%s: %w", backend, err)
 		}
 	}
@@ -213,18 +230,12 @@ func prepareOne(ctx context.Context, o target.Options, backend, dir, out string,
 	if len(loaded.Refusals) > 0 {
 		return fmt.Errorf("the server refused some of the data, so no database is saved")
 	}
-	c := fhir.New(t.Primary, t.Reads(), nil, 4)
-	if err := dataset.Verify(ctx, c, m); err != nil {
-		return err
-	}
-	if err := t.Snapshot(ctx, out); err != nil {
-		return err
-	}
 	packages, err := target.PackagesOf(&o)
 	if err != nil {
 		return err
 	}
-	if err := os.WriteFile(out+".packages", []byte(packages), 0o644); err != nil {
+	verified := dataset.Verify(ctx, fhir.New(t.Primary, t.Reads(), nil, 4), m)
+	if err := save(out, packages, verified, func(path string) error { return t.Snapshot(ctx, path) }); err != nil {
 		return err
 	}
 	info, err := os.Stat(out)
@@ -233,6 +244,54 @@ func prepareOne(ctx context.Context, o target.Options, backend, dir, out string,
 	}
 	fmt.Printf("%s: %.1f MB\n", out, float64(info.Size())/1e6)
 	return nil
+}
+
+// save writes the database to out, and out.packages last. A database that fails the check against
+// manifest.json is saved too, with out.unchecked, so that `data prepare --check` checks it again
+// without a new load.
+func save(out, packages string, verified error, snapshot func(string) error) error {
+	if err := snapshot(out); err != nil {
+		return errors.Join(verified, err)
+	}
+	if verified != nil {
+		if err := os.WriteFile(out+".unchecked", nil, 0o644); err != nil {
+			return errors.Join(verified, err)
+		}
+	}
+	if err := os.WriteFile(out+".packages", []byte(packages), 0o644); err != nil {
+		return errors.Join(verified, err)
+	}
+	if verified != nil {
+		return fmt.Errorf("%w\n%s holds the database: correct manifest.json, then run `data prepare --check`", verified, out)
+	}
+	return checked(out)
+}
+
+// checked marks out as checked against the manifest.json of now.
+func checked(out string) error {
+	now := time.Now()
+	if err := os.Chtimes(out+".packages", now, now); err != nil {
+		return err
+	}
+	if err := os.Remove(out + ".unchecked"); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+// checkOne starts a server from the database an earlier prepare saved, and checks it against m.
+func checkOne(ctx context.Context, o target.Options, backend, out string, m *dataset.Manifest) error {
+	o.Local, o.Backend, o.Prepared, o.Import = true, backend, out, nil
+	t, err := target.Open(ctx, &o, target.Default)
+	if err != nil {
+		return err
+	}
+	defer t.Close()
+	if err := dataset.Verify(ctx, fhir.New(t.Primary, t.Reads(), nil, 4), m); err != nil {
+		return fmt.Errorf("%w\n%s holds the database", err, out)
+	}
+	fmt.Printf("%s: checked against manifest.json\n", out)
+	return checked(out)
 }
 
 func write(path string, value any) error {

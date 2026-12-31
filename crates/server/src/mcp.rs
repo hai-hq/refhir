@@ -326,7 +326,8 @@ fn foreign_host(
     query: Option<&str>,
     known: bool,
 ) -> Option<Response> {
-    if known || crate::auth::enforced(app, headers, query) {
+    // A page can send `X-Refhir-Access` itself, so only a token that is checked will do.
+    if known || crate::auth::checks_token(app, headers, query) {
         return None;
     }
     let host = headers.get(header::HOST)?;

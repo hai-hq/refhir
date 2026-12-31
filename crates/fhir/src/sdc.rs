@@ -98,17 +98,22 @@ impl Chart for Bridge<'_> {
         };
         let (mut indexed, rest) = split_params(model, params);
         indexed.remove(search::PATIENT_COMPARTMENT);
-        if let Some(patient) = self.limited(type_name) {
-            indexed.insert(
-                search::PATIENT_COMPARTMENT.into(),
-                format!("Patient/{patient}"),
-            );
-        }
-        let bundle = match search::search(self.tx, self.catalog, model, &indexed) {
+        let may_link = match &self.scopes {
+            Some(scopes) => search::linked_within_scopes(self.catalog, model, &indexed, scopes),
+            None => Ok(()),
+        };
+        let found = may_link.and_then(|()| match &self.patient {
+            Some(patient) => {
+                search::search_for_patient(self.tx, self.catalog, model, &indexed, patient)
+            }
+            None => search::search(self.tx, self.catalog, model, &indexed),
+        });
+        let bundle = match found {
             Ok(bundle) => bundle,
-            // An id the parameter cannot place found nothing before the server read bare ids; a
-            // form's query should not fail the whole operation for it.
-            Err(FhirError::Unsupported(_)) => return Ok(Vec::new()),
+            // A query that links to a type out of the caller's reach finds nothing, as one on the
+            // type itself does. So does an id the parameter cannot place: it found nothing before
+            // the server read bare ids, and a form's query should not fail the whole operation.
+            Err(FhirError::Forbidden(_) | FhirError::Unsupported(_)) => return Ok(Vec::new()),
             Err(err) => return Err(err.to_string()),
         };
         let mut rows = bundle_resources(&bundle);
@@ -217,23 +222,34 @@ pub fn operation(
     result.map_err(FhirError::Invalid)
 }
 
-fn subscribed_type(subscription: &Value) -> &str {
-    let criteria = subscription
-        .get("criteria")
-        .and_then(|value| value.as_str())
-        .unwrap_or("");
-    criteria
-        .split_once('?')
-        .map_or(criteria, |(type_name, _)| type_name)
-        .trim_start_matches('/')
+/// Refuses a Subscription whose criteria this server cannot search by. R4: a server that receives a
+/// Subscription SHOULD check that it is prepared to process it, and return an error if it is not.
+/// Accepted, it would be told of nothing, and never say so.
+///
+/// One that is `off` is not processed, so it is taken as it is and checked when it is turned on:
+/// criteria that worked before an upgrade can then still be turned off. Criteria that are missing
+/// or are not text are the validator's to refuse.
+fn subscription_supported(
+    catalog: &Catalog,
+    args: &Value,
+    subscription: &Value,
+) -> Result<(), FhirError> {
+    if args.get(crate::run::DELIVERY_STATUS).is_some() || is_off(subscription) {
+        return Ok(());
+    }
+    match subscription.get("criteria").and_then(Value::as_str) {
+        Some(criteria) => crate::search::Criteria::of_subscription(catalog, criteria).map(|_| ()),
+        None => Ok(()),
+    }
 }
 
-/// Validate a completed QuestionnaireResponse before it is stored.
-/// An archiver stores the body unchanged.
+fn is_off(subscription: &Value) -> bool {
+    subscription.get("status").and_then(Value::as_str) == Some("off")
+}
+
 /// A Subscription sends whatever matches its criteria to its endpoint, so the token that writes
-/// one must be allowed to search all of what it matches: the type, and the types its criteria
-/// reach through `_has` and chains. A token limited to one patient, or to part of a type, may
-/// not write one, since what is sent is not limited the same way.
+/// one must be allowed to search all of that ([`criteria_within_scopes`]). A token limited to one
+/// patient may not write one, since what is sent is not limited the same way.
 fn subscription_within_scopes(
     catalog: &Catalog,
     args: &Value,
@@ -251,30 +267,44 @@ fn subscription_within_scopes(
         .get("criteria")
         .and_then(|value| value.as_str())
         .unwrap_or("");
-    let (type_name, query) = criteria.split_once('?').unwrap_or((criteria, ""));
-    let type_name = type_name.trim_start_matches('/');
+    match criteria_within_scopes(catalog, &scopes, criteria) {
+        // They cannot be read, so they do not say what the scopes must allow. Nothing is sent while
+        // it is `off`, and turning it on asks again.
+        Err(FhirError::Invalid(_)) if is_off(subscription) => Ok(()),
+        checked => checked,
+    }
+}
+
+/// Refuse unless `scopes` allow search of all that a Subscription's `criteria` match: the type, and
+/// the types reached through `_has` and chains, since which resources match says what those hold.
+/// A scope with a query allows only part of a type, so it does not do. Asked of the token that
+/// writes a Subscription and of the one that opens its `$websocket`.
+pub fn criteria_within_scopes(
+    catalog: &Catalog,
+    scopes: &[String],
+    criteria: &str,
+) -> Result<(), FhirError> {
+    let (type_name, params) = crate::search::read_criteria(criteria);
     if type_name.is_empty() {
         return Ok(());
     }
     let mut types = std::collections::BTreeSet::from([type_name.to_string()]);
     if let Ok(model) = catalog.get(type_name) {
-        types.extend(crate::search::reached_types(
-            catalog,
-            model,
-            &crate::patch::parse_query(query),
-        ));
+        types.extend(crate::search::reachable_types(catalog, model, &params)?);
     }
     for type_name in types {
-        if crate::scopes::reach(&scopes, &type_name, "search")? != crate::scopes::Reach::All {
+        if crate::scopes::reach(scopes, &type_name, "search")? != crate::scopes::Reach::All {
             return Err(FhirError::Forbidden(format!(
                 "scope allows search of only some {type_name} resources, and a Subscription \
-                 would be sent all of what it matches"
+                 is sent all of what it matches"
             )));
         }
     }
     Ok(())
 }
 
+/// Validate a completed QuestionnaireResponse before it is stored; an archiver stores the body
+/// unchanged. Refuse a Subscription that the caller may not write, or that the server cannot match.
 pub fn prepare_store(
     tx: &mut Transaction,
     catalog: &Catalog,
@@ -286,14 +316,8 @@ pub fn prepare_store(
         .and_then(|value| value.as_str())
         == Some("Subscription")
     {
-        if catalog.sdc_archiver() && subscribed_type(&resource) == "QuestionnaireResponse" {
-            return Err(FhirError::Invalid(
-                "this server archives QuestionnaireResponse and never returns one, so a \
-                 Subscription to them is never sent anything"
-                    .into(),
-            ));
-        }
         subscription_within_scopes(catalog, args, &resource)?;
+        subscription_supported(catalog, args, &resource)?;
         return Ok(resource);
     }
     if resource
@@ -589,6 +613,7 @@ fn split_params(
     (indexed, rest)
 }
 
+/// The resources a search found. What the server says of the search is not one.
 fn bundle_resources(bundle: &Value) -> Vec<Value> {
     bundle
         .get("entry")
@@ -596,6 +621,7 @@ fn bundle_resources(bundle: &Value) -> Vec<Value> {
         .map(|entries| {
             entries
                 .iter()
+                .filter(|entry| entry["search"]["mode"] != "outcome")
                 .filter_map(|entry| entry.get("resource").cloned())
                 .collect()
         })

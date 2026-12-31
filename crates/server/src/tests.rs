@@ -799,6 +799,347 @@ async fn a_graphql_argument_cannot_ask_for_lenient() {
     assert_eq!(listed.status, StatusCode::OK, "{}", listed.body);
 }
 
+/// What splits a GraphQL document (`)`, a brace, a comma) splits nothing inside a quoted value.
+#[tokio::test]
+async fn a_graphql_value_ends_only_at_its_closing_quote() {
+    let (db, catalog, store) = memory();
+    let app = app(db, catalog, store);
+    let texts = [
+        ("bee", "Ann (Bee)"),
+        ("ann", "Ann"),
+        ("comma", "Bee, Ann"),
+        ("brace", "a}b{c"),
+        ("quote", "say \"hi\" (x)"),
+        ("word", "O'Brien"),
+    ];
+    for (id, text) in texts {
+        let mut body = patient(id);
+        body["active"] = json!(id != "word");
+        body["name"] = json!([{"family": text}]);
+        let made = send(&app, "PUT", &format!("/Patient/{id}"), Some(body), None).await;
+        assert_eq!(made.status, StatusCode::CREATED, "{}", made.body);
+    }
+    let ask = |query: String| {
+        let app = app.clone();
+        async move {
+            send(
+                &app,
+                "POST",
+                "/graphql",
+                Some(json!({"query": query})),
+                None,
+            )
+            .await
+        }
+    };
+
+    // The search gets the value whole, and the selection after it still holds.
+    for (args, want) in [
+        (r#"_filter: "(active eq false)""#, "word"),
+        ("_filter: 'not(active eq true)'", "word"),
+        (r#"name: "Ann (Bee)""#, "bee"),
+        (r#"name: "Ann (B", _count: "5""#, "bee"),
+        (r#"name: "a}b{c""#, "brace"),
+        // A comma is the search's own "or" unless it is escaped, as in a URL.
+        (r#"name: "Bee\, Ann""#, "comma"),
+        (r#"name: "Bee\\, Ann""#, "comma"),
+        (r#"name: "say \"hi\" (x)", _count: "5""#, "quote"),
+        (r#"_filter: "name eq \"O'Brien\"""#, "word"),
+        (r#"name: """Ann (Bee)""""#, "bee"),
+        (r#"name: """say "hi" (x)""""#, "quote"),
+        // GraphQL needs no comma between arguments.
+        (r#"name: "Ann (Bee)" _count: "5""#, "bee"),
+        // Not GraphQL, and taken all the same.
+        ("name: 'Ann (Bee)'", "bee"),
+        (r"name: 'O\'Brien', _count: 5", "word"),
+        ("name: 'O'Brien'", "word"),
+        ("name: O'Brien", "word"),
+    ] {
+        let found = ask(format!("{{ PatientList({args}) {{ id }} }}")).await;
+        assert_eq!(found.status, StatusCode::OK, "{args}: {}", found.body);
+        assert_eq!(
+            found.body["data"]["PatientList"],
+            json!([{"id": want}]),
+            "{args}"
+        );
+    }
+
+    // So does a write. The text needs an escape of JSON's own, inside GraphQL's.
+    let text = "Ann \"Bee\" (x), {y}: O'Brien\\";
+    let resource = json!({"resourceType": "Patient", "name": [{"text": text}]}).to_string();
+    for (quoted, want) in [
+        (Value::String(resource.clone()).to_string(), text),
+        (format!("\"\"\"{resource}\"\"\""), text),
+        (format!("'{resource}'"), text),
+        (resource, text),
+        // JSON with none of its own quotes escaped was read, so it still is.
+        (
+            r#""{"resourceType":"Patient","name":[{"text":"the boys' \"home\""}]}""#.into(),
+            "the boys' \"home\"",
+        ),
+        (
+            r#"'{"resourceType":"Patient","name":[{"text":"the boys' 'home' now"}]}'"#.into(),
+            "the boys' 'home' now",
+        ),
+    ] {
+        let made = ask(format!(
+            "mutation {{ PatientCreate(resource: {quoted}) {{ name }} }}"
+        ))
+        .await;
+        assert_eq!(made.status, StatusCode::OK, "{quoted}: {}", made.body);
+        assert_eq!(
+            made.body["data"]["PatientCreate"],
+            json!({"name": [{"text": want}]}),
+            "{quoted}"
+        );
+    }
+
+    // A quoted value in a selection names no field, and nor does a comment, which may hold a quote.
+    let query = "{ Patient(id: \"bee\") { id name(use: \"a active b\") # 5\" active\n } }";
+    let picked = ask(query.into()).await;
+    assert_eq!(picked.body["data"]["Patient"], json!({"id": "bee"}));
+
+    // What is not closed is refused, and is never read as something else.
+    for query in [
+        r#"{ PatientList(name: "Ann) { id } }"#,
+        "{ PatientList(name: 'Ann) { id } }",
+        r#"{ PatientList(name: """Ann") { id } }"#,
+        r#"{ PatientList(name: "Ann\") { id } }"#,
+        r#"{ PatientList(name: "Ann, _count: "5") { id } }"#,
+        r#"{ PatientList(name: "Ann" { id } }"#,
+        r#"{ PatientList(name: "Ann") { id name(use: "x) } }"#,
+        r#"{ PatientList(name: "Ann") { id name(use: x } }"#,
+    ] {
+        let refused = ask(query.into()).await;
+        assert_eq!(
+            refused.status,
+            StatusCode::BAD_REQUEST,
+            "{query}: {}",
+            refused.body
+        );
+        let said = refused.body["errors"][0]["message"].as_str().unwrap_or("");
+        assert!(said.ends_with("is not closed"), "{query}: {said}");
+    }
+}
+
+/// A variable is the value the request sent for it, or its default, and a request that leaves one
+/// out that the query needs is refused before anything is written.
+#[tokio::test]
+async fn a_graphql_query_reads_its_variables() {
+    let (db, catalog, store) = memory();
+    let app = app(db, catalog, store);
+    for (id, family, active) in [("ann", "Ann (Bee)", true), ("bee", "Bee", false)] {
+        let mut body = patient(id);
+        body["active"] = json!(active);
+        body["name"] = json!([{"family": family}]);
+        assert_eq!(put(&app, body).await.status, StatusCode::CREATED);
+    }
+    let ask = |query: &str, variables: Value| {
+        let app = app.clone();
+        let body = json!({"query": query, "variables": variables});
+        async move { send(&app, "POST", "/graphql", Some(body), None).await }
+    };
+
+    let ann = json!([{"id": "ann"}]);
+    let bee = json!([{"id": "bee"}]);
+    let both = json!([{"id": "ann"}, {"id": "bee"}]);
+    let by_name = "query Q($name: String) { PatientList(name: $name) { id } }";
+    // As a GraphQL client prints a long list of arguments, with no commas.
+    let long = "query Q($name: String!, $count: Int = 5, $active: Boolean) {
+        PatientList(
+            name: $name
+            _count: $count
+            active: $active
+        ) { id }
+    }";
+    let default =
+        r#"query Q($name: String = "Bee", $all: [ID!]) { PatientList(name: $name) { id } }"#;
+    for (query, variables, want) in [
+        (by_name, json!({"name": "Ann (Bee)", "other": 1}), &ann),
+        // No value and `null` leave the argument out, as GraphQL says.
+        (by_name, Value::Null, &both),
+        (by_name, json!({"name": null}), &both),
+        (long, json!({"name": "Ann", "active": true}), &ann),
+        (
+            long,
+            json!({"name": "Bee", "active": false, "count": 1}),
+            &bee,
+        ),
+        (default, json!({}), &bee),
+        (default, json!({"name": "Ann"}), &ann),
+        // In quotes it is text.
+        (
+            r#"{ PatientList(name: "$name") { id } }"#,
+            json!({"name": "Ann"}),
+            &json!([]),
+        ),
+    ] {
+        let found = ask(query, variables.clone()).await;
+        assert_eq!(found.status, StatusCode::OK, "{query}: {}", found.body);
+        let mut rows = found.body["data"]["PatientList"].clone();
+        rows.as_array_mut()
+            .unwrap()
+            .sort_by_key(|row| row["id"].to_string());
+        assert_eq!(&rows, want, "{query} {variables}");
+    }
+    let read = ask(
+        "query Q($id: ID!) { Patient(id: $id) { id } }",
+        json!({"id": "ann"}),
+    )
+    .await;
+    assert_eq!(read.body["data"]["Patient"], json!({"id": "ann"}));
+
+    // A resource is sent as the object it is, or as its text.
+    let create = "mutation M($p: Patient!) { PatientCreate(resource: $p) { name } }";
+    let resource = json!({"resourceType": "Patient", "name": [{"text": "$p (\"x\")"}]});
+    for sent in [resource.clone(), json!(resource.to_string())] {
+        let made = ask(create, json!({"p": sent})).await;
+        assert_eq!(made.status, StatusCode::OK, "{}", made.body);
+        assert_eq!(
+            made.body["data"]["PatientCreate"],
+            json!({"name": resource["name"]})
+        );
+    }
+
+    for (query, variables, why) in [
+        (create, Value::Null, "variable $p is required"),
+        (create, json!({"p": null}), "variable $p is required"),
+        (create, json!([resource]), "variables must be an object"),
+        (
+            "mutation { PatientCreate(resource: $p) { id } }",
+            json!({"p": resource}),
+            "the query does not declare $p",
+        ),
+        (
+            by_name,
+            json!({"name": ["Ann", "Bee"]}),
+            "name takes one value",
+        ),
+    ] {
+        let refused = ask(query, variables).await;
+        assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{}", refused.body);
+        assert_eq!(refused.body["errors"][0]["message"], why, "{query}");
+    }
+    let all = send(&app, "GET", "/Patient?_summary=count", None, None).await;
+    assert_eq!(
+        all.body["total"], 4,
+        "a refused mutation wrote: {}",
+        all.body
+    );
+}
+
+/// Every field of a query is answered, under its own name. One that fails says so beside the
+/// others, and a request that cannot be read as a whole runs none of them.
+#[tokio::test]
+async fn a_graphql_query_answers_every_field() {
+    let (db, catalog, store) = memory();
+    let app = app(db, catalog, store);
+    for (id, family) in [("ann", "Ann"), ("bee", "Bee")] {
+        let mut body = patient(id);
+        body["name"] = json!([{"family": family}]);
+        assert_eq!(put(&app, body).await.status, StatusCode::CREATED);
+    }
+    let ask = |body: Value| {
+        let app = app.clone();
+        async move { send(&app, "POST", "/graphql", Some(body), None).await }
+    };
+
+    // The selection of one field is not the next one's, and an alias names the answer.
+    let answered = ask(json!({
+        "query": "query Q($name: String!) {
+            a: PatientList(name: $name) { id }
+            PatientList(name: \"Bee\") { id active name { family } },
+            ObservationList { id }
+            one: Patient(id: \"ann\") { active }
+        }",
+        "variables": {"name": "Ann"}
+    }))
+    .await;
+    assert_eq!(answered.status, StatusCode::OK, "{}", answered.body);
+    assert_eq!(
+        answered.body,
+        json!({"data": {
+            "a": [{"id": "ann"}],
+            "PatientList": [{"id": "bee", "active": true, "name": [{"family": "Bee"}]}],
+            "ObservationList": [],
+            "one": {"active": true}
+        }})
+    );
+
+    // What was written stays written, so the answer holds it next to what was refused.
+    let mixed = ask(json!({"query": "mutation {
+        made: PatientCreate(resource: '{\"resourceType\":\"Patient\"}') { resourceType }
+        bad: PatientCreate(resource: '{\"resourceType\":\"Patient\",\"nope\":1}') { id }
+        gone: PatientDelete(id: \"bee\") { id }
+    }"}))
+    .await;
+    assert_eq!(mixed.status, StatusCode::OK, "{}", mixed.body);
+    assert_eq!(
+        mixed.body["data"],
+        json!({"made": {"resourceType": "Patient"}, "bad": null, "gone": {"id": "bee"}})
+    );
+    let errors = mixed.body["errors"].as_array().unwrap();
+    assert_eq!(errors.len(), 1, "{}", mixed.body);
+    assert_eq!(errors[0]["path"], json!(["bad"]));
+
+    // With no answer at all the status is the failure's own.
+    let failed =
+        ask(json!({"query": "{ a: Patient(id: \"x\") { id } b: Nope(id: \"y\") { id } }"})).await;
+    assert_eq!(failed.status, StatusCode::BAD_REQUEST, "{}", failed.body);
+    assert_eq!(failed.body["errors"].as_array().unwrap().len(), 2);
+
+    // Of several operations the request says which.
+    let two = "query A { PatientList { id } } mutation B { PatientDelete(id: \"ann\") { id } }";
+    let named = ask(json!({"query": two, "operationName": "A"})).await;
+    assert_eq!(
+        named.body["data"]["PatientList"].as_array().unwrap().len(),
+        2
+    );
+
+    let first = "a: PatientDelete(id: \"ann\") { id }";
+    for (body, why) in [
+        (
+            json!({"query": two}),
+            "operationName must say which operation to run",
+        ),
+        (
+            json!({"query": two, "operationName": "C"}),
+            "there is no operation C",
+        ),
+        (
+            json!({"query": format!("mutation {{ {first} b: PatientDelete {{ id }} }}")}),
+            "id is required",
+        ),
+        (
+            json!({"query": format!("mutation {{ {first} b: PatientCreate(resource: '{{') }}")}),
+            "EOF while parsing an object at line 1 column 1",
+        ),
+        (
+            json!({"query": format!("mutation {{ {first} a: PatientDelete(id: \"x\") {{ id }} }}")}),
+            "two fields are answered as a: give one another alias",
+        ),
+        (
+            json!({"query": format!("mutation {{ {first} b: PatientDelete(id: \"x\") @skip(if: true) }}")}),
+            "a directive on a field is not supported",
+        ),
+        (
+            json!({"query": format!("mutation {{ {first}")}),
+            "a selection is not closed",
+        ),
+    ] {
+        let refused = ask(body.clone()).await;
+        assert_eq!(
+            refused.status,
+            StatusCode::BAD_REQUEST,
+            "{body}: {}",
+            refused.body
+        );
+        assert_eq!(refused.body["errors"][0]["message"], why, "{body}");
+    }
+    let kept = send(&app, "GET", "/Patient/ann", None, None).await;
+    assert_eq!(kept.status, StatusCode::OK, "a refused request wrote");
+}
+
 #[tokio::test]
 async fn the_server_assigns_ids_and_put_to_a_new_id_is_off_by_default() {
     let (db, catalog, store) = strict();
@@ -872,6 +1213,7 @@ async fn the_server_assigns_ids_and_put_to_a_new_id_is_off_by_default() {
     for resource in metadata.body["rest"][0]["resource"].as_array().unwrap() {
         assert_eq!(resource["updateCreate"], false);
         assert_eq!(resource["conditionalCreate"], true);
+        assert_eq!(resource["conditionalRead"], "not-match");
     }
 }
 
@@ -900,6 +1242,415 @@ async fn put_to_a_new_id_creates_it_when_the_deployment_allows() {
     )
     .await;
     assert_eq!(missing.status, StatusCode::PRECONDITION_FAILED);
+}
+
+fn named(id: &str, family: &str) -> Value {
+    let mut resource = patient(id);
+    resource["name"] = json!([{"family": family}]);
+    resource
+}
+
+/// `Patient/[id]` as `version family`, or the status of a read that finds none.
+async fn stored(app: &axum::Router, id: &str) -> String {
+    let read = send(app, "GET", &format!("/Patient/{id}"), None, None).await;
+    if read.status != StatusCode::OK {
+        return read.status.as_u16().to_string();
+    }
+    let version = read.body["meta"]["versionId"].as_str().unwrap();
+    let family = read.body["name"][0]["family"].as_str().unwrap();
+    format!("{version} {family}")
+}
+
+/// `If-None-Match` on a write (RFC 9110, section 13.1.2): `*` is for a client that names the id of
+/// a new resource and must not write over one that is there, which may be someone else's. An
+/// `If-Match` that cannot be read, or that is on a write to what a search finds, is held to as well,
+/// and so is the `If-None-Exist` of a create.
+#[tokio::test]
+async fn if_none_match_keeps_a_write_from_what_is_there() {
+    let (db, catalog, store) = memory();
+    let app = app(db, catalog, store);
+    let write =
+        |method: &'static str, uri: &'static str, body: Value, headers: &[(&str, &[u8])]| {
+            let mut request = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("content-type", "application/fhir+json");
+            for (name, value) in headers {
+                request = request.header(*name, *value);
+            }
+            let request = request.body(Body::from(body.to_string())).unwrap();
+            let app = app.clone();
+            async move {
+                let response = app.oneshot(request).await.unwrap();
+                let status = response.status().as_u16();
+                let bytes = response.into_body().collect().await.unwrap().to_bytes();
+                let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+                (status, body)
+            }
+        };
+    let any: &[(&str, &[u8])] = &[("if-none-match", b"*")];
+
+    let (status, body) = write("PUT", "/Patient/x", named("x", "Ann"), any).await;
+    assert_eq!(status, 201, "{body}");
+    let first = stored(&app, "x").await;
+    let (version, _) = first.split_once(' ').unwrap();
+    let current = format!("W/\"{version}\"");
+
+    // Each is refused and writes nothing.
+    let patch = json!([{"op": "replace", "path": "/active", "value": false}]);
+    let changed = named("x", "Changed");
+    let mut without_id = changed.clone();
+    without_id.as_object_mut().unwrap().remove("id");
+    let listed = format!("W/\"999\", {current}");
+    let none = "if-none-match";
+    let stale: &[(&str, &[u8])] = &[("if-match", b"W/\"999\"")];
+    for (name, method, uri, body, headers, expected) in [
+        ("PUT", "PUT", "/Patient/x", &changed, any, 412),
+        ("DELETE", "DELETE", "/Patient/x", &Value::Null, any, 412),
+        ("PATCH", "PATCH", "/Patient/x", &patch, any, 412),
+        (
+            "the version it is at",
+            "PUT",
+            "/Patient/x",
+            &changed,
+            &[(none, current.as_bytes())],
+            412,
+        ),
+        (
+            "a list with it",
+            "PUT",
+            "/Patient/x",
+            &changed,
+            &[(none, listed.as_bytes())],
+            412,
+        ),
+        (
+            "the header twice",
+            "PUT",
+            "/Patient/x",
+            &changed,
+            &[(none, b"W/\"999\""), (none, current.as_bytes())],
+            412,
+        ),
+        (
+            "with If-Match",
+            "PUT",
+            "/Patient/x",
+            &changed,
+            &[(none, b"*"), ("if-match", current.as_bytes())],
+            400,
+        ),
+        (
+            "not an ETag",
+            "PUT",
+            "/Patient/x",
+            &changed,
+            &[(none, b"nothing")],
+            400,
+        ),
+        (
+            "not ASCII",
+            "PUT",
+            "/Patient/x",
+            &changed,
+            &[(none, b"\xff")],
+            400,
+        ),
+        (
+            "PUT, an If-Match that is not ASCII",
+            "PUT",
+            "/Patient/x",
+            &changed,
+            &[("if-match", b"W/\"1\xff\"")],
+            400,
+        ),
+        (
+            "PATCH, an If-Match that is not ASCII",
+            "PATCH",
+            "/Patient/x",
+            &patch,
+            &[("if-match", b"W/\"1\xff\"")],
+            400,
+        ),
+        (
+            "DELETE, an If-Match that is not ASCII",
+            "DELETE",
+            "/Patient/x",
+            &Value::Null,
+            &[("if-match", b"W/\"1\xff\"")],
+            400,
+        ),
+        (
+            "a conditional update",
+            "PUT",
+            "/Patient?name=Ann",
+            &changed,
+            any,
+            400,
+        ),
+        (
+            "a conditional delete",
+            "DELETE",
+            "/Patient?name=Ann",
+            &Value::Null,
+            any,
+            400,
+        ),
+        (
+            "a conditional update, a stale If-Match",
+            "PUT",
+            "/Patient?name=Ann",
+            &changed,
+            stale,
+            412,
+        ),
+        (
+            "a conditional delete, a stale If-Match",
+            "DELETE",
+            "/Patient?name=Ann",
+            &Value::Null,
+            stale,
+            412,
+        ),
+        (
+            "a conditional update that finds none, with If-Match",
+            "PUT",
+            "/Patient?name=Nobody",
+            &without_id,
+            &[("if-match", current.as_bytes())],
+            412,
+        ),
+        (
+            "a conditional delete that finds none, with If-Match",
+            "DELETE",
+            "/Patient?name=Nobody",
+            &Value::Null,
+            &[("if-match", current.as_bytes())],
+            412,
+        ),
+        (
+            "a conditional update that finds none, an If-Match that is not an ETag",
+            "PUT",
+            "/Patient?name=Nobody",
+            &without_id,
+            &[("if-match", b"nothing")],
+            400,
+        ),
+        (
+            "a conditional update, an If-Match that is not ASCII",
+            "PUT",
+            "/Patient?name=Ann",
+            &changed,
+            &[("if-match", b"W/\"1\xff\"")],
+            400,
+        ),
+        (
+            "a conditional delete, an If-Match that is not ASCII",
+            "DELETE",
+            "/Patient?name=Ann",
+            &Value::Null,
+            &[("if-match", b"W/\"1\xff\"")],
+            400,
+        ),
+        (
+            "a create, an If-None-Exist that is not ASCII",
+            "POST",
+            "/Patient",
+            &without_id,
+            &[("if-none-exist", "name=Ann\u{e9}".as_bytes())],
+            400,
+        ),
+        (
+            "a create, an If-None-Exist that is not UTF-8 once decoded",
+            "POST",
+            "/Patient",
+            &without_id,
+            &[("if-none-exist", b"name=Ann%E9")],
+            400,
+        ),
+        (
+            "a create, an If-None-Exist with no search in it",
+            "POST",
+            "/Patient",
+            &without_id,
+            &[("if-none-exist", b" ")],
+            400,
+        ),
+    ] {
+        let (status, answer) = write(method, uri, body.clone(), headers).await;
+        assert_eq!(status, expected, "{name}: {answer}");
+        assert_eq!(answer["resourceType"], "OperationOutcome", "{name}");
+        let code = if expected == 412 {
+            "conflict"
+        } else {
+            "invalid"
+        };
+        assert_eq!(answer["issue"][0]["code"], code, "{name}: {answer}");
+        assert_eq!(stored(&app, "x").await, first, "{name}");
+        let all = send(&app, "GET", "/Patient", None, None).await;
+        assert_eq!(all.body["total"], 1, "{name}: {}", all.body);
+    }
+
+    // A transaction with such an entry writes none of its entries; a batch, all the others.
+    let bundle = |kind: &str| {
+        json!({"resourceType": "Bundle", "type": kind, "entry": [
+            {"request": {"method": "PUT", "url": "Patient/y", "ifNoneMatch": "*"},
+             "resource": named("y", "Other")},
+            {"request": {"method": "PUT", "url": "Patient/x", "ifNoneMatch": "*"},
+             "resource": named("x", "Changed")}
+        ]})
+    };
+    let (status, answer) = write("POST", "/", bundle("transaction"), &[]).await;
+    assert_eq!(status, 412, "{answer}");
+    assert_eq!(answer["issue"][0]["code"], "conflict", "{answer}");
+    assert_eq!(stored(&app, "y").await, "404");
+    let (status, answer) = write("POST", "/", bundle("batch"), &[]).await;
+    assert_eq!(status, 200, "{answer}");
+    let entries = &answer["entry"];
+    assert_eq!(entries[0]["response"]["status"], "201 Created");
+    let refused = &entries[1]["response"];
+    assert_eq!(refused["status"], "412 Precondition Failed", "{answer}");
+    assert_eq!(refused["outcome"]["issue"][0]["code"], "conflict");
+    assert!(stored(&app, "y").await.ends_with("Other"));
+    assert_eq!(stored(&app, "x").await, first);
+    let both = json!({"ifMatch": current, "ifNoneMatch": "*"});
+    let not_a_string = json!({"ifMatch": 3});
+    let no_condition = json!({"ifNoneExist": 3});
+    let no_search = json!({"ifNoneExist": ""});
+    for kind in ["transaction", "batch"] {
+        for (method, url, given) in [
+            ("PUT", "Patient/x", &both),
+            ("PUT", "Patient/x", &not_a_string),
+            ("PUT", "Patient?name=Ann", &both),
+            ("PUT", "Patient?name=Ann", &not_a_string),
+            ("POST", "Patient", &no_condition),
+            ("POST", "Patient", &no_search),
+        ] {
+            let mut request = json!({"method": method, "url": url});
+            let given = given.as_object().unwrap();
+            request.as_object_mut().unwrap().extend(given.clone());
+            let entry = json!({"request": request, "resource": named("x", "Changed")});
+            let one = json!({"resourceType": "Bundle", "type": kind, "entry": [entry]});
+            let (status, answer) = write("POST", "/", one, &[]).await;
+            let status = answer["entry"][0]["response"]["status"]
+                .as_str()
+                .map_or(status.to_string(), str::to_string);
+            assert!(
+                status.starts_with("400"),
+                "{kind} {url} {given:?}: {answer}"
+            );
+            assert_eq!(stored(&app, "x").await, first, "{kind} {url}");
+            let all = send(&app, "GET", "/Patient", None, None).await;
+            assert_eq!(all.body["total"], 2, "{kind} {url}: {}", all.body);
+        }
+    }
+
+    // A version it is not at does not stop the write, and neither does one that was deleted.
+    let (status, body) = write(
+        "PUT",
+        "/Patient/x",
+        named("x", "Bee"),
+        &[(none, b"W/\"999\"")],
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    // Nor does an If-Match with the version of what a search finds.
+    for (method, uri, body, expected) in [
+        ("PUT", "/Patient?name=Bee", named("x", "Dee"), 200),
+        ("DELETE", "/Patient?name=Dee", Value::Null, 204),
+    ] {
+        let found = stored(&app, "x").await;
+        let tag = format!("W/\"{}\"", found.split_once(' ').unwrap().0);
+        let (status, answer) = write(method, uri, body, &[("if-match", tag.as_bytes())]).await;
+        assert_eq!(status, expected, "{method}: {answer}");
+        assert_ne!(stored(&app, "x").await, found, "{method}");
+    }
+    let (status, body) = write("PUT", "/Patient/x", named("x", "Cee"), any).await;
+    assert_eq!(status, 201, "{body}");
+    assert!(stored(&app, "x").await.ends_with("Cee"));
+
+    // A create finds a name with an accent, percent-encoded in the header and as it is in a Bundle.
+    let (status, body) = write("PUT", "/Patient/z", named("z", "Zo\u{eb}"), any).await;
+    assert_eq!(status, 201, "{body}");
+    let again = named("again", "Zo\u{eb}");
+    let (status, body) = write(
+        "POST",
+        "/Patient",
+        again.clone(),
+        &[("if-none-exist", b"name=Zo%C3%AB")],
+    )
+    .await;
+    assert_eq!((status, &body["id"]), (200, &json!("z")), "{body}");
+    for kind in ["transaction", "batch"] {
+        let one = json!({"resourceType": "Bundle", "type": kind, "entry": [{
+            "request": {"method": "POST", "url": "Patient", "ifNoneExist": "name=Zo\u{eb}"},
+            "resource": again
+        }]});
+        let (status, answer) = write("POST", "/", one, &[]).await;
+        assert_eq!(status, 200, "{kind}: {answer}");
+        assert_eq!(
+            answer["entry"][0]["resource"]["id"], "z",
+            "{kind}: {answer}"
+        );
+    }
+}
+
+/// A conditional update or delete searches for the value the client sent. One that is searched for
+/// as something else finds nobody, and the update makes a second resource.
+#[tokio::test]
+async fn a_conditional_write_finds_a_value_with_characters_that_are_encoded() {
+    let (db, catalog, store) = memory();
+    let app = app(db, catalog, store);
+    let mut answers = Vec::new();
+    for (id, value, sent) in [
+        ("plus", "+2348012345678", "%2B2348012345678"),
+        ("ampersand", "a&b=c", "a%26b%3Dc"),
+        ("percent", "5%2B", "5%252B"),
+    ] {
+        let mut resource = patient(id);
+        resource["identifier"] = json!([{"system": "http://example.org", "value": value}]);
+        let uri = format!("/Patient/{id}");
+        let made = send(&app, "PUT", &uri, Some(resource.clone()), None).await;
+        assert_eq!(made.status, StatusCode::CREATED, "{id}: {}", made.body);
+        resource.as_object_mut().unwrap().remove("id");
+        let search = format!("/Patient?identifier=http://example.org%7C{sent}");
+        let updated = send(&app, "PUT", &search, Some(resource), None).await;
+        let deleted = send(&app, "DELETE", &search, None, None).await;
+        let found = updated.body["id"] == id;
+        answers.push((id, updated.status.as_u16(), found, deleted.status.as_u16()));
+    }
+    let every = ["plus", "ampersand", "percent"].map(|id| (id, 200, true, 204));
+    assert_eq!(answers, every);
+}
+
+/// R4's conditional read: `304` and no body for a version the caller has.
+#[tokio::test]
+async fn a_read_with_if_none_match_answers_304_for_the_version_the_caller_has() {
+    let (db, catalog, store) = memory();
+    let app = app(db, catalog, store);
+    put(&app, patient("p1")).await;
+    for (uri, tag, expected) in [
+        ("/Patient/p1", "W/\"1\"", 304),
+        ("/Patient/p1", "\"other\", W/\"1\"", 304),
+        ("/Patient/p1", "*", 304),
+        ("/Patient/p1/_history/1", "W/\"1\"", 304),
+        ("/Patient/p1", "W/\"999\"", 200),
+        ("/Patient/p1", "not-a-version", 200),
+        ("/Patient/missing", "*", 404),
+    ] {
+        let request = Request::builder()
+            .uri(uri)
+            .header("if-none-match", tag)
+            .body(Body::empty())
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status().as_u16(), expected, "{uri} {tag}");
+        if expected != 404 {
+            assert_eq!(response.headers()["etag"], "W/\"1\"", "{uri} {tag}");
+        }
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(body.is_empty(), expected == 304, "{uri} {tag}");
+    }
 }
 
 #[tokio::test]
@@ -1143,7 +1894,8 @@ pub(crate) async fn next_json(
         tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
     >,
 ) -> Value {
-    let message = timeout(Duration::from_secs(5), socket.next())
+    // Long enough for a busy machine. A message that comes is not waited for.
+    let message = timeout(Duration::from_secs(60), socket.next())
         .await
         .expect("timed out waiting for websocket message")
         .unwrap()
@@ -1296,6 +2048,25 @@ async fn terminology_operations_are_http_routes() {
     )
     .await;
     assert_eq!(missing.status, StatusCode::OK, "{}", missing.body);
+    // `$lookup` has nothing to answer for one, and the status says so.
+    for (system, why) in [
+        ("http://example.org/animals", "code unicorn is not in"),
+        ("http://example.org/plants", "is not loaded"),
+    ] {
+        let unknown = send(
+            &app,
+            "GET",
+            &format!("/CodeSystem/$lookup?system={system}&code=unicorn"),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(unknown.status, StatusCode::NOT_FOUND, "{}", unknown.body);
+        assert_eq!(unknown.body["resourceType"], "OperationOutcome");
+        assert_eq!(unknown.body["issue"][0]["code"], "not-found");
+        let said = unknown.body["issue"][0]["diagnostics"].as_str().unwrap();
+        assert!(said.contains(why) && said.contains(system), "{said}");
+    }
     let wrong = send(&app, "GET", "/Patient/$lookup?system=x&code=y", None, None).await;
     assert_eq!(wrong.status, StatusCode::BAD_REQUEST);
 
@@ -1662,6 +2433,21 @@ async fn terminology_operations_answer_at_the_instance_too() {
     )
     .await;
     assert_eq!(unknown.body["parameter"][0]["valueBoolean"], false);
+    let coding = |code: &str| json!({"system": system, "code": code});
+    let concept = json!({"resourceType": "Parameters", "parameter": [
+        {"name": "codeableConcept",
+         "valueCodeableConcept": {"coding": [coding("unicorn"), coding("dog")]}}
+    ]});
+    for (type_name, id, operation) in [
+        ("ValueSet", &value_set, "$validate-code"),
+        ("CodeSystem", &code_system, "$validate-code"),
+        ("ConceptMap", &concept_map, "$translate"),
+    ] {
+        let path = instance(type_name, id, operation);
+        let checked = send(&app, "POST", &path, Some(concept.clone()), None).await;
+        assert_eq!(checked.status, StatusCode::OK, "{}", checked.body);
+        assert_eq!(checked.body["parameter"][0]["valueBoolean"], true);
+    }
     let in_system = send(
         &app,
         "GET",
@@ -1701,6 +2487,11 @@ async fn terminology_operations_answer_at_the_instance_too() {
     .await;
     assert_eq!(subsumed.status, StatusCode::OK, "{}", subsumed.body);
     assert_eq!(subsumed.body["parameter"][0]["valueCode"], "subsumes");
+    let codings = json!({"codingA": coding("dog"), "codingB": coding("mammal")});
+    let path = instance("CodeSystem", &code_system, "$subsumes");
+    let subsumed = send(&app, "POST", &path, Some(codings), None).await;
+    assert_eq!(subsumed.status, StatusCode::OK, "{}", subsumed.body);
+    assert_eq!(subsumed.body["parameter"][0]["valueCode"], "subsumed-by");
     let translated = send(
         &app,
         "GET",
@@ -1963,6 +2754,9 @@ async fn expand_is_a_get_as_well_as_a_post() {
     assert_eq!(
         flagged.body["expansion"]["parameter"],
         json!([{
+            "name": "version",
+            "valueUri": "http://terminology.hl7.org/CodeSystem/service-category|4.0.1"
+        }, {
             "name": "http://terminology.hl7.org/CodeSystem/service-category|4.0.1#CodeSystem.content",
             "valueCode": "example"
         }])
@@ -3975,6 +4769,68 @@ async fn a_patient_token_cannot_search_outside_its_compartment_inside_a_bundle()
     }
 }
 
+/// A version is judged by whose it was, not by whose the resource is now, and in a Bundle as when
+/// it is read by itself.
+#[tokio::test]
+async fn a_patient_token_reads_only_its_own_patients_versions_inside_a_bundle() {
+    let app = two_patients_app();
+    let version = |stored: &Value| stored["meta"]["versionId"].as_str().unwrap().to_string();
+    let read = |uri: &'static str| get_as(&app, "admin", uri);
+    let (own, other) = (
+        version(&read("/Observation/o1").await.1),
+        version(&read("/Observation/o2").await.1),
+    );
+    let other_patient = version(&read("/Patient/p2").await.1);
+    // Each Observation is given to the other patient, so that `o1` was p1's and `o2` is.
+    let entries: Vec<Value> = [("o1", "p2"), ("o2", "p1")]
+        .into_iter()
+        .map(|(id, subject)| {
+            json!({
+                "request": {"method": "PUT", "url": format!("Observation/{id}")},
+                "resource": {"resourceType": "Observation", "id": id,
+                             "subject": {"reference": format!("Patient/{subject}")},
+                             "code": {"coding": [{"code": "8480-6"}]}}
+            })
+        })
+        .collect();
+    let moved = json!({"resourceType": "Bundle", "type": "transaction", "entry": entries});
+    let (status, body) = post_bundle_as(&app, "admin", &moved).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    for (url, allowed) in [
+        (format!("Observation/o1/_history/{own}"), true),
+        (format!("Observation/o2/_history/{other}"), false),
+        (format!("Patient/p2/_history/{other_patient}"), false),
+        // Whether another Patient has a version is not said either.
+        ("Patient/p2/_history/9999".to_string(), false),
+    ] {
+        let (direct, resource) = get_as(&app, "p1-writer", &format!("/{url}")).await;
+        let expected = if allowed {
+            StatusCode::OK
+        } else {
+            StatusCode::FORBIDDEN
+        };
+        assert_eq!(direct, expected, "{url}: {resource}");
+        for kind in ["batch", "transaction"] {
+            let bundle = json!({"resourceType": "Bundle", "type": kind, "entry": [
+                {"request": {"method": "GET", "url": url}}
+            ]});
+            let (status, body) = post_bundle_as(&app, "p1-writer", &bundle).await;
+            if allowed {
+                assert_eq!(status, StatusCode::OK, "{kind} {url}: {body}");
+                assert_eq!(body["entry"][0]["resource"], resource, "{kind} {url}");
+                continue;
+            }
+            let answered = body["entry"][0]["response"]["status"].as_str();
+            assert!(
+                status == StatusCode::FORBIDDEN || answered == Some("403 Forbidden"),
+                "{kind} {url}: {status} {body}"
+            );
+            assert!(!leaks_p2(&body), "{kind} {url}: {body}");
+        }
+    }
+}
+
 /// A conditional reference answers whether a search finds something, so a token limited to one
 /// patient may not send one, about its own patient or another.
 #[tokio::test]
@@ -4004,11 +4860,35 @@ async fn a_patient_token_cannot_change_another_patients_data_with_a_conditional_
         "subject": {"reference": "Patient/p1"},
         "code": {"coding": [{"code": "8462-4"}]}
     });
+    // The form R4 has for a patch in a Bundle.
+    let subject = |id: &str| {
+        json!({"resourceType": "Parameters", "parameter": [{"name": "operation", "part": [
+            {"name": "type", "valueCode": "replace"},
+            {"name": "path", "valueString": "Observation.subject.reference"},
+            {"name": "value", "valueString": format!("Patient/{id}")}]}]})
+    };
+    let mine = subject("p1");
     for kind in ["batch", "transaction"] {
+        // A token that may change every Observation may patch one, and `o1` stays `p1`'s.
+        let entry =
+            json!({"request": {"method": "PATCH", "url": "Observation/o1"}, "resource": mine});
+        let bundle = json!({"resourceType": "Bundle", "type": kind, "entry": [entry]});
+        let (status, body) = post_bundle_as(&app, "admin", &bundle).await;
+        assert_eq!(status, StatusCode::OK, "{kind}: {body}");
+        let answered = &body["entry"][0]["response"]["status"];
+        assert_eq!(answered, "200 OK", "{kind}: {body}");
+        // What a patient's token reads, a HEAD of it says the version of.
+        let entry = json!({"request": {"method": "HEAD", "url": "Observation?code=8480-6"}});
+        let bundle = json!({"resourceType": "Bundle", "type": kind, "entry": [entry]});
+        let (status, body) = post_bundle_as(&app, "p1-writer", &bundle).await;
+        assert_eq!(status, StatusCode::OK, "{kind}: {body}");
+        assert_eq!(body["entry"], json!([{"response": {"status": "200 OK"}}]));
         for entry in [
             json!({"request": {"method": "DELETE", "url": other}}),
             json!({"request": {"method": "PUT", "url": other}, "resource": rewrite}),
             json!({"request": {"method": "POST", "url": "Observation", "ifNoneExist": "code=8462-4"}, "resource": rewrite}),
+            json!({"request": {"method": "PATCH", "url": "Observation/o2"}, "resource": mine}),
+            json!({"request": {"method": "HEAD", "url": "Observation/o2"}}),
         ] {
             let (status, body) = post_bundle_as(
                 &app,
@@ -4432,7 +5312,24 @@ pub(crate) fn subscription_app() -> axum::Router {
 /// [`subscription_app`], and what holds its delivery back or says when it is done. Waiting for that
 /// is how a test shows that something did *not* happen, with no fixed sleep.
 pub(crate) fn probed_subscription_app() -> (axum::Router, crate::jobs::DeliveryProbe) {
-    let (db, catalog, store) = subscription_parts();
+    probed_app(subscription_parts())
+}
+
+/// [`probed_subscription_app`] over parts that a test has put something in, or keeps.
+pub(crate) fn probed_app(parts: SubscriptionParts) -> (axum::Router, crate::jobs::DeliveryProbe) {
+    // Retries a moment apart, so a test that waits for a Subscription to fail is quick.
+    let retry = crate::jobs::HookRetry {
+        attempts: 8,
+        backoff: Duration::from_millis(100),
+        max_backoff: Duration::from_millis(400),
+    };
+    retrying_app(parts, retry)
+}
+
+fn retrying_app(
+    (db, catalog, store): SubscriptionParts,
+    subscription_retry: crate::jobs::HookRetry,
+) -> (axum::Router, crate::jobs::DeliveryProbe) {
     let delivery = crate::jobs::DeliveryProbe::default();
     let app = crate::app_with(
         db,
@@ -4441,12 +5338,7 @@ pub(crate) fn probed_subscription_app() -> (axum::Router, crate::jobs::DeliveryP
         crate::ServerConfig {
             // Its receivers listen on this machine.
             subscription_private_endpoints: true,
-            // Retries a moment apart, so a test that waits for a Subscription to fail is quick.
-            subscription_retry: crate::jobs::HookRetry {
-                attempts: 8,
-                backoff: Duration::from_millis(100),
-                max_backoff: Duration::from_millis(400),
-            },
+            subscription_retry,
             delivery: delivery.clone(),
             ..Default::default()
         },
@@ -4454,12 +5346,14 @@ pub(crate) fn probed_subscription_app() -> (axum::Router, crate::jobs::DeliveryP
     (app, delivery)
 }
 
-/// What [`subscription_app`] serves.
-pub(crate) fn subscription_parts() -> (
+type SubscriptionParts = (
     Arc<Database>,
     Arc<RwLock<Catalog>>,
     Arc<dyn ConformanceStore>,
-) {
+);
+
+/// What [`subscription_app`] serves.
+pub(crate) fn subscription_parts() -> SubscriptionParts {
     // Tests run side by side, and a clock is too coarse to tell them apart.
     static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let package = std::env::temp_dir().join(format!(
@@ -4514,7 +5408,7 @@ pub(crate) fn hook_receiver(status: &'static str) -> (u16, std::sync::mpsc::Rece
 }
 
 /// Read the Subscription until `ready` is true of it, for as long as `seconds`.
-async fn subscription_where(
+pub(crate) async fn subscription_where(
     app: &axum::Router,
     id: &str,
     seconds: u64,
@@ -4837,7 +5731,13 @@ async fn a_client_edit_wins_over_the_status_write_and_stops_the_retries() {
 #[tokio::test]
 async fn commits_do_not_use_up_the_retries() {
     let (port, requests) = hook_receiver("500 Internal Server Error");
-    let (app, delivery) = probed_subscription_app();
+    // None of the retries is due before the test is over, however slow the machine.
+    let retry = crate::jobs::HookRetry {
+        attempts: 8,
+        backoff: Duration::from_secs(600),
+        max_backoff: Duration::from_secs(600),
+    };
+    let (app, delivery) = retrying_app(subscription_parts(), retry);
     let created = put(
         &app,
         json!({
@@ -4864,8 +5764,7 @@ async fn commits_do_not_use_up_the_retries() {
     .await
     .unwrap();
     // Every commit runs the retry queue. A burst of them, which is a busy server, must not spend
-    // the attempts that are meant to be spread over about ten seconds. (One may be due on a slow
-    // machine; five would be the burst.)
+    // the attempts that are meant to be made later.
     for n in 0..10 {
         // Not active, so the Subscription is not told of it.
         let other = json!({"resourceType": "Patient", "id": format!("other-{n}"), "active": false});
@@ -4874,10 +5773,7 @@ async fn commits_do_not_use_up_the_retries() {
         delivery.matched().await;
     }
     let extra = bodies(&requests).len();
-    assert!(
-        extra <= 1,
-        "{extra} retries were made during a burst of commits"
-    );
+    assert_eq!(extra, 0, "retries were made during a burst of commits");
     let stored = send(&app, "GET", "/Subscription/sub-busy", None, None).await;
     assert_eq!(stored.body["status"], "active", "{}", stored.body);
 }
@@ -6847,6 +7743,23 @@ mod cluster {
             .as_u64()
     }
 
+    /// What `/healthz` says of the replica once it has refreshed. The answer is healthy only within
+    /// `max_staleness` of a refresh, and a busy machine can take longer than that to ask, so it
+    /// refreshes and asks again.
+    async fn healthy_after_refresh(cluster: &Pair) -> Full {
+        for _ in 0..50 {
+            let db = cluster.replica_db.clone();
+            tokio::task::spawn_blocking(move || db.refresh().unwrap())
+                .await
+                .unwrap();
+            let health = call(&cluster.replica_app, "GET", "/healthz", None, &[]).await;
+            if health.status == StatusCode::OK {
+                return health;
+            }
+        }
+        panic!("a replica that has just refreshed is never healthy");
+    }
+
     #[tokio::test]
     async fn healthz_tells_a_balancer_which_processes_can_take_traffic() {
         let cluster = pair(|_| {}).await;
@@ -6866,8 +7779,7 @@ mod cluster {
         assert!(primary_health["pool"]["max"].as_u64().unwrap() >= 1);
         assert!(primary_health["time_ns"]["persist"].is_number());
 
-        let fresh = call(&cluster.replica_app, "GET", "/healthz", None, &[]).await;
-        assert_eq!(fresh.status, StatusCode::OK);
+        let fresh = healthy_after_refresh(&cluster).await;
         assert_eq!(fresh.body["role"], "replica");
         assert!(fresh.body["lag_ts"].is_number());
 
@@ -6877,12 +7789,7 @@ mod cluster {
         let stale = call(&cluster.replica_app, "GET", "/healthz", None, &[]).await;
         assert_eq!(stale.status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(stale.body["status"], "unhealthy");
-        let db = cluster.replica_db.clone();
-        tokio::task::spawn_blocking(move || db.refresh().unwrap())
-            .await
-            .unwrap();
-        let back = call(&cluster.replica_app, "GET", "/healthz", None, &[]).await;
-        assert_eq!(back.status, StatusCode::OK);
+        healthy_after_refresh(&cluster).await;
     }
 
     #[tokio::test]
@@ -7037,6 +7944,71 @@ mod cluster {
             "replica",
             "the replica refused it itself, without forwarding"
         );
+    }
+
+    #[tokio::test]
+    async fn a_replica_and_its_primary_hold_a_connection_to_the_same_access() {
+        let cluster = pair(|_| {}).await;
+        // On the primary alone an update may create, which needs the scope to create. So the
+        // replica passes on an update that only the primary refuses, and only if it is told of
+        // the access.
+        cluster
+            .primary_catalog
+            .write()
+            .unwrap()
+            .set_update_create(true);
+        // The replica tries a mutation itself first, so it has to know the Patient.
+        create_on_primary(&cluster, "a1");
+        let db = cluster.replica_db.clone();
+        tokio::task::spawn_blocking(move || db.refresh().unwrap())
+            .await
+            .unwrap();
+        let addr = sync_gaps::serve(cluster.replica_app.clone()).await;
+        let mut changed = patient("a1");
+        changed["active"] = json!(false);
+        for (access, answer) in [
+            ("system/*.rs", "forbidden"),
+            ("system/*.ru", "forbidden"),
+            ("system/*.cru", "committed"),
+        ] {
+            let mut request =
+                tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(
+                    format!("ws://{addr}/sync"),
+                )
+                .unwrap();
+            request
+                .headers_mut()
+                .insert(crate::auth::ACCESS_HEADER, access.parse().unwrap());
+            let (mut socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+            let mutation = json!({"type": "Mutation", "requestId": 1, "udfPath": "Patient/update",
+                                  "args": {"id": "a1", "resource": changed}});
+            let before = cluster.primary_db.latest_ts();
+            socket
+                .send(Message::Text(mutation.to_string().into()))
+                .await
+                .unwrap();
+            let reply = next_json(&mut socket).await;
+            let said = reply["result"]["issue"][0]["code"]
+                .as_str()
+                .unwrap_or("committed");
+            assert_eq!(said, answer, "{access}: {reply}");
+            let wrote = cluster.primary_db.latest_ts() > before;
+            assert_eq!(wrote, answer == "committed", "{access}: {reply}");
+        }
+
+        // A request that is sent on takes the header with it, as it does the rest.
+        for (access, status) in [
+            ("system/*.ru", StatusCode::FORBIDDEN),
+            ("system/*.cru", StatusCode::OK),
+        ] {
+            let headers = [(crate::auth::ACCESS_HEADER, access)];
+            let before = cluster.primary_db.latest_ts();
+            let body = Some(patient("a1"));
+            let reply = call(&cluster.replica_app, "PUT", "/Patient/a1", body, &headers).await;
+            assert_eq!(reply.status, status, "{access}: {}", reply.body);
+            let wrote = cluster.primary_db.latest_ts() > before;
+            assert_eq!(wrote, status == StatusCode::OK, "{access}");
+        }
     }
 
     /// What a replica recorded about itself, read back through it.
@@ -7847,6 +8819,164 @@ mod cluster {
         }
     }
 
+    /// The primary judges an `If-None-Match`, on what is there when it commits: a replica's snapshot
+    /// may have missed a resource that was made, or still have one that was deleted. The same goes for
+    /// an `If-Match` on a write to what a search finds.
+    #[tokio::test]
+    async fn a_replica_leaves_if_none_match_to_the_primary() {
+        let cluster = pair(|_| {}).await;
+        for catalog in [&cluster.primary_catalog, &cluster.replica_catalog] {
+            catalog.write().unwrap().set_update_create(true);
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sync = format!("ws://{}/sync", listener.local_addr().unwrap());
+        let served = cluster.replica_app.clone();
+        tokio::spawn(async move {
+            axum::serve(listener, served).await.unwrap();
+        });
+        let on_primary = |path: &str, id: &str| {
+            let loaded = cluster.primary_catalog.read().unwrap();
+            refhir_fhir::run(&cluster.primary_db, &loaded, path, &json!({"id": id}))
+                .map(|result| result.value["name"][0]["family"].clone())
+        };
+        let bundle = |kind: &str, ids: &[&str]| {
+            let entries: Vec<Value> = ids
+                .iter()
+                .map(|id| {
+                    json!({
+                        "request": {"method": "PUT", "url": format!("Patient/{id}"), "ifNoneMatch": "*"},
+                        "resource": named(id, "Changed")
+                    })
+                })
+                .collect();
+            json!({"resourceType": "Bundle", "type": kind, "entry": entries})
+        };
+        let replica = &cluster.replica_app;
+        let any = [("if-none-match", "*")];
+
+        // The replica has not seen p1 yet.
+        create_on_primary(&cluster, "p1");
+        let body = Some(named("p1", "Changed"));
+        let refused = call(replica, "PUT", "/Patient/p1", body, &any).await;
+        assert_eq!(refused.status, StatusCode::PRECONDITION_FAILED);
+        assert_eq!(refused.body["issue"][0]["code"], "conflict");
+        assert_eq!(header(&refused, "x-refhir-role"), "primary");
+        // Two headers reach the primary as the one list they are.
+        let body = Some(named("p1", "Changed"));
+        let current = on_primary_version(&cluster, "p1");
+        let twice = [
+            ("if-none-match", current.as_str()),
+            ("if-none-match", "W/\"999\""),
+        ];
+        let refused = call(replica, "PUT", "/Patient/p1", body, &twice).await;
+        assert_eq!(refused.status, StatusCode::PRECONDITION_FAILED);
+        let stale = [("if-match", "W/\"999\"")];
+        for (method, body) in [("PUT", Some(named("p1", "Changed"))), ("DELETE", None)] {
+            let refused = call(replica, method, "/Patient?_id=p1", body, &stale).await;
+            assert_eq!(refused.status, StatusCode::PRECONDITION_FAILED, "{method}");
+            assert_eq!(header(&refused, "x-refhir-role"), "primary", "{method}");
+        }
+        // A condition that cannot be sent on is refused, not left out.
+        let nobody = r#"[{"udfPath": "Patient/search", "args": {"name": "José"}}]"#;
+        for (method, uri, name, value) in [
+            ("PUT", "/Patient/p1", "if-none-match", b"\xff".as_slice()),
+            ("PUT", "/Patient/p1", "if-match", b"W/\"1\xff\""),
+            ("POST", "/Patient", "if-none-exist", b"name=Ann\xff"),
+            (
+                "PUT",
+                "/Patient/p1",
+                crate::ASSUMPTIONS_HEADER,
+                nobody.as_bytes(),
+            ),
+        ] {
+            let request = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("content-type", "application/fhir+json")
+                .header(name, value)
+                .body(Body::from(named("p1", "Changed").to_string()))
+                .unwrap();
+            let refused = replica.clone().oneshot(request).await.unwrap();
+            assert_eq!(refused.status(), StatusCode::BAD_REQUEST, "{name}");
+            assert_eq!(on_primary("Patient/read", "p1").unwrap(), "Ann", "{name}");
+        }
+
+        let transaction = bundle("transaction", &["p2", "p1"]);
+        let refused = call(replica, "POST", "/", Some(transaction.clone()), &[]).await;
+        assert_eq!(refused.status, StatusCode::PRECONDITION_FAILED);
+        let batch = bundle("batch", &["p3", "p1"]);
+        let answered = call(replica, "POST", "/", Some(batch), &[]).await;
+        assert_eq!(answered.status, StatusCode::OK);
+        let entries = &answered.body["entry"];
+        assert_eq!(entries[0]["response"]["status"], "201 Created");
+        assert_eq!(entries[1]["response"]["status"], "412 Precondition Failed");
+
+        let update = json!({"id": "p1", "resource": named("p1", "Changed"), "ifNoneMatch": "*"});
+        for (path, args) in [
+            ("Patient/update", update),
+            ("Bundle/transaction", json!({"resource": transaction})),
+        ] {
+            let refused = sync_mutation(&sync, path, args).await;
+            assert_eq!(refused["success"], false, "{path}: {refused}");
+            assert_eq!(refused["result"]["issue"][0]["code"], "conflict", "{path}");
+        }
+        let batch = json!({"resource": bundle("batch", &["p4", "p1"])});
+        let answered = sync_mutation(&sync, "Bundle/batch", batch).await;
+        let entries = &answered["result"]["entry"];
+        assert_eq!(entries[0]["response"]["status"], "201 Created");
+        assert_eq!(entries[1]["response"]["status"], "412 Precondition Failed");
+
+        assert_eq!(on_primary("Patient/read", "p1").unwrap(), "Ann");
+        assert!(on_primary("Patient/read", "p2").is_err());
+
+        // The replica still has p1, which the primary has deleted since.
+        let db = cluster.replica_db.clone();
+        tokio::task::spawn_blocking(move || db.refresh().unwrap())
+            .await
+            .unwrap();
+        on_primary("Patient/delete", "p1").unwrap();
+        let seen = call(replica, "GET", "/Patient/p1", None, &[]).await;
+        assert_eq!(seen.status, StatusCode::OK);
+        let transaction = bundle("transaction", &["p1"]);
+        let made = call(replica, "POST", "/", Some(transaction), &[]).await;
+        assert_eq!(made.status, StatusCode::OK, "{}", made.body);
+        assert_eq!(on_primary("Patient/read", "p1").unwrap(), "Changed");
+
+        // It is at another version there than the one the replica would find.
+        let current = on_primary_version(&cluster, "p1");
+        let body = Some(named("p1", "Again"));
+        let held = [("if-match", current.as_str())];
+        let changed = call(replica, "PUT", "/Patient?_id=p1", body, &held).await;
+        assert_eq!(changed.status, StatusCode::OK, "{}", changed.body);
+        let path = "Patient/conditional-delete";
+        let refused =
+            sync_mutation(&sync, path, json!({"query": "_id=p1", "ifMatch": current})).await;
+        assert_eq!(refused["success"], false, "{refused}");
+        assert_eq!(refused["result"]["issue"][0]["code"], "conflict");
+        assert_eq!(on_primary("Patient/read", "p1").unwrap(), "Again");
+        let current = on_primary_version(&cluster, "p1");
+        let deleted =
+            sync_mutation(&sync, path, json!({"query": "_id=p1", "ifMatch": current})).await;
+        assert_eq!(deleted["success"], true, "{deleted}");
+        assert!(on_primary("Patient/read", "p1").is_err());
+    }
+
+    /// The `ETag` of `Patient/[id]` as the primary has it.
+    fn on_primary_version(cluster: &Pair, id: &str) -> String {
+        let loaded = cluster.primary_catalog.read().unwrap();
+        let read = refhir_fhir::run(
+            &cluster.primary_db,
+            &loaded,
+            "Patient/read",
+            &json!({"id": id}),
+        )
+        .unwrap();
+        format!(
+            "W/\"{}\"",
+            read.value["meta"]["versionId"].as_str().unwrap()
+        )
+    }
+
     #[tokio::test]
     async fn a_replica_sends_a_batch_that_writes_to_the_primary() {
         let cluster = pair(|_| {}).await;
@@ -8602,22 +9732,33 @@ pub(crate) mod sync_gaps {
     #[tokio::test]
     async fn a_socket_ends_when_its_token_expires() {
         let smart = Arc::new(SmartStore::with_defaults());
-        smart.install_token_exp("brief", &["user/Patient.read"], None, now() + 2);
         // Only the token's own expiry can end this socket in time.
-        let addr = serve(smart_app(smart, Duration::from_secs(3600))).await;
-        let (mut socket, _) = connect(&format!("ws://{addr}/sync?access_token=brief")).await;
-        add(&mut socket, 0, 1, "Patient/search", json!({})).await;
-        assert_eq!(
-            next_json(&mut socket).await["modifications"][0]["type"],
-            "QueryUpdated"
-        );
-        let fatal = next_within(&mut socket, Duration::from_secs(6)).await;
-        assert_eq!(
-            fatal.as_ref().map(|message| &message["type"]),
-            Some(&json!("FatalError")),
-            "{fatal:?}"
-        );
-        assert!(ended(&mut socket).await, "the socket stayed open");
+        let addr = serve(smart_app(smart.clone(), Duration::from_secs(3600))).await;
+        // A busy machine can take longer to get the first answer than a brief token lives, so each
+        // try has one that lives longer.
+        for lives in [2, 4, 8, 16, 32] {
+            let token = format!("brief-{lives}");
+            smart.install_token_exp(&token, &["user/Patient.read"], None, now() + lives);
+            let url = format!("ws://{addr}/sync?access_token={token}");
+            let Ok((mut socket, _)) = tokio_tungstenite::connect_async(url).await else {
+                continue;
+            };
+            add(&mut socket, 0, 1, "Patient/search", json!({})).await;
+            let wait = Duration::from_secs(lives + 5);
+            let first = next_within(&mut socket, wait).await;
+            if first.is_none_or(|message| message["modifications"][0]["type"] != "QueryUpdated") {
+                continue;
+            }
+            let fatal = next_within(&mut socket, wait).await;
+            assert_eq!(
+                fatal.as_ref().map(|message| &message["type"]),
+                Some(&json!("FatalError")),
+                "{fatal:?}"
+            );
+            assert!(ended(&mut socket).await, "the socket stayed open");
+            return;
+        }
+        panic!("no token lived until the first answer on its socket");
     }
 }
 
@@ -9862,8 +11003,8 @@ async fn a_rest_hook_is_not_sent_to_a_private_address_by_default() {
     assert!(bodies(&requests).is_empty());
 }
 
-/// A Subscription is sent all that matches its criteria, so the token that writes one must be
-/// allowed to search all of that.
+/// A Subscription is sent all that matches its criteria, so the token that writes one, or listens
+/// to its `$websocket`, must be allowed to search all of that.
 #[tokio::test]
 async fn a_subscription_needs_the_scope_to_search_what_it_sends() {
     let (db, catalog, store) = subscription_parts();
@@ -9912,6 +11053,55 @@ async fn a_subscription_needs_the_scope_to_search_what_it_sends() {
     let watcher = token(&app, "user/Subscription.c user/Observation.rs").await;
     let (status, body) = create(watcher).await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
+
+    // Which resources match says what the types behind a `_has` or a chain hold, so a socket needs
+    // the scope for those too.
+    let writer = format!("Bearer {}", token(&app, "user/*.cruds").await);
+    for (id, criteria) in [
+        ("own", "Observation"),
+        ("has", "Patient?_has:Observation:subject:code=x"),
+        ("chain", "Observation?subject:Patient.name=Ann"),
+    ] {
+        let body = json!({"resourceType": "Subscription", "id": id, "status": "active",
+            "criteria": criteria, "channel": {"type": "websocket"}});
+        let (status, body) = send_text(
+            &app,
+            "PUT",
+            &format!("/Subscription/{id}"),
+            &body.to_string(),
+            &[
+                ("authorization", &writer),
+                ("content-type", "application/fhir+json"),
+            ],
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+    }
+    let addr = sync_gaps::serve(app.clone()).await;
+    for (id, scopes, opens) in [
+        ("own", "user/Patient.rs", false),
+        ("own", "user/Observation.rs?code=x", false),
+        ("own", "user/Observation.rs", true),
+        ("has", "user/Patient.rs", false),
+        ("has", "user/Patient.rs user/Observation.rs?code=x", false),
+        ("has", "user/Patient.rs user/Observation.rs", true),
+        ("chain", "user/Observation.rs", false),
+        ("chain", "user/Observation.rs user/Patient.rs", true),
+    ] {
+        let token = token(&app, &format!("user/Subscription.rs {scopes}")).await;
+        let url = format!("ws://{addr}/Subscription/{id}/$websocket?access_token={token}");
+        let status = match tokio_tungstenite::connect_async(url).await {
+            Ok((_, response)) => response.status(),
+            Err(tokio_tungstenite::tungstenite::Error::Http(response)) => response.status(),
+            Err(err) => panic!("{id} with {scopes}: {err}"),
+        };
+        let expected = if opens {
+            StatusCode::SWITCHING_PROTOCOLS
+        } else {
+            StatusCode::FORBIDDEN
+        };
+        assert_eq!(status, expected, "{id} with {scopes}");
+    }
 }
 
 /// An export holds only what its caller's token may read, and only that caller polls it or

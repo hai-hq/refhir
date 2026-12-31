@@ -47,6 +47,7 @@ functions! {
     Distinct = "distinct",
     IsDistinct = "isDistinct",
     Combine = "combine",
+    Join = "join",
     Intersect = "intersect",
     Exclude = "exclude",
     SubsetOf = "subsetOf",

@@ -18,6 +18,7 @@ use refhir_persistence::{
 use refhir_types::{DocumentId, IndexId, Interval, Order, TabletId, Timestamp};
 
 mod announce;
+mod bulk;
 mod disk;
 mod lease;
 mod listen;
@@ -217,6 +218,8 @@ pub struct PostgresPersistence {
     overlay: Arc<std::collections::HashMap<(i64, String), String>>,
     /// The connection the storage measurements run on, outside the pool and the tenant's share.
     measurer: Measurer,
+    /// The held index rows of a bulk load, while one runs.
+    bulk: Arc<std::sync::Mutex<Option<bulk::Held>>>,
 }
 
 /// See the `measurer` field of [`PostgresPersistence`]. Opened when first needed.
@@ -261,6 +264,7 @@ impl PostgresPersistence {
                 row_security,
                 overlay: Arc::default(),
                 measurer: Measurer::default(),
+                bulk: Arc::default(),
             })
         })
     }
@@ -297,6 +301,7 @@ impl PostgresPersistence {
             row_security: shared.row_security,
             overlay: Arc::default(),
             measurer: shared.measurer.clone(),
+            bulk: Arc::default(),
         })
     }
 
@@ -418,6 +423,7 @@ impl PostgresPersistence {
             row_security: self.row_security,
             overlay: Arc::new(overlay),
             measurer: Measurer::default(),
+            bulk: Arc::default(),
         })
     }
 
@@ -763,7 +769,12 @@ impl PersistenceReader for PostgresPersistence {
                 Some(_) => (" AND key < $4", 5),
                 None => ("", 4),
             };
-            let sql = self.scan_sql(&format!("key >= $3{upper}"), order_sql(order), tenant);
+            let sql = sql_index_scan(
+                self.scope,
+                &format!("key >= $3{upper}"),
+                order_sql(order),
+                tenant,
+            );
             let ts = i64_ts(read_timestamp)?;
             let id = index_id.as_bytes();
             let mut params: Vec<&(dyn ToSql + Sync)> = vec![&id, &ts, &interval.start];
@@ -827,8 +838,12 @@ impl PersistenceReader for PostgresPersistence {
                         None => arms.push(format!("key >= ${start}")),
                     }
                 }
-                let sql =
-                    self.scan_sql(&format!("({})", arms.join(" OR ")), "ASC", params.len() + 1);
+                let sql = sql_index_scan(
+                    self.scope,
+                    &format!("({})", arms.join(" OR ")),
+                    "ASC",
+                    params.len() + 1,
+                );
                 let params = with_tenant(params, &self.scope);
                 let mut guard = self.inner.lock()?;
                 let statement = match guard.ranges.get(&sql) {
@@ -1014,13 +1029,14 @@ impl PostgresPersistence {
             // With a limit on an ascending scan the rows are read in chunks of a few more than the
             // limit, so a search for a page of matches does not read the whole range. A chunk can end
             // in the middle of a key's versions, so the next one starts again from that key, and
-            // grows if one key alone fills a chunk.
+            // grows if one key alone fills a chunk. A large limit is a page of a long read
+            // (`backfill.rs`), where twice the limit would read every row two times.
             let ts = i64_ts(read_timestamp)?;
             let id = index_id.as_bytes();
             let ord = order_sql(order);
             let mut chunk = limit
                 .filter(|_| order == Order::Asc)
-                .map(|limit| limit.saturating_mul(2).saturating_add(16));
+                .map(|limit| limit.saturating_add(limit.min(1000)).saturating_add(16));
             let mut start = interval.start.clone();
             let mut live = LiveEntries::new(order, limit);
             // The count rides on the first chunk as a subquery Postgres runs once, so it costs no
@@ -1098,45 +1114,6 @@ impl PostgresPersistence {
                 start = resume;
             }
         })
-    }
-
-    /// The statement behind `index_scan`: the live document of each key of an index at a read
-    /// timestamp, the keys picked by `key_filter` (`$1` is the index, `$2` the read timestamp, and
-    /// the filter's own parameters follow, then the tenant as `$tenant`), in key order.
-    fn scan_sql(&self, key_filter: &str, ord: &str, tenant: usize) -> String {
-        // Every table the statement reads carries the tenant, so a join cannot pick up a row
-        // of another tenant that happens to share an index id, key, table id or document id.
-        let (on_a, on_b, on_c, on_d) = (
-            self.scope.and_at(tenant),
-            self.scope.and_in_at("B", tenant),
-            self.scope.and_in_at("C", tenant),
-            self.scope.and_in_at("D", tenant),
-        );
-        format!(
-            r#"
-SELECT B.key, C.ts, B.document_id, C.table_id, C.json_value, C.prev_ts
-FROM (
-    SELECT index_id, key, MAX(ts) as max_ts
-    FROM indexes
-    WHERE {on_a}index_id = $1 AND ts <= $2 AND {key_filter}
-    GROUP BY index_id, key
-) A
-JOIN indexes B
-  ON {on_b}B.deleted = 0
- AND A.index_id = B.index_id
- AND A.key = B.key
- AND A.max_ts = B.ts
-JOIN documents C
-  ON {on_c}C.table_id = B.table_id
- AND C.id = B.document_id
- AND C.deleted = 0
- AND C.ts = (
-    SELECT MAX(D.ts) FROM documents D
-    WHERE {on_d}D.table_id = B.table_id AND D.id = B.document_id AND D.ts <= $2
- )
-ORDER BY B.key {ord}
-"#
-        )
     }
 
     fn one(
@@ -1235,6 +1212,22 @@ impl Persistence for PostgresPersistence {
         })
     }
 
+    /// Holds the index rows of the load apart (see `bulk`). A role that row-level security binds
+    /// writes with `write`, so it holds nothing, and so does a role that cannot create a table.
+    fn begin_bulk_load(&self) -> Result<(), PersistError> {
+        if self.row_security {
+            return Ok(());
+        }
+        crate::off_runtime(|| {
+            let mut guard = self.inner.lock()?;
+            match bulk::Held::begin(&mut *guard.client, self.scope) {
+                Ok(held) => *self.bulk.lock().expect("bulk") = Some(held),
+                Err(err) => tracing::warn!(%err, "the import writes index rows in arrival order"),
+            }
+            Ok(())
+        })
+    }
+
     /// `COPY` in binary, not waiting for the log to reach the disk at each commit. Postgres
     /// refuses `COPY FROM` on a table whose row-level security binds the role, so such a role
     /// writes with `write`.
@@ -1247,6 +1240,14 @@ impl Persistence for PostgresPersistence {
             return self.write(documents, indexes, ConflictStrategy::Error);
         }
         crate::off_runtime(|| {
+            let bulk = self.bulk.lock().expect("bulk");
+            let (direct, held, table) = match bulk.as_ref() {
+                Some(state) => {
+                    let (direct, held) = state.split(indexes);
+                    (direct, held, Some(state.table()))
+                }
+                None => (indexes.iter().collect(), Vec::new(), None),
+            };
             let mut guard = self.inner.lock()?;
             let inner: &mut Inner = &mut guard;
             let mut tx = inner.client.transaction().map_err(definite)?;
@@ -1257,7 +1258,10 @@ impl Persistence for PostgresPersistence {
                 written = lease::check_epoch(&mut tx, self.scope, epoch);
             }
             if written.is_ok() {
-                written = copy_rows(&mut tx, self.scope, documents, indexes);
+                written = copy_rows(&mut tx, self.scope, documents, direct, "indexes");
+            }
+            if let (Ok(()), Some(table)) = (&written, &table) {
+                written = copy_rows(&mut tx, Scope::Classic, &[], held, table);
             }
             if let Err(err) = written {
                 let _ = tx.rollback();
@@ -1271,11 +1275,28 @@ impl Persistence for PostgresPersistence {
         })
     }
 
-    /// Fresh statistics, so the first queries after a load are planned for its size. The log of
-    /// this commit reaches the disk, and with it the log of every commit before it.
+    fn reveal_bulk_rows(&self, index_ids: Option<&[IndexId]>) -> Result<(), PersistError> {
+        crate::off_runtime(|| {
+            let mut bulk = self.bulk.lock().expect("bulk");
+            let Some(state) = bulk.as_mut() else {
+                return Ok(());
+            };
+            let mut guard = self.inner.lock()?;
+            let ids = index_ids.map(|ids| ids.iter().map(|id| id.as_bytes().to_vec()).collect());
+            state.reveal(&mut guard.client, ids)
+        })
+    }
+
+    /// Moves the held index rows into `indexes`, then takes fresh statistics, so the first queries
+    /// after a load are planned for its size. The log of the move reaches the disk, and with it
+    /// the log of every commit before it.
     fn end_bulk_load(&self) -> Result<(), PersistError> {
         crate::off_runtime(|| {
+            let held = self.bulk.lock().expect("bulk").take();
             let mut guard = self.inner.lock()?;
+            if let Some(held) = held {
+                held.end(&mut guard.client)?;
+            }
             guard
                 .client
                 .batch_execute("ANALYZE documents; ANALYZE indexes;")
@@ -1298,6 +1319,9 @@ impl Persistence for PostgresPersistence {
                     &[&after],
                 )
                 .map_err(definite)?;
+            }
+            if !self.row_security {
+                bulk::discard(&mut tx, self.scope)?;
             }
             tx.commit().map_err(uncertain)
         })
@@ -1583,12 +1607,14 @@ impl Persistence for PostgresPersistence {
 }
 
 /// The rows of one bulk commit, sent with `COPY` in binary, each table in primary-key order so
-/// that each row lands next to the one before it.
+/// that each row lands next to the one before it. The index rows go to `index_table`, with the
+/// tenant column of `scope`.
 fn copy_rows(
     tx: &mut Transaction<'_>,
     scope: Scope,
     documents: &[DocumentLogEntry],
-    indexes: &[PersistenceIndexEntry],
+    mut indexes: Vec<&PersistenceIndexEntry>,
+    index_table: &str,
 ) -> Result<(), PersistError> {
     use postgres::binary_copy::BinaryCopyInWriter;
     use postgres::types::Type;
@@ -1606,54 +1632,58 @@ fn copy_rows(
         all
     };
 
-    let mut documents: Vec<&DocumentLogEntry> = documents.iter().collect();
-    documents.sort_by(|left, right| {
-        (left.ts, &left.id.tablet, &left.id.id).cmp(&(right.ts, &right.id.tablet, &right.id.id))
-    });
-    let sink = tx
-        .copy_in(&format!(
-            "COPY documents ({}id, ts, table_id, json_value, deleted, prev_ts) \
-             FROM STDIN (FORMAT binary)",
-            scope.cols()
-        ))
-        .map_err(definite)?;
-    let column_types = types(&[
-        Type::BYTEA,
-        Type::INT8,
-        Type::BYTEA,
-        Type::TEXT,
-        Type::INT4,
-        Type::INT8,
-    ]);
-    let mut writer = BinaryCopyInWriter::new(sink, &column_types);
-    for document in documents {
-        let ts = i64_ts(document.ts)?;
-        let table = document.id.tablet.as_bytes();
-        let deleted = i32::from(document.value.is_none());
-        let prev_ts = document.prev_ts.and_then(|ts| ts.to_i64().ok());
-        let mut row: Vec<&(dyn ToSql + Sync)> = Vec::with_capacity(7);
-        if let Some(tenant) = &tenant {
-            row.push(tenant);
-        }
-        row.extend([
-            &document.id.id as &(dyn ToSql + Sync),
-            &ts,
-            &table,
-            &document.value,
-            &deleted,
-            &prev_ts,
+    if !documents.is_empty() {
+        let mut documents: Vec<&DocumentLogEntry> = documents.iter().collect();
+        documents.sort_by(|left, right| {
+            (left.ts, &left.id.tablet, &left.id.id).cmp(&(right.ts, &right.id.tablet, &right.id.id))
+        });
+        let sink = tx
+            .copy_in(&format!(
+                "COPY documents ({}id, ts, table_id, json_value, deleted, prev_ts) \
+                 FROM STDIN (FORMAT binary)",
+                scope.cols()
+            ))
+            .map_err(definite)?;
+        let column_types = types(&[
+            Type::BYTEA,
+            Type::INT8,
+            Type::BYTEA,
+            Type::TEXT,
+            Type::INT4,
+            Type::INT8,
         ]);
-        writer.write(&row).map_err(definite)?;
+        let mut writer = BinaryCopyInWriter::new(sink, &column_types);
+        for document in documents {
+            let ts = i64_ts(document.ts)?;
+            let table = document.id.tablet.as_bytes();
+            let deleted = i32::from(document.value.is_none());
+            let prev_ts = document.prev_ts.and_then(|ts| ts.to_i64().ok());
+            let mut row: Vec<&(dyn ToSql + Sync)> = Vec::with_capacity(7);
+            if let Some(tenant) = &tenant {
+                row.push(tenant);
+            }
+            row.extend([
+                &document.id.id as &(dyn ToSql + Sync),
+                &ts,
+                &table,
+                &document.value,
+                &deleted,
+                &prev_ts,
+            ]);
+            writer.write(&row).map_err(definite)?;
+        }
+        writer.finish().map_err(definite)?;
     }
-    writer.finish().map_err(definite)?;
 
-    let mut indexes: Vec<&PersistenceIndexEntry> = indexes.iter().collect();
+    if indexes.is_empty() {
+        return Ok(());
+    }
     indexes.sort_by(|left, right| {
         (&left.index_id, &left.key, left.ts).cmp(&(&right.index_id, &right.key, right.ts))
     });
     let sink = tx
         .copy_in(&format!(
-            "COPY indexes ({}index_id, ts, key, deleted, table_id, document_id) \
+            "COPY {index_table} ({}index_id, ts, key, deleted, table_id, document_id) \
              FROM STDIN (FORMAT binary)",
             scope.cols()
         ))
@@ -2233,6 +2263,39 @@ fn insert_indexes(scope: Scope, overwrite: bool, first: usize, tenant: usize) ->
     sql
 }
 
+/// The statement behind `index_scan` and `index_scan_ranges`: the live document of each key of an
+/// index at a read timestamp, the keys picked by `key_filter` (`$1` is the index, `$2` the read
+/// timestamp, and the filter's own parameters follow, then the tenant as `$tenant`), in key order.
+///
+/// It takes the latest row of each key in one read in key order, and looks up the latest revision
+/// of each document by its id. Nothing is joined on a timestamp, so no size that Postgres guesses
+/// wrong makes it read all that the tenant has for every key.
+fn sql_index_scan(scope: Scope, key_filter: &str, ord: &str, tenant: usize) -> String {
+    // Both tables carry the tenant, so a lookup cannot pick up a row of another tenant that
+    // happens to share an index id, key, table id or document id.
+    let (on_index, on_document) = (scope.and_at(tenant), scope.and_in_at("D", tenant));
+    format!(
+        r#"
+SELECT B.key, C.ts, B.document_id, C.table_id, C.json_value, C.prev_ts
+FROM (
+    SELECT DISTINCT ON (key) key, deleted, table_id, document_id
+    FROM indexes
+    WHERE {on_index}index_id = $1 AND ts <= $2 AND {key_filter}
+    ORDER BY key {ord}, ts DESC
+) B
+CROSS JOIN LATERAL (
+    SELECT D.ts, D.table_id, D.json_value, D.prev_ts, D.deleted
+    FROM documents D
+    WHERE {on_document}D.table_id = B.table_id AND D.id = B.document_id AND D.ts <= $2
+    ORDER BY D.ts DESC
+    LIMIT 1
+) C
+WHERE B.deleted = 0 AND C.deleted = 0
+ORDER BY B.key {ord}
+"#
+    )
+}
+
 /// The rows of index `$1` from key `$3` (to `$4` when `bounded`) at or before timestamp `$2`, in
 /// key order, and with `capped` no more than the next parameter. The tenant is the last.
 fn sql_index_scan_ids(
@@ -2797,6 +2860,68 @@ mod tests {
             }
         }
         (documents, indexes)
+    }
+
+    #[test]
+    fn postgres_bulk_load_holds_index_rows_until_read_or_end_when_configured() {
+        let Some(admin) = test_url("postgres bulk load held rows") else {
+            return;
+        };
+        let url = fresh_database(&admin, "pgheld");
+        let p = PostgresPersistence::connect(&url).expect("connect");
+        let count = |index: &str| -> i64 {
+            let mut guard = p.inner.lock().unwrap();
+            guard
+                .client
+                .query_one(
+                    "SELECT count(*) FROM indexes WHERE index_id = $1",
+                    &[&index.as_bytes()],
+                )
+                .unwrap()
+                .get(0)
+        };
+        let held_table = |p: &PostgresPersistence| -> bool {
+            let mut guard = p.inner.lock().unwrap();
+            guard
+                .client
+                .query_one("SELECT to_regclass('indexes_held') IS NOT NULL", &[])
+                .unwrap()
+                .get(0)
+        };
+
+        p.begin_bulk_load().unwrap();
+        let (documents, indexes) = commit_rows(4, 2, "a");
+        p.write_bulk(&documents, &indexes).unwrap();
+        assert_eq!((count("Slot/status"), count("Slot/start")), (0, 0));
+
+        p.reveal_bulk_rows(Some(&[IndexId::new("Slot/status")]))
+            .unwrap();
+        assert_eq!((count("Slot/status"), count("Slot/start")), (4, 0));
+        let (documents, indexes) = commit_rows(3, 3, "b");
+        p.write_bulk(&documents, &indexes).unwrap();
+        assert_eq!((count("Slot/status"), count("Slot/start")), (7, 0));
+
+        p.end_bulk_load().unwrap();
+        assert_eq!(
+            (
+                count("Slot/status"),
+                count("Slot/start"),
+                count("Slot/by_id")
+            ),
+            (7, 7, 7)
+        );
+        assert!(!held_table(&p));
+
+        // A stopped load leaves its table: the next run's clean-up removes it.
+        p.begin_bulk_load().unwrap();
+        let (documents, indexes) = commit_rows(2, 4, "c");
+        p.write_bulk(&documents, &indexes).unwrap();
+        let again = PostgresPersistence::connect(&url).expect("connect");
+        again
+            .discard_after(Timestamp::from_u64(3).unwrap())
+            .unwrap();
+        assert!(!held_table(&again));
+        assert_eq!(count("Slot/start"), 7);
     }
 
     /// Writes rows in one transaction as `write` does, and says how many statements that took.

@@ -977,6 +977,149 @@ fn the_hot_queries_read_an_index_range_not_the_table_with_many_tenants() {
     }
 }
 
+/// A tenant's rows are not in Postgres's statistics from the moment they are written until the next
+/// `ANALYZE`, which on a large database can be long. For such a tenant Postgres expects one row
+/// whichever way it goes, so a statement that is right only for the way it is meant to go can read
+/// everything the tenant has for each key: a search that takes minutes.
+#[test]
+fn a_search_of_a_tenant_not_counted_yet_reads_only_its_own_keys() {
+    let Some(admin) = test_url("plans for a new tenant") else {
+        return;
+    };
+    let names: Vec<String> = (0..10).map(|n| format!("t{n:02}")).collect();
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    let url = shared(&admin, "tnewplans", &refs);
+    let mut c = client(&url);
+    // A hundred indexes, as a real tenant has: with a few, reading all of them once is cheap, and a
+    // plan may rightly do so.
+    let fill = |only: &str| {
+        format!(
+            "INSERT INTO documents (instance_id, id, ts, table_id, json_value, deleted) \
+             SELECT t.id, convert_to('doc-' || g, 'UTF8'), g / 50, convert_to('tbl', 'UTF8'), '{{}}', 0 \
+             FROM refhir_tenants t, generate_series(1, 200) g WHERE {only}; \
+             INSERT INTO indexes (instance_id, index_id, ts, key, deleted, table_id, document_id) \
+             SELECT t.id, convert_to('tbl/by_' || k, 'UTF8'), g / 50, convert_to('doc-' || g, 'UTF8'), \
+                    0, convert_to('tbl', 'UTF8'), convert_to('doc-' || g, 'UTF8') \
+             FROM refhir_tenants t, generate_series(1, 200) g, generate_series(1, 100) k WHERE {only};"
+        )
+    };
+    c.batch_execute(&format!(
+        "ALTER TABLE documents SET (autovacuum_enabled = off); \
+         ALTER TABLE indexes SET (autovacuum_enabled = off); \
+         {} ANALYZE documents; ANALYZE indexes;",
+        fill("t.id > 0")
+    ))
+    .unwrap();
+    create_tenant(&app_url(&url), "new").expect("create the new tenant");
+    let tenant = tenant_id(&url, "new");
+    c.batch_execute(&fill(&format!("t.id = {tenant}"))).unwrap();
+
+    let scope = Scope::Tenant(tenant);
+    let index_id = r"'\x74626c2f62795f33'"; // tbl/by_3
+    let two = "((key >= $3 AND key < $4) OR (key >= $5 AND key < $6))";
+    let doc = r"'\x74626c', '\x646f632d31'"; // tbl, doc-1
+    let lookups = [
+        (
+            "latest_document",
+            crate::sql_latest_document(scope),
+            "bytea, bytea, bigint",
+            format!("{doc}, 100"),
+        ),
+        (
+            "latest_documents",
+            crate::sql_latest_documents(scope),
+            "bytea[], bytea[], bigint",
+            r"ARRAY['\x74626c'::bytea], ARRAY['\x646f632d31'::bytea], 100".to_string(),
+        ),
+        (
+            "index_scan_ids",
+            crate::sql_index_scan_ids(scope, false, "ASC", true, true),
+            "bytea, bigint, bytea, bigint",
+            format!("{index_id}, 100, '\\x', 50"),
+        ),
+        (
+            "index_sizes",
+            crate::sql_index_sizes(scope),
+            "bytea[], bytea[], bytea[], bigint, bigint",
+            format!(
+                "ARRAY[{index_id}::bytea], ARRAY['\\x'::bytea], ARRAY['\\xff'::bytea], 100, 64"
+            ),
+        ),
+    ];
+    let scans = [
+        (
+            "from a key",
+            crate::sql_index_scan(scope, "key >= $3", "ASC", 4),
+            "bytea",
+            r"'\x'",
+        ),
+        (
+            "a range",
+            crate::sql_index_scan(scope, "key >= $3 AND key < $4", "ASC", 5),
+            "bytea, bytea",
+            r"'\x', '\xff'",
+        ),
+        (
+            "a range, last first",
+            crate::sql_index_scan(scope, "key >= $3 AND key < $4", "DESC", 5),
+            "bytea, bytea",
+            r"'\x', '\xff'",
+        ),
+        (
+            "two ranges",
+            crate::sql_index_scan(scope, two, "ASC", 7),
+            "bytea, bytea, bytea, bytea",
+            r"'\x', '\x646f632d32', '\x646f632d33', '\xff'",
+        ),
+    ];
+    let mut restricted = client(&app_url(&url));
+    restricted
+        .batch_execute(&format!(
+            "SELECT set_config('refhir.tenant', '{tenant}', false)"
+        ))
+        .unwrap();
+    let scans = scans.map(|(name, sql, keys, args)| {
+        let types = format!("bytea, bigint, {keys}");
+        (name, sql, types, format!("{index_id}, 100, {args}"))
+    });
+    let lookups = lookups.map(|(name, sql, types, args)| (name, sql, types.to_string(), args));
+    for (name, sql, types, args) in lookups.into_iter().chain(scans) {
+        for (who, conn) in [("administrator", &mut c), ("application", &mut restricted)] {
+            for mode in ["force_custom_plan", "force_generic_plan"] {
+                conn.batch_execute(&format!(
+                    "SET plan_cache_mode = {mode}; DEALLOCATE ALL; \
+                     PREPARE q({types}, integer) AS {sql}"
+                ))
+                .unwrap();
+                let explain = format!("EXPLAIN (COSTS OFF) EXECUTE q({args}, {tenant})");
+                let text = conn
+                    .query(&explain, &[])
+                    .unwrap()
+                    .iter()
+                    .map(|row| row.get::<_, String>(0))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                // The only two indexes that lead to a key, and to a document by its id.
+                for index in [
+                    "indexes_by_ts",
+                    "documents_by_table_and_ts",
+                    "documents_pkey",
+                ] {
+                    assert!(
+                        !text.contains(index),
+                        "{name} goes by {index} for the {who} ({mode}):\n{text}"
+                    );
+                }
+                assert!(
+                    !text.contains("Seq Scan on documents")
+                        && !text.contains("Seq Scan on indexes"),
+                    "{name} scans a whole table for the {who} ({mode}):\n{text}"
+                );
+            }
+        }
+    }
+}
+
 /// What the shared layout has that the classic one does not: the tenant registry, and what lets
 /// tenants share the packages they have in common. Nothing else is allowed to differ but the tenant
 /// column and the few indexes listed beside the check.

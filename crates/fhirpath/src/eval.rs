@@ -80,6 +80,17 @@ pub fn evaluate_at<'a>(
     )
 }
 
+/// Like `evaluate_at`, with a value as the context node, such as one another expression gave.
+pub fn evaluate_from<'a>(
+    expr: &Expr,
+    context: Value<'a>,
+    resource: &'a Json,
+    model: &Model,
+    host: &dyn Host,
+) -> Result<Vec<Value<'a>>, Error> {
+    evaluate_node(expr, context, resource, resource, model, host, false, false)
+}
+
 /// Like `evaluate_expr`, but `as()` keeps every item that casts, for a search parameter's
 /// expression.
 pub fn evaluate_search<'a>(
@@ -137,6 +148,29 @@ fn evaluate_focused<'a>(
         focus_path,
         Vec::new(),
     );
+    evaluate_node(
+        expr,
+        focus_node,
+        resource,
+        root_resource,
+        model,
+        host,
+        r4_invariant,
+        cast_each,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_node<'a>(
+    expr: &Expr,
+    focus_node: Value<'a>,
+    resource: &'a Json,
+    root_resource: &'a Json,
+    model: &Model,
+    host: &dyn Host,
+    r4_invariant: bool,
+    cast_each: bool,
+) -> Result<Vec<Value<'a>>, Error> {
     let budget = Cell::new(MAX_WORK);
     let ctx = Ctx {
         resource,
@@ -244,7 +278,9 @@ impl<'c, 'a> Ctx<'c, 'a> {
                 ordered: true,
             })),
             Expr::Variable(name) => {
-                if let Some(items) = self.host.lookup_variable(name)? {
+                if let Some(mut items) = self.host.lookup_variable(name)? {
+                    // A JSON null a host binds is no element.
+                    items.retain(|item| !is_nothing(item));
                     return Ok(Outcome {
                         items,
                         ordered: true,
@@ -371,6 +407,9 @@ impl<'c, 'a> Ctx<'c, 'a> {
             return Ok(vec![]);
         };
         let json = Base::of(json);
+        if name == "extension" && !json.json().is_object() {
+            return Ok(primitive_extensions(item));
+        }
         let step = self.model.step(path, name);
         if let Some(choice) = &step.choice {
             return Ok(choice_values(json, choice, path, name));
@@ -381,26 +420,24 @@ impl<'c, 'a> Ctx<'c, 'a> {
             }
             return Ok(vec![]);
         }
-        let Some(value) = json.get(name) else {
-            // Where the model does not know the node, a choice element is found by how FHIR JSON
-            // names it (`value[x]` is `valueCoding`, `valueInteger`, ...).
-            if !step.loaded {
-                let mut found = choice_values(json, "", path, name);
-                found.retain(|value| {
-                    let type_name = value.type_name().1;
-                    suffix_is_primitive(type_name) || CHOICE_TYPES.contains(&type_name)
-                });
-                return Ok(found);
-            }
-            return Ok(vec![]);
-        };
-        let extensions = extension_siblings(json, name);
-        Ok(materialize_list(
+        let value = json.get(name);
+        let found = materialize_list(
             value,
-            extensions,
+            siblings_of(json, name, step.fhir_type.as_deref()),
             step.fhir_type.as_ref(),
             &step.child_path,
-        ))
+        );
+        if value.is_none() && found.is_empty() && !step.loaded {
+            // Where the model does not know the node, a choice element is found by how FHIR JSON
+            // names it (`value[x]` is `valueCoding`, `valueInteger`, ...).
+            let mut found = choice_values(json, "", path, name);
+            found.retain(|value| {
+                let type_name = value.type_name().1;
+                suffix_is_primitive(type_name) || CHOICE_TYPES.contains(&type_name)
+            });
+            return Ok(found);
+        }
+        Ok(found)
     }
 
     fn model_has_child(&self, item: &Value<'a>, name: &str) -> bool {
@@ -490,14 +527,15 @@ impl<'c, 'a> Ctx<'c, 'a> {
         ordered: bool,
     ) -> Result<Outcome<'a>, Error> {
         let items = self.eval(inner, focus, ordered)?.items;
+        let items = operand(&items);
         if items.is_empty() {
             return Ok(Outcome {
-                items,
+                items: vec![],
                 ordered: true,
             });
         }
         let item =
-            singleton(&items)?.ok_or_else(|| Error::eval("unary operator expected one item"))?;
+            singleton(items)?.ok_or_else(|| Error::eval("unary operator expected one item"))?;
         if let Value::Quantity { value, scale, unit } = item {
             let value = match op {
                 UnaryOp::Plus => *value,
@@ -540,18 +578,6 @@ impl<'c, 'a> Ctx<'c, 'a> {
         }
         let left_out = self.eval(left, focus, ordered)?;
         let right_out = self.eval(right, focus, ordered)?;
-        if matches!(op, BinOp::Concat) {
-            if left_out.items.len() > 1 || right_out.items.len() > 1 {
-                return Ok(Outcome {
-                    items: vec![],
-                    ordered: true,
-                });
-            }
-            let left = singleton_string(&left_out.items)?.unwrap_or_default();
-            let right = singleton_string(&right_out.items)?.unwrap_or_default();
-            check_string_growth(left.len() + right.len(), left.len().max(right.len()))?;
-            return Ok(one(Value::String(format!("{left}{right}"))));
-        }
         if matches!(op, BinOp::Union) {
             let all = left_out.items.len() + right_out.items.len();
             self.spend_pairs(all, all)?;
@@ -560,10 +586,25 @@ impl<'c, 'a> Ctx<'c, 'a> {
                 ordered: true,
             });
         }
+        // Every other operator reads the values of its operands.
+        let left_items = operand(&left_out.items);
+        let right_items = operand(&right_out.items);
+        if matches!(op, BinOp::Concat) {
+            if left_items.len() > 1 || right_items.len() > 1 {
+                return Ok(Outcome {
+                    items: vec![],
+                    ordered: true,
+                });
+            }
+            let left = singleton_string(left_items)?.unwrap_or_default();
+            let right = singleton_string(right_items)?.unwrap_or_default();
+            check_string_growth(left.len() + right.len(), left.len().max(right.len()))?;
+            return Ok(one(Value::String(format!("{left}{right}"))));
+        }
         if matches!(op, BinOp::In | BinOp::Contains) {
             let (needle, haystack) = match op {
-                BinOp::In => (&left_out.items, &right_out.items),
-                _ => (&right_out.items, &left_out.items),
+                BinOp::In => (left_items, right_items),
+                _ => (right_items, left_items),
             };
             if needle.is_empty() {
                 return Ok(Outcome {
@@ -576,7 +617,7 @@ impl<'c, 'a> Ctx<'c, 'a> {
             }
             return Ok(one(Value::system_bool(membership(needle, haystack))));
         }
-        if left_out.items.is_empty() || right_out.items.is_empty() {
+        if left_items.is_empty() || right_items.is_empty() {
             return match op {
                 BinOp::Eq | BinOp::NotEq | BinOp::Lt | BinOp::Gt | BinOp::LtEq | BinOp::GtEq => {
                     Ok(Outcome {
@@ -585,10 +626,10 @@ impl<'c, 'a> Ctx<'c, 'a> {
                     })
                 }
                 BinOp::Equiv => Ok(one(Value::system_bool(
-                    left_out.items.is_empty() && right_out.items.is_empty(),
+                    left_items.is_empty() && right_items.is_empty(),
                 ))),
                 BinOp::NotEquiv => Ok(one(Value::system_bool(
-                    !(left_out.items.is_empty() && right_out.items.is_empty()),
+                    !(left_items.is_empty() && right_items.is_empty()),
                 ))),
                 _ => Ok(Outcome {
                     items: vec![],
@@ -597,32 +638,29 @@ impl<'c, 'a> Ctx<'c, 'a> {
             };
         }
         match op {
-            BinOp::Eq => Ok(bool_outcome(collections_equal(
-                &left_out.items,
-                &right_out.items,
-            ))),
+            BinOp::Eq => Ok(bool_outcome(collections_equal(left_items, right_items))),
             BinOp::NotEq => Ok(bool_outcome(
-                collections_equal(&left_out.items, &right_out.items).map(|value| !value),
+                collections_equal(left_items, right_items).map(|value| !value),
             )),
             BinOp::Equiv => Ok(one(Value::system_bool(collections_equivalent(
-                &left_out.items,
-                &right_out.items,
+                left_items,
+                right_items,
             )))),
             BinOp::NotEquiv => Ok(one(Value::system_bool(!collections_equivalent(
-                &left_out.items,
-                &right_out.items,
+                left_items,
+                right_items,
             )))),
             BinOp::Lt | BinOp::Gt | BinOp::LtEq | BinOp::GtEq => {
-                let left = singleton(&left_out.items)?
+                let left = singleton(left_items)?
                     .ok_or_else(|| Error::eval("comparison expected one item"))?;
-                let right = singleton(&right_out.items)?
+                let right = singleton(right_items)?
                     .ok_or_else(|| Error::eval("comparison expected one item"))?;
                 Ok(bool_outcome(compare(left, right, op)))
             }
             _ => {
-                let left = singleton(&left_out.items)?
+                let left = singleton(left_items)?
                     .ok_or_else(|| Error::eval("operator expected one item"))?;
-                let right = singleton(&right_out.items)?
+                let right = singleton(right_items)?
                     .ok_or_else(|| Error::eval("operator expected one item"))?;
                 Ok(self
                     .arithmetic(op, left, right)?
@@ -862,9 +900,7 @@ impl<'c, 'a> Ctx<'c, 'a> {
             }
             Func::Exists => {
                 if args.is_empty() {
-                    return Ok(one(Value::system_bool(
-                        input.items.iter().any(|item| !is_null_node(item)),
-                    )));
+                    return Ok(one(Value::system_bool(!input.items.is_empty())));
                 }
                 let criteria = &args[0];
                 for (index, item) in input.items.iter().enumerate() {
@@ -1252,7 +1288,7 @@ impl<'c, 'a> Ctx<'c, 'a> {
             ))),
             Func::HtmlChecks => {
                 // Defined by FHIR for the xhtml of a narrative. Nothing in, nothing to say.
-                let Some(item) = singleton(&input.items)? else {
+                let Some(item) = singleton(operand(&input.items))? else {
                     return Ok(Outcome {
                         items: vec![],
                         ordered: true,
@@ -1271,18 +1307,19 @@ impl<'c, 'a> Ctx<'c, 'a> {
             Func::MemberOf => self.member_of(input, args),
             Func::Weight | Func::Ordinal => self.weight(input),
             Func::Sum => self.sum(input),
+            Func::Join => join(input, args),
             Func::Avg => {
-                if input.items.is_empty() {
+                let count = values_of(&input.items).count();
+                if count == 0 {
                     return Ok(Outcome {
                         items: vec![],
                         ordered: true,
                     });
                 }
                 let total = self.sum(input)?.items;
-                let count = [Value::Integer(input.items.len() as i64)];
                 match total.first() {
                     Some(total) => Ok(self
-                        .arithmetic(BinOp::Div, total, &count[0])?
+                        .arithmetic(BinOp::Div, total, &Value::Integer(count as i64))?
                         .map(one)
                         .unwrap_or(Outcome {
                             items: vec![],
@@ -1301,7 +1338,7 @@ impl<'c, 'a> Ctx<'c, 'a> {
                     BinOp::Gt
                 };
                 let mut best: Option<&Value<'a>> = None;
-                for item in &input.items {
+                for item in values_of(&input.items) {
                     best = match best {
                         None => Some(item),
                         Some(current) => match compare(item, current, wanted) {
@@ -1452,10 +1489,9 @@ impl<'c, 'a> Ctx<'c, 'a> {
             || self.abstract_resource(item, target)
     }
 
-    /// Whether `item` is a resource and `target` the abstract type every resource (`Resource`), or
-    /// every one but `Bundle`, `Binary` and `Parameters` (`DomainResource`), is a kind of. A
-    /// resource is typed by its own `resourceType`, so `ofType(Resource)` and `as(Resource)` ask
-    /// for this, not for the name.
+    /// Whether `item` is a resource and `target` an abstract type it is a kind of. A resource is
+    /// typed by its own `resourceType`, so `ofType(Resource)` and `as(Resource)` ask for this, not
+    /// for the name.
     fn abstract_resource(&self, item: &Value<'a>, target: &str) -> bool {
         let Value::Node { json, .. } = item else {
             return false;
@@ -1463,11 +1499,7 @@ impl<'c, 'a> Ctx<'c, 'a> {
         let Some(name) = json.get("resourceType").and_then(|value| value.as_str()) else {
             return false;
         };
-        match simple_name(target) {
-            "Resource" => true,
-            "DomainResource" => !matches!(name, "Bundle" | "Binary" | "Parameters"),
-            _ => false,
-        }
+        is_kind_of(name, simple_name(target))
     }
 
     fn resolve(&self, input: &Outcome<'a>) -> Result<Outcome<'a>, Error> {
@@ -1515,14 +1547,26 @@ impl<'c, 'a> Ctx<'c, 'a> {
         args: &[Vec<Value<'a>>],
     ) -> Result<Outcome<'a>, Error> {
         let value_set = arg_string(args.first().unwrap_or(&vec![])).unwrap_or_default();
-        let Some(item) = singleton(&input.items)? else {
+        let Some(item) = singleton(operand(&input.items))? else {
             return Ok(Outcome {
                 items: vec![],
                 ordered: true,
             });
         };
-        let (system, code) = code_of(item);
-        match self.host.member_of(system.as_deref(), &code, &value_set)? {
+        // A concept is a member when any of its codings is. One that is settles it; when none is,
+        // one that cannot be judged leaves it open.
+        let mut member = Some(false);
+        for (system, code) in codes_of(item) {
+            match self.host.member_of(system.as_deref(), &code, &value_set)? {
+                Some(true) => {
+                    member = Some(true);
+                    break;
+                }
+                Some(false) => {}
+                None => member = None,
+            }
+        }
+        match member {
             Some(value) => Ok(one(Value::system_bool(value))),
             None => Err(Error::unsupported(
                 "memberOf() requires a terminology service",
@@ -1534,7 +1578,7 @@ impl<'c, 'a> Ctx<'c, 'a> {
     /// `aggregate($total + $this, 0)`; the sum of nothing is 0.
     fn sum(&self, input: &Outcome<'a>) -> Result<Outcome<'a>, Error> {
         let mut total: Option<Value<'a>> = None;
-        for item in &input.items {
+        for item in values_of(&input.items) {
             total = Some(match total {
                 None => item.clone(),
                 Some(total) => self
@@ -1890,7 +1934,7 @@ impl<'c, 'a> Ctx<'c, 'a> {
         input: &Outcome<'a>,
         args: &[Vec<Value<'a>>],
     ) -> Result<Outcome<'a>, Error> {
-        let Some(item) = singleton(&input.items)? else {
+        let Some(item) = singleton(operand(&input.items))? else {
             return Ok(Outcome {
                 items: vec![],
                 ordered: true,
@@ -2045,8 +2089,53 @@ fn singleton<'v, 'a>(items: &'v [Value<'a>]) -> Result<Option<&'v Value<'a>>, Er
     }
 }
 
-fn bool_operand(items: &[Value]) -> Result<Option<bool>, Error> {
+/// The items an operator or a function takes the value of. A FHIR primitive is converted to its
+/// value there (R4 fhirpath.html 2.9.1.2), so one element without a value gives nothing, as an
+/// element that is absent does. In a collection of several, each is still an item.
+fn operand<'v, 'a>(items: &'v [Value<'a>]) -> &'v [Value<'a>] {
     match items {
+        [item] if item.lacks_value() => &[],
+        _ => items,
+    }
+}
+
+/// `join([separator])`: the items as one string, and nothing for no items.
+fn join<'a>(input: &Outcome<'a>, args: &[Vec<Value<'a>>]) -> Result<Outcome<'a>, Error> {
+    let separator = args.first().and_then(|arg| arg_string(arg));
+    let separator = separator.as_deref().unwrap_or("");
+    let mut joined: Option<String> = None;
+    let mut longest = 0;
+    for item in values_of(&input.items) {
+        let text = as_text(item)
+            .ok_or_else(|| Error::eval(format!("join() cannot join {}", item.type_name().1)))?;
+        longest = longest.max(text.len());
+        joined = Some(match joined {
+            None => text,
+            Some(mut joined) => {
+                let length = joined.len() + separator.len() + text.len();
+                check_string_growth(length, longest)?;
+                joined.push_str(separator);
+                joined.push_str(&text);
+                joined
+            }
+        });
+    }
+    Ok(joined.map(Value::String).map_or(
+        Outcome {
+            items: vec![],
+            ordered: true,
+        },
+        one,
+    ))
+}
+
+/// The items that have a value, for an aggregate of values.
+fn values_of<'v, 'a>(items: &'v [Value<'a>]) -> impl Iterator<Item = &'v Value<'a>> {
+    items.iter().filter(|item| !item.lacks_value())
+}
+
+fn bool_operand(items: &[Value]) -> Result<Option<bool>, Error> {
+    match operand(items) {
         [] => Ok(None),
         [item] => Ok(Some(item.as_singleton_bool().unwrap_or(true))),
         _ => Err(Error::eval("expected a boolean")),
@@ -2054,7 +2143,7 @@ fn bool_operand(items: &[Value]) -> Result<Option<bool>, Error> {
 }
 
 fn iif_criterion(items: &[Value]) -> Option<bool> {
-    match items {
+    match operand(items) {
         [] => Some(false),
         [item] => item.as_singleton_bool(),
         _ => None,
@@ -2062,7 +2151,7 @@ fn iif_criterion(items: &[Value]) -> Option<bool> {
 }
 
 fn not_of(items: &[Value]) -> Option<bool> {
-    match items {
+    match operand(items) {
         [item] => Some(!item.as_singleton_bool().unwrap_or(true)),
         _ => None,
     }
@@ -2190,7 +2279,7 @@ fn is_calendar_word(unit: &str) -> bool {
 }
 
 fn cmp_sort_key(left: &[Value], right: &[Value]) -> std::cmp::Ordering {
-    match (left.first(), right.first()) {
+    match (operand(left).first(), operand(right).first()) {
         (None, None) => std::cmp::Ordering::Equal,
         (None, Some(_)) => std::cmp::Ordering::Greater,
         (Some(_), None) => std::cmp::Ordering::Less,
@@ -2441,6 +2530,17 @@ fn date_math(op: BinOp, left: &Value, right: &Value) -> Result<Option<Value<'sta
         crate::value::TimeKind::Time => Value::Time(temporal),
         crate::value::TimeKind::DateTime => Value::DateTime(temporal),
     }))
+}
+
+/// Whether resources of type `name` are a kind of the abstract type `target`: every resource is a
+/// `Resource`, and every one but `Bundle`, `Binary` and `Parameters` is a `DomainResource`. Any
+/// other `target` is not an abstract type, and has no kinds.
+pub fn is_kind_of(name: &str, target: &str) -> bool {
+    match target {
+        "Resource" => true,
+        "DomainResource" => !matches!(name, "Bundle" | "Binary" | "Parameters"),
+        _ => false,
+    }
 }
 
 fn temporal_kind_of(value: &Value) -> crate::value::TimeKind {
@@ -2790,8 +2890,9 @@ fn system_name(target: &str) -> Option<&'static str> {
     })
 }
 
-fn is_null_node(value: &Value) -> bool {
-    matches!(value, Value::Node { json, .. } if json.is_null())
+/// A JSON null, and no element: nothing says there is one.
+fn is_nothing(value: &Value) -> bool {
+    matches!(value, Value::Node { extensions, .. } if extensions.is_empty()) && value.lacks_value()
 }
 
 fn resource_type(json: &Json) -> Option<Arc<str>> {
@@ -2816,7 +2917,8 @@ fn resource_type(json: &Json) -> Option<Arc<str>> {
 /// - a member the model types as a boolean or a number is written as a string, which the evaluator
 ///   turns into a boolean or a number.
 ///
-/// An element that is absent is not in doubt: it reads as nothing, as evaluating gives.
+/// An element that is absent is not in doubt: it reads as nothing, as evaluating gives. One with an
+/// extension and no value reads as `null`, as it does there.
 pub fn member_values<'a>(expr: &Expr, root: &'a Json, model: &Model) -> Option<Vec<&'a Json>> {
     let (root_name, members) = expr.member_path()?;
     if root.get("resourceType")?.as_str()? != root_name {
@@ -2842,9 +2944,17 @@ pub fn member_values<'a>(expr: &Expr, root: &'a Json, model: &Model) -> Option<V
         let mut next = Vec::new();
         for node in current {
             match node.get(name) {
-                Some(Json::Array(items)) => next.extend(items.iter()),
-                Some(value) => next.push(value),
-                None => {}
+                Some(Json::Array(items)) if !items.iter().any(Json::is_null) => {
+                    next.extend(items.iter())
+                }
+                Some(value) if !value.is_null() && !value.is_array() => next.push(value),
+                value => {
+                    let siblings =
+                        siblings_of(Base::Shared(node), name, next_step.fhir_type.as_deref());
+                    next.extend(
+                        elements(value.map(Base::Shared), siblings).map(|(value, _)| value.json()),
+                    );
+                }
             }
         }
         if coerced && next.iter().any(|value| value.is_string()) {
@@ -2915,6 +3025,20 @@ impl<'a: 'p, 'p> Base<'a, 'p> {
         }
     }
 
+    /// How many items an array has; anything else is one.
+    fn len(self) -> usize {
+        self.json().as_array().map_or(1, Vec::len)
+    }
+
+    /// The item of an array at `index`; anything else is its own first.
+    fn at(self, index: usize) -> Option<Self> {
+        match self {
+            Self::Shared(Json::Array(items)) => items.get(index).map(Self::Shared),
+            Self::Local(Json::Array(items)) => items.get(index).map(Self::Local),
+            single => (index == 0).then_some(single),
+        }
+    }
+
     /// The items of an array, or the node itself when it is not one.
     fn items(self) -> impl Iterator<Item = Self> {
         let (shared, local, single) = match self {
@@ -2949,33 +3073,92 @@ impl<'a: 'p, 'p> Base<'a, 'p> {
     }
 }
 
-/// The `_name` sibling that holds the ids and extensions of a primitive element.
+/// What an element without a value reads as.
+static NO_VALUE: Json = Json::Null;
+
+/// The `_name` member that holds the ids and extensions of the primitive `name`. Looked up for
+/// every element an expression asks for, so the key is put together on the stack.
 fn extension_siblings<'a: 'p, 'p>(json: Base<'a, 'p>, name: &str) -> Option<Base<'a, 'p>> {
-    let mut key = String::with_capacity(name.len() + 1);
-    key.push('_');
-    key.push_str(name);
-    json.get(&key)
-        .filter(|sibling| sibling.json().is_array() || sibling.json().is_object())
+    let mut buffer = [0u8; 64];
+    let found = match buffer.get_mut(..name.len() + 1) {
+        Some(key) => {
+            key[0] = b'_';
+            key[1..].copy_from_slice(name.as_bytes());
+            // An underscore followed by valid UTF-8 is valid UTF-8.
+            json.get(std::str::from_utf8(key).ok()?)
+        }
+        None => json.get(&format!("_{name}")),
+    };
+    found.filter(|sibling| sibling.json().is_array() || sibling.json().is_object())
+}
+
+/// `extension_siblings`, for an element of the type `fhir_type`: only a primitive has them. Where
+/// the type is not known the JSON is believed.
+fn siblings_of<'a: 'p, 'p>(
+    json: Base<'a, 'p>,
+    name: &str,
+    fhir_type: Option<&str>,
+) -> Option<Base<'a, 'p>> {
+    let complex = fhir_type.is_some_and(|name| name.starts_with(|ch: char| ch.is_uppercase()));
+    if complex {
+        return None;
+    }
+    extension_siblings(json, name)
+}
+
+/// Whether a `_name` object says there is an element, value or not: it has an id or an extension.
+fn holds_element(sibling: Base) -> bool {
+    let json = sibling.json();
+    json.get("id").is_some_and(Json::is_string)
+        || json
+            .get("extension")
+            .and_then(Json::as_array)
+            .is_some_and(|items| !items.is_empty())
+}
+
+/// The elements a member of a FHIR JSON object holds, each with the `_name` object that goes with
+/// it. An array of `_name` pairs with the array of values by position; an object goes with the
+/// first value. An element with an id or an extension and no value is written only in `_name`,
+/// with a `null` in its place where the values are an array, and is given as a `null`. A `null`
+/// with nothing beside it is only a place holder.
+fn elements<'a: 'p, 'p>(
+    value: Option<Base<'a, 'p>>,
+    siblings: Option<Base<'a, 'p>>,
+) -> impl Iterator<Item = (Base<'a, 'p>, Option<Base<'a, 'p>>)> {
+    let count = value.or(siblings).map_or(0, Base::len);
+    (0..count).filter_map(move |index| {
+        let sibling = siblings.and_then(|siblings| siblings.at(index));
+        match value.and_then(|value| value.at(index)) {
+            Some(value) if !value.json().is_null() => Some((value, sibling)),
+            _ => sibling
+                .filter(|sibling| holds_element(*sibling))
+                .map(|sibling| (Base::Shared(&NO_VALUE), Some(sibling))),
+        }
+    })
+}
+
+/// A member as an element is read from it: its name, and its value where it has one. `_name` is
+/// read with `name`, and alone where `name` is not there.
+fn member_of_entry<'a: 'p, 'p>(
+    json: Base<'a, 'p>,
+    key: &'p str,
+    value: Base<'a, 'p>,
+) -> Option<(&'p str, Option<Base<'a, 'p>>)> {
+    match key.strip_prefix('_') {
+        None => Some((key, Some(value))),
+        Some(name) if json.get(name).is_none() => Some((name, None)),
+        Some(_) => None,
+    }
 }
 
 fn materialize_list<'a: 'p, 'p>(
-    value: Base<'a, 'p>,
-    extensions: Option<Base<'a, 'p>>,
+    value: Option<Base<'a, 'p>>,
+    siblings: Option<Base<'a, 'p>>,
     fhir_type: Option<&Arc<str>>,
     path: &Arc<str>,
 ) -> Vec<Value<'a>> {
-    // An array of `_name` pairs with the array of values by position; an object goes with the
-    // first value.
-    let extension = |index: usize| match extensions {
-        Some(Base::Shared(Json::Array(items))) => items.get(index).map(Base::Shared),
-        Some(Base::Local(Json::Array(items))) => items.get(index).map(Base::Local),
-        Some(object) if index == 0 => Some(object),
-        _ => None,
-    };
-    value
-        .items()
-        .enumerate()
-        .map(|(index, item)| materialize_one(item, extension(index), fhir_type, path))
+    elements(value, siblings)
+        .map(|(item, sibling)| materialize_one(item, sibling, fhir_type, path))
         .collect()
 }
 
@@ -3096,7 +3279,10 @@ fn choice_values<'a: 'p, 'p>(
 ) -> Vec<Value<'a>> {
     let mut items = Vec::new();
     for (key, value) in json.entries() {
-        let Some(suffix) = key.strip_prefix(name) else {
+        let Some((member, value)) = member_of_entry(json, key, value) else {
+            continue;
+        };
+        let Some(suffix) = member.strip_prefix(name) else {
             continue;
         };
         if suffix.is_empty() || !suffix.chars().next().is_some_and(|ch| ch.is_uppercase()) {
@@ -3112,12 +3298,19 @@ fn choice_values<'a: 'p, 'p>(
         };
         let fhir_type: Arc<str> = fhir_type.into();
         let child_path: Arc<str> = child_path.into();
-        items.extend(materialize_list(value, None, Some(&fhir_type), &child_path));
+        items.extend(materialize_list(
+            value,
+            siblings_of(json, member, Some(&fhir_type)),
+            Some(&fhir_type),
+            &child_path,
+        ));
     }
     items
 }
 
-fn choice_type_name(suffix: &str) -> String {
+/// The type that a member of a choice element holds, from what follows the element's name:
+/// `Quantity` of `valueQuantity`, and `dateTime` of `valueDateTime`.
+pub fn choice_type_name(suffix: &str) -> String {
     let mut chars = suffix.chars();
     match chars.next() {
         Some(first) => {
@@ -3196,6 +3389,23 @@ fn suffix_is_primitive(name: &str) -> bool {
     )
 }
 
+fn extension_node<'a>(json: Cow<'a, Json>) -> Value<'a> {
+    Value::Node {
+        fhir_type: Some("Extension".into()),
+        path: "Extension".into(),
+        extensions: vec![],
+        json,
+    }
+}
+
+/// The extensions of a primitive, which its `_name` object holds.
+fn primitive_extensions<'a>(value: &Value<'a>) -> Vec<Value<'a>> {
+    let Value::Node { extensions, .. } = value else {
+        return vec![];
+    };
+    extensions.iter().cloned().map(extension_node).collect()
+}
+
 fn extensions_of<'a>(value: &Value<'a>, url: &str) -> Vec<Value<'a>> {
     let Value::Node {
         extensions, json, ..
@@ -3214,12 +3424,7 @@ fn extensions_of<'a>(value: &Value<'a>, url: &str) -> Vec<Value<'a>> {
         .cloned()
         .chain(own)
         .filter(|item| item.get("url").and_then(|value| value.as_str()) == Some(url))
-        .map(|json| Value::Node {
-            fhir_type: Some("Extension".into()),
-            path: "Extension".into(),
-            extensions: vec![],
-            json,
-        })
+        .map(extension_node)
         .collect()
 }
 
@@ -3231,14 +3436,21 @@ impl<'c, 'a> Ctx<'c, 'a> {
                 continue;
             };
             let json = Base::of(json);
+            if !json.json().is_object() {
+                children.extend(primitive_extensions(item));
+                continue;
+            }
             for (key, value) in json.entries() {
-                if key.starts_with('_') || key == "resourceType" {
+                let Some((name, value)) = member_of_entry(json, key, value) else {
+                    continue;
+                };
+                if name == "resourceType" {
                     continue;
                 }
-                let step = self.model.step(path, key);
+                let step = self.model.step(path, name);
                 children.extend(materialize_list(
                     value,
-                    extension_siblings(json, key),
+                    siblings_of(json, name, step.fhir_type.as_deref()),
                     step.fhir_type.as_ref(),
                     &step.child_path,
                 ));
@@ -3281,21 +3493,34 @@ fn contained<'a>(root: &'a Json, id: &str) -> Option<&'a Json> {
         .find(|item| item.get("id").and_then(|value| value.as_str()) == Some(id))
 }
 
-fn code_of(value: &Value) -> (Option<String>, String) {
-    match value {
-        Value::Node { json, .. } => {
-            if let Some(code) = json.get("code").and_then(|item| item.as_str()) {
-                return (
-                    json.get("system")
-                        .and_then(|item| item.as_str())
-                        .map(|value| value.to_string()),
-                    code.to_string(),
-                );
-            }
-            (None, json.as_str().unwrap_or("").to_string())
-        }
-        other => (None, as_text(other).unwrap_or_default()),
+/// The codes `memberOf()` asks about, each with its system: the codings of a CodeableConcept that
+/// have a code (its `text` is none), or the one code of anything else.
+fn codes_of(value: &Value) -> Vec<(Option<String>, String)> {
+    let Value::Node {
+        json, fhir_type, ..
+    } = value
+    else {
+        return vec![(None, as_text(value).unwrap_or_default())];
+    };
+    let codings = json.get("coding").and_then(|codings| codings.as_array());
+    if codings.is_some() || fhir_type.as_deref() == Some("CodeableConcept") {
+        return codings.into_iter().flatten().filter_map(coded).collect();
     }
+    let text = || (None, json.as_str().unwrap_or("").to_string());
+    vec![coded(json).unwrap_or_else(text)]
+}
+
+/// The code of a Coding (or a Quantity) and its system, as `system|version` when it says which
+/// version the code is from.
+fn coded(json: &Json) -> Option<(Option<String>, String)> {
+    let text = |name: &str| json.get(name).and_then(|item| item.as_str());
+    let code = text("code")?.to_string();
+    let version = text("version").filter(|version| !version.is_empty());
+    let system = text("system").map(|system| match version {
+        Some(version) if !system.contains('|') => format!("{system}|{version}"),
+        _ => system.to_string(),
+    });
+    Some((system, code))
 }
 
 fn precision_of(value: &Value) -> Option<i64> {

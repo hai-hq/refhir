@@ -8,11 +8,14 @@ mod adaptive;
 mod assemble;
 mod behavior;
 mod chart;
+mod element;
 mod evalexpr;
 mod ext;
 mod extract;
 mod items;
 mod populate;
+mod repetition;
+mod template;
 mod validate;
 
 use serde_json::{json, Value as Json};
@@ -1098,6 +1101,25 @@ mod tests {
         )
         .unwrap();
         assert_eq!(response["item"][0]["answer"][0]["valueDate"], "1980-01-02");
+        // A date that is there without a value is no answer, as one that is not there.
+        let filled = |patient: Json| {
+            let content = json!({"subject": "Patient/p1", "content": [patient.clone()]});
+            let response = populate(
+                &mut MemoryChart::new(vec![patient]),
+                &questionnaire,
+                &content,
+            );
+            response.unwrap()["item"].clone()
+        };
+        assert_eq!(
+            filled(
+                json!({"resourceType": "Patient", "id": "p1", "_birthDate": {"extension": [{
+                    "url": "http://hl7.org/fhir/StructureDefinition/data-absent-reason",
+                    "valueCode": "masked"
+                }]}})
+            ),
+            filled(json!({"resourceType": "Patient", "id": "p1"}))
+        );
     }
 
     #[test]

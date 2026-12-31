@@ -15,12 +15,12 @@ use refhir_persistence::{ConformanceStore, StoredPackage};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+use crate::backfill::run_backfills;
 use crate::catalog::Catalog;
 use crate::error::FhirError;
 use crate::package::{
     finish_install, newer_version, note_newer_installed, package_digest, package_identity,
-    package_root, read_manifest, read_package, run_backfills, stage_package_deferred,
-    PendingBackfill,
+    package_root, read_manifest, read_package, stage_package_deferred, PendingBackfill,
 };
 use crate::run::RunResult;
 use crate::s3::S3Source;

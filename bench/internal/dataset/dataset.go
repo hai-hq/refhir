@@ -4,7 +4,9 @@ package dataset
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -14,8 +16,9 @@ import (
 	"time"
 )
 
-// ManifestVersion is the version of manifest.json.
-const ManifestVersion = 1
+// ManifestVersion is the version of manifest.json. Raise it when the format changes, or when a change
+// to the cases can change an expected count. TestManifestVersions fails until you do.
+const ManifestVersion = 2
 
 // Settings are how the data was generated. bench/data/build.sh writes them.
 type Settings struct {
@@ -238,4 +241,33 @@ func Read(dir string) (*Manifest, error) {
 		return nil, fmt.Errorf("%s: version %d, and this harness reads version %d: run `go run ./data manifest` again", path, m.Version, ManifestVersion)
 	}
 	return &m, nil
+}
+
+// Stale lists the manifests of dir that this harness must write again: a missing one, and one with
+// another version, whose expected counts can be wrong.
+func Stale(dir string) ([]string, error) {
+	var stale []string
+	for _, f := range []struct {
+		name    string
+		version int
+	}{{"manifest.json", ManifestVersion}, {"manifest-d.json", ManifestDVersion}} {
+		data, err := os.ReadFile(filepath.Join(dir, f.name))
+		if errors.Is(err, fs.ErrNotExist) {
+			stale = append(stale, f.name)
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		var v struct {
+			Version int `json:"version"`
+		}
+		if err := json.Unmarshal(data, &v); err != nil {
+			return nil, fmt.Errorf("%s: %w", f.name, err)
+		}
+		if v.Version != f.version {
+			stale = append(stale, f.name)
+		}
+	}
+	return stale, nil
 }

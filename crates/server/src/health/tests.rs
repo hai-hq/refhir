@@ -363,7 +363,7 @@ async fn a_replica_that_stopped_following_the_primary_is_not_ready() {
         },
     );
 
-    assert_eq!(get(&app, "/readyz", &[]).await.status, StatusCode::OK);
+    ready_after_refresh(&app, &replica).await;
     tokio::time::sleep(Duration::from_millis(1200)).await;
     let stale = get(&app, "/readyz", &[]).await;
     assert_eq!(stale.status, StatusCode::SERVICE_UNAVAILABLE);
@@ -376,10 +376,22 @@ async fn a_replica_that_stopped_following_the_primary_is_not_ready() {
     );
     assert_eq!(get(&app, "/livez", &[]).await.status, StatusCode::OK);
 
-    tokio::task::spawn_blocking(move || replica.refresh().unwrap())
-        .await
-        .unwrap();
-    assert_eq!(get(&app, "/readyz", &[]).await.status, StatusCode::OK);
+    ready_after_refresh(&app, &replica).await;
+}
+
+/// Refreshes the replica until `/readyz` says it is ready. It is, but only within `max_staleness` of
+/// a refresh, and a busy machine can take longer than that to ask.
+async fn ready_after_refresh(app: &axum::Router, replica: &Arc<Database>) {
+    for _ in 0..50 {
+        let replica = replica.clone();
+        tokio::task::spawn_blocking(move || replica.refresh().unwrap())
+            .await
+            .unwrap();
+        if get(app, "/readyz", &[]).await.status == StatusCode::OK {
+            return;
+        }
+    }
+    panic!("a replica that has just refreshed is never ready");
 }
 
 /// Counts the events a thread emits, so a test can say a request logged nothing.

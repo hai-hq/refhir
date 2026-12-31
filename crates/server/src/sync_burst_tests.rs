@@ -7,9 +7,9 @@
 
 use std::cell::Cell;
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use futures_util::{SinkExt, StreamExt};
@@ -29,6 +29,7 @@ use tower::ServiceExt;
 
 use crate::app;
 use crate::mcp_tests::{Client, Events, Modern};
+use crate::sync::HOLD_BACK;
 use crate::tests::{connect, next_json, patient, send as send_http};
 
 type Socket =
@@ -269,6 +270,14 @@ fn admit(db: &Database, catalog: &RwLock<Catalog>, id: &str) {
     import_resource(db, &catalog.read().unwrap(), &patient(id)).unwrap();
 }
 
+/// Changes a patient to one that is not active.
+fn discharge(db: &Database, catalog: &RwLock<Catalog>, id: &str, family: &str) {
+    let patient =
+        json!({"resourceType": "Patient", "id": id, "active": false, "name": [{"family": family}]});
+    let args = json!({"id": id, "resource": patient});
+    refhir_fhir::run(db, &catalog.read().unwrap(), "Patient/update", &args).unwrap();
+}
+
 /// A connection to a server on `db`.
 async fn serve(store: &Contended, db: &Arc<Database>, catalog: &Arc<RwLock<Catalog>>) -> Socket {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -287,7 +296,10 @@ async fn send(socket: &mut Socket, message: Value) {
 
 /// Opens a live query on the patients that are active.
 async fn open(socket: &mut Socket) {
-    let args = json!({"active": "true", "_count": "100"});
+    open_with(socket, json!({"active": "true", "_count": "100"})).await;
+}
+
+async fn open_with(socket: &mut Socket, args: Value) {
     let add = json!({"type": "Add", "queryId": 1, "udfPath": "Patient/search", "args": args});
     send(
         socket,
@@ -329,6 +341,14 @@ async fn follow(socket: &mut Socket, mut seen: usize, all: usize) -> usize {
         seen = view.len();
     }
     updates
+}
+
+/// A client is told at once, then no more often than `HOLD_BACK` while its query is overtaken, and
+/// of the last commit. How many of a burst that is depends on how fast the machine runs the query.
+fn assert_held_back(told: usize, began: Instant) {
+    let took = began.elapsed();
+    let most = 2 + took.as_millis() / HOLD_BACK.as_millis();
+    assert!(told as u128 <= most, "told {told} times in {took:?}");
 }
 
 /// Has every run of a query on `served` overtaken by a commit on `primary`, as often as the
@@ -375,13 +395,15 @@ async fn survives_a_burst(
     let mut socket = serve(&store, &served, &catalog).await;
     let (left, made) = overtake_every_run(&store, &served, &primary, &catalog);
 
+    let began = Instant::now();
     left.store(COMMITS, Ordering::SeqCst);
     open(&mut socket).await;
     let updates = follow(&mut socket, 0, COMMITS).await;
-    assert!(updates < COMMITS, "{updates} results for {COMMITS} commits");
+    assert_held_back(updates, began);
     store.quiet().await;
 
     // One commit wakes the open query, and the rest overtake its runs.
+    let began = Instant::now();
     let n = made.fetch_add(1, Ordering::SeqCst);
     left.store(COMMITS, Ordering::SeqCst);
     OVERTAKING.set(true);
@@ -391,7 +413,7 @@ async fn survives_a_burst(
         served.refresh().unwrap();
     }
     let updates = follow(&mut socket, COMMITS, 2 * COMMITS + 1).await;
-    assert!(updates < COMMITS, "{updates} results for {COMMITS} commits");
+    assert_held_back(updates, began);
     store.quiet().await;
 
     // It is a live query like any other again.
@@ -417,6 +439,55 @@ async fn a_live_query_on_a_replica_survives_commits_that_overtake_every_run_of_i
     let (store, primary, catalog) = primary();
     let replica = Arc::new(Database::open_read_only(Arc::new(store.clone())).unwrap());
     survives_a_burst(store, replica, primary, catalog).await;
+}
+
+/// A patient leaves a kept search while one more write of the same patient is on its way. The result
+/// without them is held back, and the next run finds nothing newer. The client is still told: it has
+/// not had that result.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_result_that_was_held_back_is_told_when_the_next_run_finds_nothing_newer() {
+    let (store, db, catalog) = primary();
+    let mut socket = serve(&store, &db, &catalog).await;
+    admit(&db, &catalog, "p00");
+    admit(&db, &catalog, "p01");
+    let args = json!({"active": "true", "_sort": "name", "_count": "100"});
+    open_with(&mut socket, args).await;
+    assert_eq!(next_view(&mut socket).await, after(2));
+
+    // The first run that reads the commit below is overtaken by a write that stays in storage.
+    let before = db.latest_ts();
+    let slow = Arc::new(Mutex::new(None));
+    let hook = {
+        let (store, slow) = (store.clone(), slow.clone());
+        let (db, catalog) = (Arc::downgrade(&db), catalog.clone());
+        let armed = AtomicBool::new(true);
+        move |snapshot| {
+            let Some(db) = db.upgrade() else { return };
+            if snapshot <= before || !armed.swap(false, Ordering::SeqCst) {
+                return;
+            }
+            store.hold("p01");
+            let catalog = catalog.clone();
+            *slow.lock().unwrap() = Some(std::thread::spawn(move || {
+                discharge(&db, &catalog, "p01", "Hale");
+            }));
+            let (held, _) = &*store.held;
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !held.lock().unwrap().waiting.contains("p01") {
+                assert!(Instant::now() < deadline, "the write did not reach storage");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+    };
+    assert!(store.overtake.set(Box::new(hook)).is_ok());
+    discharge(&db, &catalog, "p01", "Moss");
+
+    let told = timeout(Duration::from_secs(5), next_view(&mut socket)).await;
+    let slow = slow.lock().unwrap().take();
+    store.release("p01");
+    slow.expect("no write overtook the run").join().unwrap();
+    assert_eq!(told.expect("the client still shows p01"), after(1));
+    store.quiet().await;
 }
 
 /// A commit that is still on its way to storage overtakes every run until it arrives, however
@@ -525,19 +596,21 @@ async fn a_watched_resource_survives_commits_that_overtake_every_run_of_it() {
     let mut client = Modern::new(&app, None);
     let (left, made) = overtake_every_run(&store, &db, &db, &catalog);
 
+    let began = Instant::now();
     left.store(COMMITS, Ordering::SeqCst);
     let mut events = events(&mut client).await;
     let told = follow_events(&mut events, 0, COMMITS).await;
-    assert!(told < COMMITS, "{told} events for {COMMITS} commits");
+    assert_held_back(told, began);
     store.quiet().await;
 
+    let began = Instant::now();
     let n = made.fetch_add(1, Ordering::SeqCst);
     left.store(COMMITS, Ordering::SeqCst);
     OVERTAKING.set(true);
     admit(&db, &catalog, &format!("p{n:02}"));
     OVERTAKING.set(false);
     let told = follow_events(&mut events, COMMITS, 2 * COMMITS + 1).await;
-    assert!(told < COMMITS, "{told} events for {COMMITS} commits");
+    assert_held_back(told, began);
     store.quiet().await;
 }
 

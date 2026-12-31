@@ -203,3 +203,75 @@ fn missing_and_misplaced_elements_are_reported_at_their_indexed_location() {
         "{found:?}"
     );
 }
+
+// An element without a value ---------------------------------------------------------------
+
+/// A primitive with an extension and no value is there (R4 json.html), so an invariant that asks
+/// whether the element exists is met by it, and one that compares its value has nothing to refuse.
+#[test]
+fn an_invariant_sees_an_element_that_has_an_extension_and_no_value() {
+    let schema = r4();
+    let unknown = json!({"extension": [{
+        "url": "http://hl7.org/fhir/StructureDefinition/data-absent-reason",
+        "valueCode": "unknown"
+    }]});
+    let accepted = [
+        // cpt-2: `value.empty() or system.exists()`.
+        json!({"resourceType": "Patient", "telecom": [{"_system": unknown, "value": "0803"}]}),
+        // qty-3: `code.empty() or system.exists()`.
+        json!({"resourceType": "Observation", "status": "final", "code": {"text": "x"},
+            "valueQuantity": {"value": 1, "code": "mg", "_system": unknown}}),
+        // ext-1: `extension.exists() != value.exists()`.
+        basic(json!([{"url": EXT, "_valueString": unknown}])),
+        // per-1 asks `hasValue()`.
+        json!({"resourceType": "Patient", "name": [{"family": "A",
+            "period": {"start": "2020-01-01", "_end": unknown}}]}),
+        // ref-1 reads a value that is not there as it reads a reference that is not there.
+        json!({"resourceType": "Patient", "managingOrganization": {"display": "X"}}),
+        json!({"resourceType": "Patient", "managingOrganization": {"_reference": unknown, "display": "X"}}),
+        // dom-3: a contained resource that only a primitive's extension refers to is referred to.
+        json!({"resourceType": "Patient",
+            "contained": [{"resourceType": "Organization", "id": "o", "name": "X"}],
+            "_birthDate": {"extension": [{"url": EXT, "valueReference": {"reference": "#o"}}]}}),
+    ];
+    for instance in &accepted {
+        let found = errors(&schema, instance);
+        assert!(found.is_empty(), "{instance}: {found:?}");
+    }
+    let refused = [
+        // No system at all, and one that is written with nothing in it.
+        (
+            json!({"resourceType": "Patient", "telecom": [{"value": "0803"}]}),
+            "cpt-2",
+        ),
+        (
+            json!({"resourceType": "Patient", "telecom": [{"_system": {"extension": []}, "value": "0803"}]}),
+            "cpt-2",
+        ),
+        // The value without a value is one, so it cannot stand beside a reason for having none.
+        (
+            json!({"resourceType": "Observation", "status": "final", "code": {"text": "x"},
+            "_valueString": unknown, "dataAbsentReason": {"text": "x"}}),
+            "obs-6",
+        ),
+        // tim-4 and ras-2 compare the value of an element that exists, and it has none.
+        (
+            json!({"resourceType": "Patient", "extension": [{"url": EXT,
+                "valueTiming": {"repeat": {"_duration": unknown, "durationUnit": "h"}}}]}),
+            "tim-4",
+        ),
+        (
+            json!({"resourceType": "RiskAssessment", "status": "final",
+                "subject": {"reference": "Patient/p1"},
+                "prediction": [{"_probabilityDecimal": unknown}]}),
+            "ras-2",
+        ),
+    ];
+    for (instance, key) in &refused {
+        let found = errors(&schema, instance);
+        assert!(
+            found.iter().any(|issue| issue.diagnostics.contains(key)),
+            "{instance}: {found:?}"
+        );
+    }
+}

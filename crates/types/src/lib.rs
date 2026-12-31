@@ -418,6 +418,24 @@ pub fn wide_pair_interval(token: &str) -> Interval {
     }
 }
 
+/// What follows the token in an `identifier_key`, so that a reference range never reads one.
+const IDENTIFIER_MARK: u8 = 3;
+
+/// Key of a reference by the identifier it holds, in the index that has its `token_key`.
+pub fn identifier_key(token: &str, doc_id: &str) -> Vec<u8> {
+    let mut key = pair_prefix(token, IDENTIFIER_MARK);
+    key.extend_from_slice(doc_id.as_bytes());
+    key
+}
+
+/// Every `identifier_key` of `token`.
+pub fn identifier_interval(token: &str) -> Interval {
+    Interval {
+        start: pair_prefix(token, IDENTIFIER_MARK),
+        end: Some(pair_prefix(token, IDENTIFIER_MARK + 1)),
+    }
+}
+
 /// Unix milliseconds as an RFC 3339 UTC instant, to the millisecond.
 pub fn rfc3339(ms: u64) -> String {
     let secs = ms / 1000;

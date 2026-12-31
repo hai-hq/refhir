@@ -25,6 +25,12 @@ pub fn note_read_failure(message: String) {
     });
 }
 
+/// Whether a read that the work on this thread needed is known to have failed: what the work
+/// found not to be there may be there.
+pub(crate) fn read_failed() -> bool {
+    FAILED.with(|failed| failed.borrow().is_some())
+}
+
 /// Leaves the region when it is dropped, even if the work in it panicked.
 struct Region {
     outermost: bool,

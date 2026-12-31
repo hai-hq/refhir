@@ -2,17 +2,17 @@
 
 A [SMART Health Link](https://hl7.org/fhir/uv/smart-health-cards-and-links/links-specification.html)
 shares a patient's data without handing it over. The link is an address and a key, small enough for
-a QR code. The data stays on a server, encrypted, and whoever opens the link fetches it and
-decrypts it on their own device. Because the data is behind an address, it can be a whole
-[patient summary](patient-summary.md), and it can expire, ask for a passcode, or be switched off.
+a QR code. The data stays on a server, encrypted. Whoever opens the link fetches it and decrypts
+it on their own device. Because the data is behind an address, it can be a whole
+[patient summary](patient-summary.md). It can also expire, ask for a passcode, or be switched off.
 
-ReFHIR is where the data comes from. It does not host links: a host holds the encrypted files and
-answers the people who open the links, and ReFHIR holds the patient's record. They are kept apart
-on purpose. A link's protection is that the key is in the link and nowhere else, so a host that
-only ever holds ciphertext cannot expose a record even if it is broken into, and a server that
-holds the clinical record does not have to answer anyone who holds a link.
+ReFHIR is where the data comes from. It does not host links. A host holds the encrypted files and
+answers the people who open the links. ReFHIR holds the patient's record. They are kept apart on
+purpose. A link's protection is that the key is in the link and nowhere else. A host that only
+ever holds ciphertext cannot expose a record, even if someone breaks into it. A server that holds
+the clinical record does not have to answer anyone who holds a link.
 
-This guide sets up a host, a sender and a link. The repository has a host to run, the
+This guide sets up a host, a sender, and a link. The repository has a host to run, the
 [link host](../link-host/README.md), and a sender, [`share-summary.mjs`](examples/share-summary.mjs).
 The sender is plain JavaScript that needs Node 20 or later and no packages. The host is a TypeScript
 server, with a few npm dependencies, that runs on Node 22.13 or later or as a container.
@@ -30,23 +30,24 @@ patient app ──(SMART token)──▶ ReFHIR  Patient/p1/$summary   the data
 receiver (a clinician's app, a viewer)
 ```
 
-1. **The sender** is an app the patient uses. It signs in with SMART, asks ReFHIR for the summary
-   with the patient's token, makes a new 256-bit key, and encrypts the summary with it.
+1. **The sender** is an app the patient uses. It signs in with SMART and asks ReFHIR for the
+   summary with the patient's token. It then makes a new 256-bit key and encrypts the summary with it.
 2. **The host** is given the encrypted file and gives the sender a link address (the manifest URL).
    It never sees the key.
 3. **The link** is `shlink:/` and a base64url JSON payload with the manifest URL, the key, an
-   expiry and a label. The sender shows it as a QR code or sends it.
-4. **The receiver** opens the link, asks the host's manifest URL for the list of files, fetches the
-   encrypted file, and decrypts it with the key from the link.
+   expiry, and a label. The sender shows it as a QR code or sends it.
+4. **The receiver** opens the link and asks the host's manifest URL for the list of files. It
+   fetches the encrypted file and decrypts it with the key from the link.
 
 ## Run a host
 
 The [link host](../link-host/README.md) stores the encrypted files and answers whoever opens a link.
 It is a TypeScript server that keeps its links in Postgres, or in a SQLite file when it is one machine
 and wants no database server. The quickest way to run one that is ready for the internet is Docker
-Compose, which starts the host, a Postgres for it, and Caddy, which gets and renews an HTTPS
-certificate and keeps the admin API, `/metrics`, and the health probes off the internet (`compose.sqlite.yaml` is the same
-without the Postgres). In the `link-host/deploy` directory, with a DNS name pointed at the
+Compose. It starts the host, a Postgres for it, and Caddy. Caddy gets and renews an HTTPS
+certificate, and keeps the admin API, `/metrics`, and the health probes off the internet.
+`compose.sqlite.yaml` is the same without the Postgres. In the `link-host/deploy` directory, with a
+DNS name pointed at the
 machine and ports 80 and 443 open:
 
 ```bash
@@ -67,28 +68,28 @@ docker run -d -p 127.0.0.1:8090:8090 \
   refhir-link-host
 ```
 
-`PUBLIC_URL` is the address the host is reached at, and is what the links it makes point to; it has to
-be `https`. The host does not serve HTTPS itself, so it has to sit behind a proxy that does (Caddy,
-nginx, a load balancer), and the port is published on `127.0.0.1` only, so that the proxy on the same
-machine reaches it and nothing else does. `TRUST_PROXY=1` says there is one proxy in front, and
-`TRUSTED_PROXIES` can name it.
+`PUBLIC_URL` is the address the host is reached at. The links it makes point to this address. It
+has to be `https`. The host does not serve HTTPS itself, so it has to sit behind a proxy that does
+(Caddy, nginx, or a load balancer). The port is published on `127.0.0.1` only, so that the proxy on
+the same machine reaches it and nothing else does. `TRUST_PROXY=1` says there is one proxy in
+front, and `TRUSTED_PROXIES` can name it.
 
 > **Warning:** Set `TRUST_PROXY` when a proxy is in front. With `TRUST_PROXY=0`, every caller counts
-> as the proxy and shares one rate limit, and the host logs a warning.
+> as the proxy and shares one rate limit. The host logs a warning when this happens.
 
-The host's README lists the settings, every request it answers, and what it does for you: it limits
-how often it may be asked, shuts out a caller who keeps getting a token wrong, deletes the files of a link when it ends, logs without logging
-anything that opens a link, says whether it is ready, and can be tied to the addresses your senders
-use. It keeps nothing on its own disk, so any number of copies can run against the one database. It
-is meant to be left running.
+The host's README lists the settings, every request it answers, and what it does for you. It limits
+how often it may be asked, and shuts out a caller who keeps getting a token wrong. It deletes the
+files of a link when the link ends. It logs without logging anything that opens a link, and says
+whether it is ready. It can be tied to the addresses your senders use. It keeps nothing on its own
+disk, so any number of copies can run against the one database. It is meant to be left running.
 
-A host has to follow the manifest protocol of the specification, and any that does works the same
+A host has to follow the manifest protocol of the specification. Any host that does works the same
 way for the receiver. How a sender puts a file on a host and gets a link address is up to the
-host, because the specification leaves it out, so the steps below use this one's requests.
+host. The specification leaves it out, so the steps below use this host's requests.
 
 ## The sender
 
-This script does the part between ReFHIR and the host: it fetches the summary, encrypts it, and
+This script does the part between ReFHIR and the host. It fetches the summary, encrypts it, and
 makes the link.
 
 ```js
@@ -169,21 +170,21 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
 ```
 
 It writes `summary.jwe`, which you give to the host, and prints the link. `MANIFEST_URL` and
-`EXPIRES_AT` are the `manifestUrl` and `expiresAt` the host answered when it made the link, so the
-link's `exp` is when the host will stop answering for it. Set `LINK_FLAGS` to `P` for a link that asks for a
-passcode, `U` for one whose address is the file, or `L` for one that is meant to last. The
+`EXPIRES_AT` are the `manifestUrl` and `expiresAt` the host answered when it made the link. The
+link's `exp` is then when the host stops answering for it. Set `LINK_FLAGS` to `P` for a link that
+asks for a passcode. Use `U` for one whose address is the file, or `L` for one that is meant to last. The
 encrypted file is a compact JWE (`alg` `dir`, `enc` `A256GCM`), as the specification asks of a
 file.
 
-The script is not a SMART app: it takes a token you have. A sender that is one registers as
-described in [SMART on FHIR](smart.md), signs the patient in, and asks for the scopes it needs,
-`patient/Patient.rs` and a read scope for each kind of resource the summary should hold.
+The script is not a SMART app. It takes a token you have. A sender that is one registers as
+described in [SMART on FHIR](smart.md), and signs the patient in. It asks for the scopes it needs:
+`patient/Patient.rs`, and a read scope for each kind of resource the summary should hold.
 
 ## One host for many senders
 
-A host that several apps or projects share gives each its own **client**: a name, a token of its own,
-and the limits and addresses that fit it. Clients are made, changed, rotated and revoked over the
-host's API with the admin token, in a running host and with no restart:
+A host that several apps or projects share gives each its own **client**. A client has a name, a
+token of its own, and the limits and addresses that fit it. You make, change, rotate, and revoke
+clients over the host's API with the admin token. You do this in a running host, with no restart:
 
 ```bash
 curl -s -X POST https://links.example.org/admin/clients \
@@ -194,14 +195,14 @@ curl -s -X POST https://links.example.org/admin/clients \
 ```
 
 The admin API is for the operator, so the compose files' Caddy answers `404` for `/admin/*` from the
-internet. Call it from the machine, with `docker compose exec caddy wget -qO- --header
-"Authorization: Bearer $ADMIN_TOKEN" http://link-host:8090/admin/clients`, or open it to your own
-address as `deploy/Caddyfile` says. The `curl` above is for a host where it is open to you.
+internet. Call it from the machine with `docker compose exec caddy wget -qO- --header
+"Authorization: Bearer $ADMIN_TOKEN" http://link-host:8090/admin/clients`. Alternatively, open it to
+your own address as `deploy/Caddyfile` says. The `curl` above is for a host where it is open to you.
 
 A client's token makes links, and lists them (`GET /shl`). A client reads the access list of, and
-switches off, only the links it made, and sees nothing of another client's. Revoking a client
-(`DELETE /admin/clients/{id}`) refuses its token at once; add `?endLinks=true` to switch off its live
-links too. The [link host's README](../link-host/README.md#who-may-make-links) has the whole API.
+switches off, only the links it made. It sees nothing of another client's links. Revoking a client
+(`DELETE /admin/clients/{id}`) refuses its token at once. To switch off its live links too, add
+`?endLinks=true`. The [link host's README](../link-host/README.md#who-may-make-links) has the whole API.
 
 ## Put it together
 
@@ -233,14 +234,14 @@ curl -s -X POST "<manifestUrl>" -d '{"recipient": "me", "passcode": "open sesame
 
 - **A link is a key.** Anyone who has it can read what it points at, until it expires or is
   switched off. Give it an expiry when the host makes it, and the same one in the link, as the
-  steps above do, and a passcode (flag `P`) when it will pass through places you do not control.
-- **Keep the host apart** from the FHIR server: another address, another credential, and no
-  access to the database. A host that holds only ciphertext is a much smaller thing to lose.
-- **Limit what the summary holds.** The summary holds only what the sender's token may read, so
-  ask the patient for the scopes that match what they want to share.
+  steps above do. If it passes through places you do not control, also give it a passcode (flag `P`).
+- **Keep the host apart** from the FHIR server. Give it another address, another credential, and
+  no access to the database. A host that holds only ciphertext is a much smaller thing to lose.
+- **Limit what the summary holds.** The summary holds only what the sender's token may read. Ask
+  the patient for the scopes that match what they want to share.
 - **Switch links off** when they are no longer needed, with `DELETE /shl/{id}`. A link that is gone
-  stops working at once; a copy of the data that was already opened is out of everyone's hands.
+  stops working at once. A copy of the data that was already opened is out of everyone's hands.
 - **Read the access list** (`GET /shl/{id}/access`) for a link that matters. It says who claimed to
-  ask, from where, and whether a passcode was wrong. A host limits how often a link may be asked of,
-  but a short passcode that is guessed in the attempts a link allows is still a guess that worked:
-  make it long, and send it another way.
+  ask, from where, and whether a passcode was wrong. A host limits how often a link may be asked of.
+  But a short passcode that is guessed in the attempts a link allows is still a guess that worked.
+  Make it long, and send it another way.

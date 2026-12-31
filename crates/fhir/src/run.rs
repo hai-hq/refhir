@@ -32,7 +32,10 @@ use crate::search;
 /// write made for an AI client records (`_provenance`) are the server's too: a client that set the
 /// key could work pseudonyms back to names, and one that set the Provenance could name someone
 /// else as the writer.
-pub const CONTROL_ARGS: [&str; 8] = [
+///
+/// `_deliveryStatus` marks the server's own write of how a Subscription's delivery is going (see
+/// [`DELIVERY_STATUS`]).
+pub const CONTROL_ARGS: [&str; 9] = [
     "_readScopes",
     "_sdcArchiver",
     search::PATIENT_COMPARTMENT,
@@ -41,7 +44,13 @@ pub const CONTROL_ARGS: [&str; 8] = [
     crate::assume::ASSUMPTIONS,
     crate::deidentify::PSEUDONYM_KEY,
     PROVENANCE,
+    DELIVERY_STATUS,
 ];
+
+/// The argument the server puts on its own write of a Subscription's `status` and `error`. That
+/// write is made whatever the criteria are: it may be the one that says the server cannot search
+/// by them, which any other write of them is refused for.
+pub const DELIVERY_STATUS: &str = "_deliveryStatus";
 
 /// The argument the server puts on a write to have the engine record a Provenance for it in the
 /// same transaction: a Provenance with its `agent` (and anything else the server knows) filled
@@ -151,7 +160,14 @@ fn import_into(
         .and_then(|value| value.as_str())
         .unwrap_or("");
     let model = catalog.get(type_name)?;
-    ops::create_with(tx, catalog, model, resource.clone(), ops::IdPolicy::Keep)
+    ops::create_with(
+        tx,
+        catalog,
+        model,
+        resource.clone(),
+        ops::IdPolicy::Keep,
+        ops::Checks::Now,
+    )
 }
 
 /// Stages a transaction Bundle in `tx` as `Bundle/transaction` does, without committing it. A
@@ -244,6 +260,11 @@ fn run_in_transaction(
                     writes,
                     status,
                 });
+            }
+            Err(CommitError::Occ(_)) if refhir_persistence::cancel::cancelled() => {
+                return Err(RunError::Commit(CommitError::Unavailable(
+                    refhir_persistence::cancel::CANCELLED.into(),
+                )));
             }
             Err(CommitError::Occ(conflict)) if wrote && attempt < MAX_OCC_FAILURES => {
                 tracing::debug!(
@@ -377,6 +398,43 @@ const WRITES: [&str; 7] = [
     "conditional-update",
     "conditional-delete",
 ];
+
+/// Whether a replica hands this write to the primary without running it. What its snapshot says of
+/// a resource can be out of date, so it does not judge an `ifMatch` or an `ifNoneMatch`: only the
+/// process that commits can. A batch has no commit of its own to be refused: each entry fails by
+/// itself, so a replica would answer its refusals one entry at a time inside a success.
+pub(crate) fn left_to_primary(path: &str, args: &Value) -> bool {
+    let conditional = |given: &Value| {
+        ["ifMatch", "ifNoneMatch"]
+            .iter()
+            .any(|name| given.get(name).is_some_and(|value| !value.is_null()))
+    };
+    let bundle = args.get("resource").unwrap_or(args);
+    let mut writes = bundle
+        .get("entry")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|entry| entry.get("request").unwrap_or(&Value::Null))
+        .filter(|request| {
+            request
+                .get("method")
+                .and_then(Value::as_str)
+                .is_none_or(|method| {
+                    !["GET", "HEAD"]
+                        .iter()
+                        .any(|read| method.eq_ignore_ascii_case(read))
+                })
+        });
+    match path {
+        "Bundle/batch" => writes.next().is_some(),
+        "Bundle/transaction" => writes.any(conditional),
+        _ => {
+            let op = path.split_once('/').map_or("", |(_, op)| op);
+            WRITES.contains(&op) && conditional(args)
+        }
+    }
+}
 
 /// The status the operation set so far, left in place for the route.
 fn take_peek_status() -> u16 {
@@ -563,7 +621,7 @@ fn dispatch_inner(
                 model,
                 &id_arg(args)?,
                 resource,
-                args.get("ifMatch").and_then(|value| value.as_str()),
+                &ops::Preconditions::of(args)?,
             )?;
             if status == 201 {
                 set_status(201);
@@ -575,36 +633,21 @@ fn dispatch_inner(
             catalog,
             model,
             &id_arg(args)?,
-            args.get("ifMatch").and_then(|value| value.as_str()),
+            &ops::Preconditions::of(args)?,
         ),
         "patch" => {
-            catalog.deny_response_read(type_name)?;
+            let when = ops::Preconditions::of(args)?;
             let id = id_arg(args)?;
             let patch = args
                 .get("patch")
-                .cloned()
                 .ok_or_else(|| FhirError::Invalid("patch is required".into()))?;
-            let mut resource = ops::read(tx, model, &id)?;
-            if let Some(patient) = patient {
-                require_in_patient(tx, catalog, &resource, patient)?;
-            }
-            crate::patch::apply(&mut resource, &patch)?;
-            if patient.is_some() {
-                crate::cards::mark_resource(&mut resource);
-            }
+            let resource = patched(tx, catalog, model, &id, patch, patient)?;
             // What the patch would store is judged as an update's body is.
             if let Some(scopes) = &scopes {
                 context_within_scopes(tx, catalog, scopes, &resource, "update")?;
             }
             let resource = crate::sdc::prepare_store(tx, catalog, args, resource)?;
-            ops::update(
-                tx,
-                catalog,
-                model,
-                &id,
-                resource,
-                args.get("ifMatch").and_then(|value| value.as_str()),
-            )
+            ops::update(tx, catalog, model, &id, resource, &when)
         }
         "conditional-create" => {
             let resource = crate::sdc::prepare_store(tx, catalog, args, resource_arg(args)?)?;
@@ -623,6 +666,7 @@ fn dispatch_inner(
             Ok(value)
         }
         "conditional-update" => {
+            let when = ops::Preconditions::by_search(args)?;
             let resource = crate::sdc::prepare_store(tx, catalog, args, resource_arg(args)?)?;
             let limits = caller_limits(args, &reach);
             let (value, status) = ops::conditional_update_limited(
@@ -633,20 +677,26 @@ fn dispatch_inner(
                 args.get("query")
                     .and_then(|value| value.as_str())
                     .unwrap_or(""),
+                &when,
                 &limits,
             )?;
             set_status(status);
             Ok(value)
         }
-        "conditional-delete" => ops::conditional_delete_limited(
-            tx,
-            catalog,
-            model,
-            args.get("query")
-                .and_then(|value| value.as_str())
-                .unwrap_or(""),
-            &caller_limits(args, &reach),
-        ),
+        "conditional-delete" => {
+            let when = ops::Preconditions::by_search(args)?;
+            ops::conditional_delete_limited(
+                tx,
+                catalog,
+                model,
+                args.get("query")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or(""),
+                &when,
+                &caller_limits(args, &reach),
+            )?;
+            Ok(Value::Null)
+        }
         "vread" => {
             catalog.deny_response_read(type_name)?;
             let version = args
@@ -730,15 +780,7 @@ fn dispatch_inner(
             let Some(scopes) = &scopes else {
                 return search::search_handling(tx, catalog, model, &params, handling_arg(args));
             };
-            // A chain or `_has` sub-search does not apply a scope's own search.
-            for reached in search::reached_types(catalog, model, &params) {
-                if crate::scopes::reach(scopes, &reached, "search")? != crate::scopes::Reach::All {
-                    return Err(FhirError::Forbidden(format!(
-                        "scope allows only some {reached} resources, so a chain or _has cannot \
-                         search them"
-                    )));
-                }
-            }
+            search::linked_within_scopes(catalog, model, &params, scopes)?;
             // A scope limited by one search is that search added to the caller's; with several,
             // what is found is checked against them one by one.
             let filter_matches = match &reach {
@@ -830,8 +872,28 @@ fn dispatch_inner(
     Ok(value)
 }
 
-/// The patient the server limited the caller to (`_patientCompartment`), as an id. A token with a
-/// `patient/` scope must have one.
+/// The resource `id` as `patch` makes it, not stored yet. A caller limited to one patient may patch
+/// what is theirs.
+pub(crate) fn patched(
+    tx: &mut refhir_database::Transaction,
+    catalog: &Catalog,
+    model: &crate::catalog::ResourceModel,
+    id: &str,
+    patch: &Value,
+    patient: Option<&str>,
+) -> Result<Value, FhirError> {
+    catalog.deny_response_read(&model.name)?;
+    let mut resource = ops::read(tx, model, id)?;
+    if let Some(patient) = patient {
+        require_in_patient(tx, catalog, &resource, patient)?;
+    }
+    crate::patch::apply(&mut resource, patch)?;
+    if patient.is_some() {
+        crate::cards::mark_resource(&mut resource);
+    }
+    Ok(resource)
+}
+
 /// Whether `path` stores a resource the request sends.
 fn writes_resource(path: &str) -> bool {
     path == "Bundle/transaction"
@@ -843,7 +905,9 @@ fn writes_resource(path: &str) -> bool {
         })
 }
 
-fn caller_patient<'a>(
+/// The patient the server limited the caller to (`_patientCompartment`), as an id. A token with a
+/// `patient/` scope must have one.
+pub(crate) fn caller_patient<'a>(
     args: &'a Value,
     scopes: Option<&[String]>,
 ) -> Result<Option<&'a str>, FhirError> {
@@ -872,7 +936,7 @@ fn caller_patient<'a>(
     Ok(patient)
 }
 
-fn outside_patient() -> FhirError {
+pub(crate) fn outside_patient() -> FhirError {
     FhirError::Forbidden("token is limited to a different patient".into())
 }
 
@@ -925,7 +989,7 @@ fn stored_in_patient(
     }
 }
 
-fn require_in_patient(
+pub(crate) fn require_in_patient(
     tx: &mut refhir_database::Transaction,
     catalog: &Catalog,
     resource: &Value,
@@ -984,7 +1048,7 @@ pub(crate) fn belongs_to_patient(catalog: &Catalog, type_name: &str) -> bool {
 
 /// What a conditional operation's search is held to: the caller's compartment and the part of
 /// the type their scopes reach.
-fn caller_limits(args: &Value, reach: &crate::scopes::Reach) -> ops::Limits {
+pub(crate) fn caller_limits(args: &Value, reach: &crate::scopes::Reach) -> ops::Limits {
     ops::Limits {
         compartment: args
             .get(search::PATIENT_COMPARTMENT)
@@ -1021,6 +1085,16 @@ fn authorize_operation(
             )));
         }
         reach = found;
+    }
+    // A conditional write runs a search too.
+    let query = match op {
+        "conditional-create" => args.get("ifNoneExist"),
+        "conditional-update" | "conditional-delete" => args.get("query"),
+        _ => None,
+    };
+    if let Some(query) = query.and_then(Value::as_str) {
+        let params = crate::patch::parse_query(query);
+        search::linked_within_scopes(catalog, catalog.get(type_name)?, &params, scopes)?;
     }
     Ok(reach)
 }
@@ -1314,7 +1388,13 @@ pub(crate) fn keep_within_scopes(
     let mut kept = Vec::with_capacity(entries.len());
     let mut dropped_match = false;
     for entry in entries.drain(..) {
-        let included = entry.pointer("/search/mode").and_then(Value::as_str) == Some("include");
+        let mode = entry.pointer("/search/mode").and_then(Value::as_str);
+        // What the server says of the search is no record.
+        if mode == Some("outcome") {
+            kept.push(entry);
+            continue;
+        }
+        let included = mode == Some("include");
         let type_name = entry
             .pointer("/resource/resourceType")
             .and_then(Value::as_str)
