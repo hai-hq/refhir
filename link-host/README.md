@@ -202,7 +202,7 @@ Caddy. Elsewhere, it is a load balancer, an ingress, or the platform's own route
 | `REQUIRE_PASSCODE` | `true` makes every link need a passcode. |
 | `ALLOWED_CONTENT_TYPES` | The media types of file the host keeps, comma-separated, such as `application/fhir+json,application/smart-health-card`. Default any. |
 | `RETENTION_DAYS` | How long a record is kept after its link ends, so that its owner can still read who asked. Default 30. The encrypted files go when the link ends. |
-| `SWEEP_INTERVAL_MINUTES` | How often it clears away what has ended. Default 10. `0` turns it off. Only one copy of the host does it at a time. |
+| `SWEEP_INTERVAL_MINUTES` | How often it clears away what has ended. Default 10. `0` turns it off. Only one copy of the host on a database schema does it at a time. |
 
 ### Limits
 
