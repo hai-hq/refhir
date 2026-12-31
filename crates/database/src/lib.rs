@@ -375,6 +375,9 @@ impl Watermark {
     }
 }
 
+/// A published commit and the keys it wrote.
+type QueuedCommit = (Timestamp, Vec<(IndexId, Vec<u8>)>);
+
 pub struct Database {
     persistence: Arc<dyn Persistence>,
     reader: Arc<dyn PersistenceReader>,
@@ -386,7 +389,7 @@ pub struct Database {
     /// Live queries. Taken after `state` when both are held.
     subscriptions: Mutex<subscription::SubscriptionManager>,
     /// Published commits not yet checked against the live queries, in commit order.
-    invalidations: Mutex<VecDeque<(Timestamp, Vec<(IndexId, Vec<u8>)>)>>,
+    invalidations: Mutex<VecDeque<QueuedCommit>>,
     /// Live queries, as of the last change under `subscriptions`.
     live_subscriptions: AtomicUsize,
     commit_listeners: Mutex<Vec<UnboundedSender<Timestamp>>>,
@@ -1214,7 +1217,7 @@ impl Database {
         query_id: u64,
         tx: UnboundedSender<Invalidation>,
     ) -> Result<SubToken, SubscribeError> {
-        let mut state = self.state.lock().expect("committer");
+        let state = self.state.lock().expect("committer");
         if state.reads_are_stale(&reads, ts) {
             tracing::debug!(
                 target: ENGINE,
@@ -1248,7 +1251,7 @@ impl Database {
         reads: ReadSet,
         ts: Timestamp,
     ) -> Result<(), SubscribeError> {
-        let mut state = self.state.lock().expect("committer");
+        let state = self.state.lock().expect("committer");
         let mut subscriptions = self.subscriptions.lock().expect("subscriptions");
         if !subscriptions.contains(token) {
             return Err(SubscribeError::Gone);
