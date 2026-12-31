@@ -47,14 +47,23 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
     quantity find what they found.
   - An update that changes only the digits is a new version, as every update is, and a live query is
     sent the new result.
-  - The `seed` commands of the Go and TypeScript clients send a decimal as its file has it. In
-    JavaScript, `JSON.parse` drops the zeros at the end of a number. See
-    [Decimals](clients/ts/README.md#decimals) for how to send and read them.
+  - The `seed` commands of the Go and TypeScript clients send a decimal as its file has it.
   - **No migration is needed, and what is stored stays as it is.** A resource written by an earlier
     release has lost its trailing zeros, and gets them only when it is written again.
   - A number with an exponent is answered with one: `1e2` comes back as `1e+2`, where it was `100.0`. A
     number too large for a double, such as `1e999`, was a `400` as JSON that cannot be read, and is now
     refused as an invalid decimal.
+- **The TypeScript client keeps the digits of a decimal.** It read `38.60` as the number `38.6`, so
+  an app that read a resource and wrote it back dropped the zero. Now the digits are beside the
+  number, and the client writes them back: from a watch, a mutation, and the SDC functions. An app
+  needs no change, and a value is still a plain number.
+  - `decimalText` gives `"38.60"` to show, and `withDecimal` sets it. `parseJSON` and
+    `stringifyJSON` do for `doRequest` and for a cache what the client does for itself. See
+    [Decimals](clients/ts/README.md#decimals).
+  - The digits are under a symbol key of the object that holds the number. A deep comparison that
+    looks at symbol keys, such as `toEqual` in a test, finds `38.60` different from `38.6`.
+  - This needs `JSON.rawJSON` (Node 21 and later, and current browsers). In Node 20 the client works
+    as it did.
 - **FHIRPath reads the decimals of a resource as decimals.** `Observation.value.value.toString()` and
   `toDecimal()` gave nothing, and `valueDecimal = 38.6` was not true of a `38.6` read from a
   resource. Division keeps the digits it works out, so `1/8` is `0.125` and not `0.1`. `round()`

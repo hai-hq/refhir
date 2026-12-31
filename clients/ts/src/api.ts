@@ -8,6 +8,7 @@ export { Client } from "./client.js";
 export type { CallOptions, DialOptions, TokenSource, WriteOptions } from "./client.js";
 export { fingerprint } from "./assume.js";
 export type { Assumption } from "./assume.js";
+export { decimalText, parseJSON, stringifyJSON, withDecimal } from "./decimal.js";
 export { attachAccessToken } from "./url.js";
 export {
   OutcomeError,

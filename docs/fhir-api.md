@@ -327,8 +327,8 @@ notifications, and exports.
   and `$populate` write from it. A sum has the digits of the more precise of its two numbers, and a
   product has the digits of both.
 - **JavaScript drops trailing zeros.** `JSON.parse` reads `38.60` as `38.6`, so an app that reads a
-  resource and writes it back changes the value. See
-  [Decimals](../clients/ts/README.md#decimals) in the TypeScript client.
+  resource with it and writes it back changes the value. The TypeScript client keeps the digits. See
+  [Decimals](../clients/ts/README.md#decimals).
 
 Release 0.3.0 and earlier stored `38.60` as `38.6`. A resource that such a release stored stays as it
 is until it is written again, because the digits are gone.
