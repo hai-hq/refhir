@@ -220,6 +220,9 @@ pub struct PostgresPersistence {
     measurer: Measurer,
     /// The held index rows of a bulk load, while one runs.
     bulk: Arc<std::sync::Mutex<Option<bulk::Held>>>,
+    /// A hot standby that serves the reader and the published watermark. Every write, and the
+    /// LISTEN for publishes, stays on `url`.
+    read: Option<Arc<PostgresPersistence>>,
 }
 
 /// See the `measurer` field of [`PostgresPersistence`]. Opened when first needed.
@@ -265,6 +268,7 @@ impl PostgresPersistence {
                 overlay: Arc::default(),
                 measurer: Measurer::default(),
                 bulk: Arc::default(),
+                read: None,
             })
         })
     }
@@ -302,7 +306,30 @@ impl PostgresPersistence {
             overlay: Arc::default(),
             measurer: shared.measurer.clone(),
             bulk: Arc::default(),
+            read: None,
         })
+    }
+
+    /// Reads documents, indexes, and the published watermark from the hot standby at `url`.
+    /// The standby replays the watermark after the rows it covers, so it never names rows that
+    /// the standby does not have.
+    pub fn with_read_url(
+        mut self,
+        url: &str,
+        options: &ConnectOptions,
+    ) -> Result<Self, PersistError> {
+        let options = ConnectOptions {
+            create_schema: false,
+            ..options.clone()
+        };
+        let read = Self::connect_with(url, &options)?;
+        if read.scope != self.scope {
+            return Err(definite(
+                "the read URL serves another database: its tenant has another id",
+            ));
+        }
+        self.read = Some(Arc::new(read));
+        Ok(self)
     }
 
     /// Changes the `share` a tenant was opened with ([`PostgresPersistence::open_tenant`]) while
@@ -424,6 +451,7 @@ impl PostgresPersistence {
             overlay: Arc::new(overlay),
             measurer: Measurer::default(),
             bulk: Arc::default(),
+            read: None,
         })
     }
 
@@ -960,6 +988,9 @@ impl PersistenceReader for PostgresPersistence {
         &self,
         key: PersistenceGlobalKey,
     ) -> Result<Option<JsonValue>, PersistError> {
+        if let (Some(read), PersistenceGlobalKey::PublishedTimestamp) = (&self.read, key) {
+            return read.get_persistence_global(key);
+        }
         crate::off_runtime(|| {
             let mut guard = self.inner.lock()?;
             read_global(&mut guard, self.scope, key)
@@ -1160,7 +1191,10 @@ impl Persistence for PostgresPersistence {
     }
 
     fn reader(&self) -> Arc<dyn PersistenceReader> {
-        Arc::new(self.clone())
+        match &self.read {
+            Some(read) => read.clone(),
+            None => Arc::new(self.clone()),
+        }
     }
 
     fn write(

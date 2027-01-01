@@ -115,6 +115,24 @@ To see the state of the stream, open `GET /healthz?verbose=1`:
 On a process with `--all-tenants`, each tenant's `/healthz?verbose=1` shows that tenant's state.
 The process's `/healthz?verbose=1`, with the admin token, shows the state of the connection.
 
+### Reads from a Postgres standby
+
+A replica can read from a Postgres hot standby to take read load off the primary database.
+It reads documents, index rows, and the published watermark from the standby.
+All writes and `LISTEN` stay on `--postgres`.
+
+```bash
+refhir --postgres $PRIMARY_DB --postgres-read $STANDBY_DB --role replica --primary-url http://primary:8080
+```
+
+You can also set `postgres_read_url` in `[cluster]` or `REFHIR_POSTGRES_READ_URL`.
+
+- Use `commit_bus = "database"`. The process refuses to start with `commit_bus = "primary"`, because a note can name rows that the standby has not replayed yet.
+- Do not use `--postgres-read` with `--all-tenants`.
+- A replica that reads a standby checks the watermark every 25 ms.
+- A replica serves a commit only after the standby replays it. To keep this delay short, watch the standby's replay lag.
+- To stop the standby from cancelling long searches, set `hot_standby_feedback = on` on the standby.
+
 ## Tenants on one database
 
 One Postgres database can hold many tenants. A tenant is a separate FHIR server. Its resources,

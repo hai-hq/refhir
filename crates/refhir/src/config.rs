@@ -221,6 +221,8 @@ pub struct ClusterSection {
     pub role: Option<String>,
     /// Where a replica sends writes and reads that need a newer snapshot than it has.
     pub primary_url: Option<String>,
+    /// A Postgres hot standby that a replica reads documents, indexes, and the watermark from.
+    pub postgres_read_url: Option<String>,
     /// Most Postgres connections to open (default 8). On SQLite, the read connections opened
     /// next to the one writer (default: the CPU count, at least 4 and at most 16).
     pub db_pool: Option<usize>,
@@ -889,6 +891,8 @@ pub struct ResolvedConfig {
     pub governance: GovernanceConfig,
     pub role: Role,
     pub primary_url: Option<String>,
+    /// See [`ClusterSection::postgres_read_url`].
+    pub postgres_read: Option<String>,
     /// Database connections to open at most; `None` means the default.
     pub db_pool: Option<usize>,
     pub commit_bus: CommitBusKind,
@@ -962,6 +966,7 @@ impl ResolvedConfig {
             governance: GovernanceConfig::observing(),
             role: Role::Primary,
             primary_url: None,
+            postgres_read: None,
             db_pool: None,
             commit_bus: CommitBusKind::Database,
             cluster_secret: None,
@@ -980,6 +985,9 @@ impl ResolvedConfig {
         }
         if file.cluster.primary_url.is_some() {
             self.primary_url = file.cluster.primary_url.clone();
+        }
+        if file.cluster.postgres_read_url.is_some() {
+            self.postgres_read = file.cluster.postgres_read_url.clone();
         }
         if let Some(size) = file.cluster.db_pool {
             if size == 0 {
@@ -1643,6 +1651,9 @@ pub fn apply_env(cfg: &mut ResolvedConfig) -> Result<(), String> {
     }
     if let Some(url) = env_value("REFHIR_PRIMARY_URL") {
         cfg.primary_url = Some(url);
+    }
+    if let Some(url) = secret_env("REFHIR_POSTGRES_READ_URL")? {
+        cfg.postgres_read = Some(url);
     }
     if let Some(bus) = env_value("REFHIR_COMMIT_BUS") {
         cfg.commit_bus = CommitBusKind::parse(&bus)?;
