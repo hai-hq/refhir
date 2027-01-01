@@ -13263,7 +13263,7 @@ fn a_prepared_file_that_could_not_be_written_leaves_nothing_behind() {
 /// not a clock, are what the tests hold it to; the benchmark prints the times.
 mod sorted_pages {
     use super::*;
-    use crate::search::{search_counted, search_reference, Handling, Work};
+    use crate::search::{search_counted, search_reference, Handling, Work, TEXT_PART_ROWS};
     use std::sync::OnceLock;
     use std::time::{Duration, Instant};
 
@@ -13521,6 +13521,28 @@ mod sorted_pages {
         );
         assert_eq!(bundle["total"], matches);
         assert_eq!((work.keyed, work.retained), (0, 0));
+    }
+
+    #[test]
+    fn a_sorted_search_holds_one_part_of_the_range_and_a_page_at_a_time() {
+        let seeded = seeded();
+        let matches = seeded
+            .slots
+            .iter()
+            .filter(|slot| slot.status == "free")
+            .count();
+        let query = [("status", "free"), ("_sort", "-start"), ("_count", "20")];
+        let (bundle, work, _) = search(&seeded.harness, &query);
+        assert_eq!(bundle, reference(&seeded.harness, &query));
+        // Every match is read and ranked, but only one part of the range and the page are held.
+        assert_eq!((work.rows, work.keyed), (matches, matches));
+        assert!(matches > 10 * TEXT_PART_ROWS);
+        assert!(
+            work.held <= TEXT_PART_ROWS,
+            "held {} rows of {matches}, at most {TEXT_PART_ROWS} expected",
+            work.held
+        );
+        assert!(work.retained <= 64, "retained {} matches", work.retained);
     }
 
     /// The best of a few runs, so a pause of the machine does not decide the answer.

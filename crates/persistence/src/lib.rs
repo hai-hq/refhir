@@ -459,6 +459,22 @@ pub trait PersistenceReader: Send + Sync {
             .collect()
     }
 
+    /// The first `limit` rows of an ascending `index_scan`. A search that reads a large range in
+    /// parts calls it again from the key after the last row it got, so it holds one part of the
+    /// documents at a time and not the whole range.
+    ///
+    /// `None` when the backend cannot stop a scan at `limit` rows. The default is `None`, and the
+    /// search then reads the whole range with `index_scan_ranges`.
+    fn index_scan_page(
+        &self,
+        _index_id: &IndexId,
+        _read_timestamp: Timestamp,
+        _interval: &Interval,
+        _limit: usize,
+    ) -> Result<Option<Vec<IndexScanRow>>, PersistError> {
+        Ok(None)
+    }
+
     /// How many intervals one statement of `index_scan_ranges` holds on this backend, so that a
     /// caller can count what a long list costs in statements and not in intervals. A backend that
     /// splits a list into smaller statements than `RANGES_PER_STATEMENT` says so here.
@@ -5046,6 +5062,74 @@ pub mod conformance {
                 assert_eq!(together, each, "{length} intervals read at {read_at}");
             }
         }
+    }
+
+    /// `index_scan_page`, called again from the key after the last row of each part until a part
+    /// is short, lists exactly the rows `index_scan` does, for parts of any size and at any read
+    /// timestamp. Run after `exercise_index_scan_ids`, on the same database, whose keys have older
+    /// versions and tombstones that a part must skip.
+    pub fn exercise_index_scan_page(p: &dyn Persistence) {
+        let index = IndexId::new("scan_ids/by_name");
+        let at = |n: u64| Timestamp::from_u64(n).unwrap();
+        let intervals = [
+            Interval::all(),
+            Interval::prefix(b"nothing".to_vec()),
+            Interval::prefix(b"b".to_vec()),
+            Interval::prefix(b"k".to_vec()),
+            Interval {
+                start: b"a|d1".to_vec(),
+                end: Some(b"c".to_vec()),
+            },
+            Interval {
+                start: b"h".to_vec(),
+                end: None,
+            },
+        ];
+        type Seen = (Vec<u8>, DocumentId, Timestamp, String);
+        let seen = |row: IndexScanRow| -> Seen {
+            (
+                row.key,
+                row.document.id,
+                row.document.ts,
+                row.document.value,
+            )
+        };
+        let mut listed = 0;
+        for read_at in [9, 10, 11, 12, 13, 14, 20, 30, 44, 45, 60] {
+            for interval in &intervals {
+                let whole: Vec<Seen> = p
+                    .index_scan(&index, at(read_at), interval, Order::Asc)
+                    .unwrap()
+                    .into_iter()
+                    .map(seen)
+                    .collect();
+                for limit in [1, 2, 3, 7, 1000] {
+                    let mut parts = Vec::new();
+                    let mut part_interval = interval.clone();
+                    loop {
+                        let part = p
+                            .index_scan_page(&index, at(read_at), &part_interval, limit)
+                            .unwrap()
+                            .expect("the backend reads a range in parts");
+                        assert!(part.len() <= limit, "{} rows for {limit}", part.len());
+                        let short = part.len() < limit;
+                        if let Some(last) = part.last() {
+                            part_interval.start = [last.key.as_slice(), &[0]].concat();
+                        }
+                        parts.extend(part.into_iter().map(seen));
+                        if short {
+                            break;
+                        }
+                    }
+                    assert_eq!(
+                        parts, whole,
+                        "read at {read_at}, {interval:?}, parts of {limit}"
+                    );
+                }
+                listed += whole.len();
+            }
+        }
+        assert!(listed > 100, "the exercise lists rows: {listed}");
     }
 }
 

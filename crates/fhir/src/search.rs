@@ -1,10 +1,10 @@
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use refhir_database::{ScannedEntry, ScannedRow, ScannedText, Transaction};
 use refhir_types::{
-    exact_key, sortable_f64, string_interval, token_interval, IndexId, Interval, TabletId,
-    Timestamp,
+    exact_key, sortable_f64, string_interval, token_interval, DocumentId, IndexId, Interval,
+    TabletId, Timestamp,
 };
 use refhir_validate::{TermAnswer, Terminology};
 use serde_json::{json, Value};
@@ -307,6 +307,8 @@ pub struct Work {
     pub sized: usize,
     /// Rows the index range returned.
     pub rows: usize,
+    /// Most rows of the index range held at once, each with its document text.
+    pub held: usize,
     /// Matches counted in storage for `total`, without listing them.
     pub counted: usize,
     /// Documents decoded from JSON text.
@@ -338,6 +340,7 @@ impl Work {
         ranges: 0,
         sized: 0,
         rows: 0,
+        held: 0,
         counted: 0,
         decoded: 0,
         fetched: 0,
@@ -357,6 +360,7 @@ impl Work {
             ranges: self.ranges + other.ranges,
             sized: self.sized + other.sized,
             rows: self.rows + other.rows,
+            held: self.held.max(other.held),
             counted: self.counted + other.counted,
             decoded: self.decoded + other.decoded,
             fetched: self.fetched + other.fetched,
@@ -376,12 +380,13 @@ impl std::fmt::Display for Work {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "searches={} ranges={} sized={} rows={} counted={} decoded={} fetched={} checked={} \
+            "searches={} ranges={} sized={} rows={} held={} counted={} decoded={} fetched={} checked={} \
              dropped={} keyed={} retained={} probed={} searched={} index_pages={} checked_pages={}",
             self.searches,
             self.ranges,
             self.sized,
             self.rows,
+            self.held,
             self.counted,
             self.decoded,
             self.fetched,
@@ -584,8 +589,15 @@ fn find_page(
         (page, total, work)
     } else {
         // The rows are read before `_has` is worked out, so that it is asked of the places that
-        // are left, not of every resource that could match it.
-        let rows = scan.text(tx)?;
+        // are left, not of every resource that could match it. That needs every row at once.
+        let has = clauses
+            .iter()
+            .any(|clause| matches!(clause, Clause::Has { .. }));
+        let (whole, rows) = if has {
+            (scan.text(tx)?, None)
+        } else {
+            (Vec::new(), Some(scan.text_rows(tx)?))
+        };
         let mut checks = Checks {
             clauses,
             proven: scan.proven,
@@ -599,11 +611,12 @@ fn find_page(
             model,
             &checks,
             controls,
-            (&rows, &has_first),
+            (&whole, &has_first),
             true,
         )?;
         checks.has_ids = &has_ids;
         checks.without_has = false;
+        let rows = rows.unwrap_or_else(|| TextRows::whole(whole));
         let (page, total, mut work) = page_by_checking(
             tx,
             catalog,
@@ -797,22 +810,21 @@ fn page_from_index(
 /// With `_sort` every match has to be seen, since any of them may sort first, but not kept: a
 /// match is given its sort key once, and only the `offset + count` that sort first are held (see
 /// `Ranked`), so a small page costs the same memory and sorting work however many resources match.
+/// The rows come one part of the range at a time where they can (see `TextRows`), so the documents
+/// of the whole range are not held at once either.
 /// Rows whose `order` is `ByKey` are not in the order of the matches either, and are ranked too.
 #[allow(clippy::too_many_arguments)]
 fn page_by_checking(
     tx: &mut Transaction,
     catalog: &Catalog,
     model: &ResourceModel,
-    rows: Vec<ScannedText>,
+    mut rows: TextRows,
     mut decoded: Option<Vec<Option<Value>>>,
     checks: &Checks<'_>,
     controls: &Controls,
     order: &RowOrder,
 ) -> Result<Page, FhirError> {
-    let mut work = Work {
-        rows: rows.len(),
-        ..Work::default()
-    };
+    let mut work = Work::default();
     let host = TxHost::new(tx, catalog);
     // Whether each key sorts descending: one for each `_sort` term, or the one for the place a match
     // has in the index that gives the order.
@@ -834,11 +846,13 @@ fn page_by_checking(
     let mut kept = Vec::new();
     let mut ranked = Vec::new();
     let mut total = 0usize;
-    for (at, row) in rows.iter().enumerate() {
+    let mut at = 0usize;
+    while let Some(row) = rows.next(&host)? {
+        at += 1;
         let json = match decoded.as_mut() {
             // Read and checked against every clause but `_has` already: a row that failed is not
             // looked at again, and one that passed is not decoded again.
-            Some(values) => match values[at].take() {
+            Some(values) => match values[at - 1].take() {
                 Some(json) => json,
                 None => continue,
             },
@@ -900,6 +914,7 @@ fn page_by_checking(
             break;
         }
     }
+    (work.rows, work.held) = (rows.read, rows.held);
     if sorted {
         ranked.sort_by(|left, right| left.compare(right, &descending));
         let chosen: Vec<Ranked> = ranked
@@ -1967,6 +1982,101 @@ impl Scan {
             rows.sort_by(|left, right| left.id.id.cmp(&right.id.id));
         }
         Ok(rows)
+    }
+
+    /// The rows `text` returns, read one part at a time when the scan is one range in key order.
+    /// Several ranges are merged, and a `ById` order is sorted, so those are read whole.
+    fn text_rows(&self, tx: &mut Transaction) -> Result<TextRows, FhirError> {
+        let in_key_order = !self.listed && !matches!(self.order, RowOrder::ById);
+        if let (true, [interval]) = (in_key_order, self.intervals.as_slice()) {
+            let first =
+                tx.index_range_text_page(&self.index, interval, &interval.start, TEXT_PART_ROWS)?;
+            if let Some(first) = first {
+                return Ok(TextRows::parts(self.index.clone(), interval.clone(), first));
+            }
+        }
+        Ok(TextRows::whole(self.text(tx)?))
+    }
+}
+
+/// How many rows of an index range a search reads at a time, with their documents.
+pub(crate) const TEXT_PART_ROWS: usize = if cfg!(test) { 64 } else { 2048 };
+
+/// The rows a search checks, in the order `Scan::text` gives them: all read at once, or one part of
+/// the range at a time, so that a search holds one part of the documents and not all of them.
+struct TextRows {
+    rows: std::vec::IntoIter<ScannedText>,
+    /// The range, and the key the next part starts at. `None` once the range is read.
+    next: Option<(IndexId, Interval, Vec<u8>)>,
+    /// The documents given out of the parts so far, `None` for rows read whole. A document with
+    /// several keys in the range is given once, at its first key, as a read of the whole range
+    /// gives it.
+    seen: Option<HashSet<DocumentId>>,
+    /// Rows read from storage.
+    read: usize,
+    /// Most rows held at once.
+    held: usize,
+}
+
+impl TextRows {
+    fn whole(rows: Vec<ScannedText>) -> Self {
+        let len = rows.len();
+        Self {
+            rows: rows.into_iter(),
+            next: None,
+            seen: None,
+            read: len,
+            held: len,
+        }
+    }
+
+    fn parts(index: IndexId, interval: Interval, first: Vec<ScannedText>) -> Self {
+        let mut rows = Self {
+            rows: Vec::new().into_iter(),
+            next: Some((index, interval, Vec::new())),
+            seen: Some(HashSet::new()),
+            read: 0,
+            held: 0,
+        };
+        rows.take_part(first);
+        rows
+    }
+
+    /// Holds `part`, and moves the start of the range past its last key, or ends the range when the
+    /// part is short.
+    fn take_part(&mut self, part: Vec<ScannedText>) {
+        self.read += part.len();
+        self.held = self.held.max(part.len());
+        match (part.last(), self.next.as_mut()) {
+            (Some(last), Some((_, _, from))) if part.len() >= TEXT_PART_ROWS => {
+                // The first key after `last`.
+                *from = [last.key.as_slice(), &[0]].concat();
+            }
+            _ => self.next = None,
+        }
+        self.rows = part.into_iter();
+    }
+
+    fn next(&mut self, host: &TxHost<'_>) -> Result<Option<ScannedText>, FhirError> {
+        loop {
+            if let Some(row) = self.rows.next() {
+                if let Some(seen) = self.seen.as_mut() {
+                    if !seen.insert(row.id.clone()) {
+                        continue;
+                    }
+                }
+                return Ok(Some(row));
+            }
+            let Some((index, interval, from)) = &self.next else {
+                return Ok(None);
+            };
+            let part = host
+                .with_tx(|tx| tx.index_range_text_page(index, interval, from, TEXT_PART_ROWS))?
+                .ok_or_else(|| {
+                    FhirError::Storage("storage stopped reading an index range in parts".into())
+                })?;
+            self.take_part(part);
+        }
     }
 }
 

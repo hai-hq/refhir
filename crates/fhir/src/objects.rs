@@ -1259,6 +1259,19 @@ impl PersistenceReader for ObjectsReader {
             .collect()
     }
 
+    fn index_scan_page(
+        &self,
+        index_id: &IndexId,
+        read_timestamp: Timestamp,
+        interval: &Interval,
+        limit: usize,
+    ) -> Result<Option<Vec<IndexScanRow>>, PersistError> {
+        self.inner
+            .index_scan_page(index_id, read_timestamp, interval, limit)?
+            .map(|rows| self.rows(rows))
+            .transpose()
+    }
+
     fn ranges_per_statement(&self) -> usize {
         self.inner.ranges_per_statement()
     }
@@ -1404,6 +1417,17 @@ impl PersistenceReader for ObjectsPersistence {
     ) -> Result<Vec<Vec<IndexScanRow>>, PersistError> {
         self.direct
             .index_scan_ranges(index_id, read_timestamp, intervals)
+    }
+
+    fn index_scan_page(
+        &self,
+        index_id: &IndexId,
+        read_timestamp: Timestamp,
+        interval: &Interval,
+        limit: usize,
+    ) -> Result<Option<Vec<IndexScanRow>>, PersistError> {
+        self.direct
+            .index_scan_page(index_id, read_timestamp, interval, limit)
     }
 
     fn ranges_per_statement(&self) -> usize {
@@ -1839,6 +1863,7 @@ mod tests {
         conformance::exercise_index_scan_ids(p);
         conformance::exercise_index_sizes(p);
         conformance::exercise_index_scan_ranges(p);
+        conformance::exercise_index_scan_page(p);
         conformance::exercise_older_snapshots(p);
         conformance::exercise_index_scan_ids_counted(p);
 

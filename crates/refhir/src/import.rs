@@ -1015,6 +1015,18 @@ impl PersistenceReader for BulkLoad {
             .index_scan_ranges(index_id, read_timestamp, intervals)
     }
 
+    fn index_scan_page(
+        &self,
+        index_id: &IndexId,
+        read_timestamp: Timestamp,
+        interval: &Interval,
+        limit: usize,
+    ) -> Result<Option<Vec<IndexScanRow>>, PersistError> {
+        self.reveal([index_id])?;
+        self.inner
+            .index_scan_page(index_id, read_timestamp, interval, limit)
+    }
+
     fn ranges_per_statement(&self) -> usize {
         self.inner.ranges_per_statement()
     }
