@@ -324,8 +324,9 @@ pub(crate) fn run(
     let commit_limit = cfg.commit_limit(pool_size);
     match &request_limit {
         Some(limit) => tracing::info!(
-            "at most {} requests in flight, for every tenant",
-            limit.max()
+            "at most {} requests in flight, for every tenant, {} of them kept for writes",
+            limit.max(),
+            limit.reserved_for_writes()
         ),
         None => tracing::info!("no limit on requests in flight"),
     }

@@ -73,7 +73,8 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   most `[server] max_requests_in_flight` requests at once (`REFHIR_MAX_REQUESTS_IN_FLIGHT`). The
   default is 8 for each database connection, so 64 with the default pool. Above the limit, a
   request gets `503` at once, with `Retry-After: 1` and an `OperationOutcome` (`transient`). The
-  probes are outside the limit, and an open `/sync` or `$websocket` connection does not count. See
+  probes are outside the limit, and an open `/sync` or `$websocket` connection does not count.
+  Reads may not take the last quarter of the places, so slow searches cannot refuse every write. See
   [Overload](deploy/production.md#overload).
 - **A `batch` or a `transaction` takes a read of one version.** An entry can be
   `GET [type]/[id]/_history/[vid]`, as FHIR R4 allows, and answers the resource at that version with
