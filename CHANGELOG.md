@@ -44,6 +44,11 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   Past a limit, the request gets `422` with an `OperationOutcome` (`too-costly`) that names the
   limit. `refhir import` has no limits. See
   [Transaction limits](docs/configuration.md#transaction-limits-transaction).
+- **The server keeps the count of each resource type in memory.** Each commit updates it. A
+  search of a whole type answers `_summary=count` and `_total=accurate` from it, so no row is
+  counted in storage. The search planner skips counting index rows for a type with few resources.
+  The first count of a type, which fills the count in memory, does not count against
+  `max_rows_read`.
 - **A tenant can be archived, and loaded again years later.** `GET /admin/tenants/{name}/archive`
   answers one file with everything the tenant holds: every version of every resource, deletions, its
   files in the object store, and its audit trail with its hashes. It works for a tenant that is open or

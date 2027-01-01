@@ -3,7 +3,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use refhir_database::{ScannedEntry, ScannedRow, ScannedText, Transaction};
 use refhir_types::{
-    exact_key, sortable_f64, string_interval, token_interval, IndexId, Interval, Timestamp,
+    exact_key, sortable_f64, string_interval, token_interval, IndexId, Interval, TabletId,
+    Timestamp,
 };
 use refhir_validate::{TermAnswer, Terminology};
 use serde_json::{json, Value};
@@ -577,7 +578,8 @@ fn find_page(
         && controls.page_is_cheap_to_fetch()
     {
         // A `_has` is never decided by a range, so there is none here.
-        let (page, total, mut work) = page_from_index(tx, &scan, controls)?;
+        let whole_type = scan.reads_whole_type(model).then(|| model.tablet());
+        let (page, total, mut work) = page_from_index(tx, &scan, whole_type, controls)?;
         work.index_pages = 1;
         (page, total, work)
     } else {
@@ -710,14 +712,28 @@ fn report(bundle: &mut Value, warnings: &[Value]) {
 fn page_from_index(
     tx: &mut Transaction,
     scan: &Scan,
+    whole_type: Option<TabletId>,
     controls: &Controls,
 ) -> Result<Page, FhirError> {
     let offset = controls.offset;
+    // The total of a whole type is the count kept in memory: no row is counted in storage.
+    let counted = match (&whole_type, controls.needs_total()) {
+        (Some(tablet), true) if controls.count.is_some() || !controls.needs_documents() => {
+            tx.table_count(tablet, &scan.index)?
+        }
+        _ => None,
+    };
     // An exact total needs every row of the range counted. Without one, and with a page size, the
     // first rows past the page are enough (one more shows there is a next page), so the read stops
     // there instead of listing the whole range.
     let mut work = Work::default();
     let (rows, total) = match controls.count {
+        _ if counted.is_some() => {
+            let wanted = offset.saturating_add(controls.count.unwrap_or(0));
+            let (rows, _) = scan.first(tx, wanted)?;
+            work.rows = rows.len();
+            (rows, counted.unwrap_or(0))
+        }
         Some(count) if !controls.needs_total() => {
             let (rows, more) = scan.first(tx, offset.saturating_add(count))?;
             let total = rows.len() + usize::from(more);
@@ -2329,6 +2345,14 @@ fn narrowest(
         })
         .collect();
     if compared.len() < 2 {
+        return Ok((first, 0));
+    }
+    // A type with few documents has few rows in any range, so counting them costs more than
+    // reading the first choice.
+    if tx
+        .known_table_count(&model.tablet())
+        .is_some_and(|count| count <= SIZE_LIMIT)
+    {
         return Ok((first, 0));
     }
     // `min_by_key` keeps the first of equals.

@@ -165,6 +165,8 @@ pub struct Transaction {
     spent: Cell<Spent>,
     /// The first limit this transaction went over.
     breach: RefCell<Option<String>>,
+    /// The live document count of each tablet, from the database.
+    pub(crate) counts: Option<Arc<crate::table_counts::TableCounts>>,
 }
 
 impl Transaction {
@@ -178,7 +180,71 @@ impl Transaction {
             limits: None,
             spent: Cell::new(Spent::default()),
             breach: RefCell::new(None),
+            counts: None,
         }
+    }
+
+    /// How many live documents `tablet` holds at this snapshot, from the counts kept in memory.
+    /// Records a read of all of `by_id`. `None` when this transaction wrote to `tablet`, or when
+    /// the database keeps no counts.
+    pub fn table_count(
+        &mut self,
+        tablet: &TabletId,
+        by_id: &IndexId,
+    ) -> Result<Option<usize>, PersistError> {
+        let Some(counts) = self.counts.clone() else {
+            return Ok(None);
+        };
+        if self.writes.keys().any(|(written, _)| written == tablet) {
+            return Ok(None);
+        }
+        self.record_read(by_id.clone(), Interval::all());
+        if let Some(count) = counts.at(tablet, self.begin_ts) {
+            return Ok(Some(count));
+        }
+        if self.breach.borrow().is_some() {
+            return Err(self.breached(String::new()));
+        }
+        let all = Interval::all();
+        let count = match self
+            .reader
+            .index_scan_ids_counted(by_id, self.begin_ts, &all, 1)?
+        {
+            Some((_, count)) => count,
+            None => self
+                .reader
+                .index_scan_ids(by_id, self.begin_ts, &all, Order::Asc, None)?
+                .len(),
+        };
+        // Not charged to the limits: it runs once for each tablet, and later counts come from memory.
+        count_rows(count);
+        counts.set_base(tablet, self.begin_ts, count);
+        Ok(Some(count))
+    }
+
+    /// The count of `table_count` if it is in memory already. Records no read and reads nothing.
+    pub fn known_table_count(&self, tablet: &TabletId) -> Option<usize> {
+        if self.writes.keys().any(|(written, _)| written == tablet) {
+            return None;
+        }
+        self.counts.as_ref()?.at(tablet, self.begin_ts)
+    }
+
+    /// What the writes add to and take from the live count of each tablet.
+    pub(crate) fn count_changes(&self) -> Vec<(TabletId, i64)> {
+        let mut changes: BTreeMap<&TabletId, i64> = BTreeMap::new();
+        for write in self.writes.values().filter(|write| !write.index_only) {
+            // A create has no earlier revision. An update or a delete names the one it replaces.
+            let was = i64::from(write.prev_ts.is_some());
+            let is = i64::from(write.new_json.is_some());
+            if is != was {
+                *changes.entry(&write.tablet).or_default() += is - was;
+            }
+        }
+        changes
+            .into_iter()
+            .map(|(tablet, change)| (tablet.clone(), change))
+            .collect()
     }
 
     /// Holds this transaction to `limits`. Past one, every read and write fails.

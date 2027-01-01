@@ -161,6 +161,8 @@ Each FHIR request runs in one transaction. A transaction `Bundle` is one transac
 
 `0` turns a limit off. A request that goes over a limit stops at once and gets `422` with an `OperationOutcome`. The issue code is `too-costly`, and the diagnostics name the limit. To get a large result, page the search with `_count`, or split a large `Bundle`.
 
+The first count of a whole resource type does not count against `max_rows_read`. The server reads it from storage once, and then keeps it in memory.
+
 ## Search (`[search]`)
 
 | Setting | Default | Meaning |
