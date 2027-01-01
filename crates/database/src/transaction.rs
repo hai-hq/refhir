@@ -165,6 +165,11 @@ impl Transaction {
         &self.reads
     }
 
+    /// Sorts and merges the read set before a commit checks it.
+    pub(crate) fn settle_reads(&mut self) {
+        self.reads.settle();
+    }
+
     pub fn has_writes(&self) -> bool {
         !self.writes.is_empty()
     }

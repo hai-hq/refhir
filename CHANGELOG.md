@@ -15,10 +15,11 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
 - **A commit reports its time by cause.** `GET /healthz?verbose=1` adds `time_ns.enter_wait` (the wait
   for the committer lock) and `time_ns.check` (the conflict check) next to `validate`, `persist`,
   and `publish_wait`. The `work` trace of each write has the same four times.
-- **The conflict check searches sorted read sets.** A read set keeps the intervals of each index
-  sorted and merged, and finds a key with one search. A pending commit adds no work until another
-  commit checks it. Its keys are scanned at the first check and sorted for later checks, which walk
-  whichever side is smaller. `read_intervals` in the `work` trace now counts merged intervals.
+- **The conflict check searches sorted read sets.** A read adds its interval to a buffer. The
+  buffer is sorted and merged in batches and before the commit, so the check finds a key with one
+  search. A pending commit adds no work until another commit checks it. Its keys are scanned at the
+  first check and sorted for later checks, which walk whichever side is smaller. `read_intervals`
+  in the `work` trace now counts merged intervals.
 - **The server refuses requests above a limit instead of running out of memory.** It answers at
   most `[server] max_requests_in_flight` requests at once (`REFHIR_MAX_REQUESTS_IN_FLIGHT`). The
   default is 8 for each database connection, so 64 with the default pool. Above the limit, a

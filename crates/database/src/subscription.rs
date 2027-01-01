@@ -48,10 +48,11 @@ impl SubscriptionManager {
     pub fn insert(
         &mut self,
         query_id: u64,
-        reads: ReadSet,
+        mut reads: ReadSet,
         ts: Timestamp,
         tx: UnboundedSender<Invalidation>,
     ) -> SubToken {
+        reads.settle();
         let id = self.next_id;
         self.next_id += 1;
         let reads_summary = reads.summary();
@@ -93,7 +94,8 @@ impl SubscriptionManager {
         }
     }
 
-    pub fn refresh(&mut self, token: SubToken, reads: ReadSet, ts: Timestamp) -> bool {
+    pub fn refresh(&mut self, token: SubToken, mut reads: ReadSet, ts: Timestamp) -> bool {
+        reads.settle();
         match self.subs.get_mut(&token.0) {
             Some(sub) => {
                 let reads_summary = reads.summary();

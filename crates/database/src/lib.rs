@@ -707,6 +707,7 @@ impl Database {
             .map(|draft| (draft.index_id.clone(), draft.key.clone()))
             .collect();
         let begin_ts = tx.begin_timestamp();
+        tx.settle_reads();
         let read_intervals = tx.read_set().interval_count() as u64;
         work::add(|work| work.read_intervals += read_intervals);
         let validating = Instant::now();
