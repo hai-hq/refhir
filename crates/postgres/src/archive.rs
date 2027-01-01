@@ -8,7 +8,8 @@
 //! A tenant is loaded in three steps. [`SharedConnections::begin_load`] registers it as loading, so
 //! no process serves it; whoever loads it holds its writer lease, and what a loader that stopped
 //! left is removed like a deleted tenant whose day has come. [`SharedConnections::finish_load`]
-//! makes it a tenant like any other, in one statement.
+//! lets any process open it, in one statement, and [`SharedConnections::load_opened`] says that one
+//! has.
 
 use std::sync::Arc;
 
@@ -129,8 +130,9 @@ impl SharedConnections {
         loaded_row(changed, tenant)
     }
 
-    /// Makes `tenant`, which is loaded, a tenant like any other, with `settings`. The caller still
-    /// holds its writer lease.
+    /// Makes `tenant`, which is loaded, one that any process may open, with `settings`. It still
+    /// says that it is loading, until [`SharedConnections::load_opened`]. The caller holds its
+    /// writer lease.
     pub fn finish_load(
         &self,
         tenant: &Tenant,
@@ -140,8 +142,8 @@ impl SharedConnections {
             let changed = client
                 .execute(
                     &format!(
-                        "UPDATE {REGISTRY} SET phase = NULL, deleted_at = NULL, \
-                         purge_after = NULL, updated_at = now(), settings = $2::text::jsonb \
+                        "UPDATE {REGISTRY} SET deleted_at = NULL, purge_after = NULL, \
+                         updated_at = now(), settings = $2::text::jsonb \
                          WHERE id = $1 AND phase = 'loading'"
                     ),
                     &[&tenant.id, &settings.to_string()],
@@ -151,6 +153,23 @@ impl SharedConnections {
             announce_registry(client)?;
             read_tenant(client, &tenant.name)?
                 .ok_or_else(|| definite(format!("tenant `{}` is gone", tenant.name)))
+        })
+    }
+
+    /// Says that `tenant`, whose load is finished, is open: from here on it is a tenant like any
+    /// other. Nothing its processes act on changes, so nothing is announced.
+    pub fn load_opened(&self, tenant: &Tenant) -> Result<(), PersistError> {
+        self.with_registry(|client| {
+            client
+                .execute(
+                    &format!(
+                        "UPDATE {REGISTRY} SET phase = NULL \
+                         WHERE id = $1 AND phase = 'loading' AND deleted_at IS NULL"
+                    ),
+                    &[&tenant.id],
+                )
+                .map(|_| ())
+                .map_err(definite)
         })
     }
 

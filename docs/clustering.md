@@ -410,7 +410,7 @@ not need one.
 | `PATCH /admin/tenants/{name}` | Changes what the body names of a tenant that exists, and leaves the rest. Today that is `packages`, `limits`, `health_cards`, `public_url`, `smart_trust`, and `read_only` (below). The change is kept in the registry, and every process that serves the tenant applies it within moments, with no restart. Requests that change different things at the same moment all stand. A request that is not valid is a `400` or `422` and changes nothing |
 | `POST /admin/tenants/{name}/health-cards/rotate` | Makes a new Health Cards signing key for the tenant, which signs from then on. The replaced key's public half stays in the tenant's key set. `200` with `{"tenant", "kid", "replaced_kid", "keys"}`. `409` for a tenant that does not issue cards, or whose key was changed by a request at the same time (ask again). `404` for no such tenant |
 | `DELETE /admin/tenants/{name}` | Soft delete: the tenant is not served from then on, and its rows are removed once the grace period is over. `?grace=24h` and `?export=false` change that. The grace takes `30s`, `15m`, `24h`, or `7d`, and defaults to `[tenants] delete_grace` (7 days). `grace=none` [keeps the rows until you say otherwise](#deleting-a-tenant), and `grace=0` removes them at once. Sent again with a `grace`, it changes how long a deleted tenant is kept |
-| `POST /admin/tenants/{name}/restore` | Brings back a deleted tenant whose rows have not been removed |
+| `POST /admin/tenants/{name}/restore` | Brings back a deleted tenant whose rows have not been removed: `200` with the tenant once it is open. A tenant that is open already is a `200` too, and stays as it is. `409` while it is being loaded or removed, and `404` for no such tenant |
 | `GET /admin/tenants/{name}/archive` | Everything the tenant holds, as one file: every version of every resource, its files, and its audit trail. See [Tenant archives](tenant-archive.md) |
 | `POST /admin/tenants/{name}/archive` | Creates the tenant from such a file: `201` with the tenant once it is served. `?read_only=true` opens it [read-only](#a-read-only-tenant) |
 | `GET /admin/metrics` | Per-tenant counters, as above |
@@ -776,8 +776,11 @@ has begun, `restore` is a `409`.
 | `DELETE /admin/tenants/acme?grace=0`, for a tenant that is already deleted | Its rows are removed now. The answer is `200` with `"status": "removed"` and `removed_rows` |
 | `DELETE /admin/tenants/acme`, for a tenant that is already deleted | Nothing changes |
 
-`grace=0` is a `409` and changes nothing while an [archive](tenant-archive.md) of the tenant is being
-read. Send it again when the archive is done.
+For a tenant that is already deleted, `grace=0` is a `409` and changes nothing while an
+[archive](tenant-archive.md) of it is being read. Send it again when the archive is done. A tenant that
+is open is closed by `grace=0` in any case, and its rows are removed at once if they can be. If not, the
+answer has `"status": "deleted"`, and the primary tries again every minute. So look at `status`, not only
+at the `200`, to know that the rows are gone.
 
 To archive a tenant and then remove it:
 
@@ -786,8 +789,10 @@ To archive a tenant and then remove it:
 3. Check what you stored.
 4. Remove the tenant with `grace=0`.
 
-`status` in the registry (`GET /admin/tenants/{name}`) is `active`, `deleted`, `loading` while an
-archive is loaded, or `removing` once its rows are being removed.
+`status` in the registry (`GET /admin/tenants/{name}`) is `active`, `deleted`, `loading` until a tenant
+loaded from an archive is open, or `removing` once its rows are being removed. After a restart a tenant
+is `active` while the process is still opening it. `served.status` is `ready` when this process answers
+for it.
 
 On a replica, a request that changes tenants is sent on to the primary (`--primary-url`), as a
 write is. A standby answers `503` until it has taken over.

@@ -752,6 +752,53 @@ fn a_closed_tenant_is_kept_until_told_otherwise() {
     assert!(shared.get_tenant("other").unwrap().is_none());
 }
 
+/// A loaded tenant says that it is loading until a process has opened it: until then it can be
+/// opened, and is not removed, read or brought back.
+#[test]
+fn a_loaded_tenant_is_loading_until_it_is_open() {
+    use crate::Keep;
+    let Some(admin) = test_url("tenancy: loaded and not open") else {
+        return;
+    };
+    let url = shared(&admin, "tshloaded", &["other"]);
+    let shared = connections(&operator_url(&url), 2);
+    let load = |name: &str| {
+        let begun = shared.begin_load(name, &json!({}), &|_, _| Ok(()));
+        let begun = begun.unwrap().unwrap();
+        assert!(begun.is_deleted());
+        // Not before it is whole.
+        shared.load_opened(&begun).unwrap();
+        let begun = shared.get_tenant(name).unwrap().unwrap();
+        assert_eq!(begun.status(), "loading");
+        shared.finish_load(&begun, &json!({})).unwrap()
+    };
+    let loaded = load("acme");
+    assert!(!loaded.is_deleted());
+    assert_eq!(loaded.status(), "loading");
+    assert!(shared.tenants_due_for_purge().unwrap().is_empty());
+    assert!(crate::is_busy(&shared.restore_tenant("acme").unwrap_err()));
+    assert!(crate::is_busy(
+        &shared.tenant_snapshot("acme").err().unwrap()
+    ));
+    shared.load_opened(&loaded).unwrap();
+    let open = shared.get_tenant("acme").unwrap().unwrap();
+    assert_eq!(open.status(), "active");
+    assert_eq!(open.updated_at, loaded.updated_at, "nothing to act on");
+    assert_eq!(
+        shared.restore_tenant("acme").unwrap().unwrap().status(),
+        "active"
+    );
+
+    // One that no process opened can be closed and brought back like any other.
+    load("never");
+    let closed = shared.delete_tenant("never", Keep::UntilTold).unwrap();
+    assert_eq!(closed.unwrap().status(), "deleted");
+    assert_eq!(
+        shared.restore_tenant("never").unwrap().unwrap().status(),
+        "active"
+    );
+}
+
 /// The tenant a process makes at its start to get ready (see [`crate::WARM_TENANT`]) is opened as
 /// any tenant is, and is nobody's to name, list, change or delete.
 #[test]

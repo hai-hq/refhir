@@ -846,6 +846,13 @@ impl Manager {
                     }
                 }
                 self.forget_failures(name);
+                // Only now, so that whoever asks for a tenant that was loaded from an archive is
+                // told it is active when it is.
+                if tenant.phase == Some(Phase::Loading) && self.cfg.role != Role::Replica {
+                    if let Err(err) = self.shared.load_opened(tenant) {
+                        tracing::warn!("tenant `{name}` is open and still says `loading`: {err}");
+                    }
+                }
                 // A storage limit holds from the first request, not from the first measurement.
                 if measure {
                     self.measure_tenant_storage(name, &opened);

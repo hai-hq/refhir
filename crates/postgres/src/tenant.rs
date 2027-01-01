@@ -152,11 +152,12 @@ fn any_tenant_id(client: &mut impl GenericClient, name: &str) -> Result<Option<i
     Ok(row.map(|row| row.get(0)))
 }
 
-/// What is being done to a tenant that is not served (`refhir_tenants.phase`).
+/// What is being done to a tenant that is not served yet, or no longer (`refhir_tenants.phase`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Phase {
     /// Its rows are being written from an archive. It is also marked deleted and due, so that
-    /// whoever looks for tenants to remove takes what a loader that stopped half way left.
+    /// whoever looks for tenants to remove takes what a loader that stopped half way left. Once it
+    /// is whole it is not, and any process may open it; the one that does ends the phase.
     Loading,
     /// Its rows are being removed, and some may be gone: it is not brought back.
     Removing,
@@ -210,7 +211,7 @@ pub struct Tenant {
     /// When a deleted tenant's rows are removed, and until when it can be restored. `None` for one
     /// whose rows are kept until told otherwise.
     pub purge_after: Option<String>,
-    /// What is being done to a tenant that is not served.
+    /// What is being done to a tenant that is not served yet, or no longer.
     pub phase: Option<Phase>,
     /// When the registry last changed this tenant (created, settings changed, deleted, restored,
     /// or [touched](SharedConnections::touch_tenant)), as the database writes it. A process that
@@ -400,11 +401,17 @@ fn mark_deleted(
     name: &str,
     keep: Keep,
 ) -> Result<Option<Tenant>, PersistError> {
+    // One that was loaded and never opened is closed like any other.
+    let phase = if knows_phases(client)? {
+        ", phase = NULL"
+    } else {
+        ""
+    };
     let changed = client
         .execute(
             &format!(
                 "UPDATE {REGISTRY} SET deleted_at = now(), purge_after = {KEPT_UNTIL}, \
-                 updated_at = now() \
+                 updated_at = now(){phase} \
                  WHERE name = $1 AND id > 0 AND name <> '{WARM_TENANT}' AND deleted_at IS NULL"
             ),
             &[&name, &keep.seconds()],
@@ -474,7 +481,8 @@ fn unchangeable(tenant: &Tenant) -> PersistError {
 /// Undoes [`mark_deleted`] while the tenant's rows are still there. `None` when there is no such
 /// tenant (it may have been removed already). One whose grace period is over is refused while its
 /// lease is held: whoever removes it holds that, and part of what it had may be gone. So is one
-/// whose removal began, whether or not it is still going on.
+/// whose removal began, whether or not it is still going on, and one that is being loaded. One that
+/// is open stays as it is.
 fn mark_restored(
     client: &mut impl GenericClient,
     name: &str,
@@ -494,7 +502,7 @@ fn mark_restored(
     }
     let tenant = read_tenant(client, name)?;
     match &tenant {
-        Some(tenant) if tenant.is_deleted() => Err(unchangeable(tenant)),
+        Some(tenant) if tenant.is_deleted() || tenant.phase.is_some() => Err(unchangeable(tenant)),
         _ => Ok(tenant),
     }
 }

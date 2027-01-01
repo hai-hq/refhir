@@ -339,8 +339,22 @@ fn a_tenant_is_archived_removed_and_loaded_as_it_was() {
     );
     assert_eq!(get(&host, "other", "Patient/p1").0, 200);
 
-    // Loaded under its own name, it answers as it did.
-    let (status, loaded) = load_archive(&host, "acme", "", &archive);
+    // Loaded under its own name, it answers as it did. Whoever asks for it meanwhile is told that
+    // it is active once it is served, and not when its last row is written.
+    let (status, loaded) = std::thread::scope(|scope| {
+        let load = scope.spawn(|| load_archive(&host, "acme", "", &archive));
+        let mut statuses = Vec::new();
+        while statuses.last() != Some(&json!("active")) && !load.is_finished() {
+            let (_, now) = host.admin("GET", "/admin/tenants/acme", None);
+            if now["status"] == "active" {
+                assert_eq!(now["served"]["status"], "ready", "{now}");
+                assert_eq!(get(&host, "acme", "Patient/p1").0, 200);
+            }
+            statuses.push(now["status"].clone());
+        }
+        assert!(statuses.contains(&json!("loading")), "{statuses:?}");
+        load.join().unwrap()
+    });
     assert_eq!(status, 201, "{loaded}\n{}", host.log());
     assert_eq!(loaded["status"], "active", "{loaded}");
     assert_eq!(loaded["served"]["status"], "ready", "{loaded}");
@@ -690,6 +704,9 @@ fn a_closed_tenant_is_kept_until_it_is_told_otherwise() {
     let (status, back) = host.admin("POST", "/admin/tenants/acme/restore", None);
     assert_eq!(status, 200, "{back}");
     assert_eq!(family(&host, "acme", "p1"), (200, json!("Ann")));
+    // One that is open already stays as it is.
+    let (status, open) = host.admin("POST", "/admin/tenants/acme/restore", None);
+    assert_eq!((status, &open["status"]), (200, &json!("active")), "{open}");
 
     // Given a day, and then no end again, here and by the command.
     let (_, day) = delete(&host, "acme", "&grace=7d");
@@ -727,15 +744,31 @@ fn a_closed_tenant_is_kept_until_it_is_told_otherwise() {
         (&shown["status"], &shown["purge_after"]),
         (&json!("deleted"), &Value::Null)
     );
+    // One that is open is closed all the same, and the answer does not say that it is removed.
+    let (status, back) = host.admin("POST", "/admin/tenants/acme/restore", None);
+    assert_eq!(status, 200, "{back}");
+    let (status, closed) = delete(&host, "acme", "&grace=0s");
+    assert_eq!(
+        (status, &closed["status"]),
+        (200, &json!("deleted")),
+        "{closed}"
+    );
     reader.commit().unwrap();
 
-    let (status, removed) = delete(&host, "acme", "&grace=0");
+    let (status, removed) = delete(&host, "acme", "&grace=0s");
     assert_eq!(
         (status, &removed["status"]),
         (200, &json!("removed")),
         "{removed}"
     );
-    assert_eq!(host.admin("GET", "/admin/tenants/acme", None).0, 404);
+    for (method, path) in [
+        ("GET", "/admin/tenants/acme"),
+        ("GET", "/admin/tenants/acme/archive"),
+        ("POST", "/admin/tenants/acme/restore"),
+        ("DELETE", "/admin/tenants/acme?grace=0s"),
+    ] {
+        assert_eq!(host.admin(method, path, None).0, 404, "{method} {path}");
+    }
     assert_eq!(deployment.leftovers(), Vec::<String>::new());
 }
 
