@@ -15,7 +15,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -71,7 +70,7 @@ func start(ctx context.Context) error {
 	flag.BoolVar(&o.failure, "failure", true, "also run a cell that kills the server with SIGKILL while it writes")
 	flag.StringVar(&o.tier, "tier", "", "small or medium, for the record")
 	flag.StringVar(&o.setup, "setup", "", "the machines, when the targets file does not name them")
-	flag.StringVar(&o.hookListen, "hook-listen", "127.0.0.1:0", "sub-hook: the address the receiver listens on")
+	flag.StringVar(&o.hookListen, "hook-listen", "", "sub-hook: the address the receiver listens on; default: this machine's address on the route to the server")
 	flag.StringVar(&o.hookURL, "hook-url", "", "sub-hook: host:port at which the server reaches the receiver")
 	flag.Parse()
 	switch *armName {
@@ -147,7 +146,7 @@ func (o *options) run(ctx context.Context) error {
 		"warmup_s": o.Warmup.Seconds(), "window_s": o.Window.Seconds(), "drain_limit_s": drainLimit.Seconds()}
 	b := &bench{options: o, t: t, r: r, dir: dir, c: fhir.New(t.Primary, []string{t.Primary}, t.Token, 256)}
 	if o.arm.Name == "sub-hook" {
-		if b.hooks, err = newHooks(o.hookListen, o.hookURL); err != nil {
+		if b.hooks, err = newHooks(t, o.hookListen, o.hookURL); err != nil {
 			return err
 		}
 		defer b.hooks.server.Close()
@@ -602,15 +601,12 @@ type hooks struct {
 	next   int
 }
 
-func newHooks(listen, advertise string) (*hooks, error) {
-	listener, err := net.Listen("tcp", listen)
+func newHooks(t *target.Target, listen, advertise string) (*hooks, error) {
+	listener, base, err := t.ListenCallbacks(listen, advertise)
 	if err != nil {
 		return nil, err
 	}
-	if advertise == "" {
-		advertise = listener.Addr().String()
-	}
-	h := &hooks{base: "http://" + advertise, to: map[string]chan struct{}{}}
+	h := &hooks{base: base, to: map[string]chan struct{}{}}
 	h.server = &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		_, _ = io.Copy(io.Discard, req.Body)
 		w.WriteHeader(http.StatusOK)

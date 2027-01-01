@@ -390,6 +390,10 @@ fn literal(expr: &Json) -> Json {
     if let Some(value) = expr.get("value") {
         if expr.get("valueType").and_then(|value| value.as_str()) == Some("Decimal") {
             if let Some(text) = value.as_str() {
+                // The digits it is written with are its precision, so the text is kept.
+                if let Ok(number) = text.parse::<serde_json::Number>() {
+                    return Json::Number(number);
+                }
                 if let Ok(number) = text.parse::<f64>() {
                     return json!(number);
                 }
@@ -448,7 +452,7 @@ fn as_text(value: &Json) -> Option<String> {
         .map(|text| text.to_string())
         .or_else(|| value.as_i64().map(|value| value.to_string()))
         .or_else(|| value.as_bool().map(|value| value.to_string()))
-        .or_else(|| value.as_f64().map(|value| value.to_string()))
+        .or_else(|| value.as_number().map(|value| value.to_string()))
 }
 
 fn compare(kind: &str, left: &[Json], right: &[Json]) -> Vec<Json> {
@@ -469,11 +473,12 @@ fn compare(kind: &str, left: &[Json], right: &[Json]) -> Vec<Json> {
             _ => false,
         }
     } else {
+        let same = refhir_fhirpath::same_json(left, right);
         let left = left.to_string();
         let right = right.to_string();
         match kind {
-            "Equal" => left == right,
-            "NotEqual" => left != right,
+            "Equal" => same,
+            "NotEqual" => !same,
             "Greater" => left > right,
             "Less" => left < right,
             "GreaterOrEqual" => left >= right,

@@ -1,4 +1,5 @@
 import type { Client } from "../client.js";
+import { parseJSON, stringifyJSON } from "../decimal.js";
 import { doRequest } from "../rest.js";
 import type { JsonValue } from "../types.js";
 import { assemble } from "./filler.js";
@@ -13,9 +14,9 @@ async function write(client: Client, typeName: string, resource: JsonObject): Pr
     client,
     method,
     path,
-    new TextEncoder().encode(JSON.stringify({ resourceType: typeName, ...resource })),
+    new TextEncoder().encode(stringifyJSON({ resourceType: typeName, ...resource })),
   );
-  return JSON.parse(new TextDecoder().decode(bytes)) as JsonObject;
+  return parseJSON(bytes) as JsonObject;
 }
 
 export function saveQuestionnaire(client: Client, questionnaire: JsonObject) {

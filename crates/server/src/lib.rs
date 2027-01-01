@@ -237,3 +237,5 @@ mod tests;
 mod token_system_tests;
 #[cfg(test)]
 mod trust_tests;
+#[cfg(test)]
+mod xml_tests;

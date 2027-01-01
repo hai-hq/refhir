@@ -274,6 +274,10 @@ fn compare(operator: &str, left: &Json, right: Option<&Json>) -> bool {
             _ => false,
         };
     }
+    // A Quantity of 38.6 is the option written 38.60.
+    if matches!(operator, "=" | "!=") && refhir_fhirpath::same_json(left, right) {
+        return operator == "=";
+    }
     let left = left
         .as_str()
         .map(|value| value.to_string())

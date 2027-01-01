@@ -323,7 +323,7 @@ fn is_option(option: &Json, answer: &Json) -> bool {
         return false;
     };
     if key != "valueCoding" {
-        return given == wanted;
+        return refhir_fhirpath::same_json(given, wanted);
     }
     fn field<'a>(coding: &'a Json, name: &str) -> Option<&'a str> {
         coding.get(name).and_then(|value| value.as_str())
