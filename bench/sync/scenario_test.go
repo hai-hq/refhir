@@ -62,7 +62,10 @@ func TestScenario1(t *testing.T) {
 			}
 			m := c.Metrics
 			if m["changes"] == 0 || m["refused_writes"] != 0 || m["abandoned_writes"] != 0 {
-				t.Fatalf("%v changes, %v refused writes, %v abandoned", m["changes"], m["refused_writes"], m["abandoned_writes"])
+				t.Fatalf("%v changes, %v refused writes, %v abandoned: %v", m["changes"], m["refused_writes"], m["abandoned_writes"], c.Notes)
+			}
+			if m["shed_writes"] > 0 {
+				t.Logf("%v writes were sent again after a 503", m["shed_writes"])
 			}
 			if s.arm == "sub-naive" {
 				if m["missed_removals"] == 0 || m["converged"] != 0 {
