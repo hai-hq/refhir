@@ -26,6 +26,8 @@ value. Set one of the two variables, not both. These variables have a `_FILE` fo
 | `REFHIR_PUBLIC_URL` | The server's public URL, used as the SMART issuer. Overrides `[server].public_url`. Required for SMART on a non-loopback bind. |
 | `REFHIR_ROLE` | `primary`, `standby` or `replica`. The same as `--role`. See [Several processes](/docs/operate/clustering/). |
 | `REFHIR_PRIMARY_URL` | Where a replica sends writes. The same as `--primary-url`. |
+| `REFHIR_POSTGRES_READ_URL` | A Postgres hot standby that a replica reads from. The same as `--postgres-read`. It also has a `_FILE` form. |
+| `REFHIR_POSTGRES_READ_POLL_MS` | How often, in milliseconds, a replica with `--postgres-read` checks the standby's watermark. The default is 25. Overrides `[cluster].postgres_read_poll_ms`. |
 | `REFHIR_COMMIT_BUS` | How a replica hears of the primary's commits: `database` (the default) or `primary`, a stream from the primary. Postgres only. Set the same value on every process. Overrides `[cluster].commit_bus`. There is no flag. See [The commit stream](/docs/operate/clustering/#the-commit-stream). |
 | `REFHIR_CLUSTER_SECRET` | The secret that the processes use on the commit stream: 16 characters or more, the same on every process. Make one with `openssl rand -hex 32`. Required with `REFHIR_COMMIT_BUS=primary`. Treat it as a database password, and keep it out of the config file. |
 | `REFHIR_DB_POOL` | A positive number: the most Postgres connections (default 8), or on SQLite the read connections next to the one writer (default: the CPU count, from 4 to 16). The same as `--db-pool`. |
