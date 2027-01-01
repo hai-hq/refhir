@@ -103,6 +103,8 @@ For Suite D, `SETUP=` chooses the machines of a setup in `eu-north-1`. Each setu
 
 `setup.sh` ends with the commands to run on the load machine. `--reset ./reset.sh` lets a suite put the prepared database back and change the server's configuration between cells.
 
+The machines talk over a private network without TLS. `clients/go` refuses cleartext to a host that is not loopback, unless the targets file has `"cleartext": true`. `reset.sh` writes this key. If you write a targets file yourself for such machines, add the key.
+
 ```bash
 bench/infra/aws.sh down        # removes every machine that `up` made
 ```
@@ -218,6 +220,8 @@ These are the `us-east-1` prices at the time of writing. Check the [S3 prices](h
 
 Two workloads have no arrival rate. `ingest` sends the next Bundle on a connection when the last one is stored, as an import does, and `export` is one long job.
 
+`--ingest-timeout` sets how long an ingest Bundle waits for its answer. The default is 10 minutes. A Bundle without an answer in this time counts as failed, and the cell goes on.
+
 `coldstart` starts the server itself, so run it on the server machine: `--local --on-server --workloads coldstart --image <image>`.
 
 **Why the load generator is written in Go and not in k6.** k6 also has open-loop executors. But a check of every response in a k6 script runs in its JavaScript engine, which costs the load machine more than the request does. Suite B needs a Go client anyway, since it holds tens of thousands of `/sync` sockets through `clients/go`. One load generator means one definition of planned time, one histogram and one result format for all suites.
@@ -253,6 +257,8 @@ Every arm watches the same query:
 | 11 | The highest rate that each arm sustains, with writes that only rename patients on worklists |
 
 `--clients`, `--rates`, `--queries`, `--sizes`, `--touched` and `--churn-rates` replace the values of a scenario. Above about 30,000 clients, give the load machine more addresses and name them with `--local-addrs`.
+
+The `sub-hook` receiver listens on the address of the load machine on the route to the server, and the Subscriptions name that address. To listen on another address, use `--hook-listen`. If the server reaches the receiver at another address, give it with `--hook-url`.
 
 **How a view is judged.** One process sends every write and holds every client, so they share a clock. It logs each write (send, answer, commit) and each view a client showed. After the cell, an oracle applies the writes in commit order and works out the true result of each query after each commit.
 

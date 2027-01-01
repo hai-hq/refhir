@@ -7,6 +7,9 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use refhir_postgres::Keep;
+use refhir_server::tenancy::Grace;
+
 use crate::config::{
     database_value, discover_config_path, load_file, postgres_url_from_env, read_secret_file,
     ResolvedConfig,
@@ -38,9 +41,11 @@ without tenants cannot (a database keeps its layout).
                 serves every tenant; a process started with --tenant NAME serves it until it
                 stops), and its rows are removed once its grace period is over: --grace (30s,
                 15m, 24h, 7d; default [tenants] delete_grace, 7d). Until then `restore` brings it
-                back. --grace 0 removes it at once, and then refuses while a primary of the tenant
-                runs; that cannot be undone, so take a backup first. --export DIR writes every
-                resource it holds to DIR/NAME-<time>.ndjson first
+                back. --grace none keeps its rows until you say otherwise. --grace 0 removes it at
+                once, and then refuses while a primary of the tenant runs; that cannot be undone,
+                so take a backup first. Given for a tenant that is deleted already, --grace changes
+                how long it is kept, from now. --export DIR writes every resource it holds to
+                DIR/NAME-<time>.ndjson first
   restore NAME  bring back a deleted tenant whose rows have not been removed yet
   purge         remove the rows of every deleted tenant whose grace period is over
 
@@ -66,7 +71,7 @@ struct Parsed {
     postgres: Option<String>,
     yes: bool,
     settings: CreateFlags,
-    grace: Option<std::time::Duration>,
+    grace: Option<Grace>,
     export: Option<PathBuf>,
 }
 
@@ -159,7 +164,7 @@ fn parse(args: &[String]) -> Result<Option<Parsed>, String> {
             }
             "--grace" => {
                 let value = take(args, &mut index, "--grace")?;
-                grace = Some(refhir_server::tenancy::admin::parse_duration(&value)?);
+                grace = Some(Grace::parse(&value)?);
             }
             "--export" => export = Some(PathBuf::from(take(args, &mut index, "--export")?)),
             "--config" => config_path = Some(PathBuf::from(take(args, &mut index, "--config")?)),
@@ -329,6 +334,7 @@ fn execute(parsed: Parsed) -> Result<(), Box<dyn std::error::Error>> {
                     limits: settings.limits,
                     public_url: None,
                     smart_trust: None,
+                    read_only: false,
                 };
                 let settings = serde_json::to_value(settings)?;
                 match refhir_postgres::create_tenant_with(&url, &name, &settings)? {
@@ -369,11 +375,7 @@ fn execute(parsed: Parsed) -> Result<(), Box<dyn std::error::Error>> {
                     tenant.name,
                     tenant.id,
                     tenant.created_at,
-                    if tenant.is_deleted() {
-                        "deleted"
-                    } else {
-                        "active"
-                    },
+                    tenant.status(),
                     if tenant.primary_running {
                         "running"
                     } else {
@@ -388,11 +390,15 @@ fn execute(parsed: Parsed) -> Result<(), Box<dyn std::error::Error>> {
             println!("name:      {}", tenant.name);
             println!("id:        {}", tenant.id);
             println!("created:   {}", tenant.created_at);
-            match (&tenant.deleted_at, &tenant.purge_after) {
-                (Some(at), Some(purge)) => {
+            match (tenant.phase, &tenant.deleted_at, &tenant.purge_after) {
+                (Some(_), _, _) => println!("status:    {}", tenant.status()),
+                (None, Some(at), Some(purge)) => {
                     println!("status:    deleted at {at}, removed after {purge}")
                 }
-                _ => println!("status:    active"),
+                (None, Some(at), None) => {
+                    println!("status:    deleted at {at}, kept until told otherwise")
+                }
+                (None, None, _) => println!("status:    active"),
             }
             println!(
                 "primary:   {}",
@@ -405,24 +411,43 @@ fn execute(parsed: Parsed) -> Result<(), Box<dyn std::error::Error>> {
             println!("settings:  {}", tenant.settings);
         }
         Command::Delete(name) => {
-            let grace = grace.unwrap_or(cfg.tenants.delete_grace);
+            let asked = grace;
+            let grace = asked.unwrap_or(Grace::For(cfg.tenants.delete_grace));
             if let Some(dir) = &export {
                 let file = export_tenant(&url, &name, dir, cfg.objects.as_ref())?;
                 println!("wrote the resources of tenant {name} to {}", file.display());
             }
+            let keep = match grace {
+                Grace::For(length) => Keep::Seconds(length.as_secs()),
+                Grace::NoEnd => Keep::UntilTold,
+            };
             if grace.is_zero() {
                 // At once, as `delete` always did: refused while a primary runs, never undone.
                 let removed = refhir_postgres::delete_tenant_with(&url, &name, &files)?;
                 println!("deleted tenant {name}: {removed} rows removed");
                 return Ok(());
             }
-            let tenant = refhir_postgres::soft_delete_tenant(&url, &name, grace.as_secs())?
-                .ok_or_else(|| format!("no tenant `{name}` in this database"))?;
-            println!(
-                "deleted tenant {name}: no longer served, and removed after {} unless restored \
-                 (`refhir tenant restore {name}`)",
-                tenant.purge_after.unwrap_or_default()
-            );
+            let missing = || format!("no tenant `{name}` in this database");
+            let closed = refhir_postgres::get_tenant(&url, &name)?
+                .ok_or_else(missing)?
+                .is_deleted();
+            let tenant = if closed && asked.is_some() {
+                refhir_postgres::keep_deleted_tenant(&url, &name, keep)?
+            } else {
+                refhir_postgres::soft_delete_tenant(&url, &name, keep)?
+            }
+            .ok_or_else(missing)?;
+            match &tenant.purge_after {
+                Some(day) => println!(
+                    "deleted tenant {name}: no longer served, and removed after {day} unless \
+                     restored (`refhir tenant restore {name}`)"
+                ),
+                None => println!(
+                    "deleted tenant {name}: no longer served, and its rows are kept until you \
+                     restore it (`refhir tenant restore {name}`) or remove it (`refhir tenant \
+                     delete {name} --grace 0 --yes`)"
+                ),
+            }
             if tenant.primary_running {
                 println!(
                     "a primary of it is running: a process that serves every tenant stops serving \
@@ -571,9 +596,11 @@ mod tests {
         .unwrap();
         assert_eq!(
             parsed.grace,
-            Some(std::time::Duration::from_secs(36 * 3600))
+            Some(Grace::For(std::time::Duration::from_secs(36 * 3600)))
         );
         assert_eq!(parsed.export, Some(PathBuf::from("out")));
+        let parsed = parse(&args(&["delete", "acme", "--yes", "--grace", "none"]));
+        assert_eq!(parsed.unwrap().unwrap().grace, Some(Grace::NoEnd));
         for verb in ["show", "restore"] {
             assert!(parse(&args(&[verb, "acme"])).unwrap().is_some());
         }

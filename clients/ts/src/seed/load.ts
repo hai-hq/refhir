@@ -1,6 +1,7 @@
 import { readdir, readFile, stat } from "node:fs/promises";
 import path from "node:path";
 
+import { parseJSON } from "../decimal.js";
 import type { JsonValue } from "../types.js";
 
 const uploadRank: Record<string, number> = {
@@ -68,7 +69,7 @@ async function walkJson(dir: string, out: string[]): Promise<void> {
 
 function parseJSONFile(data: string, file: string): Record<string, JsonValue>[] {
   try {
-    const raw = JSON.parse(data) as JsonValue;
+    const raw = parseJSON(data);
     return flattenAny(raw);
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
