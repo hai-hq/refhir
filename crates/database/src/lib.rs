@@ -721,6 +721,7 @@ impl Database {
             .map(|draft| (draft.index_id.clone(), draft.key.clone()))
             .collect();
         let begin_ts = tx.begin_timestamp();
+        tx.settle_reads();
         let read_intervals = tx.read_set().interval_count() as u64;
         work::add(|work| work.read_intervals += read_intervals);
         let validating = Instant::now();
@@ -1516,8 +1517,8 @@ mod tests {
         assert_eq!(done.documents_read, 0);
         assert_eq!(done.documents_written, 2);
         assert_eq!(done.index_rows_written, 2);
-        // The `get` of b, and the keys of b and c.
-        assert_eq!(done.read_intervals, 3);
+        // The `get` of b and the key of b merge into one. The key of c is the other.
+        assert_eq!(done.read_intervals, 2);
         // The read of b, the write, and the watermark.
         assert_eq!(done.calls, 3);
     }

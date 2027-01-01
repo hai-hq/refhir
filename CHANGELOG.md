@@ -15,6 +15,11 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
 - **A commit reports its time by cause.** `GET /healthz?verbose=1` adds `time_ns.enter_wait` (the wait
   for the committer lock) and `time_ns.check` (the conflict check) next to `validate`, `persist`,
   and `publish_wait`. The `work` trace of each write has the same four times.
+- **The conflict check searches sorted read sets.** A read adds its interval to a buffer. The
+  buffer is sorted and merged in batches and before the commit, so the check finds a key with one
+  search. A pending commit adds no work until another commit checks it. Its keys are scanned at the
+  first check and sorted for later checks, which walk whichever side is smaller. `read_intervals`
+  in the `work` trace now counts merged intervals.
 - **A tenant can be archived, and loaded again years later.** `GET /admin/tenants/{name}/archive`
   answers one file with everything the tenant holds: every version of every resource, deletions, its
   files in the object store, and its audit trail with its hashes. It works for a tenant that is open or
