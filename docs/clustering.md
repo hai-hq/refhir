@@ -195,8 +195,10 @@ refhir --postgres $URL --tenant acme --role replica --primary-url http://acme:80
   a primary of each is running. `refhir tenant show NAME` shows one. `refhir tenant delete NAME
   --yes` deletes a tenant. The tenant is not served from then on, and its rows are removed after a
   grace period (7 days unless `--grace` says otherwise). Until then, `refhir tenant restore NAME`
-  undoes it. `--grace 0` removes it and everything it holds at once, and refuses while a primary
-  of the tenant runs. Take a backup before you use it, because it cannot be undone.
+  undoes it. `--grace none` keeps the rows until you say otherwise. `--grace 0` removes it and
+  everything it holds at once, and refuses while a primary of the tenant runs. Take a backup before
+  you use it, because it cannot be undone. Given for a tenant that is already deleted, `--grace`
+  changes how long it is kept, from now.
   `refhir tenant purge` removes the tenants whose grace period is over, and exits with status 1 if
   one could not be removed. Before it removes a row, it checks that the database role may delete
   from each table. If the role may not delete from a table, the tenant stays whole. The one
@@ -423,10 +425,12 @@ not need one.
 | `POST /admin/tenants` | Creates a tenant and opens it before it answers: `201` with the tenant. Idempotent: the same body again is `200` with the tenant that is there, and a different body for an existing name is `409`. A tenant that cannot be opened is not kept (`422`), so the request can be sent again once it is fixed |
 | `GET /admin/tenants` | Every tenant, with its status and how this process serves it |
 | `GET /admin/tenants/{name}` | One tenant: status, settings, its public URL, the packages and versions it holds, and its size (documents and index rows, in rows and bytes). It also gives [the disk it takes](#what-a-tenant-takes-on-disk) (`served.disk_bytes`, `served.audit_bytes`) and this process's counters for it. `served.shared_catalog` says whether it holds the compiled catalog that tenants with the same definitions share |
-| `PATCH /admin/tenants/{name}` | Changes what the body names of a tenant that exists, and leaves the rest. Today that is `packages`, `limits`, `health_cards`, `public_url`, and `smart_trust` (below). The change is kept in the registry, and every process that serves the tenant applies it within moments, with no restart. Requests that change different things at the same moment all stand. A request that is not valid is a `400` or `422` and changes nothing |
+| `PATCH /admin/tenants/{name}` | Changes what the body names of a tenant that exists, and leaves the rest. Today that is `packages`, `limits`, `health_cards`, `public_url`, `smart_trust`, and `read_only` (below). The change is kept in the registry, and every process that serves the tenant applies it within moments, with no restart. Requests that change different things at the same moment all stand. A request that is not valid is a `400` or `422` and changes nothing |
 | `POST /admin/tenants/{name}/health-cards/rotate` | Makes a new Health Cards signing key for the tenant, which signs from then on. The replaced key's public half stays in the tenant's key set. `200` with `{"tenant", "kid", "replaced_kid", "keys"}`. `409` for a tenant that does not issue cards, or whose key was changed by a request at the same time (ask again). `404` for no such tenant |
-| `DELETE /admin/tenants/{name}` | Soft delete: the tenant is not served from then on, and its rows are removed once the grace period is over. `?grace=24h` and `?export=false` change that. The grace takes `30s`, `15m`, `24h`, or `7d`, and defaults to `[tenants] delete_grace` (7 days). `grace=0` removes it at once |
-| `POST /admin/tenants/{name}/restore` | Brings back a deleted tenant whose rows have not been removed |
+| `DELETE /admin/tenants/{name}` | Soft delete: the tenant is not served from then on, and its rows are removed once the grace period is over. `?grace=24h` and `?export=false` change that. The grace takes `30s`, `15m`, `24h`, or `7d`, and defaults to `[tenants] delete_grace` (7 days). `grace=none` [keeps the rows until you say otherwise](#deleting-a-tenant), and `grace=0` removes them at once. Sent again with a `grace`, it changes how long a deleted tenant is kept |
+| `POST /admin/tenants/{name}/restore` | Brings back a deleted tenant whose rows have not been removed: `200` with the tenant once it is open. A tenant that is open already is a `200` too, and stays as it is. `409` while it is being loaded or removed, and `404` for no such tenant |
+| `GET /admin/tenants/{name}/archive` | Everything the tenant holds, as one file: every version of every resource, its files, and its audit trail. See [Tenant archives](tenant-archive.md) |
+| `POST /admin/tenants/{name}/archive` | Creates the tenant from such a file: `201` with the tenant once it is served. `?read_only=true` opens it [read-only](#a-read-only-tenant) |
 | `GET /admin/metrics` | Per-tenant counters, as above |
 
 `POST /admin/tenants` takes a JSON object. Only `name` is required, and an unknown field is a `400`:
@@ -440,7 +444,8 @@ not need one.
   "health_cards": {"enabled": true, "issuer": "https://cards.example.com"},
   "limits": {"requests_per_second": 200, "burst": 400, "storage_bytes": 53687091200, "connections": 4},
   "public_url": "https://gw.example.com/fhir/acme",
-  "smart_trust": null
+  "smart_trust": null,
+  "read_only": false
 }
 ```
 
@@ -728,12 +733,40 @@ Discovery names the trusted server. `/.well-known/smart-configuration` and the C
 scopes, and capabilities. They need no token. The tenant does not offer its own `/oauth/*`, and
 `/.well-known/oauth-authorization-server` answers `404`.
 
+#### A read-only tenant
+
+`"read_only": true` makes a tenant answer and take no writes. Give it when you create the tenant or
+[load it from an archive](tenant-archive.md#load-an-archive), or change it at any time:
+
+```bash
+curl -X PATCH "$REFHIR/admin/tenants/acme" -H "authorization: Bearer $ADMIN_TOKEN" \
+  -H 'content-type: application/json' -d '{"read_only": true}'
+```
+
+Reads, searches, `_history`, GraphQL queries, live queries, and operations that only read go on. Every
+write is a `403` with an `OperationOutcome`, and writes nothing. That covers REST, each entry of a
+`batch`, a whole `transaction`, operations that write, GraphQL mutations, `/sync`, MCP, and a
+`Subscription` being created. A write that was being committed when you made the change is committed
+before the `PATCH` answers.
+
+The [audit trail](governance.md) goes on recording who reads the tenant, and who tried to write to it.
+No audit row is deleted while the tenant is read-only, whatever `[audit] retention_days` says. SMART
+clients can still sign in and be registered.
+
+`GET /admin/tenants/{name}` gives the setting under `settings.read_only`. A tenant that takes writes
+does not have the member. When the audit trail is on, it records the change with the subtype
+`read-only`.
+
+#### Settings and names
+
 With `smart` on, the response also carries the tenant's `registration_token` and the
 `confidential` client's secret. This is the only time the API hands them out. They can be made
 again from the process's two secrets and the name. A tenant name is lowercase letters, digits, and
 `-`, up to 63 characters, and starts with a letter or digit.
 
-**Deleting.** A delete does these things in order:
+#### Deleting a tenant
+
+A delete does these things in order:
 
 1. The tenant is refused new requests (`410`).
 2. What it is answering finishes.
@@ -752,12 +785,39 @@ primary removes the rows of every deleted tenant whose grace period is over. It 
 name stays taken, and `restore` brings the tenant back with everything it held. Once the removal
 has begun, `restore` is a `409`.
 
+`grace` says how long a deleted tenant is kept, and you can change your mind:
+
+| Request | What happens to the tenant |
+|---------|------|
+| `DELETE /admin/tenants/acme?grace=none` | It is closed, and its rows stay until you say otherwise (`"purge_after": null`) |
+| `DELETE /admin/tenants/acme?grace=30d`, for a tenant that is already deleted | Its rows are removed 30 days from now, whatever was said before |
+| `DELETE /admin/tenants/acme?grace=0`, for a tenant that is already deleted | Its rows are removed now. The answer is `200` with `"status": "removed"` and `removed_rows` |
+| `DELETE /admin/tenants/acme`, for a tenant that is already deleted | Nothing changes |
+
+For a tenant that is already deleted, `grace=0` is a `409` and changes nothing while an
+[archive](tenant-archive.md) of it is being read. Send it again when the archive is done. A tenant that
+is open is closed by `grace=0` in any case, and its rows are removed at once if they can be. If not, the
+answer has `"status": "deleted"`, and the primary tries again every minute. So look at `status`, not only
+at the `200`, to know that the rows are gone.
+
+To archive a tenant and then remove it:
+
+1. Close it with `grace=none`.
+2. [Write the archive](tenant-archive.md#write-an-archive) and store it.
+3. Check what you stored.
+4. Remove the tenant with `grace=0`.
+
+`status` in the registry (`GET /admin/tenants/{name}`) is `active`, `deleted`, `loading` until a tenant
+loaded from an archive is open, or `removing` once its rows are being removed. After a restart a tenant
+is `active` while the process is still opening it. `served.status` is `ready` when this process answers
+for it.
+
 On a replica, a request that changes tenants is sent on to the primary (`--primary-url`), as a
 write is. A standby answers `503` until it has taken over.
 
 `refhir tenant` does the same against the database, without the process. `create` takes the same
-settings as flags, except a tenant's own `public_url` and `smart_trust`, which only the admin API
-sets. `delete` takes the grace period, an export directory, and `--yes`. The processes that serve
+settings as flags, except a tenant's own `public_url`, `smart_trust`, and `read_only`, which only the
+admin API sets. Archives are written and loaded over the admin API only. `delete` takes the grace period, an export directory, and `--yes`. The processes that serve
 every tenant follow what it changes. (It does not open the tenant. So a `create` that names a
 package the process cannot install shows up as the tenant being `unavailable`, instead of being
 refused.)
@@ -771,4 +831,6 @@ deployment one release at a time as for [any upgrade](migrations.md). The releas
 registry's settings column adds it with an empty settings object to every tenant that was already
 there. Each tenant is served as it was. A tenant given a `public_url` of its own is stored with it.
 A process of a release before 0.0.8 cannot read that, and would serve that tenant with none of its
-settings. Give tenants their own address only once every process runs 0.0.8 or later.
+settings. Give tenants their own address only once every process runs 0.0.8 or later. The same holds
+for `read_only`: make a tenant read-only only once every process runs a release that has the setting,
+because an older one takes writes for it.

@@ -351,7 +351,7 @@ Read when the process is started with `--all-tenants`. See
 | `allow_row_security_bypass` | `false` | Let an all-tenants host run as a superuser or `BYPASSRLS` role, which row-level security does not bind (`REFHIR_ALLOW_ROW_SECURITY_BYPASS`) |
 | `connections_per_tenant` | half of `--db-pool` | Pool connections one tenant may hold at once |
 | `warm_up` | `true` | A primary makes what a new tenant starts from when it starts (see [How long a new tenant takes](clustering.md#how-long-a-new-tenant-takes)). `REFHIR_TENANTS_WARM_UP=0` turns it off |
-| `delete_grace` | `"7d"` | How long a deleted tenant's rows are kept (`30s`, `15m`, `24h`, or `7d`) |
+| `delete_grace` | `"7d"` | How long a deleted tenant's rows are kept (`30s`, `15m`, `24h`, or `7d`), when the request to delete it does not say. To keep the rows of one until you say otherwise, [send `grace=none`](clustering.md#deleting-a-tenant) |
 | `export_on_delete` | `true` | Write a tenant's resources out before it is deleted |
 | `delete_hook` | none | A URL sent a `POST` when a tenant is deleted |
 | `storage_check_interval` | `"5m"` | How often each tenant's storage (`storage_bytes`) is measured |

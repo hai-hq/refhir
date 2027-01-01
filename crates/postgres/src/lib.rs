@@ -18,6 +18,7 @@ use refhir_persistence::{
 use refhir_types::{DocumentId, IndexId, Interval, Order, TabletId, Timestamp};
 
 mod announce;
+mod archive;
 mod bulk;
 mod disk;
 mod lease;
@@ -31,6 +32,7 @@ mod tenant;
 pub mod test_support;
 mod tls;
 
+pub use archive::{ArchivedDocument, AuditLoad, ReadError, TenantSnapshot};
 pub use disk::DiskUsage;
 pub use listen::Subscription;
 pub use migrate::{apply_migrations, migration_report};
@@ -40,8 +42,9 @@ use shared::Connections;
 pub use shared::{SharedConnections, SharedOptions};
 pub use tenant::{
     create_tenant, create_tenant_with, delete_tenant, delete_tenant_with, get_tenant,
-    holds_tenants, list_tenants, purge_due_tenants, restore_tenant, soft_delete_tenant,
-    validate_tenant_name, Created, RemoveFiles, Tenant, WARM_TENANT,
+    holds_tenants, is_busy, keep_deleted_tenant, list_tenants, purge_due_tenants, restore_tenant,
+    soft_delete_tenant, validate_tenant_name, Created, Keep, Phase, RemoveFiles, Tenant,
+    WARM_TENANT,
 };
 
 pub(crate) struct Inner {
@@ -287,14 +290,17 @@ impl PostgresPersistence {
             tenant::tenant_id(client, name)?
                 .ok_or_else(|| definite(format!("tenant `{name}` does not exist in this database")))
         })?;
-        let scope = Scope::Tenant(id);
+        Ok(Self::open_scope(shared, Scope::Tenant(id), share))
+    }
+
+    fn open_scope(shared: &Arc<SharedConnections>, scope: Scope, share: usize) -> Self {
         let announcer = announce::Announcer::with_line(
             TENANT_ANNOUNCE_INTERVAL,
             scope.channel(),
             shared.url.clone(),
             Some(shared.announce.clone()),
         );
-        Ok(Self {
+        Self {
             inner: Arc::new(Connections::shared(shared.pool.clone(), scope, share)),
             listener: Arc::new(Listener::Shared(shared.listen.subscribe(scope.channel()))),
             gate: Arc::new(std::sync::Mutex::new(())),
@@ -307,7 +313,7 @@ impl PostgresPersistence {
             measurer: shared.measurer.clone(),
             bulk: Arc::default(),
             read: None,
-        })
+        }
     }
 
     /// Reads documents, indexes, and the published watermark from the hot standby at `url`.
