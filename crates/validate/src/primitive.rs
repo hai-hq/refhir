@@ -139,7 +139,9 @@ pub fn check_primitive(schema: &Schema, code: &str, value: &Json) -> Option<Stri
         "unsignedInt" => integer_in(value, 0, i32::MAX as i64, "unsignedInt"),
         "positiveInt" => integer_in(value, 1, i32::MAX as i64, "positiveInt"),
         "decimal" => {
-            if value.is_number() {
+            // A number is read as its text, so one past what a double holds (`1e999`) gets here,
+            // and nothing that searches or compares could use it.
+            if value.as_f64().is_some() {
                 None
             } else {
                 Some("expected decimal".into())
@@ -259,7 +261,32 @@ pub fn compiled_regex_ok(pattern: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{builtin, compiled, regex_match};
+    use super::{builtin, check_primitive, compiled, regex_match};
+
+    #[test]
+    fn a_decimal_is_any_number_a_double_can_come_near() {
+        let schema = crate::schema::Schema::default();
+        let check = |code: &str, text: &str| {
+            check_primitive(&schema, code, &serde_json::from_str(text).unwrap()).is_none()
+        };
+        for text in [
+            "38.60",
+            "0",
+            "-0.0",
+            "1e2",
+            "3.14159265358979323846",
+            "1e-400",
+        ] {
+            assert!(check("decimal", text), "{text}");
+        }
+        for text in ["1e999", "\"38.60\"", "null"] {
+            assert!(!check("decimal", text), "{text}");
+        }
+        assert!(check("integer", "5"));
+        for text in ["5.0", "5e0", "9223372036854775808"] {
+            assert!(!check("integer", text), "{text}");
+        }
+    }
 
     #[test]
     fn the_patterns_checked_without_a_regex_agree_with_the_regex() {

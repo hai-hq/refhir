@@ -2,7 +2,9 @@ package dataset
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -33,10 +35,13 @@ type Loaded struct {
 	Bytes     int64     `json:"bytes"`
 	Seconds   float64   `json:"seconds"`
 	Refusals  []Refusal `json:"refusals"`
+	// Timeouts are Bundles that got no answer before the client's timeout.
+	Timeouts int `json:"timeouts,omitempty"`
 }
 
 // Load posts every Bundle: first the shared ones, one at a time, then the patients on `threads`
-// connections. A refused Bundle is recorded, and the rest go on.
+// connections. A refused Bundle is recorded, and the rest go on. With each, a Bundle that times out
+// is also recorded, and each gets its error. Without each, a timeout stops the load.
 //
 // This is a closed loop on purpose. It measures how fast a set amount of data goes in, where the
 // next Bundle waits for the last one, as it does in a real import.
@@ -62,7 +67,14 @@ func LoadFiles(ctx context.Context, c *fhir.Client, shared, patients []string, t
 		resp, err := c.Write(ctx, http.MethodPost, "/", body, nil)
 		took := time.Since(start)
 		if err != nil {
-			return err
+			if each == nil || !timedOut(ctx, err) {
+				return err
+			}
+			mu.Lock()
+			out.Timeouts++
+			mu.Unlock()
+			each(took, err)
+			return nil
 		}
 		reason := ""
 		if resp.Status != http.StatusOK {
@@ -127,6 +139,12 @@ func LoadFiles(ctx context.Context, c *fhir.Client, shared, patients []string, t
 	out.Resources, out.Bytes = resources.Load(), bytes.Load()
 	slices.SortFunc(out.Refusals, func(a, b Refusal) int { return b.Bundles - a.Bundles })
 	return out, nil
+}
+
+// timedOut reports whether err is the client's timeout, and not the end of ctx.
+func timedOut(ctx context.Context, err error) bool {
+	var netErr net.Error
+	return ctx.Err() == nil && errors.As(err, &netErr) && netErr.Timeout()
 }
 
 // What makes two refusals for one cause read differently: the entry, the ids and the values.

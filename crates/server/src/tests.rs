@@ -6879,6 +6879,30 @@ mod oidc {
         assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 
+    /// Whether a sign-in with an ID token that says `exp` gets a code.
+    async fn signs_in_with_expiry(idp: &Idp, exp: Value) -> bool {
+        let app = smart_app(Some(idp), false);
+        let (_, state, cookie) = start_login(&app, idp).await;
+        idp.mock.lock().unwrap().claims = json!({"exp": exp});
+        let (_, headers, _) = raw(&app, "GET", &callback(&state), &[("cookie", &cookie)], "").await;
+        query_value(&location(&headers), "error").is_none()
+    }
+
+    /// RFC 7519 lets a time have a fraction.
+    #[tokio::test]
+    async fn an_id_token_may_expire_at_a_fraction_of_a_second_and_must_expire() {
+        let idp = start_idp().await;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as f64;
+        assert!(signs_in_with_expiry(&idp, json!(now + 300.25)).await);
+        assert!(!signs_in_with_expiry(&idp, json!(now - 300.25)).await);
+        assert!(!signs_in_with_expiry(&idp, json!(now as u64 - 300)).await);
+        assert!(!signs_in_with_expiry(&idp, json!("later")).await);
+        assert!(!signs_in_with_expiry(&idp, Value::Null).await);
+    }
+
     #[tokio::test]
     async fn an_id_token_with_the_wrong_nonce_is_refused() {
         let idp = start_idp().await;
@@ -8537,6 +8561,43 @@ mod cluster {
         .await;
         assert_eq!(bounced.status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(header(&bounced, "x-refhir-role"), "replica");
+    }
+
+    #[tokio::test]
+    async fn a_replica_answers_in_xml_what_it_forwards_and_what_it_refuses() {
+        use crate::xml_tests::{ask, assert_is_xml};
+        let cluster = pair(|_| {}).await;
+        let sent = patient("p1").to_string();
+        let json = ("content-type", "application/fhir+json");
+        let as_xml = ("accept", "application/fhir+xml");
+        // The primary's own answers, sent on as they are.
+        for (uri, headers) in [
+            ("/Patient", &[json, as_xml][..]),
+            ("/Patient?_format=xml", &[json]),
+        ] {
+            let app = &cluster.replica_app;
+            let (status, headers, xml) = ask(app, "POST", uri, headers, &sent).await;
+            assert_eq!(status, StatusCode::CREATED, "{uri}: {xml}");
+            assert_is_xml(&headers, &xml);
+            assert!(xml.starts_with("<Patient xmlns="), "{uri}: {xml}");
+        }
+        let colour = r#"{"resourceType": "Patient", "colour": "red"}"#;
+        let app = &cluster.replica_app;
+        let (status, headers, xml) = ask(app, "POST", "/Patient", &[json, as_xml], colour).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{xml}");
+        assert_is_xml(&headers, &xml);
+        // Written once: the replica leaves what is XML already as it is.
+        assert_eq!(xml.matches("<OperationOutcome").count(), 1, "{xml}");
+        assert!(xml.contains("colour"), "{xml}");
+
+        // What the replica says itself.
+        let alone = pair(|settings| settings.primary_url = None).await;
+        let app = &alone.replica_app;
+        let (status, headers, xml) = ask(app, "POST", "/Patient", &[json, as_xml], &sent).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{xml}");
+        assert_is_xml(&headers, &xml);
+        assert_eq!(headers["x-refhir-read-only"], "1");
+        assert!(xml.contains("<code value=\"transient\"/>"), "{xml}");
     }
 
     #[tokio::test]

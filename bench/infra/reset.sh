@@ -91,5 +91,5 @@ cat > "$BENCH_TARGETS" <<JSON
  "cluster_secret": "$cluster", "ignored_sections": [$ignored],
  "replicas": $(list ${replicas[@]+"${replicas[@]}"}), "postgres_url": "$url",
  "dcr_token": "$([ "${BENCH_SMART:-0}" = 1 ] && echo "$BENCH_DCR_TOKEN" || true)",
- "hosts": $(roles 9180), "node_exporters": $(roles 9100)}
+ "hosts": $(roles 9180), "node_exporters": $(roles 9100), "cleartext": true}
 JSON

@@ -5,8 +5,9 @@
 //! three ways (a transaction of PUTs, a transaction of POSTs, a batch of PUTs) on a database of its
 //! own on the server `REFHIR_TEST_POSTGRES_URL` names, and prints the milliseconds per entry and how
 //! the commit's time split. A fourth run is a hospital's first setup: Schedules, Patients and
-//! Slots in one transaction. It runs the operations on a blocking thread of a Tokio runtime, as the
-//! HTTP server does. Run with:
+//! Slots in one transaction. A fifth is a laboratory's results: Observations, whose decimals are
+//! kept as they were written. It runs the operations on a blocking thread of a Tokio runtime, as the
+//! HTTP server does, from the text a client would send. Run with:
 //! `cargo test --release -p refhir-fhir --test bundle_speed_postgres -- --ignored --nocapture`
 
 use std::sync::{Arc, RwLock};
@@ -129,6 +130,38 @@ fn bundle(kind: &str, method: &str, prefix: &str) -> Value {
     json!({"resourceType": "Bundle", "type": kind, "entry": entries})
 }
 
+/// Laboratory results of one Patient, each with a value and a reference range in decimals.
+fn results_bundle(prefix: &str) -> Value {
+    let decimal = |whole: usize, hundredths: usize| -> Value {
+        serde_json::from_str(&format!("{whole}.{hundredths:02}")).unwrap()
+    };
+    let mut entries = vec![json!({"resource": patient("bench-patient", 0),
+        "request": {"method": "PUT", "url": "Patient/bench-patient"}})];
+    for n in 1..ENTRIES {
+        let id = format!("{prefix}-{n}");
+        let quantity = |value: Value| {
+            json!({"value": value, "unit": "mmol/L", "system": "http://unitsofmeasure.org",
+                   "code": "mmol/L"})
+        };
+        entries.push(json!({
+            "resource": {
+                "resourceType": "Observation", "id": id, "status": "final",
+                "category": [{"coding": [{
+                    "system": "http://terminology.hl7.org/CodeSystem/observation-category",
+                    "code": "laboratory"}]}],
+                "code": {"coding": [{"system": "http://loinc.org", "code": "2339-0"}]},
+                "subject": {"reference": "Patient/bench-patient"},
+                "effectiveDateTime": "2026-12-01T08:00:00Z",
+                "valueQuantity": quantity(decimal(n % 40, n % 100)),
+                "referenceRange": [{"low": quantity(decimal(3, 90)),
+                                    "high": quantity(decimal(5, 60))}]
+            },
+            "request": {"method": "PUT", "url": format!("Observation/{id}")}
+        }));
+    }
+    json!({"resourceType": "Bundle", "type": "transaction", "entry": entries})
+}
+
 /// CPU time this process has used, in nanoseconds. Postgres runs in a process of its own, so this
 /// is the server's work alone, and it says much less about how busy the machine is than the wall
 /// clock does.
@@ -202,6 +235,7 @@ fn bundle_speed_on_postgres() {
         ("transaction PUT", "transaction", "PUT", "tput"),
         ("transaction POST", "transaction", "POST", "tpost"),
         ("transaction mixed", "transaction", "mixed", "tmix"),
+        ("transaction results", "transaction", "results", "tres"),
         ("batch PUT", "batch", "PUT", "bput"),
     ];
     // `REFHIR_BENCH_ROUNDS` repeats the transactions (not the batch, which is commit-bound), each
@@ -223,18 +257,19 @@ fn bundle_speed_on_postgres() {
         } else {
             "Bundle/transaction"
         };
-        let body = if method == "mixed" {
-            mixed_bundle(&prefix)
-        } else {
-            bundle(kind, method, &prefix)
+        let body = match method {
+            "mixed" => mixed_bundle(&prefix),
+            "results" => results_bundle(&prefix),
+            _ => bundle(kind, method, &prefix),
         };
-        let args = json!({ "resource": body });
+        let sent = body.to_string();
         let before = db.stats();
         let (db2, catalog2, store2) = (db.clone(), catalog.clone(), store.clone());
         let started = Instant::now();
         let cpu_before = cpu_ns();
         let result = runtime
             .block_on(runtime.spawn_blocking(move || {
+                let args = json!({ "resource": serde_json::from_str::<Value>(&sent).unwrap() });
                 commit_operation(store2.as_ref(), &db2, &catalog2, path, &args)
             }))
             .unwrap();
@@ -252,7 +287,7 @@ fn bundle_speed_on_postgres() {
         let after = db.stats();
         let ms = |ns: u64| ns as f64 / 1e6;
         println!(
-            "{label:>17}: {ENTRIES} entries in {:>8.1} ms = {:.3} ms/entry, CPU {:.3} ms/entry \
+            "{label:>19}: {ENTRIES} entries in {:>8.1} ms = {:.3} ms/entry, CPU {:.3} ms/entry \
              (commits {}, persist {:.1} ms, occ-validate {:.1} ms, watermark {:.1} ms)",
             elapsed.as_secs_f64() * 1e3,
             elapsed.as_secs_f64() * 1e3 / ENTRIES as f64,
