@@ -913,7 +913,7 @@ impl TenantAdmin for Recorder {
     }
     fn delete(&self, name: &str, request: DeleteTenant) -> Result<Value, AdminError> {
         Ok(
-            json!({"name": name, "grace": request.grace.map(|grace| grace.as_secs()), "export": request.export}),
+            json!({"name": name, "grace": request.grace.map(|grace| grace.seconds()), "export": request.export}),
         )
     }
     fn restore(&self, name: &str) -> Result<Value, AdminError> {
@@ -932,10 +932,152 @@ impl TenantAdmin for Recorder {
         }));
         Ok(json!({"name": name}))
     }
+    /// An archive of a few pieces, and for `broken`, one that stops half way.
+    fn archive(&self, name: &str) -> Result<WriteArchive, AdminError> {
+        if name == "ghost" {
+            return Err(AdminError::not_found(name));
+        }
+        let broken = name == "broken";
+        Ok(Box::new(move |out: &mut (dyn std::io::Write + Send)| {
+            let bytes = archive_bytes();
+            if broken {
+                out.write_all(&bytes[..bytes.len() / 2])?;
+                return Err(std::io::Error::other("the database is gone"));
+            }
+            out.write_all(&bytes)
+        }))
+    }
+    fn load_archive(
+        &self,
+        name: &str,
+        read_only: Option<bool>,
+        body: &mut (dyn std::io::Read + Send),
+    ) -> Result<Value, AdminError> {
+        if name == "taken" {
+            return Err(AdminError::new(StatusCode::CONFLICT, "taken"));
+        }
+        let mut bytes = Vec::new();
+        body.read_to_end(&mut bytes)
+            .map_err(|err| AdminError::invalid(err.to_string()))?;
+        Ok(
+            json!({"name": name, "read_only": read_only, "bytes": bytes.len(),
+            "whole": bytes == archive_bytes()}),
+        )
+    }
     fn rotate_health_cards(&self, name: &str) -> Result<Value, AdminError> {
         self.rotated.lock().unwrap().push(name.to_string());
         Ok(json!({"tenant": name, "kid": "new", "replaced_kid": "old", "keys": ["new", "old"]}))
     }
+}
+
+/// Larger than what an answer or a request holds at once, and than any limit on a body.
+fn archive_bytes() -> Vec<u8> {
+    let mut noise = 1u32;
+    let noise = (0..5_000_000).map(|_| {
+        noise = noise.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (noise >> 24) as u8
+    });
+    let mut file = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    std::io::Write::write_all(&mut file, &noise.collect::<Vec<u8>>()).unwrap();
+    file.finish().unwrap()
+}
+
+/// An archive goes out and comes in whole, whatever its size, here and through a replica, and one
+/// that stops half way does not look like a whole one.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_archive_goes_through_whole_or_is_seen_to_be_broken() {
+    use std::io::{Read as _, Write as _};
+    let serve = |host: Arc<TenantHost>| async move {
+        host.set_ready();
+        host.set_admin(Arc::new(Recorder::default()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let router = host.router();
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        base
+    };
+    let primary = serve(two_tenants()).await;
+    let replica_host = TenantHost::new(HostConfig {
+        primary_url: Some(primary.clone()),
+        admin_token: Some(ADMIN_TOKEN.into()),
+        ..HostConfig::default()
+    });
+    replica_host.set_role("replica");
+    let replica = serve(replica_host).await;
+    let standby_host = TenantHost::new(HostConfig {
+        admin_token: Some(ADMIN_TOKEN.into()),
+        ..HostConfig::default()
+    });
+    standby_host.set_role("standby");
+    let standby = serve(standby_host).await;
+
+    tokio::task::spawn_blocking(move || {
+        let ask = |base: &str, method: &str, path: &str, token: &str| {
+            ureq::request(method, &format!("{base}/admin/tenants/{path}"))
+                .set("authorization", &format!("Bearer {token}"))
+        };
+        let status = |outcome: Result<ureq::Response, ureq::Error>| match outcome {
+            Ok(response) | Err(ureq::Error::Status(_, response)) => response.status(),
+            Err(err) => panic!("{err}"),
+        };
+        for base in [&primary, &replica] {
+            let response = ask(base, "GET", "a/archive", ADMIN_TOKEN).call().unwrap();
+            assert_eq!(
+                response.header("content-type"),
+                Some("application/vnd.refhir.tenant-archive")
+            );
+            assert_eq!(response.header("content-encoding"), None);
+            let mut bytes = Vec::new();
+            response.into_reader().read_to_end(&mut bytes).unwrap();
+            assert!(bytes == archive_bytes(), "{base}: {} bytes", bytes.len());
+
+            // As it is on the wire: the last chunk, which ends an answer, is what must be missing.
+            for (name, whole) in [("a", true), ("broken", false)] {
+                let address = base.strip_prefix("http://").unwrap();
+                let mut socket = std::net::TcpStream::connect(address).unwrap();
+                write!(
+                    socket,
+                    "GET /admin/tenants/{name}/archive HTTP/1.1\r\nhost: localhost\r\n\
+                     authorization: Bearer {ADMIN_TOKEN}\r\nconnection: close\r\n\r\n"
+                )
+                .unwrap();
+                let mut bytes = Vec::new();
+                // A connection that is cut may say so, or may just end.
+                let _ = socket.read_to_end(&mut bytes);
+                assert!(bytes.starts_with(b"HTTP/1.1 200"), "{base}: {name}");
+                let ended = bytes.ends_with(b"\r\n0\r\n\r\n");
+                assert_eq!(ended, whole, "{base}: {name}, {} bytes", bytes.len());
+            }
+
+            let ghost = ask(base, "GET", "ghost/archive", ADMIN_TOKEN).call();
+            assert_eq!(status(ghost), 404);
+            assert_eq!(status(ask(base, "GET", "a/archive", "wrong").call()), 401);
+
+            let load = ask(base, "POST", "new/archive?read_only=true", ADMIN_TOKEN);
+            let loaded = load.send(&archive_bytes()[..]).unwrap();
+            assert_eq!(loaded.status(), 201);
+            assert_eq!(loaded.header("location"), Some("/admin/tenants/new"));
+            let body: Value = serde_json::from_str(&loaded.into_string().unwrap()).unwrap();
+            assert_eq!(body["whole"], true, "{body}");
+            assert_eq!(body["read_only"], true);
+            let load = ask(base, "POST", "new/archive", ADMIN_TOKEN);
+            let text = load.send(&b"x"[..]).unwrap().into_string().unwrap();
+            let body: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(body["read_only"], Value::Null, "as the archive says");
+
+            // Refused before it is read, and the client, which sends everything first, is told.
+            let taken = ask(base, "POST", "taken/archive", ADMIN_TOKEN);
+            assert_eq!(status(taken.send(&archive_bytes()[..])), 409, "{base}");
+            let odd = ask(base, "POST", "new/archive?readonly=true", ADMIN_TOKEN);
+            assert_eq!(status(odd.send(&b"x"[..])), 400);
+        }
+        assert_eq!(
+            status(ask(&standby, "GET", "a/archive", ADMIN_TOKEN).call()),
+            503
+        );
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
@@ -958,6 +1100,8 @@ async fn the_admin_api_refuses_requests_without_the_admin_token() {
             ("GET", "/admin/tenants", None),
             ("POST", "/admin/tenants", Some(create.clone())),
             ("GET", "/admin/tenants/a", None),
+            ("GET", "/admin/tenants/a/archive", None),
+            ("POST", "/admin/tenants/a/archive", None),
             ("DELETE", "/admin/tenants/a", None),
             ("POST", "/admin/tenants/a/restore", None),
             (

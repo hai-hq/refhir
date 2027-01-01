@@ -3,6 +3,7 @@
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+mod archive;
 mod config;
 mod host;
 mod import;
@@ -120,6 +121,7 @@ fn serve(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     let mut cli_update_as_create = false;
     let mut cli_role: Option<Role> = None;
     let mut cli_primary_url: Option<String> = None;
+    let mut cli_postgres_read: Option<String> = None;
     let mut cli_db_pool: Option<usize> = None;
     let mut cli_tenant: Option<String> = None;
     let mut cli_all_tenants = false;
@@ -249,6 +251,10 @@ fn serve(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
             "--primary-url" => {
                 index += 1;
                 cli_primary_url = Some(required(&args, index, "--primary-url")?);
+            }
+            "--postgres-read" => {
+                index += 1;
+                cli_postgres_read = Some(required(&args, index, "--postgres-read")?);
             }
             "--tenant" => {
                 index += 1;
@@ -387,6 +393,9 @@ fn serve(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     if cli_primary_url.is_some() {
         cfg.primary_url = cli_primary_url;
     }
+    if cli_postgres_read.is_some() {
+        cfg.postgres_read = cli_postgres_read;
+    }
     if cli_db_pool.is_some() {
         cfg.db_pool = cli_db_pool;
     }
@@ -468,6 +477,7 @@ fn serve(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     };
     check_role(&cfg)?;
     check_commit_bus(&cfg)?;
+    check_postgres_read(&cfg)?;
     if cfg.search.backend == refhir_server::SearchBackend::Tantivy {
         tracing::warn!("search.backend = \"tantivy\" is experimental");
     }
@@ -612,6 +622,11 @@ fn serve(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
         import::refuse_unfinished(persistence.as_ref())?;
         let started = std::time::Instant::now();
         let db = Arc::new(Database::open(persistence)?);
+        db.set_transaction_limits(cfg.transaction_limits);
+        if let Some(limit) = cfg.commit_limit(pool_size(&cfg)) {
+            tracing::info!("at most {} commits in progress", limit.max());
+            db.set_commit_limit(limit);
+        }
         let opened = started.elapsed();
         let catalog = match warm {
             // The previous primary may have changed the catalog after the last poll: catch up,
@@ -748,6 +763,27 @@ fn serve(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// A read URL is for a replica on Postgres that hears of commits from the database.
+fn check_postgres_read(cfg: &ResolvedConfig) -> Result<(), Box<dyn std::error::Error>> {
+    if cfg.postgres_read.is_none() {
+        return Ok(());
+    }
+    if cfg.role != Role::Replica || cfg.postgres.is_none() {
+        return Err("--postgres-read is only for a replica with --postgres".into());
+    }
+    if cfg.commit_bus == CommitBusKind::Primary {
+        return Err(
+            "--postgres-read needs commit_bus = \"database\": a commit note can name \
+                    rows that the standby does not have yet"
+                .into(),
+        );
+    }
+    if cfg.tenants.serve_all {
+        return Err("--postgres-read does not work with --all-tenants".into());
+    }
+    Ok(())
+}
+
 /// The commit stream needs Postgres, the cluster secret, and on a replica the primary's address.
 fn check_commit_bus(cfg: &ResolvedConfig) -> Result<(), Box<dyn std::error::Error>> {
     if cfg.commit_bus != CommitBusKind::Primary {
@@ -796,7 +832,11 @@ fn open_stores(
             tenant: cfg.tenant.clone(),
             ..ConnectOptions::default()
         };
-        let persistence = Arc::new(PostgresPersistence::connect_with(url, &options)?);
+        let mut persistence = PostgresPersistence::connect_with(url, &options)?;
+        if let Some(read) = &cfg.postgres_read {
+            persistence = persistence.with_read_url(read, &options)?;
+        }
+        let persistence = Arc::new(persistence);
         (
             persistence.clone(),
             persistence.clone(),
@@ -1046,7 +1086,11 @@ fn start_replica(
     } else {
         // With a notification channel the refresher wakes the moment the writer publishes, so the
         // timer is only a safety net for a missed notice.
-        db.start_refresher(if persistence_notifies {
+        // A notice from the primary can come before the standby replays the commit, so a
+        // replica that reads a standby polls as if it had no notice.
+        db.start_refresher(if cfg.postgres_read.is_some() {
+            cfg.postgres_read_poll
+        } else if persistence_notifies {
             REPLICA_NOTIFIED_REFRESH
         } else {
             REPLICA_REFRESH
@@ -1472,7 +1516,7 @@ fn print_help() {
          [--update-as-create]\n\
          [--oidc-issuer url --oidc-client-id id] [--smart-demo-login]\n\
          [--export-dir path] [--terminology url] [--trace-engine] [--sdc-archiver]\n\
-         [--role primary|standby|replica] [--standby] [--primary-url url] [--db-pool n]\n\
+         [--role primary|standby|replica] [--standby] [--primary-url url] [--postgres-read url] [--db-pool n]\n\
          [--tenant name | --all-tenants [--tenant-path-prefix /t] [--tenant-domain domain]\n\
          [--admin-bind host:port]]\n\
          refhir migrate --status | --dry-run   (schema versions; see refhir migrate --help)\n\

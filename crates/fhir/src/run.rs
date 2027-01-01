@@ -124,6 +124,7 @@ pub fn run(
         }
         return bundle::batch(db, catalog, args);
     }
+    refuse_if_writes_refused(db, path, args)?;
     run_in_transaction(db, path, |tx| dispatch(tx, catalog, path, args))
 }
 
@@ -206,6 +207,9 @@ fn run_in_transaction(
     let started = refhir_persistence::work::snapshot();
     for attempt in 0..=MAX_OCC_FAILURES {
         let mut tx = db.begin();
+        if let Some(limits) = db.transaction_limits() {
+            tx.set_limits(limits);
+        }
         let snapshot_ts = tx.begin_timestamp();
         tracing::debug!(
             target: ENGINE,
@@ -219,7 +223,13 @@ fn run_in_transaction(
         // A definition or code system that could not be read from the store was answered as if it
         // were not there. That is not an answer to give, or to commit a write on: the request
         // fails, as any other failure of the store does.
-        let mut value = match refhir_validate::watching_reads(|| body(&mut tx)) {
+        let ran = refhir_validate::watching_reads(|| body(&mut tx));
+        if let Some(breach) = tx.limit_breach() {
+            return Err(RunError::Fhir(FhirError::Unprocessable(
+                bundle::operation_outcome("too-costly", &breach),
+            )));
+        }
+        let mut value = match ran {
             Ok(Ok(value)) => value,
             Ok(Err(err)) => return Err(RunError::Fhir(err)),
             Err(failure) => return Err(RunError::Fhir(FhirError::Storage(failure))),
@@ -283,10 +293,45 @@ fn run_in_transaction(
                 db.wait_for_ts(conflict.write_ts, OCC_WAIT);
                 continue;
             }
+            // An operation that wrote and that [`writes`] does not know.
+            Err(CommitError::WritesRefused) => return Err(writes_refused()),
             Err(err) => return Err(RunError::Commit(err)),
         }
     }
     unreachable!("OCC retry loop returns on every attempt");
+}
+
+/// Refuses a write before anything of it is looked at, when the database takes none: what is wrong
+/// with the write, or whether what it names is there, is beside the point. The commit refuses
+/// whatever gets past this (see [`Database::refuse_writes`]). A batch answers for each entry.
+pub(crate) fn refuse_if_writes_refused(
+    db: &Database,
+    path: &str,
+    args: &Value,
+) -> Result<(), RunError> {
+    if db.writes_refused() && writes(path, args) {
+        return Err(writes_refused());
+    }
+    Ok(())
+}
+
+fn writes_refused() -> RunError {
+    RunError::Fhir(FhirError::Forbidden(
+        refhir_database::WRITES_REFUSED.to_string(),
+    ))
+}
+
+/// Whether the operation at `path` is one that writes. A batch is not: its entries are, or are not.
+fn writes(path: &str, args: &Value) -> bool {
+    match path {
+        "Bundle/batch" => false,
+        "Bundle/transaction" => bundle_writes(args).next().is_some(),
+        _ => {
+            let op = path.split_once('/').map_or("", |(_, op)| op);
+            WRITES.contains(&op)
+                || matches!(op, "$install" | "$submit" | "$meta-add" | "$meta-delete")
+        }
+    }
 }
 
 fn log_work(
@@ -312,6 +357,11 @@ fn log_work(
         index_rows_written = work.index_rows_written,
         read_intervals = work.read_intervals,
         keys_checked = work.keys_checked,
+        enter_wait_ns = work.enter_wait_ns,
+        check_ns = work.check_ns,
+        precheck_ns = work.precheck_ns,
+        persist_ns = work.persist_ns,
+        publish_wait_ns = work.publish_wait_ns,
         pages_read = work.pages_read,
         pages_written = work.pages_written,
         "work"
@@ -409,8 +459,21 @@ pub(crate) fn left_to_primary(path: &str, args: &Value) -> bool {
             .iter()
             .any(|name| given.get(name).is_some_and(|value| !value.is_null()))
     };
+    let mut writes = bundle_writes(args);
+    match path {
+        "Bundle/batch" => writes.next().is_some(),
+        "Bundle/transaction" => writes.any(conditional),
+        _ => {
+            let op = path.split_once('/').map_or("", |(_, op)| op);
+            WRITES.contains(&op) && conditional(args)
+        }
+    }
+}
+
+/// The `request` of each entry of a Bundle that is not a read.
+fn bundle_writes(args: &Value) -> impl Iterator<Item = &Value> {
     let bundle = args.get("resource").unwrap_or(args);
-    let mut writes = bundle
+    bundle
         .get("entry")
         .and_then(Value::as_array)
         .into_iter()
@@ -425,15 +488,7 @@ pub(crate) fn left_to_primary(path: &str, args: &Value) -> bool {
                         .iter()
                         .any(|read| method.eq_ignore_ascii_case(read))
                 })
-        });
-    match path {
-        "Bundle/batch" => writes.next().is_some(),
-        "Bundle/transaction" => writes.any(conditional),
-        _ => {
-            let op = path.split_once('/').map_or("", |(_, op)| op);
-            WRITES.contains(&op) && conditional(args)
-        }
-    }
+        })
 }
 
 /// The status the operation set so far, left in place for the route.

@@ -199,10 +199,28 @@ pub(crate) async fn healthz(
         body["log_reads"] = json!(stats.log_reads);
         body["time_ns"] = json!({
             "validate": stats.validate_ns,
+            "enter_wait": stats.enter_wait_ns,
+            "check": stats.check_ns,
+            "precheck": stats.precheck_ns,
             "persist": stats.persist_ns,
             "publish_wait": stats.publish_wait_ns,
             "watermark": stats.watermark_ns,
         });
+        body["cache"] = json!({
+            "hits": stats.cache_hits,
+            "misses": stats.cache_misses,
+        });
+        body["group_commit"] = json!({
+            "writes": stats.group_writes,
+            "commits": stats.group_commits,
+        });
+        if let Some(limit) = app.db.commit_limit() {
+            body["commit_limit"] = json!({
+                "max": limit.max(),
+                "in_progress": limit.in_progress(),
+                "refused": limit.refused(),
+            });
+        }
         if let Some(delivery) = app.delivery_health.report() {
             body["subscriptions"] = delivery;
         }

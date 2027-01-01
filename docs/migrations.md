@@ -144,3 +144,5 @@ other tenants wrote. Ids that a tenant got before the upgrade no longer work as 
 Its version 16 is `token_systems`, which does for each tenant what version 11 does above, for
 the types that the tenant has a resource of. A shared parameter gets a pending row of the tenant's own
 until its backfill is done, as in version 11.
+Its version 17 is `tenant_phase`, which adds an empty column to the table of tenants. It says whether a
+tenant is being loaded from an [archive](tenant-archive.md) or removed. It takes no time.

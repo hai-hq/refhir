@@ -47,13 +47,22 @@ impl Default for Limits {
     }
 }
 
+/// Documents of a batch while nothing is served. A small batch is for the writers it runs beside,
+/// whose commits it can conflict with; alone, it only makes more commits. This is what the build of
+/// text rows holds at the same start.
+const ALONE_BATCH: usize = 64;
+
 /// Runs every unfinished backfill, and publishes the parameters that became ready.
 pub fn run_backfills(
     store: &dyn ConformanceStore,
     db: &Database,
     catalog: &RwLock<Catalog>,
 ) -> Result<(), FhirError> {
-    run_backfills_within(store, db, catalog, Limits::default())
+    let mut limits = Limits::default();
+    if catalog.read().expect("catalog").rebuild_in_place() {
+        limits.batch = ALONE_BATCH;
+    }
+    run_backfills_within(store, db, catalog, limits)
 }
 
 /// [`run_backfills`] within the given limits.
@@ -616,6 +625,7 @@ fn try_index_documents(
 ) -> Result<(), CommitError> {
     let invalid = |err: &dyn std::fmt::Display| CommitError::Invalid(err.to_string());
     let mut tx = db.begin();
+    tx.skip_cache();
     let guard = catalog.read().expect("catalog");
     let model = guard.get(type_name).map_err(|err| invalid(&err))?;
     let tablet = model.tablet();

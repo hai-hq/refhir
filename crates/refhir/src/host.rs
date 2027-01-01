@@ -13,6 +13,8 @@
 //! grace period is over has its rows removed. The admin API ([`TenantAdmin`]) changes the registry
 //! and then does the same at once, so a tenant it creates is served when the call returns.
 
+mod archive;
+
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -25,12 +27,13 @@ use refhir_database::Database;
 use refhir_fhir::{Catalog, CatalogClock};
 use refhir_persistence::{AuthStore, ConformanceStore, Lease, Persistence};
 use refhir_postgres::{
-    Created, PostgresPersistence, SharedConnections, SharedOptions, StorageUsage, Tenant,
+    Created, Keep, Phase, PostgresPersistence, SharedConnections, SharedOptions, StorageUsage,
+    Tenant,
 };
 use refhir_server::tenancy::{
-    tenant_secret, validate_public_url, AdminError, CreateTenant, DeleteTenant, DiskBytes,
+    tenant_secret, validate_public_url, AdminError, CreateTenant, DeleteTenant, DiskBytes, Grace,
     HealthCardsSettings, HostConfig, Routing, StoredBytes, TenantAdmin, TenantHost, TenantLimits,
-    TenantSettings, TenantState, UpdateTenant,
+    TenantSettings, TenantState, UpdateTenant, WriteArchive,
 };
 use refhir_server::TenantApp;
 use serde_json::{json, Value};
@@ -202,6 +205,8 @@ pub(crate) struct Manager {
     follower: Option<Arc<refhir_server::CommitFollower>>,
     /// The limit on requests in flight, which every tenant's server shares.
     request_limit: Option<refhir_server::RequestLimit>,
+    /// The limit on commits in progress, which every tenant's database shares.
+    commit_limit: Option<Arc<refhir_database::CommitLimit>>,
 }
 
 /// Runs the process: serves `listener` (and the admin listener, if any) until told to stop.
@@ -316,6 +321,7 @@ pub(crate) fn run(
         host.set_commit_stream_status(move || follower.status());
     }
     let request_limit = cfg.request_limit(pool_size);
+    let commit_limit = cfg.commit_limit(pool_size);
     match &request_limit {
         Some(limit) => tracing::info!(
             "at most {} requests in flight, for every tenant, {} of them kept for writes",
@@ -343,6 +349,7 @@ pub(crate) fn run(
         stream: stream.clone(),
         follower,
         request_limit,
+        commit_limit,
         cfg,
     });
     host.set_admin(manager.clone());
@@ -586,7 +593,8 @@ impl Manager {
         }
         for (name, tenant) in listed {
             if tenant.is_deleted() {
-                if self.host.state(&name).is_none() {
+                // One that is being loaded is not here yet, so it has no state to answer from.
+                if tenant.phase != Some(Phase::Loading) && self.host.state(&name).is_none() {
                     self.host
                         .set(&name, TenantState::Deleted, TenantLimits::default());
                 }
@@ -674,6 +682,7 @@ impl Manager {
             self.reopen(name);
             return;
         }
+        opened.app.set_read_only(settings.read_only);
         opened.app.set_public_url(self.address(name, &settings));
         opened.app.set_smart_trust(settings.smart_trust.clone());
         self.warn_of_cards_address(name, &settings);
@@ -842,6 +851,13 @@ impl Manager {
                     }
                 }
                 self.forget_failures(name);
+                // Only now, so that whoever asks for a tenant that was loaded from an archive is
+                // told it is active when it is.
+                if tenant.phase == Some(Phase::Loading) && self.cfg.role != Role::Replica {
+                    if let Err(err) = self.shared.load_opened(tenant) {
+                        tracing::warn!("tenant `{name}` is open and still says `loading`: {err}");
+                    }
+                }
                 // A storage limit holds from the first request, not from the first measurement.
                 if measure {
                     self.measure_tenant_storage(name, &opened);
@@ -1005,6 +1021,10 @@ impl Manager {
             }
             crate::import::refuse_unfinished(as_persistence.as_ref())?;
             let db = Arc::new(Database::open(as_persistence).map_err(|err| err.to_string())?);
+            if let Some(limit) = &self.commit_limit {
+                db.set_commit_limit(limit.clone());
+            }
+            db.set_transaction_limits(self.cfg.transaction_limits);
             let catalog = Arc::new(RwLock::new(
                 Catalog::open(store.as_ref()).map_err(|err| err.to_string())?,
             ));
@@ -1163,6 +1183,7 @@ impl Manager {
             stream.attach(Some(name.to_string()), &db);
         }
         let app = refhir_server::tenant_app(db.clone(), catalog.clone(), store, config);
+        app.set_read_only(settings.read_only);
         Ok(Some(Opened {
             persistence,
             db,
@@ -1299,25 +1320,82 @@ impl Manager {
             }
         };
         for name in due {
-            self.purge(&name);
+            let _ = self.purge(&name, Purge::Due);
         }
     }
 
-    fn purge(&self, name: &str) -> Option<u64> {
-        self.stop(name, TenantState::Deleted);
-        let files = |name: &str, recorded: u64| {
-            use crate::config::RemovedFiles::{Kept, Removed};
-            match crate::config::remove_tenant_files(self.cfg.objects.as_ref(), name, recorded) {
-                Ok(Removed(0)) => {}
-                Ok(Removed(files)) => {
-                    tracing::info!("removed deleted tenant {name}: {files} files in the store");
-                }
-                Ok(Kept(why)) => tracing::warn!("{why}"),
-                Err(err) => return Err(refhir_persistence::PersistError::Definite(err)),
-            }
-            Ok(())
+    /// Changes how long a tenant that is closed already is kept, or with no time left removes it
+    /// now. What cannot be done leaves it as it was.
+    fn change_closed(&self, name: &str, grace: Grace) -> Result<Value, AdminError> {
+        if grace.is_zero() {
+            let tenant = self
+                .shared
+                .get_tenant(name)
+                .map_err(Self::admin_error)?
+                .ok_or_else(|| AdminError::not_found(name))?;
+            let mut body = self.describe(&tenant);
+            let rows = self.purge(name, Purge::Closed).map_err(Self::admin_error)?;
+            body["status"] = json!("removed");
+            body["removed_rows"] = json!(rows);
+            return Ok(body);
+        }
+        let tenant = self
+            .shared
+            .keep_deleted_tenant(name, keep(grace))
+            .map_err(Self::admin_error)?
+            .ok_or_else(|| AdminError::not_found(name))?;
+        tracing::info!(
+            tenant = name,
+            remote = refhir_server::tenancy::admin_peer().map(|ip| ip.to_string()),
+            "closed tenant is kept until {}",
+            tenant.purge_after.as_deref().unwrap_or("told otherwise")
+        );
+        Ok(self.describe(&tenant))
+    }
+
+    /// The refusal of a name that a tenant which is not served still has.
+    fn name_is_kept(tenant: &Tenant) -> AdminError {
+        let name = &tenant.name;
+        let why = match (tenant.phase, &tenant.purge_after) {
+            (Some(Phase::Loading), _) => "is being loaded from an archive".to_string(),
+            (Some(Phase::Removing), _) => "is being removed: ask again when it is gone".to_string(),
+            (None, Some(day)) => format!(
+                "is deleted and waits to be removed: restore it, or create it again after {day}"
+            ),
+            (None, None) => format!(
+                "is deleted, and its rows are kept: restore it, or remove it with \
+                 DELETE /admin/tenants/{name}?grace=0"
+            ),
         };
-        match self.shared.purge_tenant(name, &files) {
+        AdminError::new(StatusCode::CONFLICT, format!("tenant `{name}` {why}"))
+    }
+
+    /// Removes what tenant `name`, which is being removed, keeps in the object store.
+    fn remove_files(
+        &self,
+        name: &str,
+        recorded: u64,
+    ) -> Result<(), refhir_persistence::PersistError> {
+        use crate::config::RemovedFiles::{Kept, Removed};
+        match crate::config::remove_tenant_files(self.cfg.objects.as_ref(), name, recorded) {
+            Ok(Removed(0)) => {}
+            Ok(Removed(files)) => {
+                tracing::info!("removed deleted tenant {name}: {files} files in the store");
+            }
+            Ok(Kept(why)) => tracing::warn!("{why}"),
+            Err(err) => return Err(refhir_persistence::PersistError::Definite(err)),
+        }
+        Ok(())
+    }
+
+    fn purge(&self, name: &str, which: Purge) -> Result<u64, refhir_persistence::PersistError> {
+        self.stop(name, TenantState::Deleted);
+        let files = |name: &str, recorded: u64| self.remove_files(name, recorded);
+        let removed = match which {
+            Purge::Due => self.shared.purge_tenant(name, &files),
+            Purge::Closed => self.shared.remove_deleted_tenant(name, &files),
+        };
+        match removed {
             Ok(rows) => {
                 tracing::info!("removed deleted tenant {name}: {rows} rows");
                 let index = self
@@ -1332,11 +1410,11 @@ impl Manager {
                 }
                 self.host.remove(name);
                 self.entries.lock().expect("entries").remove(name);
-                Some(rows)
+                Ok(rows)
             }
             Err(err) => {
                 tracing::warn!("deleted tenant `{name}` not removed yet: {err}");
-                None
+                Err(err)
             }
         }
     }
@@ -1425,7 +1503,7 @@ impl Manager {
             "name": tenant.name,
             "id": tenant.id,
             "created_at": tenant.created_at,
-            "status": if tenant.is_deleted() { "deleted" } else { "active" },
+            "status": tenant.status(),
             "settings": tenant.settings,
             "primary_running": tenant.primary_running,
             // The address in effect: the tenant's own (`settings.public_url`), or the template's.
@@ -1478,7 +1556,7 @@ impl Manager {
         let text = err.to_string();
         if text.contains("is not a tenant name") {
             AdminError::invalid(text)
-        } else if text.contains("is past its grace period") {
+        } else if refhir_postgres::is_busy(&err) {
             AdminError::new(StatusCode::CONFLICT, text)
         } else {
             AdminError::internal(text)
@@ -1519,6 +1597,24 @@ impl Manager {
                 json!({"error": err.to_string()})
             }
         })
+    }
+}
+
+const SMART_NEEDS_LOGIN: &str = "SMART needs the process to sign users in: configure [smart.oidc] \
+                                 (or demo login for testing) and start it again";
+
+/// Which closed tenants [`Manager::purge`] takes: one whose day has come, or any.
+#[derive(Clone, Copy)]
+enum Purge {
+    Due,
+    Closed,
+}
+
+/// `grace` as the registry takes it.
+fn keep(grace: Grace) -> Keep {
+    match grace {
+        Grace::For(length) => Keep::Seconds(length.as_secs()),
+        Grace::NoEnd => Keep::UntilTold,
     }
 }
 
@@ -1618,12 +1714,10 @@ impl TenantAdmin for Manager {
             limits: request.limits,
             public_url,
             smart_trust: request.smart_trust,
+            read_only: request.read_only,
         };
         if settings.smart && !self.login {
-            return Err(AdminError::invalid(
-                "SMART needs the process to sign users in: configure [smart.oidc] (or demo login \
-                 for testing) and start it again",
-            ));
+            return Err(AdminError::invalid(SMART_NEEDS_LOGIN));
         }
         if let Some(refusal) = crate::open_tenant_refusal(&self.cfg, settings.smart) {
             return Err(AdminError::invalid(refusal));
@@ -1643,14 +1737,7 @@ impl TenantAdmin for Manager {
             Created::New(tenant) => (tenant, true),
             Created::Existing(tenant) => {
                 if tenant.is_deleted() {
-                    return Err(AdminError::new(
-                        StatusCode::CONFLICT,
-                        format!(
-                            "tenant `{name}` is deleted and waits to be removed: restore it, or \
-                             create it again after {}",
-                            tenant.purge_after.clone().unwrap_or_default()
-                        ),
-                    ));
+                    return Err(Self::name_is_kept(&tenant));
                 }
                 if Self::settings_of(&tenant) != settings {
                     return Err(AdminError::new(
@@ -1699,6 +1786,19 @@ impl TenantAdmin for Manager {
         Ok((body, created))
     }
 
+    fn archive(&self, name: &str) -> Result<WriteArchive, AdminError> {
+        self.archive_tenant(name)
+    }
+
+    fn load_archive(
+        &self,
+        name: &str,
+        read_only: Option<bool>,
+        body: &mut (dyn std::io::Read + Send),
+    ) -> Result<Value, AdminError> {
+        self.load_tenant(name, read_only, body)
+    }
+
     fn list(&self) -> Result<Vec<Value>, AdminError> {
         let tenants = self.shared.list_tenants().map_err(Self::admin_error)?;
         Ok(tenants.iter().map(|tenant| self.describe(tenant)).collect())
@@ -1738,10 +1838,19 @@ impl TenantAdmin for Manager {
             .get_tenant(name)
             .map_err(Self::admin_error)?
             .ok_or_else(|| AdminError::not_found(name))?;
-        if tenant.is_deleted() {
-            return Ok(self.describe(&tenant));
+        if tenant.phase == Some(Phase::Loading) && tenant.primary_running {
+            return Err(Self::name_is_kept(&tenant));
         }
-        let grace = request.grace.unwrap_or(self.cfg.tenants.delete_grace);
+        if tenant.is_deleted() {
+            return match request.grace {
+                // Asking twice is safe: it keeps the day it was given.
+                None => Ok(self.describe(&tenant)),
+                Some(grace) => self.change_closed(name, grace),
+            };
+        }
+        let grace = request
+            .grace
+            .unwrap_or(Grace::For(self.cfg.tenants.delete_grace));
         let export = request.export.unwrap_or(self.cfg.tenants.export_on_delete);
         let this = self.arc();
         // No new requests from here on; those being answered finish against the open tenant.
@@ -1785,7 +1894,7 @@ impl TenantAdmin for Manager {
         }
         let deleted = self
             .shared
-            .delete_tenant(name, grace.as_secs())
+            .delete_tenant(name, keep(grace))
             .map_err(Self::admin_error)?
             .ok_or_else(|| AdminError::not_found(name))?;
         // Before it stops, which writes out its audit trail.
@@ -1793,7 +1902,7 @@ impl TenantAdmin for Manager {
             name,
             "tenant-delete",
             "D",
-            &json!({"tenant": name, "export": export, "grace_seconds": grace.as_secs()}),
+            &json!({"tenant": name, "export": export, "grace_seconds": grace.seconds()}),
         );
         this.stop(name, TenantState::Deleted);
         let mut body = self.describe(&deleted);
@@ -1811,7 +1920,8 @@ impl TenantAdmin for Manager {
             body["hook"] = hook;
         }
         if grace.is_zero() {
-            if let Some(rows) = this.purge(name) {
+            // One that cannot be removed now is closed, and is tried again in a while.
+            if let Ok(rows) = this.purge(name, Purge::Due) {
                 body["status"] = json!("removed");
                 body["removed_rows"] = json!(rows);
             }
@@ -2114,6 +2224,20 @@ impl Manager {
                     }),
                 ));
                 raw["limits"] = serde_json::to_value(&limits).expect("settings json");
+            }
+        }
+        if let Some(read_only) = request.read_only.filter(|to| *to != current.read_only) {
+            changes.push((
+                "read-only",
+                json!({
+                    "tenant": name,
+                    "read_only": {"from": current.read_only, "to": read_only},
+                }),
+            ));
+            if read_only {
+                raw["read_only"] = json!(true);
+            } else if let Some(members) = raw.as_object_mut() {
+                members.remove("read_only");
             }
         }
         if let Some(packages) = &request.packages {

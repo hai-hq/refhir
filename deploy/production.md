@@ -370,6 +370,13 @@ the kernel stops the process.
   A read is a `GET`, `HEAD`, or `OPTIONS` request, or a `POST` to `_search`. When slow searches
   fill every place that reads may take, a write still gets a place. A limit below 4 keeps no place
   for writes.
+- **Writes in progress.** The server runs at most `max_commits_in_progress` writes at once
+  (`[server]`, or `REFHIR_MAX_COMMITS_IN_PROGRESS`). The default is 32 for each database
+  connection: 256 with the default `db_pool` of 8. The limit is a backstop: with the default
+  `max_requests_in_flight`, the request limit is reached first. Above the limit, a write gets `503`,
+  `Retry-After: 1`, and an `OperationOutcome` (`transient`) before it waits for the committer.
+  Reads are not limited by it. `0` turns the limit off. `/healthz?verbose=1` shows the limit,
+  the writes in progress, and the writes refused, under `commit_limit`.
 - **Monitoring is outside the limit.** `/livez`, `/readyz`, and `/healthz` always answer, so a
   balancer does not take a busy server out of service. The tenant host's admin API is outside it too.
 - **Sockets.** A `/sync` or `$websocket` connection counts only until its upgrade is answered. An

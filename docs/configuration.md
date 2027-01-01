@@ -30,6 +30,8 @@ Other users of the same machine can see command-line flags in the process list. 
 
 `[server].max_requests_in_flight` (or `REFHIR_MAX_REQUESTS_IN_FLIGHT`, and it has no CLI flag) is the most requests the server answers at once. By default, it is 8 for each database connection: 64 with the default pool of 8. Above the limit, the server answers `503` at once, with `Retry-After: 1` and an `OperationOutcome` (`transient`). Reads may not take the last quarter of the places, so a write finds a place when searches fill the rest. `0` turns the limit off. The probes are outside the limit. A host that serves every tenant (`--all-tenants`) has one limit for all its tenants. See [Overload](../deploy/production.md#overload).
 
+`[server].max_commits_in_progress` (or `REFHIR_MAX_COMMITS_IN_PROGRESS`) is the most writes in progress at once. By default, it is 32 for each database connection: 256 with the default pool of 8. Above the limit, a write gets `503` at once, with `Retry-After: 1`. `0` turns the limit off. See [Overload](../deploy/production.md#overload).
+
 `[server].max_assumptions` (or `REFHIR_MAX_ASSUMPTIONS`, and it has no CLI flag) is the most [assumptions](fhir-api.md#writes-that-rest-on-what-a-query-returned-assumptions) one write may carry, over REST or `/sync`. Each is a search the write runs when it commits. It is 16 by default. The server refuses a write that carries more with `400`, before any runs. `0` refuses every write that carries one.
 
 `[server].max_request_bytes` (or `REFHIR_MAX_REQUEST_BYTES`, and it has no CLI flag) is the largest request the server takes, in bytes: a REST request's body, or one `/sync` message. It is 33554432 (32 MiB) by default, room for a 10 MB file sent as a `Binary` in JSON. The server refuses a larger request with `413` and an `OperationOutcome` (`too-costly`). A `/sync` message more than twice as large closes the socket (close code 1009). A replica holds a request to the same limit before it sends it to the primary. A host that serves every tenant (`--all-tenants`) applies it to each tenant. A `/sync` client must read messages as large as the limit for a reply that carries a large `Binary`.
@@ -146,6 +148,21 @@ delivery guarantees, see [Subscriptions](fhir-api.md#subscriptions).
 The notifications that come after a failed one wait for it, so a high value delays the
 Subscription that fails. Other Subscriptions do not wait.
 
+## Transaction limits (`[transaction]`)
+
+Each FHIR request runs in one transaction. A transaction `Bundle` is one transaction, and each entry of a `batch` is one. These limits stop one request from reading or writing without end. `refhir import` has no limits: it writes in batches of its own.
+
+| Setting | Environment variable | Default | What it limits |
+| --- | --- | --- | --- |
+| `max_rows_read` | `REFHIR_TRANSACTION_MAX_ROWS_READ` | `100000` | Index rows and documents read from storage. |
+| `max_bytes_read` | `REFHIR_TRANSACTION_MAX_BYTES_READ` | `67108864` (64 MiB) | Bytes of resource JSON read from storage. |
+| `max_read_ranges` | `REFHIR_TRANSACTION_MAX_READ_RANGES` | `16384` | Index ranges that the request read, after the server merges ranges that touch. |
+| `max_writes` | `REFHIR_TRANSACTION_MAX_WRITES` | `10000` | Resources that the request creates, updates, or deletes. |
+
+`0` turns a limit off. A request that goes over a limit stops at once and gets `422` with an `OperationOutcome`. The issue code is `too-costly`, and the diagnostics name the limit. To get a large result, page the search with `_count`, or split a large `Bundle`.
+
+The first count of a whole resource type does not count against `max_rows_read`. The server reads it from storage once, and then keeps it in memory.
+
 ## Search (`[search]`)
 
 | Setting | Default | Meaning |
@@ -233,6 +250,7 @@ Installing the same version again, or a version older than the one the server ho
 | `--role primary\|standby\|replica` | What this process does next to others on one database (or `REFHIR_ROLE`). Default `primary`. See [Several processes](clustering.md#several-processes-on-one-database) |
 | `--standby` | Same as `--role standby` |
 | `--primary-url url` | Where a replica sends writes (or `REFHIR_PRIMARY_URL`) |
+| `--postgres-read url` | A Postgres hot standby that a replica reads from (or `REFHIR_POSTGRES_READ_URL`) |
 | `--db-pool n` | Most Postgres connections (default 8). On SQLite, the read connections next to its one writer (default: the CPU count, at least 4 and at most 16). Or `REFHIR_DB_POOL` |
 | `REFHIR_DB_CHECKOUT_TIMEOUT` | The most seconds a request waits for a free database connection (default 5, `0` for no limit). After that, the request gets `503` with `Retry-After: 1`. The SQLite writer always waits |
 | `REFHIR_DB_STATEMENT_TIMEOUT` | The most seconds one statement runs on a Postgres pool connection (default 300, `0` for no limit). A package install and a migration have no limit |
@@ -350,7 +368,7 @@ Read when the process is started with `--all-tenants`. See
 | `allow_row_security_bypass` | `false` | Let an all-tenants host run as a superuser or `BYPASSRLS` role, which row-level security does not bind (`REFHIR_ALLOW_ROW_SECURITY_BYPASS`) |
 | `connections_per_tenant` | half of `--db-pool` | Pool connections one tenant may hold at once |
 | `warm_up` | `true` | A primary makes what a new tenant starts from when it starts (see [How long a new tenant takes](clustering.md#how-long-a-new-tenant-takes)). `REFHIR_TENANTS_WARM_UP=0` turns it off |
-| `delete_grace` | `"7d"` | How long a deleted tenant's rows are kept (`30s`, `15m`, `24h`, or `7d`) |
+| `delete_grace` | `"7d"` | How long a deleted tenant's rows are kept (`30s`, `15m`, `24h`, or `7d`), when the request to delete it does not say. To keep the rows of one until you say otherwise, [send `grace=none`](clustering.md#deleting-a-tenant) |
 | `export_on_delete` | `true` | Write a tenant's resources out before it is deleted |
 | `delete_hook` | none | A URL sent a `POST` when a tenant is deleted |
 | `storage_check_interval` | `"5m"` | How often each tenant's storage (`storage_bytes`) is measured |

@@ -67,6 +67,11 @@ bind = "0.0.0.0:8080"
 # its upgrade is answered. A tenant host has one limit for every tenant.
 # REFHIR_MAX_REQUESTS_IN_FLIGHT.
 # max_requests_in_flight = 64
+# The most writes in progress at once. Above it, a write gets 503 at once, with Retry-After: 1.
+# The default is 32 for each database connection: 256 with the default pool of 8. It keeps writes
+# that wait for the committer from holding memory without end. 0 turns the limit off. A tenant
+# host has one limit for every tenant. REFHIR_MAX_COMMITS_IN_PROGRESS.
+# max_commits_in_progress = 256
 
 [database]
 kind = "sqlite" # sqlite | memory | postgres
@@ -226,6 +231,15 @@ approval = true
 # birthDate = "remove"
 # [deidentify.types.Observation]
 # free_text = "keep"
+
+[transaction]
+# The most one FHIR request may read and write. Past a limit, the request gets 422 with an
+# OperationOutcome (`too-costly`). 0 turns a limit off. refhir import has no limits.
+# REFHIR_TRANSACTION_MAX_ROWS_READ, _MAX_BYTES_READ, _MAX_READ_RANGES, _MAX_WRITES.
+# max_rows_read = 100000
+# max_bytes_read = 67108864
+# max_read_ranges = 16384
+# max_writes = 10000
 
 [search]
 # Word and trigram rows for _text and :contains. See docs/configuration.md.
