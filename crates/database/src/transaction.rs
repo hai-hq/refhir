@@ -197,6 +197,16 @@ impl Transaction {
         PersistError::Definite(message)
     }
 
+    /// Past the read-range limit, merges the read set, so the limit counts merged ranges.
+    fn record_read(&mut self, index: IndexId, interval: Interval) {
+        self.reads.record(index, interval);
+        if let Some(limits) = self.limits {
+            if self.reads.interval_count() > limits.max_read_ranges {
+                self.reads.settle();
+            }
+        }
+    }
+
     /// Counts a read from storage against the limits.
     fn charge(&self, rows: usize, bytes: usize) -> Result<(), PersistError> {
         let Some(limits) = self.limits else {
@@ -298,7 +308,7 @@ impl Transaction {
         &mut self,
         index: &IndexId,
     ) -> Result<Vec<(String, Vec<u8>)>, PersistError> {
-        self.reads.record(index.clone(), Interval::all());
+        self.record_read(index.clone(), Interval::all());
         let rows = self
             .reader
             .index_scan(index, self.begin_ts, &Interval::all(), Order::Asc)?;
@@ -331,8 +341,7 @@ impl Transaction {
         id: &str,
         by_id: &IndexId,
     ) -> Result<Option<Stored>, PersistError> {
-        self.reads
-            .record(by_id.clone(), Interval::point(exact_key(id)));
+        self.record_read(by_id.clone(), Interval::point(exact_key(id)));
         let map_key = (tablet.clone(), id.to_string());
         let index_only = self
             .writes
@@ -428,7 +437,7 @@ impl Transaction {
         interval: Interval,
     ) -> Result<Vec<ScannedText>, PersistError> {
         self.require_indexed()?;
-        self.reads.record(index.clone(), interval.clone());
+        self.record_read(index.clone(), interval.clone());
         let scanned = self
             .reader
             .index_scan(index, self.begin_ts, &interval, Order::Asc)?;
@@ -491,7 +500,7 @@ impl Transaction {
     ) -> Result<Vec<Vec<ScannedText>>, PersistError> {
         self.require_indexed()?;
         for interval in intervals {
-            self.reads.record(index.clone(), interval.clone());
+            self.record_read(index.clone(), interval.clone());
         }
         let scanned = self
             .reader
@@ -538,7 +547,7 @@ impl Transaction {
         interval: Interval,
     ) -> Result<Vec<ScannedEntry>, PersistError> {
         self.require_indexed()?;
-        self.reads.record(index.clone(), interval.clone());
+        self.record_read(index.clone(), interval.clone());
         let scanned =
             self.reader
                 .index_scan_ids(index, self.begin_ts, &interval, Order::Asc, None)?;
@@ -568,7 +577,7 @@ impl Transaction {
             rows.truncate(wanted);
             return Ok((rows, more));
         }
-        self.reads.record(index.clone(), interval.clone());
+        self.record_read(index.clone(), interval.clone());
         // One more than wanted shows whether there is more. A document with several keys in the
         // range is several entries but one row, so if the entries run out before the rows do, ask
         // for twice as many.
@@ -624,7 +633,7 @@ impl Transaction {
             .collect();
         let mut rows = self.merge_scanned(index, &interval, persisted, |json| Some(json.clone()));
         if rows.len() > wanted || exhausted {
-            self.reads.record(index.clone(), interval);
+            self.record_read(index.clone(), interval);
             let more = rows.len() > wanted;
             rows.truncate(wanted);
             return Ok(Some((rows, more, total)));
@@ -741,8 +750,7 @@ impl Transaction {
         id: &str,
         by_id: &IndexId,
     ) -> Result<Vec<Revision>, PersistError> {
-        self.reads
-            .record(by_id.clone(), Interval::point(exact_key(id)));
+        self.record_read(by_id.clone(), Interval::point(exact_key(id)));
         let entries = self.reader.document_history(
             &DocumentId::new(tablet.clone(), id.as_bytes()),
             self.begin_ts,
@@ -763,8 +771,7 @@ impl Transaction {
         offset: usize,
         limit: usize,
     ) -> Result<Vec<Revision>, PersistError> {
-        self.reads
-            .record(by_id.clone(), Interval::point(exact_key(id)));
+        self.record_read(by_id.clone(), Interval::point(exact_key(id)));
         let entries = self.reader.document_history_page(
             &DocumentId::new(tablet.clone(), id.as_bytes()),
             self.begin_ts,
@@ -824,7 +831,7 @@ impl Transaction {
     }
 
     pub fn record_span(&mut self, index: IndexId, interval: Interval) {
-        self.reads.record(index, interval);
+        self.record_read(index, interval);
     }
 
     /// A historical row does not change, so this does not record a read.
@@ -1043,8 +1050,7 @@ impl Transaction {
 
     fn record_keys(&mut self, keys: &[(IndexId, Vec<u8>)]) {
         for (index, key) in keys {
-            self.reads
-                .record(index.clone(), Interval::point(key.clone()));
+            self.record_read(index.clone(), Interval::point(key.clone()));
         }
     }
 }

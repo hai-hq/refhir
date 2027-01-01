@@ -2109,10 +2109,14 @@ mod tests {
 
         let mut tx = db.begin();
         tx.set_limits(TransactionLimits {
-            max_read_ranges: 1,
+            max_read_ranges: 2,
             ..TransactionLimits::default()
         });
-        tx.get(&tablet(), "a", &by_id()).unwrap();
+        for _ in 0..3 {
+            tx.get(&tablet(), "a", &by_id()).unwrap();
+        }
+        tx.get(&tablet(), "b", &by_id()).unwrap();
+        assert!(tx.limit_breach().is_none(), "the same range counts once");
         assert!(tx.get(&tablet(), "c", &by_id()).is_err());
         assert!(tx.limit_breach().unwrap().contains("index ranges"));
     }
