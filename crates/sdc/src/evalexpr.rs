@@ -6,7 +6,7 @@ use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
 use refhir_cql::{run, DataSource};
-use refhir_fhirpath::{evaluate_from, parse, EmptyHost, Error, Host, Value};
+use refhir_fhirpath::{evaluate_from, number_of_decimal, parse, EmptyHost, Error, Host, Value};
 use serde_json::{json, Value as Json};
 
 use crate::chart::Chart;
@@ -130,7 +130,7 @@ pub fn value_json(value: &Value) -> Json {
     match value {
         Value::Boolean { value, .. } => json!(value),
         Value::Integer(value) => json!(value),
-        Value::Decimal { value, .. } => json!(value.to_string().parse::<f64>().unwrap_or(0.0)),
+        Value::Decimal { value, scale } => Json::Number(number_of_decimal(*value, *scale)),
         Value::String(value) => json!(value),
         Value::Date(_) | Value::DateTime(_) | Value::Time(_) => {
             json!(value
@@ -138,8 +138,8 @@ pub fn value_json(value: &Value) -> Json {
                 .trim_start_matches('@')
                 .trim_start_matches('T'))
         }
-        Value::Quantity { value, unit, .. } => json!({
-            "value": value.to_string().parse::<f64>().unwrap_or(0.0),
+        Value::Quantity { value, scale, unit } => json!({
+            "value": number_of_decimal(*value, *scale),
             "unit": unit,
             "system": "http://unitsofmeasure.org",
             "code": unit

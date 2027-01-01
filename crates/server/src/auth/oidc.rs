@@ -464,11 +464,16 @@ impl Oidc {
         let mut validation = Validation::new(header.alg);
         validation.set_issuer(&[discovery.issuer.as_str()]);
         validation.set_audience(&[self.cfg.client_id.as_str()]);
-        validation.set_required_spec_claims(&["exp", "iss", "aud", "sub"]);
-        validation.leeway = 60;
+        validation.set_required_spec_claims(&["iss", "aud", "sub"]);
+        // `exp` is checked by `check_expiry`, and is as required there.
+        validation.validate_exp = false;
         let claims = jsonwebtoken::decode::<Value>(token, &key, &validation)
             .map_err(|err| format!("id_token rejected: {err}"))?
             .claims;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| "the clock is before 1970")?;
+        check_expiry(&claims, now.as_secs_f64())?;
         if claims.get("nonce").and_then(Value::as_str) != Some(nonce) {
             return Err("id_token nonce does not match".into());
         }
@@ -552,6 +557,22 @@ impl Oidc {
     }
 }
 
+/// Refuse a token that is more than a minute past its `exp`, or has none. `jsonwebtoken`
+/// reads only an `exp` that is a whole number where a JSON number is kept as its text, which is how
+/// this server keeps decimals. RFC 7519 lets it have a fraction, and some providers send one.
+fn check_expiry(claims: &Value, now: f64) -> Result<(), String> {
+    const LEEWAY: f64 = 60.0;
+    let exp = claims
+        .get("exp")
+        .and_then(Value::as_f64)
+        .filter(|exp| exp.is_finite() && *exp >= 0.0)
+        .ok_or("id_token rejected: it has no `exp` that is a time")?;
+    if exp < now - LEEWAY {
+        return Err("id_token rejected: it has expired".into());
+    }
+    Ok(())
+}
+
 /// An allowed email domain as compared: no `@`, no padding, lower case.
 fn normalise_domain(domain: &str) -> String {
     domain.trim().trim_start_matches('@').to_lowercase()
@@ -623,6 +644,34 @@ mod tests {
         assert!(Oidc::new(OidcConfig::new("http://idp.example.com", "c")).is_err());
         assert!(Oidc::new(OidcConfig::new("not a url", "c")).is_err());
         assert!(Oidc::new(OidcConfig::new("https://idp.example.com", "")).is_err());
+    }
+
+    #[test]
+    fn an_expiry_is_a_number_with_or_without_a_fraction() {
+        let check = |claims: &str| check_expiry(&serde_json::from_str(claims).unwrap(), 1000.0);
+        for claims in [
+            r#"{"exp": 1300}"#,
+            r#"{"exp": 1300.75}"#,
+            r#"{"exp": 1.3e3}"#,
+            // Within the minute that two clocks may differ by.
+            r#"{"exp": 940}"#,
+            r#"{"exp": 940.5}"#,
+        ] {
+            assert!(check(claims).is_ok(), "{claims}");
+        }
+        for claims in [
+            "{}",
+            r#"{"exp": null}"#,
+            r#"{"exp": "1300"}"#,
+            r#"{"exp": true}"#,
+            r#"{"exp": [1300]}"#,
+            r#"{"exp": -1}"#,
+            r#"{"exp": 1e999}"#,
+            r#"{"exp": 939}"#,
+            r#"{"exp": 939.9}"#,
+        ] {
+            assert!(check(claims).is_err(), "{claims}");
+        }
     }
 
     fn gated(claims: &[(&str, &[&str])], domains: &[&str]) -> Oidc {

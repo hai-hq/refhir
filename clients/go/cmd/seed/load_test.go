@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -41,6 +42,36 @@ func TestInvalidJSONIncludesPath(t *testing.T) {
 	_, err := loadResources(dir)
 	if err == nil || !strings.Contains(err.Error(), "bad.json") {
 		t.Fatalf("expected bad.json in error, got %v", err)
+	}
+}
+
+func TestTheDigitsOfADecimalAreSent(t *testing.T) {
+	dir := t.TempDir()
+	const quantity = `"valueQuantity":{"value":38.60}`
+	const large = `"valueDecimal":3.14159265358979323846`
+	data := `{"resourceType":"Observation","id":"o1",` + quantity +
+		`,"extension":[{"url":"http://example.org/x",` + large + `}]}`
+	if err := os.WriteFile(filepath.Join(dir, "o1.json"), []byte(data), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	resources, err := loadResources(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sent, err := json.Marshal(transactionBundle(resources))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{quantity, large} {
+		if !strings.Contains(string(sent), want) {
+			t.Fatalf("%s is not in %s", want, sent)
+		}
+	}
+}
+
+func TestMoreAfterTheJSONIsRefused(t *testing.T) {
+	if _, err := parseJSONFile([]byte(`{"resourceType":"Patient","id":"p1"} {}`)); err == nil {
+		t.Fatal("expected an error")
 	}
 }
 

@@ -4,9 +4,10 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use rust_decimal::Decimal;
-use serde_json::Value as Json;
+use rust_decimal::{Decimal, RoundingStrategy};
+use serde_json::{Number, Value as Json};
 
+use crate::number::{decimal_of, same_json};
 use crate::ucum::{self, Measured};
 
 /// A value borrows the JSON it was read from for `'a`, the life of the resource it was evaluated
@@ -258,7 +259,7 @@ impl Value<'_> {
                 (Some("time"), Json::String(value)) => format!("@T{value}"),
                 (_, Json::String(value)) => value.clone(),
                 (_, Json::Bool(value)) => value.to_string(),
-                (_, Json::Number(value)) => value.to_string(),
+                (_, Json::Number(value)) => number_text(value),
                 (_, Json::Null) => String::new(),
                 (_, other) => other.to_string(),
             },
@@ -267,8 +268,23 @@ impl Value<'_> {
     }
 }
 
+/// A JSON number as FHIRPath writes one: its own digits, and never an exponent.
+pub(crate) fn number_text(number: &Number) -> String {
+    let text = number.as_str();
+    match decimal_of(text) {
+        Some(value) if text.contains('e') => format_decimal(value, value.scale()),
+        _ => text.to_string(),
+    }
+}
+
+/// `value` rounded to `places` digits after the point, with a half away from zero: the
+/// "traditional round" of FHIRPath's `round()`.
+pub(crate) fn rounded(value: Decimal, places: u32) -> Decimal {
+    value.round_dp_with_strategy(places, RoundingStrategy::MidpointAwayFromZero)
+}
+
 pub fn format_decimal(value: Decimal, scale: u32) -> String {
-    let scaled = value.round_dp(scale);
+    let scaled = rounded(value, scale);
     if scaled.is_zero() {
         let digits = if scale == 0 {
             "0".to_string()
@@ -342,7 +358,7 @@ pub fn equal_pair(left: &Value, right: &Value) -> Option<bool> {
         | (Value::Node { .. }, Some(Json::String(a)), Value::String(b), _) => Some(a == b),
         // Neither says its value, so nothing says they are the same.
         (Value::Node { .. }, Some(Json::Null), Value::Node { .. }, Some(Json::Null)) => None,
-        (Value::Node { .. }, Some(a), Value::Node { .. }, Some(b)) => Some(a == b),
+        (Value::Node { .. }, Some(a), Value::Node { .. }, Some(b)) => Some(same_json(a, b)),
         (Value::Date(a), _, Value::Date(b), _) => same_precision_date(a, b, TimeKind::Date),
         (Value::Date(a), _, Value::Node { .. }, Some(Json::String(text)))
         | (Value::Node { .. }, Some(Json::String(text)), Value::Date(a), _) => {
@@ -368,6 +384,10 @@ pub fn equal_pair(left: &Value, right: &Value) -> Option<bool> {
             quantity_equal(left, right)
         }
         _ => {
+            // A number of a resource and one of the expression: `valueDecimal = 38.6`.
+            if let (Some((left, _)), Some((right, _))) = (as_number(left), as_number(right)) {
+                return Some(left == right);
+            }
             match (temporal_kind(left), temporal_kind(right)) {
                 (Some(TimeKind::Time), Some(other)) | (Some(other), Some(TimeKind::Time))
                     if other != TimeKind::Time =>
@@ -492,10 +512,13 @@ pub fn equivalent_pair(left: &Value, right: &Value) -> bool {
     if let (Some(a), Some(b)) = (text(left), text(right)) {
         return a.eq_ignore_ascii_case(b);
     }
+    if let (Some((left, _)), Some((right, _))) = (as_number(left), as_number(right)) {
+        let places = places(left).min(places(right));
+        return rounded(left, places) == rounded(right, places);
+    }
     match (left, right) {
-        (Value::Decimal { .. }, _)
-        | (_, Value::Decimal { .. })
-        | (Value::Integer(_), Value::Integer(_)) => number_equivalent(left, right),
+        (Value::Decimal { .. } | Value::Integer(_), _)
+        | (_, Value::Decimal { .. } | Value::Integer(_)) => false,
         (Value::Quantity { .. }, _) | (_, Value::Quantity { .. }) => {
             quantity_equivalent(left, right)
         }
@@ -509,33 +532,35 @@ pub fn equivalent_pair(left: &Value, right: &Value) -> bool {
     }
 }
 
-fn number_equivalent(left: &Value, right: &Value) -> bool {
-    let Some((left_value, left_scale)) = as_number(left) else {
-        return false;
-    };
-    let Some((right_value, right_scale)) = as_number(right) else {
-        return false;
-    };
-    let scale = left_scale.min(right_scale);
-    left_value.round_dp(scale) == right_value.round_dp(scale)
+/// The digits after the point that say how precise a decimal is to `~`, which does not count
+/// trailing zeros (FHIRPath 6.1.2): 1 for `38.60`, as for `38.6`.
+fn places(value: Decimal) -> u32 {
+    value.normalize().scale()
 }
 
 pub fn as_number(value: &Value) -> Option<(Decimal, u32)> {
     match value {
         Value::Integer(value) => Some((Decimal::from(*value), 0)),
         Value::Decimal { value, scale } => Some((*value, *scale)),
-        Value::Node { json, .. } if json.is_number() => {
-            let text = json.to_string();
-            let scale = text
-                .split_once('.')
-                .map(|(_, fraction)| fraction.len() as u32)
-                .unwrap_or(0);
-            Decimal::from_str_exact(&text)
-                .ok()
-                .map(|value| (value, scale))
-        }
+        Value::Node { json, .. } => number_in(json),
         _ => None,
     }
+}
+
+/// The value of a JSON number, and how many digits it has after the point.
+pub(crate) fn number_in(json: &Json) -> Option<(Decimal, u32)> {
+    let value = decimal_of(json.as_number()?.as_str())?;
+    Some((value, value.scale()))
+}
+
+/// The `value` of a Quantity in JSON, which some senders write as a string.
+pub(crate) fn magnitude_in(quantity: &Json) -> Option<(Decimal, u32)> {
+    let magnitude = quantity.get("value")?;
+    let Some(text) = magnitude.as_str() else {
+        return number_in(magnitude);
+    };
+    let value = decimal_of(text)?;
+    Some((value, value.scale()))
 }
 
 fn as_quantity(value: &Value) -> Option<Measured> {
@@ -547,30 +572,13 @@ fn as_quantity(value: &Value) -> Option<Measured> {
         Value::Node {
             json, fhir_type, ..
         } if is_quantity_type(fhir_type.as_deref()) => {
-            let magnitude = json
-                .get("value")
-                .and_then(|item| item.as_str())
-                .or_else(|| json.get("value").and_then(|item| item.as_f64()).map(|_| ""));
-            let text = if let Some(text) = json.get("value").and_then(|item| item.as_str()) {
-                text.to_string()
-            } else if let Some(number) = json.get("value").and_then(|item| item.as_f64()) {
-                number.to_string()
-            } else if let Some(number) = json.get("value").and_then(|item| item.as_i64()) {
-                number.to_string()
-            } else {
-                return None;
-            };
-            let _ = magnitude;
+            let (value, _) = magnitude_in(json)?;
             let unit = json
                 .get("code")
                 .and_then(|item| item.as_str())
                 .or_else(|| json.get("unit").and_then(|item| item.as_str()))
                 .unwrap_or("1");
-            let decimal = Decimal::from_str_exact(&text).ok()?;
-            ucum::parse(unit).map(|unit| Measured {
-                value: decimal,
-                unit,
-            })
+            ucum::parse(unit).map(|unit| Measured { value, unit })
         }
         _ => None,
     }
@@ -601,29 +609,18 @@ fn quantity_equivalent(left: &Value, right: &Value) -> bool {
     let (Some(left_q), Some(right_q)) = (as_quantity(left), as_quantity(right)) else {
         return false;
     };
-    let (Some((left_scale, _)), Some((right_scale, _))) =
-        (quantity_scale(left), quantity_scale(right))
+    let (Some(left_places), Some(right_places)) = (quantity_places(left), quantity_places(right))
     else {
         return false;
     };
-    left_q.equivalent(&right_q, left_scale.min(right_scale))
+    left_q.equivalent(&right_q, left_places.min(right_places))
 }
 
-fn quantity_scale(value: &Value) -> Option<(u32, ())> {
+/// How many digits a Quantity has after the point, as `~` counts them (see [`places`]).
+fn quantity_places(value: &Value) -> Option<u32> {
     match value {
-        Value::Quantity { scale, .. } => Some((*scale, ())),
-        Value::Node { json, .. } => {
-            let text = json
-                .get("value")
-                .map(|item| item.to_string())
-                .unwrap_or_default();
-            let text = text.trim_matches('"');
-            let scale = text
-                .split_once('.')
-                .map(|(_, fraction)| fraction.len() as u32)
-                .unwrap_or(0);
-            Some((scale, ()))
-        }
+        Value::Quantity { value, .. } => Some(places(*value)),
+        Value::Node { json, .. } => Some(magnitude_in(json).map_or(0, |(value, _)| places(value))),
         _ => None,
     }
 }

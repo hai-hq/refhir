@@ -9,4 +9,5 @@ repository.workspace = true
 description = "CQL compilation and evaluation for SDC"
 
 [dependencies]
+refhir-fhirpath = { path = "../fhirpath" }
 serde_json = { workspace = true }

@@ -21,6 +21,7 @@ import (
 	"github.com/coder/websocket"
 	"golang.org/x/sync/errgroup"
 
+	"github.com/hai-hq/refhir/bench/internal/target"
 	refhir "github.com/hai-hq/refhir/clients/go"
 )
 
@@ -41,6 +42,7 @@ type Fleet struct {
 	primary string
 	reads   []string // where the clients read: the primary, or the replicas
 	hooks   *hookServer
+	dial    []refhir.Option // what every /sync connection needs, such as cleartext to the target
 	traffic *Traffic
 	views   *viewCache
 	perConn int // live queries on one connection
@@ -561,15 +563,12 @@ type hookServer struct {
 	in     atomic.Int64
 }
 
-func newHookServer(listen, advertise string) (*hookServer, error) {
-	listener, err := net.Listen("tcp", listen)
+func newHookServer(t *target.Target, listen, advertise string) (*hookServer, error) {
+	listener, base, err := t.ListenCallbacks(listen, advertise)
 	if err != nil {
 		return nil, err
 	}
-	if advertise == "" {
-		advertise = listener.Addr().String()
-	}
-	h := &hookServer{base: "http://" + advertise, to: map[string]*requery{}}
+	h := &hookServer{base: base, to: map[string]*requery{}}
 	h.server = &http.Server{Handler: http.HandlerFunc(h.receive)}
 	go func() { _ = h.server.Serve(listener) }()
 	return h, nil
@@ -608,7 +607,7 @@ func (v *viewer) hook(ctx context.Context) error {
 
 // live opens one /sync connection with a live query for each client on it.
 func (f *Fleet) live(ctx context.Context, wire *Wire, clients []*viewer) error {
-	c, err := refhir.Dial(ctx, clients[0].base, refhir.WithHTTPClient(wire.http))
+	c, err := refhir.Dial(ctx, clients[0].base, append(slices.Clone(f.dial), refhir.WithHTTPClient(wire.http))...)
 	if err != nil {
 		return err
 	}

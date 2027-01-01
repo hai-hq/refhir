@@ -34,17 +34,21 @@ export function refhirBin(): string {
   return path.join(repo, "target", "debug", "refhir");
 }
 
-export async function startServer(port: number): Promise<{
+const fixtures = fileURLToPath(new URL("../../../crates/fhir/fixtures", import.meta.url));
+
+/** Starts a server with the package in the folder `types`, or with two small types. */
+export async function startServer(
+  port: number,
+  types = path.join(fixtures, "minir4"),
+): Promise<{
   base: string;
   stop: () => void;
 }> {
   const db = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "refhir-ts-")), "db.sqlite");
   const bin = refhirBin();
-  const here = path.dirname(fileURLToPath(import.meta.url));
-  const minir4 = path.join(here, "..", "..", "..", "crates", "fhir", "fixtures", "minir4");
   const child: ChildProcess = spawn(
     bin,
-    ["--sqlite", db, "--bind", `127.0.0.1:${port}`, "--package", minir4],
+    ["--sqlite", db, "--bind", `127.0.0.1:${port}`, "--package", types],
     {
       stdio: ["ignore", "pipe", "pipe"],
       env: { ...process.env, REFHIR_SKIP_DEFAULT_PACKAGES: "1" },
@@ -72,4 +76,15 @@ export async function startServer(port: number): Promise<{
       }
     },
   };
+}
+
+/** A package of the R4 types with these names, in `dir`. */
+export function r4Package(dir: string, types: string[]): string {
+  const manifest = { name: "example.types", version: "1.0.0", fhirVersion: "4.0.1" };
+  fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify(manifest));
+  for (const type of types) {
+    const file = `StructureDefinition-${type}.json`;
+    fs.copyFileSync(path.join(fixtures, "r4", file), path.join(dir, file));
+  }
+  return dir;
 }

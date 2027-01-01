@@ -52,7 +52,7 @@ func main() {
 	churns := flag.String("churn-rates", "", "live queries added per second in place of the scenario's own (9)")
 	flag.Float64Var(&o.grid.streamRate, "stream-rate", 20, "scenario 1: writes/s of the random stream")
 	flag.Float64Var(&o.satMax, "max-rate", 10000, "scenario 11: the last rate to try")
-	flag.StringVar(&o.hookListen, "hook-listen", "127.0.0.1:0", "address the rest-hook receiver listens on")
+	flag.StringVar(&o.hookListen, "hook-listen", "", "address the rest-hook receiver listens on; default: this machine's address on the route to the server")
 	flag.StringVar(&o.hookURL, "hook-url", "", "host:port at which the server reaches the receiver, when it is not the one it listens on")
 	flag.StringVar(&o.tier, "tier", "", "Suite D: small or medium, for the record")
 	flag.StringVar(&o.setup, "setup", "", "Suite D: the machines, when the targets file does not name them")
@@ -159,7 +159,7 @@ func (o *options) run(ctx context.Context) error {
 		"rate_limit": "off", "seed": seed, "warmup_s": o.Warmup.Seconds(), "window_s": o.Window.Seconds(),
 		"max_open_writes": maxOpenWrites, "sustained_p95_ms": sustainedP95.Milliseconds(), "settle_max_s": settleMax.Seconds(), "give_up_after_s": giveUpAfter.Seconds(), "poll_phase": "random",
 	}
-	hooks, err := newHookServer(o.hookListen, o.hookURL)
+	hooks, err := newHookServer(t, o.hookListen, o.hookURL)
 	if err != nil {
 		return err
 	}

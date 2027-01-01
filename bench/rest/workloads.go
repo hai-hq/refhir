@@ -484,6 +484,7 @@ func (b *bench) ingest(ctx context.Context) error {
 			}
 			var failed atomic.Int64
 			hist := run.NewHistogram()
+			b.c.HTTP.Timeout = o.ingestWait
 			monitor := b.t.Watch(ctx)
 			loaded, err := dataset.Load(ctx, b.c, o.dataset, threads, func(took time.Duration, refused error) {
 				if refused != nil {
@@ -508,10 +509,14 @@ func (b *bench) ingest(ctx context.Context) error {
 			for _, r := range loaded.Refusals {
 				c.Notes = append(c.Notes, fmt.Sprintf("refused %d Bundles: %s", r.Bundles, r.Reason))
 			}
+			if loaded.Timeouts > 0 {
+				c.Ops["bundle"].Status["none"] = int64(loaded.Timeouts)
+				c.Notes = append(c.Notes, fmt.Sprintf("%d Bundles got no answer in %s (--ingest-timeout)", loaded.Timeouts, o.ingestWait))
+			}
 			if err := b.add(ctx, c); err != nil {
 				return err
 			}
-			fmt.Printf("%-22s #%d  %.0f resources/s in %.1f s, database %.0f MB, %d Bundles refused\n", c.Name, b.repeat, c.Metrics["resources_per_s"], loaded.Seconds, float64(after)/1e6, failed.Load())
+			fmt.Printf("%-22s #%d  %.0f resources/s in %.1f s, database %.0f MB, %d Bundles failed\n", c.Name, b.repeat, c.Metrics["resources_per_s"], loaded.Seconds, float64(after)/1e6, failed.Load())
 		}
 	}
 	return b.finish(ctx)

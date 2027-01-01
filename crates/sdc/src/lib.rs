@@ -214,6 +214,63 @@ mod tests {
         assert_eq!(sum, vec![json!(3)]);
     }
 
+    /// A number is compared by its value and written with its digits.
+    #[test]
+    fn a_decimal_answer_is_compared_by_value_and_keeps_its_digits() {
+        let read = |text: &str| serde_json::from_str::<Json>(text).unwrap();
+        let expression =
+            "http://hl7.org/fhir/uv/sdc/StructureDefinition/sdc-questionnaire-calculatedExpression";
+        let questionnaire = read(&format!(
+            r#"{{"resourceType": "Questionnaire", "status": "active", "item": [
+                {{"linkId": "temperature", "type": "decimal"}},
+                {{"linkId": "dose", "type": "quantity"}},
+                {{"linkId": "by-temperature", "type": "string", "enableWhen": [
+                    {{"question": "temperature", "operator": "=", "answerDecimal": 38.6}}]}},
+                {{"linkId": "by-dose", "type": "string", "enableWhen": [
+                    {{"question": "dose", "operator": "=", "answerQuantity": {{"value": 5, "unit": "mg"}}}}]}},
+                {{"linkId": "not-dose", "type": "string", "enableWhen": [
+                    {{"question": "dose", "operator": "!=", "answerQuantity": {{"value": 5, "unit": "mg"}}}}]}},
+                {{"linkId": "again", "type": "decimal", "extension": [{{"url": "{expression}",
+                    "valueExpression": {{"language": "text/fhirpath",
+                        "expression": "%resource.item.where(linkId='temperature').answer.value"}}}}]}},
+                {{"linkId": "typed", "type": "decimal", "extension": [{{"url": "{expression}",
+                    "valueExpression": {{"language": "text/fhirpath", "expression": "'0.010'.toDecimal()"}}}}]}}
+            ]}}"#
+        ));
+        let response = read(
+            r#"{"resourceType": "QuestionnaireResponse", "status": "in-progress", "item": [
+                {"linkId": "temperature", "answer": [{"valueDecimal": 38.60}]},
+                {"linkId": "dose", "answer": [{"valueQuantity": {"value": 5.00, "unit": "mg"}}]}]}"#,
+        );
+        let view = apply_behavior(&mut NullChart, &questionnaire, &response).unwrap();
+        assert_eq!(view["enabled"]["by-temperature"], true, "{view}");
+        assert_eq!(view["enabled"]["by-dose"], true, "{view}");
+        assert_eq!(view["enabled"]["not-dose"], false, "{view}");
+        let digits = |link_id: &str| {
+            let items = view["response"]["item"].as_array().unwrap();
+            let item = items.iter().find(|item| item["linkId"] == link_id);
+            item.unwrap()["answer"][0]["valueDecimal"].to_string()
+        };
+        assert_eq!(digits("temperature"), "38.60");
+        assert_eq!(digits("again"), "38.60");
+        assert_eq!(digits("typed"), "0.010");
+
+        // An option of a `choice` is a value too.
+        let form = read(
+            r#"{"resourceType": "Questionnaire", "id": "q", "status": "active", "item": [
+                {"linkId": "dose", "type": "open-choice", "answerOption": [
+                    {"valueQuantity": {"value": 5, "unit": "mg"}}]}]}"#,
+        );
+        let mut answered = read(
+            r##"{"resourceType": "QuestionnaireResponse", "status": "completed",
+                "questionnaire": "#q", "item": [{"linkId": "dose", "answer": [
+                    {"valueQuantity": {"value": 5.0, "unit": "mg"}}]}]}"##,
+        );
+        answered["contained"] = json!([form]);
+        let checked = prepare_completed(&mut MemoryChart::new(vec![]), &answered);
+        assert!(checked.is_ok(), "{checked:?}");
+    }
+
     #[test]
     fn enable_when_and_calculated_expression() {
         let questionnaire = json!({

@@ -1061,7 +1061,8 @@ struct ResourceKind {
 /// 1: 0.1.1 and before. 2: keeps Questionnaires. 3: keeps every version of a CodeSystem and of a
 /// ValueSet. 4: expands an include that names a value set beside another condition to what meets
 /// both. 5: expands an include that names a value set at a version to that version, or not at all.
-pub(crate) const ROWS: u32 = 5;
+/// 6: keeps the digits of a decimal, `38.60` and not `38.6`.
+pub(crate) const ROWS: u32 = 6;
 
 /// What a store keeps one copy of a package by: the digest of its source, the prepared format, and
 /// [`ROWS`].
@@ -1613,6 +1614,10 @@ mod rows_tests {
         (
             5,
             "2604b6d8ca294de19064fc0d537f332e188e872969529902b6fa77aba57fda3c",
+        ),
+        (
+            6,
+            "81e2fe8870fa95ad296e46535379457dff9dbfdd69fbe42a1d9b8606e012ffb1",
         ),
     ];
 

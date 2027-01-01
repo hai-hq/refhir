@@ -9,6 +9,8 @@
 //! and where the registry is, and this module only speaks HTTP. On a replica, a request that
 //! changes a tenant is sent on to the primary, as a FHIR write is.
 
+mod archive;
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -21,6 +23,8 @@ use axum::Router;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+
+pub use archive::WriteArchive;
 
 use super::{TenantHost, TenantLimits, TenantState};
 
@@ -57,6 +61,10 @@ pub struct TenantSettings {
     /// Left out when there is none, so releases without it still read the tenant.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub smart_trust: Option<crate::auth::SmartTrust>,
+    /// The tenant can be read, and every write to it is refused with `403`. Left out when it is
+    /// not so, so releases without it still read the tenant.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only: bool,
 }
 
 /// A tenant's SMART Health Cards settings.
@@ -230,6 +238,10 @@ pub struct UpdateTenant {
     /// all of them away.
     #[serde(default, deserialize_with = "present")]
     pub limits: Option<Option<LimitsChange>>,
+    /// Whether every write to the tenant is refused (see [`TenantSettings::read_only`]). When the
+    /// change is answered, no write that had begun is still to come.
+    #[serde(default)]
+    pub read_only: Option<bool>,
 }
 
 /// A member that is there, as `Some`, whether it is `null` (`Some(None)`) or not.
@@ -262,14 +274,50 @@ pub struct CreateTenant {
     /// See [`TenantSettings::smart_trust`].
     #[serde(default)]
     pub smart_trust: Option<crate::auth::SmartTrust>,
+    /// See [`TenantSettings::read_only`].
+    #[serde(default)]
+    pub read_only: bool,
+}
+
+/// How long a closed tenant's rows are kept.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Grace {
+    /// They are removed this long from now; zero removes them at once.
+    For(Duration),
+    /// Until told otherwise (`grace=none`).
+    NoEnd,
+}
+
+impl Grace {
+    /// What a person writes: `none`, or a length of time (see [`parse_duration`]).
+    pub fn parse(text: &str) -> Result<Self, String> {
+        match text.trim() {
+            "none" => Ok(Grace::NoEnd),
+            text => parse_duration(text)
+                .map(Grace::For)
+                .map_err(|err| format!("{err}, or `none` to keep the rows until told otherwise")),
+        }
+    }
+
+    pub fn is_zero(self) -> bool {
+        self == Grace::For(Duration::ZERO)
+    }
+
+    /// For the audit trail: the seconds, or `null` for no end.
+    pub fn seconds(self) -> Option<u64> {
+        match self {
+            Grace::For(length) => Some(length.as_secs()),
+            Grace::NoEnd => None,
+        }
+    }
 }
 
 /// How `DELETE /admin/tenants/{name}` was asked to delete.
 #[derive(Clone, Debug, Default)]
 pub struct DeleteTenant {
     /// How long the tenant's rows are kept, and it can be restored. `None` is the process's own
-    /// default.
-    pub grace: Option<Duration>,
+    /// default, or for a tenant that is closed already, what it was given.
+    pub grace: Option<Grace>,
     /// Whether every resource is written out before the tenant stops being served. `None` is the
     /// process's own default.
     pub export: Option<bool>,
@@ -327,6 +375,17 @@ pub trait TenantAdmin: Send + Sync {
     /// [`IssuerKey::rotate_tenant`](crate::IssuerKey::rotate_tenant)): `{"tenant", "kid",
     /// "replaced_kid", "keys"}`.
     fn rotate_health_cards(&self, name: &str) -> Result<Value, AdminError>;
+    /// Everything tenant `name` holds, closed or not, as it is when this returns. What is answered
+    /// writes it out, and until then, or until it is dropped, the tenant is not removed.
+    fn archive(&self, name: &str) -> Result<WriteArchive, AdminError>;
+    /// Makes tenant `name` from the archive in `body`, `read_only` or not, or as the archived one
+    /// was. It is served when this returns; on an error there is nothing of it.
+    fn load_archive(
+        &self,
+        name: &str,
+        read_only: Option<bool>,
+        body: &mut (dyn std::io::Read + Send),
+    ) -> Result<Value, AdminError>;
 }
 
 pub(super) fn routes() -> Router<Arc<TenantHost>> {
@@ -334,6 +393,10 @@ pub(super) fn routes() -> Router<Arc<TenantHost>> {
         .route("/tenants", get(list).post(create))
         .route("/tenants/{name}", get(read).patch(update).delete(remove))
         .route("/tenants/{name}/restore", post(restore))
+        .route(
+            "/tenants/{name}/archive",
+            get(archive::write).post(archive::load),
+        )
         .route(
             "/tenants/{name}/health-cards/rotate",
             post(rotate_health_cards),
@@ -517,34 +580,17 @@ async fn not_here(
     match host.role().as_str() {
         "primary" => None,
         "replica" => {
-            let Some(base) = host.config.primary_url.clone() else {
-                return Some(error(&AdminError::new(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "this replica has no --primary-url to send tenant changes to",
-                )));
-            };
             let target = match query {
-                Some(query) => format!("{}{path}?{query}", base.trim_end_matches('/')),
-                None => format!("{}{path}", base.trim_end_matches('/')),
+                Some(query) => format!("{path}?{query}"),
+                None => path.to_string(),
             };
-            let authorization = headers
-                .get(header::AUTHORIZATION)
-                .and_then(|value| value.to_str().ok())
-                .map(str::to_string);
-            let gateway_tokens = host.config.gateway_tokens.clone();
+            let request = match to_primary(host, method, &target, headers, |agent| {
+                agent.timeout(Duration::from_secs(600))
+            }) {
+                Ok(request) => request.set("content-type", "application/json"),
+                Err(refusal) => return Some(refusal),
+            };
             let sent = tokio::task::spawn_blocking(move || {
-                let mut request = ureq::AgentBuilder::new()
-                    .redirects(0)
-                    .timeout(Duration::from_secs(600))
-                    .build()
-                    .request(method.as_str(), &target)
-                    .set("content-type", "application/json");
-                if let Some(authorization) = &authorization {
-                    request = request.set("authorization", authorization);
-                }
-                if let Some(tokens) = &gateway_tokens {
-                    request = request.set(crate::GATEWAY_HEADER, tokens.own_text());
-                }
                 let result = if body.is_empty() {
                     request.call()
                 } else {
@@ -574,11 +620,44 @@ async fn not_here(
                 Err(_) => error(&AdminError::internal("forwarding task stopped")),
             })
         }
-        _ => Some(error(&AdminError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "this process is a standby: send tenant changes to the primary",
-        ))),
+        _ => Some(standby()),
     }
+}
+
+fn standby() -> Response {
+    error(&AdminError::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "this process is a standby: send tenant changes to the primary",
+    ))
+}
+
+/// A replica's request to its primary for what its caller asked of it, with the caller's admin token
+/// and the replica's own gateway token.
+fn to_primary(
+    host: &TenantHost,
+    method: Method,
+    path_and_query: &str,
+    headers: &HeaderMap,
+    timeouts: impl FnOnce(ureq::AgentBuilder) -> ureq::AgentBuilder,
+) -> Result<ureq::Request, Response> {
+    let Some(base) = host.config.primary_url.as_deref() else {
+        return Err(error(&AdminError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "this replica has no --primary-url to send tenant changes to",
+        )));
+    };
+    let target = format!("{}{path_and_query}", base.trim_end_matches('/'));
+    let mut request = timeouts(ureq::AgentBuilder::new().redirects(0))
+        .build()
+        .request(method.as_str(), &target);
+    let authorization = headers.get(header::AUTHORIZATION);
+    if let Some(authorization) = authorization.and_then(|value| value.to_str().ok()) {
+        request = request.set("authorization", authorization);
+    }
+    if let Some(tokens) = &host.config.gateway_tokens {
+        request = request.set(crate::GATEWAY_HEADER, tokens.own_text());
+    }
+    Ok(request)
 }
 
 async fn list(State(host): State<Arc<TenantHost>>, headers: HeaderMap) -> Response {
@@ -811,7 +890,7 @@ async fn remove(
         Ok(query) => query,
         Err(err) => return error(&AdminError::new(StatusCode::BAD_REQUEST, err.body_text())),
     };
-    let grace = match query.grace.as_deref().map(parse_duration).transpose() {
+    let grace = match query.grace.as_deref().map(Grace::parse).transpose() {
         Ok(grace) => grace,
         Err(message) => return error(&AdminError::new(StatusCode::BAD_REQUEST, message)),
     };
