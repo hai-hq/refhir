@@ -348,6 +348,10 @@ fn log_work(
         index_rows_written = work.index_rows_written,
         read_intervals = work.read_intervals,
         keys_checked = work.keys_checked,
+        enter_wait_ns = work.enter_wait_ns,
+        check_ns = work.check_ns,
+        persist_ns = work.persist_ns,
+        publish_wait_ns = work.publish_wait_ns,
         pages_read = work.pages_read,
         pages_written = work.pages_written,
         "work"

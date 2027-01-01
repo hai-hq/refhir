@@ -12,6 +12,9 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
 
 ### Added
 
+- **A commit reports its time by cause.** `GET /healthz?verbose=1` adds `time_ns.enter_wait` (the wait
+  for the committer lock) and `time_ns.check` (the conflict check) next to `validate`, `persist`,
+  and `publish_wait`. The `work` trace of each write has the same four times.
 - **A tenant can be archived, and loaded again years later.** `GET /admin/tenants/{name}/archive`
   answers one file with everything the tenant holds: every version of every resource, deletions, its
   files in the object store, and its audit trail with its hashes. It works for a tenant that is open or
