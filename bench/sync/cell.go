@@ -259,6 +259,7 @@ func (b *bench) cell(ctx context.Context, s spec) (*run.Cell, error) {
 		"lost_live_queries":             float64(f.lost.Load()),
 		"refused_writes":                float64(st.writer.failed),
 		"abandoned_writes":              float64(st.writer.abandoned),
+		"shed_writes":                   float64(st.writer.shed),
 		"settle_s":                      settled.Seconds(),
 		"converged":                     asNumber(converged),
 		"connect_s":                     connected.Seconds(),
