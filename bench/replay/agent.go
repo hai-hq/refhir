@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -93,6 +94,7 @@ type agent struct {
 	world *world
 	names names
 	base  string
+	dial  []refhir.Option
 	http  *http.Client
 	rest  *fhir.Client
 	rec   *load.Recorder
@@ -198,7 +200,7 @@ func (a *agent) open(ctx context.Context) error {
 		return nil
 	}
 	var err error
-	if a.live, err = refhir.Dial(ctx, a.base, refhir.WithHTTPClient(a.http)); err != nil {
+	if a.live, err = refhir.Dial(ctx, a.base, append(slices.Clone(a.dial), refhir.WithHTTPClient(a.http))...); err != nil {
 		return err
 	}
 	for _, recorded := range a.trace.Live {

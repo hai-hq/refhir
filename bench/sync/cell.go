@@ -103,7 +103,7 @@ func (st *stage) checkpoint(ctx context.Context, c *fhir.Client) error {
 }
 
 func (b *bench) fleet(s spec) *Fleet {
-	f := &Fleet{arm: s.arm, primary: b.t.Primary, reads: []string{b.t.Primary}, hooks: b.hooks, traffic: &Traffic{}, views: newViewCache(), perConn: s.perConn}
+	f := &Fleet{arm: s.arm, primary: b.t.Primary, reads: []string{b.t.Primary}, hooks: b.hooks, dial: b.t.LiveOptions(), traffic: &Traffic{}, views: newViewCache(), perConn: s.perConn}
 	if s.replicas {
 		f.reads = b.t.Replicas
 	}

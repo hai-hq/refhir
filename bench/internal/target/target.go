@@ -18,6 +18,7 @@ import (
 
 	"github.com/hai-hq/refhir/bench/internal/host"
 	"github.com/hai-hq/refhir/bench/internal/run"
+	refhir "github.com/hai-hq/refhir/clients/go"
 )
 
 // The three backends every REST workload runs on.
@@ -55,6 +56,9 @@ type Target struct {
 	ClusterSecret string `json:"cluster_secret,omitempty"`
 	// IgnoredSections are the config sections the server said it does not read.
 	IgnoredSections []string `json:"ignored_sections,omitempty"`
+	// Cleartext lets clients/go use http:// and ws:// to a host that is not loopback. bench/infra
+	// sets it: its machines talk over a private network without TLS.
+	Cleartext bool `json:"cleartext,omitempty"`
 
 	local   *localServer
 	token   *tokenSource
@@ -70,6 +74,14 @@ func (t *Target) Reads() []string {
 		return t.Replicas
 	}
 	return []string{t.Primary}
+}
+
+// LiveOptions are the options of a clients/go connection to this target.
+func (t *Target) LiveOptions() []refhir.Option {
+	if t.Cleartext {
+		return []refhir.Option{refhir.WithInsecureTransport()}
+	}
+	return nil
 }
 
 // Options are the command line flags every Go suite shares.

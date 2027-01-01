@@ -163,6 +163,8 @@ pub struct Governance {
     busy_since_maintenance: std::sync::atomic::AtomicBool,
     /// Whether this server has left the count of servers sharing its database.
     left: std::sync::atomic::AtomicBool,
+    /// Whether audit rows stay past their retention, as they do on a read-only server.
+    keeps_audit: std::sync::atomic::AtomicBool,
 }
 
 /// Audit rows that were dropped: how many, and the time they cover.
@@ -217,7 +219,14 @@ impl Governance {
             audit_gap: Mutex::new(None),
             busy_since_maintenance: std::sync::atomic::AtomicBool::new(true),
             left: std::sync::atomic::AtomicBool::new(false),
+            keeps_audit: std::sync::atomic::AtomicBool::new(false),
         })
+    }
+
+    /// Whether the audit trail is kept whole, whatever its retention. What is read-only loses
+    /// nothing either: an archive opened years later is often opened for its trail.
+    pub(crate) fn keep_audit(&self, keep: bool) {
+        self.keeps_audit.store(keep, Ordering::Relaxed);
     }
 
     pub fn active(&self) -> bool {
@@ -1161,6 +1170,7 @@ impl Governance {
             .config
             .audit
             .retention_days
+            .filter(|_| !self.keeps_audit.load(Ordering::Relaxed))
             .map(|days| now.saturating_sub(u64::from(days) * civil::day_start_ms(1)));
         if request_before.is_none() && audit_before.is_none() {
             return;
@@ -2179,13 +2189,18 @@ mod tests {
         governance.push_request(request("old", now - 3 * 3_600_000));
         governance.push_request(request("new", now - 3_600_000));
         governance.flush().await;
-        governance.maintain().await;
         let store = governance.store();
-        let audit: Vec<String> = everything(store.as_ref())
-            .into_iter()
-            .map(|row| row.request_id)
-            .collect();
-        assert_eq!(audit, ["recent"]);
+        let audit = || -> Vec<String> {
+            let rows = everything(store.as_ref()).into_iter();
+            rows.map(|row| row.request_id).collect()
+        };
+        // Not while the server is read-only.
+        governance.keep_audit(true);
+        governance.maintain().await;
+        assert_eq!(audit().len(), 2);
+        governance.keep_audit(false);
+        governance.maintain().await;
+        assert_eq!(audit(), ["recent"]);
         let log: Vec<String> = store
             .request_log_query(&refhir_persistence::RequestLogFilter {
                 limit: 10,

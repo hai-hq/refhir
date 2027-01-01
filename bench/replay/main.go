@@ -177,7 +177,7 @@ func (o *options) cell(ctx context.Context, t *target.Target, traces []*Trace, s
 	}()
 	if err := each(ctx, size, 32, func(_ context.Context, i int) error {
 		g := i / o.share
-		agents[i] = &agent{trace: traces[g%len(traces)], world: worlds[g], base: t.Primary, http: client, rest: rest, rec: rec, n: n}
+		agents[i] = &agent{trace: traces[g%len(traces)], world: worlds[g], base: t.Primary, dial: t.LiveOptions(), http: client, rest: rest, rec: rec, n: n}
 		return agents[i].open(all)
 	}); err != nil {
 		return nil, fmt.Errorf("connect the agents: %w", err)

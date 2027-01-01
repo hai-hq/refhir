@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 
 import type { Client, DialOptions } from "../client.js";
+import { parseJSON, stringifyJSON } from "../decimal.js";
 import type { Args, JsonValue } from "../types.js";
 import type { Watch } from "../watch.js";
 
@@ -52,7 +53,7 @@ export function useFHIRQueryWith(
 
   const watchPath = "path" in options ? options.path : `${options.resourceType}/search`;
   const watchArgs: Args = "path" in options ? (options.args ?? {}) : (options.params ?? {});
-  const argsKey = JSON.stringify(watchArgs);
+  const argsKey = stringifyJSON(watchArgs);
   const shared = options.client;
 
   useEffect(() => {
@@ -62,7 +63,7 @@ export function useFHIRQueryWith(
     }
 
     const attempt: Attempt = { cancelled: false, watch: null, owned: null };
-    const args = JSON.parse(argsKey) as Args;
+    const args = parseJSON(argsKey) as Args;
     setData(null);
     setLoading(true);
     setError(null);
