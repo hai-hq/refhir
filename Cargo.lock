@@ -2117,6 +2117,7 @@ dependencies = [
 name = "refhir-cql"
 version = "0.3.0"
 dependencies = [
+ "refhir-fhirpath",
  "serde_json",
 ]
 
@@ -2266,12 +2267,15 @@ dependencies = [
  "rand 0.8.8",
  "refhir-database",
  "refhir-fhir",
+ "refhir-fhirpath",
  "refhir-persistence",
  "refhir-postgres",
  "refhir-search",
  "refhir-sqlite",
  "refhir-types",
+ "refhir-validate",
  "ring",
+ "roxmltree",
  "rsa",
  "serde",
  "serde_json",

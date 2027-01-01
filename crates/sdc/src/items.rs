@@ -117,16 +117,22 @@ pub fn answer_for(item_type: &str, value: &Json) -> Json {
             .or_else(|| value.as_f64().map(|number| number as i64))
             .unwrap_or(0))
     } else if key == "valueDecimal" {
-        json!(value
-            .as_f64()
-            .or_else(|| value.as_i64().map(|number| number as f64))
-            .unwrap_or(0.0))
+        decimal_or_zero(value)
     } else if key == "valueBoolean" {
         json!(value.as_bool().unwrap_or(false))
     } else {
         value.clone()
     };
     json!({key: stored})
+}
+
+/// `value` when it is a number, with the digits it has, and `0` when it is not.
+pub(crate) fn decimal_or_zero(value: &Json) -> Json {
+    if value.is_number() {
+        value.clone()
+    } else {
+        json!(0)
+    }
 }
 
 pub fn strip_link(node: &mut Json, link_id: &str) {

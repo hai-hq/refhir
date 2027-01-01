@@ -9,7 +9,8 @@ mod walk;
 
 pub use failure::{note_read_failure, watching_reads};
 pub use outcome::{Issue, Outcome, Severity};
-pub use schema::{DefinitionSource, Schema, SchemaBuilder, Structure};
+pub use primitive::{fhir_type, is_primitive, type_suffix};
+pub use schema::{Cardinality, DefinitionSource, ElementDef, Schema, SchemaBuilder, Structure};
 pub use terminology::{
     code_system_key, code_system_row_key, is_other_value_set, newest_version, other_value_set_key,
     winning_scopes, ExpansionFailure, ExpansionUpdate, IncludeAt, Judgement, MemoryTerminology,

@@ -762,8 +762,9 @@ async fn dispatch(State(dispatch): State<Arc<Dispatch>>, request: Request<Body>)
     let admitted = match admit(host, &name, &request, path.as_ref()) {
         Ok(admitted) => admitted,
         Err(refused) => {
+            let xml = crate::http::prefers_xml(request.headers(), request.uri().query());
             crate::http::discard_body(request, host.config.max_request_bytes).await;
-            return refused;
+            return crate::http::error_as_asked(refused, xml, None).await;
         }
     };
     let stores = admitted.stores.then(|| declared_length(request.headers()));

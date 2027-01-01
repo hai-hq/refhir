@@ -86,7 +86,7 @@ TypeScript client (`npm install @haihq/refhir`).
 
 | | |
 |---|---|
-| **FHIR** | R4 (4.0.1), JSON and XML reads. Every resource type in the installed packages (146 with `hl7.fhir.r4.core`) with read, vread, create, update, patch, delete, history, search, conditional writes, `batch` and atomic `transaction`. See [FHIR API](docs/fhir-api.md) |
+| **FHIR** | R4 (4.0.1), in JSON and XML. Every resource type in the installed packages (146 with `hl7.fhir.r4.core`) with read, vread, create, update, patch, delete, history, search, conditional writes, `batch` and atomic `transaction`. See [FHIR API](docs/fhir-api.md) |
 | **Search** | The full R4 search parameter set, plus parameters from any installed package. Chaining, `_has`, `_include`, `_revinclude`, compartments |
 | **Operations** | `$everything`, `$export` (durable jobs), `$validate`, terminology (`$expand`, `$lookup`, `$validate-code`, `$subsumes`, `$translate`), SDC 4.0.0 (`$populate`, `$extract`, `$assemble`, `$next-question`), `$install` for packages |
 | **Also** | GraphQL, Subscriptions (`rest-hook`, `websocket`), Implementation Guide packages installed at start-up or at runtime |
