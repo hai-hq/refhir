@@ -538,7 +538,11 @@ fn serve(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
 
     let request_limit = cfg.request_limit(pool_size(&cfg));
     match &request_limit {
-        Some(limit) => tracing::info!("at most {} requests in flight", limit.max()),
+        Some(limit) => tracing::info!(
+            "at most {} requests in flight, {} of them kept for writes",
+            limit.max(),
+            limit.reserved_for_writes()
+        ),
         None => tracing::info!("no limit on requests in flight"),
     }
     let (persistence, store, auth_store, job_store, governance_store) = open_stores(

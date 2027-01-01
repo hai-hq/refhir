@@ -366,6 +366,10 @@ the kernel stops the process.
   64 with the default `db_pool` of 8, and 128 on a tenant host with its default pool of 16. Above the
   limit, a request gets `503`, `Retry-After: 1`, and an `OperationOutcome` (`transient`). The
   server does not read its body or wait for a connection. `0` turns the limit off.
+- **Places for writes.** Reads may not take the last quarter of the places: 16 of 64 by default.
+  A read is a `GET`, `HEAD`, or `OPTIONS` request, or a `POST` to `_search`. When slow searches
+  fill every place that reads may take, a write still gets a place. A limit below 4 keeps no place
+  for writes.
 - **Monitoring is outside the limit.** `/livez`, `/readyz`, and `/healthz` always answer, so a
   balancer does not take a busy server out of service. The tenant host's admin API is outside it too.
 - **Sockets.** A `/sync` or `$websocket` connection counts only until its upgrade is answered. An
