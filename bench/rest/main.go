@@ -44,6 +44,7 @@ type options struct {
 	satStart    float64
 	satMax      float64
 	threads     []int
+	ingestWait  time.Duration
 	image       string
 	onServer    bool
 	backends    []string
@@ -65,6 +66,7 @@ func start(ctx context.Context) error {
 	workloads := flag.String("workloads", strings.Join(append(slices.Clone(shared), alone...), ","), "what to run")
 	rates := flag.String("rates", "", "requests/s for a workload in place of --rate, such as crud=500,transaction-100=5")
 	threads := flag.String("ingest-threads", "1,8,20,64", "connections of each ingest cell")
+	flag.DurationVar(&o.ingestWait, "ingest-timeout", 10*time.Minute, "time an ingest Bundle may wait for its answer before it counts as failed")
 	backends := flag.String("backends", "", "with --local: several backends, one after the other")
 	flag.StringVar(&o.dataset, "dataset", "", "folder of the data set, with its manifest.json")
 	flag.Float64Var(&o.rate, "rate", 200, "requests/s")
@@ -118,7 +120,10 @@ func start(ctx context.Context) error {
 		each.Options = &opts
 		each.Backend = backend
 		if err := each.run(ctx); err != nil {
-			return fmt.Errorf("%s: %w", backend, err)
+			if name := each.BackendName(); name != "" {
+				return fmt.Errorf("%s: %w", name, err)
+			}
+			return err
 		}
 	}
 	return nil

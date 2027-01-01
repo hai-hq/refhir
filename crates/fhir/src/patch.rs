@@ -49,7 +49,8 @@ fn apply_json_patch(resource: &mut Value, patch: &Value) -> Result<(), FhirError
             "test" => {
                 let value = op.get("value").cloned().unwrap_or(Value::Null);
                 let current = pointer_get(resource, path)?;
-                if current != &value {
+                // RFC 6902, 4.6: numbers are equal when they are numerically equal.
+                if !refhir_fhirpath::same_json(current, &value) {
                     return Err(FhirError::Conflict("patch test failed".into()));
                 }
             }

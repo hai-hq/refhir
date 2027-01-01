@@ -13,7 +13,8 @@ use crate::host::{civil_from_days, days_from_civil, Host};
 use crate::model::{simple_name, Model};
 use crate::ucum::{self, Measured};
 use crate::value::{
-    collections_equal, collections_equivalent, equal_pair, format_decimal, Temporal, Value,
+    collections_equal, collections_equivalent, equal_pair, format_decimal, magnitude_in,
+    number_text, rounded, Temporal, Value,
 };
 
 /// `'a` is the life of the resources evaluated against, which every value read from them borrows;
@@ -796,12 +797,10 @@ impl<'c, 'a> Ctx<'c, 'a> {
                 let Some(value) = left_n.checked_div(right_n) else {
                     return Ok(None);
                 };
-                let scale = if value.fract().is_zero() {
-                    0
-                } else {
-                    left_scale.max(right_scale).max(1)
-                };
-                Ok(Some(Value::Decimal { value, scale }))
+                Ok(Some(Value::Decimal {
+                    value,
+                    scale: quotient_scale(value, left_scale.max(right_scale)),
+                }))
             }
             BinOp::TruncDiv => Ok(left_n
                 .checked_div(right_n)
@@ -1857,6 +1856,7 @@ impl<'c, 'a> Ctx<'c, 'a> {
                 }));
             }
         }
+        let whole = matches!(item, Value::Integer(_));
         let Some((value, scale)) = number_of(item) else {
             return Ok(Outcome {
                 items: vec![],
@@ -1864,10 +1864,16 @@ impl<'c, 'a> Ctx<'c, 'a> {
             });
         };
         let result = match func {
-            Func::Abs => value.abs(),
-            Func::Ceiling => value.ceil(),
-            Func::Floor => value.floor(),
-            Func::Truncate => value.trunc(),
+            Func::Abs => return Ok(one(number_value(value.abs(), scale, whole))),
+            Func::Ceiling | Func::Floor | Func::Truncate => {
+                let value = match func {
+                    Func::Ceiling => value.ceil(),
+                    Func::Floor => value.floor(),
+                    _ => value.trunc(),
+                };
+                // One that does not fit an Integer stays the Decimal it is.
+                return Ok(one(number_value(value, 0, true)));
+            }
             Func::Round => {
                 let places = args
                     .first()
@@ -1875,7 +1881,7 @@ impl<'c, 'a> Ctx<'c, 'a> {
                     .unwrap_or(0)
                     .max(0) as u32;
                 return Ok(one(Value::Decimal {
-                    value: value.round_dp(places),
+                    value: rounded(value, places),
                     scale: places,
                 }));
             }
@@ -1900,9 +1906,8 @@ impl<'c, 'a> Ctx<'c, 'a> {
                 Decimal::from_f64_retain(f64_of(value).log(base)).unwrap_or(Decimal::ZERO)
             }
             Func::Power => {
-                let exp = args
-                    .first()
-                    .and_then(|arg| arg.first())
+                let exponent = args.first().and_then(|arg| arg.first());
+                let exp = exponent
                     .and_then(number_of)
                     .map(|number| f64_of(number.0))
                     .unwrap_or(1.0);
@@ -1912,19 +1917,19 @@ impl<'c, 'a> Ctx<'c, 'a> {
                         ordered: true,
                     });
                 }
-                Decimal::from_f64_retain(f64_of(value).powf(exp)).unwrap_or(Decimal::ZERO)
+                let power = Decimal::from_f64_retain(f64_of(value).powf(exp));
+                let power = power.unwrap_or(Decimal::ZERO);
+                // An Integer to the power of an Integer is an Integer, where there is one.
+                if whole && matches!(exponent, Some(Value::Integer(_))) && power.fract().is_zero() {
+                    return Ok(one(number_value(power, 0, true)));
+                }
+                power
             }
             _ => value,
         };
-        let _ = scale;
-        if matches!(func, Func::Ceiling | Func::Floor | Func::Truncate)
-            && matches!(item, Value::Integer(_))
-        {
-            return Ok(one(Value::Integer(result.try_into().unwrap_or(0))));
-        }
         Ok(one(Value::Decimal {
             value: result,
-            scale: 8,
+            scale: places_of_computed(result).max(1),
         }))
     }
 
@@ -1939,6 +1944,15 @@ impl<'c, 'a> Ctx<'c, 'a> {
                 items: vec![],
                 ordered: true,
             });
+        };
+        // The number of a resource, as the Decimal it is.
+        let number;
+        let item = match (item, number_of(item)) {
+            (Value::Node { .. }, Some((value, scale))) => {
+                number = Value::Decimal { value, scale };
+                &number
+            }
+            _ => item,
         };
         if func == Func::Precision {
             return Ok(precision_of(item)
@@ -2222,7 +2236,11 @@ fn concat_text(value: &Value) -> Option<String> {
 fn as_text(value: &Value) -> Option<String> {
     match value {
         Value::String(value) => Some(value.clone()),
-        Value::Node { json, .. } if json.is_string() => json.as_str().map(str::to_string),
+        Value::Node { json, .. } => match json.as_ref() {
+            Json::String(text) => Some(text.clone()),
+            Json::Number(number) => Some(number_text(number)),
+            _ => None,
+        },
         Value::Date(value) => Some(
             crate::value::Value::Date(value.clone())
                 .render()
@@ -2310,6 +2328,21 @@ fn number_value(value: Decimal, scale: u32, integer: bool) -> Value<'static> {
     Value::Decimal { value, scale }
 }
 
+/// The digits after the point of a value that was worked out and not written down, such as
+/// `10 / 3`: what it has, up to the 8 that FHIRPath asks of a Decimal.
+fn places_of_computed(value: Decimal) -> u32 {
+    value.normalize().scale().min(8)
+}
+
+/// The scale of a quotient: `least`, that of its operands, or the digits it has where those are
+/// more, so that `1 / 8` is `0.125` and not `0.1`. A whole one has none.
+fn quotient_scale(value: Decimal, least: u32) -> u32 {
+    if value.fract().is_zero() {
+        return 0;
+    }
+    places_of_computed(value).max(least)
+}
+
 fn f64_of(value: Decimal) -> f64 {
     value.to_string().parse().unwrap_or(0.0)
 }
@@ -2357,6 +2390,9 @@ fn compare(left: &Value, right: &Value, op: BinOp) -> Option<bool> {
         }
     } else if let (Some(left), Some(right)) = (number_of(left), number_of(right)) {
         Some(left.0.cmp(&right.0))
+    } else if number_of(left).is_some() || number_of(right).is_some() {
+        // A number has no order with a text.
+        None
     } else if temporal_of(left).is_some() && temporal_of(right).is_some() {
         temporal_values(left, right)
     } else if let (Some(left), Some(right)) = (as_text(left), as_text(right)) {
@@ -2673,27 +2709,13 @@ fn measured(value: &Value) -> Option<Measured> {
         Value::Node {
             json, fhir_type, ..
         } if matches!(fhir_type.as_deref(), Some("Quantity" | "Age" | "Duration")) => {
-            let text = json_number_text(json.get("value")?)?;
+            let (value, _) = magnitude_in(json)?;
             let unit = json
                 .get("code")
                 .and_then(|item| item.as_str())
                 .unwrap_or("1");
-            let Ok(magnitude) = text.parse() else {
-                return None;
-            };
-            ucum::parse(unit).map(|unit| Measured {
-                value: magnitude,
-                unit,
-            })
+            ucum::parse(unit).map(|unit| Measured { value, unit })
         }
-        _ => None,
-    }
-}
-
-fn json_number_text(value: &Json) -> Option<String> {
-    match value {
-        Json::String(value) => Some(value.clone()),
-        Json::Number(value) => Some(value.to_string()),
         _ => None,
     }
 }
@@ -2701,6 +2723,7 @@ fn json_number_text(value: &Json) -> Option<String> {
 fn quantity_scale(value: &Value) -> u32 {
     match value {
         Value::Quantity { scale, .. } => *scale,
+        Value::Node { json, .. } => magnitude_in(json).map_or(0, |(_, scale)| scale),
         _ => 0,
     }
 }
@@ -2724,10 +2747,9 @@ fn quantity_math(
                 .checked_mul(left.unit.factor)?
                 .checked_mul(right.value)?
                 .checked_mul(right.unit.factor)?;
-            let scale = left_scale.saturating_add(right_scale).saturating_add(2);
             Some(Value::Quantity {
                 value,
-                scale,
+                scale: value.scale(),
                 unit: ucum::format_dim(&dim),
             })
         }
@@ -2746,7 +2768,7 @@ fn quantity_math(
                 .checked_div(right.value.checked_mul(right.unit.factor)?)?;
             Some(Value::Quantity {
                 value,
-                scale: 0,
+                scale: quotient_scale(value, 0),
                 unit: ucum::format_dim(&dim),
             })
         }
@@ -2780,7 +2802,7 @@ fn convert_one<'a>(kind: &str, value: &Value<'a>) -> Option<Value<'a>> {
             if let Value::Boolean { value, .. } = value {
                 return Some(Value::Decimal {
                     value: Decimal::from(if *value { 1 } else { 0 }),
-                    scale: 0,
+                    scale: 1,
                 });
             }
             let scale = text
@@ -3212,7 +3234,11 @@ fn coerce_primitive<'a: 'p, 'p>(value: Base<'a, 'p>, fhir_type: &str) -> Cow<'a,
             .parse::<i64>()
             .ok()
             .map(|number| Json::Number(number.into())),
-        "decimal" => serde_json::Number::from_f64(text.parse().unwrap_or(0.0)).map(Json::Number),
+        "decimal" => text
+            .parse()
+            .ok()
+            .or_else(|| serde_json::Number::from_f64(text.parse().unwrap_or(0.0)))
+            .map(Json::Number),
         _ => None,
     };
     match coerced {
