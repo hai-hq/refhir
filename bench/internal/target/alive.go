@@ -2,6 +2,7 @@ package target
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -111,13 +112,25 @@ func Stopped(r *run.Run, dir string, err error) error {
 	return err
 }
 
+// BackendName is the backend a run uses: the flag with --local, else the targets file, else
+// BENCH_BACKEND.
+func (o *Options) BackendName() string {
+	if o.Local {
+		return o.Backend
+	}
+	var t struct {
+		Backend string `json:"backend"`
+	}
+	if data, err := os.ReadFile(o.Targets); err == nil && json.Unmarshal(data, &t) == nil && t.Backend != "" {
+		return t.Backend
+	}
+	return os.Getenv("BENCH_BACKEND")
+}
+
 // Tag names the machines of a run for its folder: the setup and the backend. The setup comes from
 // the flag, then the targets file, then BENCH_SETUP.
 func (o *Options) Tag(t *Target, setup string) string {
-	backend := os.Getenv("BENCH_BACKEND")
-	if o.Local {
-		backend = o.Backend
-	}
+	backend := o.BackendName()
 	if t != nil {
 		backend = t.Backend
 		if setup == "" {

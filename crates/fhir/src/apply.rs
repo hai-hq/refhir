@@ -20,18 +20,17 @@
 //!   conversion. A component with a `factor` and no `amount` is that fraction of the base price.
 //!   There is one base price: two that apply are a `422`, since nothing says which is the price. The
 //!   ChargeItem's `quantity` is not applied: the definition does not say what its prices are for.
-//!   Amounts are added as decimals and are as exact as the JSON numbers they are read from (this
-//!   server reads a number as a double, about 15 significant digits); a sum too large to hold is a
-//!   `422`.
+//!   Amounts are added as decimals, of up to 28 digits, and an amount or a total has the digits
+//!   its parts are written with: `38.60` and `1.40` come to `40.00`, and a quarter of `38.60` is
+//!   `9.65`. A sum too large to hold is a `422`.
 //! - `totalNet` is the base price plus surcharges, less deductions and discounts (taken as they are
 //!   written, positive or negative); `totalGross` adds tax. `informational` components are shown and
 //!   never added. With no base price, nothing is added up and there is no total: no price.
 
-use std::str::FromStr;
-
 use refhir_database::Transaction;
-use refhir_fhirpath::{Error as PathError, Host, Value as PathValue};
-use rust_decimal::prelude::ToPrimitive;
+use refhir_fhirpath::{
+    decimal_of, number_of_decimal, Error as PathError, Host, Value as PathValue,
+};
 use rust_decimal::Decimal;
 use serde_json::{json, Value};
 
@@ -444,6 +443,7 @@ fn price(components: &[(Value, String)]) -> Result<Priced, FhirError> {
                 None => match (factor_of(component, path)?, base) {
                     (Some(factor), Some(base)) => {
                         let amount = base.checked_mul(factor).ok_or_else(|| too_large(path))?;
+                        let amount = with_places(amount, base.scale());
                         out["amount"] = money(amount, currency.as_deref().unwrap_or_default());
                         Some(amount)
                     }
@@ -513,9 +513,8 @@ fn amount_of(component: &Value, path: &str) -> Result<Option<(Decimal, String)>,
         .ok_or_else(|| {
             bad("the amount has no currency, and a price without one cannot be added")
         })?;
-    let value = Decimal::from_str(&value.to_string())
-        .or_else(|_| Decimal::from_scientific(&value.to_string()))
-        .map_err(|_| bad("the amount is not a number this can add"))?;
+    let value =
+        decimal_of(value.as_str()).ok_or_else(|| bad("the amount is not a number this can add"))?;
     Ok(Some((value, currency.to_string())))
 }
 
@@ -523,16 +522,13 @@ fn factor_of(component: &Value, path: &str) -> Result<Option<Decimal>, FhirError
     let Some(factor) = component.get("factor").and_then(Value::as_number) else {
         return Ok(None);
     };
-    Decimal::from_str(&factor.to_string())
-        .or_else(|_| Decimal::from_scientific(&factor.to_string()))
-        .map(Some)
-        .map_err(|_| {
-            FhirError::Unprocessable(outcome(
-                "business-rule",
-                "the factor is not a number this can multiply",
-                &format!("{path}.factor"),
-            ))
-        })
+    decimal_of(factor.as_str()).map(Some).ok_or_else(|| {
+        FhirError::Unprocessable(outcome(
+            "business-rule",
+            "the factor is not a number this can multiply",
+            &format!("{path}.factor"),
+        ))
+    })
 }
 
 /// Prices in different currencies are never added: there is no rate to convert them at.
@@ -551,17 +547,19 @@ fn agree(currency: &mut Option<String>, unit: &str, path: &str) -> Result<(), Fh
     }
 }
 
-/// `Money`, with a whole amount written as a whole number.
-fn money(value: Decimal, currency: &str) -> Value {
-    let value = value.normalize();
-    let number = if value.fract().is_zero() {
-        value.to_i64().map(serde_json::Number::from)
-    } else {
-        None
+/// `value` with no zeros at its end past `places` digits after the point. A product has the digits
+/// of both its factors, so 0.075 of 15000 is 1125.000: this makes it 1125, as whole as the price.
+fn with_places(value: Decimal, places: u32) -> Decimal {
+    let mut value = value.normalize();
+    if value.scale() < places {
+        value.rescale(places);
     }
-    .or_else(|| value.to_f64().and_then(serde_json::Number::from_f64))
-    .unwrap_or_else(|| serde_json::Number::from(0));
-    json!({"value": number, "currency": currency})
+    value
+}
+
+/// `Money`, with the digits `value` has.
+fn money(value: Decimal, currency: &str) -> Value {
+    json!({"value": number_of_decimal(value, value.scale()), "currency": currency})
 }
 
 fn outcome(code: &str, diagnostics: &str, expression: &str) -> Value {

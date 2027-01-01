@@ -152,6 +152,11 @@ pub(crate) static SHARED_MIGRATIONS: &[Migration] = &[
         name: "token_systems",
         sql: include_str!("../migrations-shared/0016_token_systems.sql"),
     },
+    Migration {
+        version: 17,
+        name: "tenant_phase",
+        sql: include_str!("../migrations-shared/0017_tenant_phase.sql"),
+    },
 ];
 
 const CREATE_TABLE: &str = "CREATE TABLE IF NOT EXISTS schema_migrations (

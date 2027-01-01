@@ -8,6 +8,7 @@ import {
   UpgradeError,
 } from "./errors.js";
 import type { Assumption } from "./assume.js";
+import { parseJSON, stringifyJSON } from "./decimal.js";
 import {
   modifyQuerySet,
   mutationMessage,
@@ -488,7 +489,7 @@ export class Client {
   private onMessage(text: string): void {
     let env: { type?: string };
     try {
-      env = JSON.parse(text) as { type?: string };
+      env = parseJSON(text) as { type?: string };
     } catch {
       void this.dropSocket();
       return;
@@ -604,7 +605,7 @@ export class Client {
       void this.dropSocket();
       return;
     }
-    this.socket.send(JSON.stringify(value));
+    this.socket.send(stringifyJSON(value));
   }
 
   private async dropSocket(): Promise<void> {

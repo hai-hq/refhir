@@ -44,6 +44,21 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   Past a limit, the request gets `422` with an `OperationOutcome` (`too-costly`) that names the
   limit. `refhir import` has no limits. See
   [Transaction limits](docs/configuration.md#transaction-limits-transaction).
+- **A tenant can be archived, and loaded again years later.** `GET /admin/tenants/{name}/archive`
+  answers one file with everything the tenant holds: every version of every resource, deletions, its
+  files in the object store, and its audit trail with its hashes. It works for a tenant that is open or
+  closed. `POST /admin/tenants/{name}/archive` makes a tenant from that file, under the same name or
+  another, with the same version ids, dates, and history. An archive that was cut short or changed is
+  refused and leaves nothing. The file has no credentials in it, and its format is documented, so that
+  it can be read without ReFHIR. See [Tenant archives](docs/tenant-archive.md).
+- **A tenant can be read-only.** `read_only` in `POST /admin/tenants`, `PATCH /admin/tenants/{name}`, or
+  `?read_only=true` when an archive is loaded. Every read goes on and is audited. Every write, by any
+  route, is a `403`. See [A read-only tenant](docs/clustering.md#a-read-only-tenant).
+- **A deleted tenant can be kept with no end, and how long it is kept can be changed.**
+  `DELETE /admin/tenants/{name}?grace=none` closes a tenant and keeps its rows until you say otherwise.
+  Sent for a tenant that is already deleted, `grace` changes its day, and `grace=0` removes it now.
+  `refhir tenant delete --grace` does the same. Before, a `grace` for a deleted tenant was ignored. See
+  [Deleting a tenant](docs/clustering.md#deleting-a-tenant).
 - **The server refuses requests above a limit instead of running out of memory.** It answers at
   most `[server] max_requests_in_flight` requests at once (`REFHIR_MAX_REQUESTS_IN_FLIGHT`). The
   default is 8 for each database connection, so 64 with the default pool. Above the limit, a
@@ -67,6 +82,73 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
 
 ### Fixed
 
+- **A decimal keeps the digits it is sent with.** `38.60` was stored and answered as `38.6`, `0.010` as
+  `0.01`, and `5.00` as `5.0`. R4 has these be different values, because the digits say how precise a
+  measurement is. Now every way in and out keeps them: create, update, both kinds of patch, Bundles,
+  versions and history, search results, GraphQL, `/sync`, Subscriptions, `refhir import`, and
+  `$export`. See [Decimals](docs/fhir-api.md#decimals).
+  - `$extract` and `$populate` keep them too. `answer.value.toDecimal()` gives `92` for `'92'`, where
+    it gave `92.0`, and `38.60` for `'38.60'`.
+  - Numbers are still compared by value, in FHIRPath, in the `fixed[x]` and `pattern[x]` of a
+    profile, in the `test` of a JSON Patch, and in Questionnaire answers. Searches by a number or a
+    quantity find what they found.
+  - An update that changes only the digits is a new version, as every update is, and a live query is
+    sent the new result.
+  - The `seed` commands of the Go and TypeScript clients send a decimal as its file has it.
+  - **No migration is needed, and what is stored stays as it is.** A resource written by an earlier
+    release has lost its trailing zeros, and gets them only when it is written again.
+  - A number with an exponent is answered with one: `1e2` comes back as `1e+2`, where it was `100.0`. A
+    number too large for a double, such as `1e999`, was a `400` as JSON that cannot be read, and is now
+    refused as an invalid decimal.
+- **The TypeScript client keeps the digits of a decimal.** It read `38.60` as the number `38.6`, so
+  an app that read a resource and wrote it back dropped the zero. Now the digits are beside the
+  number, and the client writes them back: from a watch, a mutation, and the SDC functions. An app
+  needs no change, and a value is still a plain number.
+  - `decimalText` gives `"38.60"` to show, and `withDecimal` sets it. `parseJSON` and
+    `stringifyJSON` do for `doRequest` and for a cache what the client does for itself. See
+    [Decimals](clients/ts/README.md#decimals).
+  - The digits are under a symbol key of the object that holds the number. A deep comparison that
+    looks at symbol keys, such as `toEqual` in a test, finds `38.60` different from `38.6`.
+  - This needs `JSON.rawJSON` (Node 21 and later, and current browsers). In Node 20 the client works
+    as it did.
+- **A resource can be sent as XML.** Only a resource made of flat values, such as a Patient with an `id`
+  and `active`, was read. An element with other elements in it lost its name, a number was read as
+  text, and an element that repeats but was there once was not an array. So an Observation with a
+  `code` was refused. Now a body in `application/fhir+xml` is read as the same resource in JSON, for
+  a create, an update, a Bundle, a FHIRPath Patch, and the `Parameters` of an operation. This includes
+  extensions on primitive values, contained resources, and narratives. See
+  [XML](docs/fhir-api.md#xml).
+  - The types and the elements that repeat come from the installed StructureDefinitions. A type that is
+    not installed is a `400` that names it.
+  - `Patient/$match`, `RelatedPerson/$match` and `ChargeItemDefinition/$apply` take XML. It was a `415`.
+  - An element that the type does not have, a second value of an element that does not repeat, an empty
+    element, and an element in another namespace are a `400` with the line and the column.
+- **An answer in XML is valid FHIR XML, and can be sent back.** `_format=xml` was right only for a
+  resource made of simple elements. The elements are now in the order of the StructureDefinition,
+  where they were in alphabetical order. A `contained` resource and the resource of a Bundle entry are
+  in an element with the name of their type, so a search can be read as XML. The `id` of an element
+  and the `url` of an extension are attributes. The extensions of a primitive value are inside its
+  element, where they were in one called `_birthDate`. A narrative keeps its `status` and its markup,
+  and a line break in a value stays a line break.
+  - A narrative with markup that FHIR does not allow is still written as text.
+  - An XML answer has `X-Content-Type-Options: nosniff` and a `Content-Security-Policy` that lets a
+    browser run and load nothing in it.
+- **More answers can be XML.** A read of a version, a history, a conditional update, a search in a
+  compartment, `GET /metadata`, and every error were JSON whatever was asked for. The
+  CapabilityStatement lists XML in `format`.
+  - A write takes `_format` too. It looked only at `Accept`.
+  - `_format=application/fhir+xml` works without escaping the `+`. It answered in JSON.
+  - The links of a history that was asked for with `_format=xml` ask for XML too.
+  - **A browser now shows `/metadata`, a history and an error in XML**, as it did a read, because it
+    asks for XML in its `Accept`. Add `_format=json` to see JSON.
+- **FHIRPath reads the decimals of a resource as decimals.** `Observation.value.value.toString()` and
+  `toDecimal()` gave nothing, and `valueDecimal = 38.6` was not true of a `38.6` read from a
+  resource. Division keeps the digits it works out, so `1/8` is `0.125` and not `0.1`. `round()`
+  rounds a half away from zero, so `2.5.round()` is `3`. `~` rounds to the less precise of two
+  decimals, without counting zeros at the end. `ceiling()`, `floor()`, and `truncate()` give an
+  Integer. These are as the FHIRPath specification has them.
+- **`ChargeItemDefinition/$apply` answers amounts to the cent.** An amount or a total has the digits of
+  the amounts it is made of. Amounts of `38.60` and `1.40` come to `40.00`, where they came to `40`.
 - **A `transaction` does the same whatever the order of its entries.** It processes `DELETE`, then
   `POST`, then `PUT` and `PATCH`, then `GET`, then conditional references, as FHIR R4 says, and
   answers in the order of the request. Before, most entries ran where they were listed. A search
@@ -217,6 +299,15 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   that changes when an expected count can change. `s3.sh dataset <scale> --put-manifest` replaces
   the copy in the bucket. When only the check fails, `prepare` keeps the database, and
   `prepare --check` checks it again without a new load.
+- **Suite B and `ingest` work when the server runs on another machine.** The `live` arm of `sync`
+  and the agents of `replay` failed at once with "refusing cleartext to a host that is not
+  loopback". `reset.sh` now writes `"cleartext": true` to the targets file, and the harness then
+  allows HTTP and WebSocket without TLS. The rest-hook receivers of `sync` and `feed` listened on
+  `127.0.0.1`, so the server could not reach them. They now listen on the address of the load
+  machine on the route to the server. An `ingest` Bundle that gets no answer in `--ingest-timeout`
+  counts as failed, and the cell is reported. Before, one client timeout stopped the workload. A
+  failed `rest` run named the backend of the `--backend` flag, which is `sqlite` on a remote run.
+  It now names the backend of the targets file.
 
 ### Changed
 

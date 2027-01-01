@@ -1063,7 +1063,7 @@ impl Catalog {
             "status": "active",
             "kind": "instance",
             "fhirVersion": self.fhir_version(),
-            "format": ["json", "application/fhir+json"],
+            "format": ["json", "application/fhir+json", "xml", "application/fhir+xml"],
             "rest": [{
                 "mode": "server",
                 "documentation": crate::search::capability_notes(),
