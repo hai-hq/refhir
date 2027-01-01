@@ -181,6 +181,29 @@ pub fn pattern_match(pattern: &Json, value: &Json) -> bool {
                 .iter()
                 .all(|expected| array.iter().any(|actual| pattern_match(expected, actual)))
         }
-        other => other == value,
+        // `1.0` in a profile allows `1.00`: a pattern is of a value, not of how it is written.
+        other => refhir_fhirpath::same_json(other, value),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pattern_compares_numbers_by_value() {
+        let matches = |pattern: &str, value: &str| {
+            pattern_match(
+                &serde_json::from_str(pattern).unwrap(),
+                &serde_json::from_str(value).unwrap(),
+            )
+        };
+        assert!(matches("1.0", "1.00"));
+        assert!(matches(
+            r#"{"value": 5}"#,
+            r#"{"value": 5.00, "unit": "mg"}"#
+        ));
+        assert!(!matches("1.0", "1.01"));
+        assert!(!matches("1.0", "\"1.0\""));
     }
 }

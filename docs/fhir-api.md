@@ -1,10 +1,10 @@
 # FHIR API
 
-ReFHIR serves FHIR R4 (4.0.1). Request and response bodies are `application/fhir+json`. A read
-can also come back as XML with `_format=xml` or `Accept: application/fhir+xml`. Errors are
-`OperationOutcome` resources with a 4xx or 5xx status. `GET /metadata` returns the
-CapabilityStatement. The server builds it from what is installed, so it is the authority on what
-this server supports.
+ReFHIR serves FHIR R4 (4.0.1). Request and response bodies are `application/fhir+json`. A request
+body can also be [XML](#xml), and so can the answer to a read, a search, a history, or a write. Errors
+are `OperationOutcome` resources with a 4xx or 5xx status.
+`GET /metadata` returns the CapabilityStatement. The server builds it from what is installed, so it
+is the authority on what this server supports.
 
 Resource types, search parameters, and profiles come from the FHIR packages the server has
 installed (see [Configuration](configuration.md#configuration-file)), not from a fixed list. With
@@ -306,6 +306,87 @@ other search by a date, compares a date and a time.
 Versions written before the server kept times have none. A search by time does not find them. A
 history by time lists them only when the time is earlier than the first version that has one. A
 resource gets its time the next time it is written.
+
+### Decimals
+
+R4 says that `0.010` is another value than `0.01`, because the digits say how precise a measurement
+is. The server stores a decimal with the digits it is sent with, and answers those digits
+everywhere: reads, versions and history, search, Bundles, patches, GraphQL, `/sync`,
+notifications, and exports.
+
+- **Digits of any number are kept.** `3.14159265358979323846` comes back whole. An exponent comes back
+  as an exponent, with its sign: `1e2` is answered as `1e+2`. A number that is too large for a double,
+  such as `1e999`, is refused.
+- **A change of the digits is a change.** An update from `38.6` to `38.60` is a new version, as every
+  update is, and a live query on `/sync` that holds the resource is sent it again.
+- **To compare is to compare values.** `38.6` and `38.60` are equal in FHIRPath, in a `fixed[x]` or a
+  `pattern[x]` of a profile, in the `test` of a JSON Patch, and in the answers of a Questionnaire. In
+  a search, the digits that count are those of the search, not those that are stored. See
+  [Searching by a quantity](#searching-by-a-quantity).
+- **FHIRPath keeps the digits it reads.** `'38.60'.toDecimal()` is `38.60`, and so is what `$extract`
+  and `$populate` write from it. A sum has the digits of the more precise of its two numbers, and a
+  product has the digits of both.
+- **JavaScript drops trailing zeros.** `JSON.parse` reads `38.60` as `38.6`, so an app that reads a
+  resource with it and writes it back changes the value. The TypeScript client keeps the digits. See
+  [Decimals](../clients/ts/README.md#decimals).
+
+Release 0.3.0 and earlier stored `38.60` as `38.6`. A resource that such a release stored stays as it
+is until it is written again, because the digits are gone.
+
+### XML
+
+A request can send its resource as FHIR XML, with `Content-Type: application/fhir+xml`: a create, an
+update, a Bundle, a FHIRPath Patch, or the `Parameters` of an operation. The server reads it as the
+same resource in JSON, and checks and stores that.
+
+Ask for an answer in XML with `Accept: application/fhir+xml` or with `_format=xml`. If a request has
+both, `_format` decides.
+
+- These answer in XML: a read, a read of a version, a search, a history, a create, an update, a patch,
+  a `batch` or `transaction` Bundle, `Claim/$submit`, and `GET /metadata`.
+- **An error is in XML too**, for every request, also when it is refused before it is read, for
+  example without a token.
+- Every other operation, such as `$everything` or `$validate`, answers in JSON.
+- A browser asks for XML in its `Accept`. To see JSON in one, add `_format=json`.
+
+```bash
+curl -X PUT http://localhost:8080/Observation/temp \
+  -H 'Content-Type: application/fhir+xml' \
+  -d '<Observation xmlns="http://hl7.org/fhir">
+        <id value="temp"/>
+        <status value="final"/>
+        <code><text value="Body temperature"/></code>
+        <valueQuantity><value value="38.60"/><unit value="Cel"/></valueQuantity>
+      </Observation>'
+```
+
+- **The installed definitions say what an element is.** XML does not say whether an element repeats, or
+  whether `12` is a number or a text. The server reads that from the StructureDefinition of the type.
+  A type that is not installed is a `400` that names it, also inside a Bundle or a `contained`. With
+  `hl7.fhir.r4.core`, every type of R4 is installed.
+- **It takes what JSON takes.** This includes extensions and ids on primitive values, contained
+  resources, and the resources of Bundle entries and `Parameters`. A [decimal](#decimals) keeps its
+  digits. A narrative is stored as it is written.
+- **What is not the XML of the resource is a `400`**, and nothing is written. The error gives the line
+  and the column. Examples are an element that the type does not have, a second `birthDate`, an empty
+  element, or an element in another namespace. A document with a DTD is refused, and so is one that
+  nests deeper than JSON may. `$validate` answers this `400` too, because there is no resource to
+  validate. The server does not check the order of the elements.
+- **Write a character as XML has it.** XML has no `&nbsp;`: write `&#160;`. A line break inside a
+  `value` is read as a space: write `&#10;`.
+- **An answer can be sent back.** It has the elements in the order of the StructureDefinition, and a
+  request that sends it stores the same resource. To change a resource, read it as XML, change that,
+  and send it. The next three points have the exceptions.
+- **A narrative is markup when it is one that FHIR allows.** Any other narrative, such as one with a
+  script or with `&nbsp;`, is written as text inside its `div`. An XML answer also tells a browser to
+  run and load nothing in it (`Content-Security-Policy: sandbox; default-src 'none'`).
+- **A type that is not installed does not stop an answer.** Its elements are written in the order that
+  JSON has them, because their right order is not known, and the server refuses it when it is sent
+  back as XML. With `hl7.fhir.r4.core` this does not happen. An `OperationOutcome` is always in the
+  right order.
+- **A character that XML does not have is written as U+FFFD**, the replacement character. These are
+  the control characters other than a tab and a line break.
+- **Some requests take JSON only**: `/sync`, GraphQL, and JSON Patch.
 
 ### Pages of a history
 
@@ -652,6 +733,10 @@ is every parameter of the type. It includes `date` on an `Encounter` or an `Obse
 A `quantity` parameter, such as `value-quantity` on an `Observation`, takes a number, an optional
 prefix, and an optional unit: `[prefix]number|system|code`.
 
+- **The digits of the search say how near a value has to be.** `38.6` finds the values from 38.55
+  up to 38.65, and `38.60` the values from 38.595 up to 38.605. The digits of the stored value do
+  not matter: both searches find a stored `38.6` and a stored `38.60`, and only the first finds
+  `38.64`.
 - **A search with no unit compares the numbers only.** `value-quantity=gt80` finds 81 kg, 85000 g,
   and 190 [lb_av].
 - **A search in a UCUM unit converts the UCUM values of the same dimension.**
@@ -757,7 +842,8 @@ error, and the request that runs it fails:
 - One FHIRPath evaluation does at most 5,000,000 units of work. Each step counts as work. So does
   each item that the evaluation makes, and each pair that a set operation such as `union` or
   `distinct` compares.
-- Arithmetic that does not fit in a decimal gives an empty result.
+- Arithmetic that does not fit in a decimal gives an empty result. A decimal here has at most 28
+  digits.
 - A UCUM unit with an exponent above 12 does not convert.
 - A CQL statement cannot refer to itself, directly or through other statements. A CQL query makes
   at most 100,000 rows.
@@ -832,16 +918,15 @@ curl -s -X POST http://localhost:8080/ChargeItemDefinition/consultation/\$apply 
   that is a `factor` and has no base price to take it of is shown without an amount. There is one
   base price. Two `base` components that apply, in one group or two, are a `422` that names both.
   Nothing says which is the price, and adding them would charge for both. Amounts are added as
-  decimals, not rounded, and keep the currency of the definition. They are as exact as the JSON
-  numbers they are read from (about 15 significant digits, as everywhere in this server). Amounts
-  in two currencies are a `422`, because the server does not guess a rate. A sum too large to hold
+  decimals of up to 28 digits, not rounded, and keep the currency of the definition. They have the
+  digits of their parts: `38.60` and `1.40` come to `40.00`, and a quarter of `38.60` is `9.65`.
+  Amounts in two currencies are a `422`, because the server does not guess a rate. A sum too large to hold
   is a `422` too. The ChargeItem's `quantity` is not applied, since the definition does not say
   what its prices are for. With no base price (no group applies), there is a line and no totals:
   no price.
 - **Not found.** An `[id]` that is not a definition is a `404`. A `chargeItem` or `account` that does not
   exist is a `422`: the request is well formed, and what it names is not there. A parameter that is
-  missing, is not a reference, or refers to a resource of another type is a `400`. The body is JSON: XML
-  is a `415`.
+  missing, is not a reference, or refers to a resource of another type is a `400`.
 - **Access.** With SMART, the token needs to be able to read the definition, the ChargeItem, and, if
   one is named, the Account. The operation writes nothing, so reading is enough. A token that is limited to one
   patient cannot use it, since it prices a ChargeItem the path does not name.
@@ -1099,8 +1184,7 @@ may leave it out, or name any organization.
 A Patient with nothing to look up matches nothing, and the Bundle is empty. That is a Patient with
 no identifier with a system and a value, and no name with a full birth date. More than 20,000
 Patients sharing an identifier or the birth date is a `422` (`too-costly`) rather than an answer
-that left some out. A resource with more than 50 identifiers, names, or telecoms is a `400`. The
-body is JSON: an XML body is a `415`.
+that left some out. A resource with more than 50 identifiers, names, or telecoms is a `400`.
 
 Only the store the request is made to is searched. The caller needs a scope that may search
 Patients (`user/Patient.read` or `user/Patient.rs`). A token limited to one patient is refused,

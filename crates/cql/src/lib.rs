@@ -97,6 +97,19 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_decimal_has_the_digits_it_is_written_with() {
+        let value = |source: &str| {
+            let mut data = Rows(vec![]);
+            let found = run(source, "", &json!({}), &BTreeMap::new(), &mut data).unwrap();
+            serde_json::to_string(&found).unwrap()
+        };
+        assert_eq!(value("38.60"), "[38.60]");
+        assert_eq!(value("ToString(38.60)"), r#"["38.60"]"#);
+        assert_eq!(value("38.60 = 38.6"), "[true]");
+        assert_eq!(value("38.60 != 38.6"), "[false]");
+    }
+
     fn library(defs: Json) -> String {
         json!({"library": {"statements": {"def": defs}}}).to_string()
     }

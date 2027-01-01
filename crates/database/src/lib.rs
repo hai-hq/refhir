@@ -85,7 +85,12 @@ pub enum CommitError {
     /// This database is a reader in a multi-process deployment. The write belongs on the
     /// primary.
     ReadOnly,
+    /// The tenant takes no writes ([`Database::refuse_writes`]), on any process.
+    WritesRefused,
 }
+
+/// What a client is told of a write to a tenant that takes none.
+pub const WRITES_REFUSED: &str = "this tenant is read-only: it can be read, and not written to";
 
 impl CommitError {
     pub fn is_occ(&self) -> bool {
@@ -123,6 +128,7 @@ impl std::fmt::Display for CommitError {
                     "this server is a read-only replica; send writes to the primary"
                 )
             }
+            CommitError::WritesRefused => write!(f, "{WRITES_REFUSED}"),
         }
     }
 }
@@ -431,6 +437,8 @@ pub struct Database {
     commit_limit: OnceLock<Arc<CommitLimit>>,
     /// Writes validated commits in groups.
     batcher: write_batcher::WriteBatcher,
+    /// Commits that write a document are refused. See [`Database::refuse_writes`].
+    writes_refused: AtomicBool,
 }
 
 /// Work a commit needs before it takes a timestamp, outside every lock: for example, moving large
@@ -505,6 +513,7 @@ impl Database {
             before_commit: OnceLock::new(),
             commit_limit: OnceLock::new(),
             batcher: write_batcher::WriteBatcher::default(),
+            writes_refused: AtomicBool::new(false),
         }
     }
 
@@ -731,6 +740,11 @@ impl Database {
         if self.mode == Mode::Reader {
             return Err(CommitError::ReadOnly);
         }
+        let writes_documents = tx.document_write_count() > 0;
+        // Before the hook below, which may store what the commit holds somewhere else.
+        if writes_documents && self.writes_refused() {
+            return Err(CommitError::WritesRefused);
+        }
         let _place = match self.commit_limit.get() {
             Some(limit) => Some(
                 limit
@@ -781,12 +795,17 @@ impl Database {
         let validating = Instant::now();
         let commit_ts = {
             let mut state = self.state.lock().expect("committer");
-            let checking = Instant::now();
-            let entered = checking.duration_since(validating).as_nanos() as u64;
+            let entered = validating.elapsed().as_nanos() as u64;
             self.counters
                 .enter_wait_ns
                 .fetch_add(entered, Ordering::Relaxed);
             work::add(|work| work.enter_wait_ns += entered);
+            // Again, under the lock that `refuse_writes` takes: a commit is either in the queue it
+            // waits for, or refused here.
+            if writes_documents && self.writes_refused() {
+                return Err(CommitError::WritesRefused);
+            }
+            let checking = Instant::now();
             let validated = state.validate_commit(
                 &self.log.read().expect("write log"),
                 tx.read_set(),
@@ -1347,6 +1366,26 @@ impl Database {
         subscriptions.remove(token);
         self.live_subscriptions
             .store(subscriptions.len(), Ordering::SeqCst);
+    }
+
+    /// From now on, refuses (or takes again) every commit that writes a document. When this returns,
+    /// no document is written by a commit that had begun: each was published, or is refused.
+    /// Commits of index rows alone go on, as the server's own upkeep of the search indexes is not
+    /// a write of anyone's records.
+    pub fn refuse_writes(&self, refuse: bool) {
+        let mut state = self.state.lock().expect("committer");
+        self.writes_refused.store(refuse, Ordering::SeqCst);
+        let Some(last) = state.pending.max_ts().filter(|_| refuse) else {
+            return;
+        };
+        while state.pending.front_ts().is_some_and(|ts| ts <= last) {
+            state = self.cv.wait(state).expect("committer wait");
+        }
+    }
+
+    /// Whether commits that write a document are refused ([`Database::refuse_writes`]).
+    pub fn writes_refused(&self) -> bool {
+        self.writes_refused.load(Ordering::SeqCst)
     }
 
     /// Sets the work each commit does before it takes a timestamp. Only the first call counts.
@@ -2283,6 +2322,62 @@ mod tests {
         put_doc(&mut tx, "b", "two", None);
         assert!(matches!(reader.commit(tx), Err(CommitError::ReadOnly)));
         assert!(reader.commit(reader.begin()).is_ok());
+        remove_db(&path);
+    }
+
+    /// A database that refuses writes refuses documents, and still takes index rows alone; what was
+    /// being committed when it was told is there once it has answered.
+    #[test]
+    fn a_database_told_to_refuse_writes_takes_index_rows_only() {
+        let path = temp_path("refused");
+        let db =
+            Arc::new(Database::open(Arc::new(SqlitePersistence::open(&path).unwrap())).unwrap());
+        let mut tx = db.begin();
+        put_doc(&mut tx, "a", "one", None);
+        db.commit(tx).unwrap();
+
+        let writers: Vec<_> = (0..4)
+            .map(|writer| {
+                let db = db.clone();
+                std::thread::spawn(move || {
+                    let mut written = Vec::new();
+                    for n in 0.. {
+                        let id = format!("w{writer}-{n}");
+                        let mut tx = db.begin();
+                        put_doc(&mut tx, &id, "x", None);
+                        match db.commit(tx) {
+                            Ok(ts) => written.push(ts),
+                            Err(CommitError::WritesRefused) => break,
+                            Err(err) => panic!("{err}"),
+                        }
+                    }
+                    written
+                })
+            })
+            .collect();
+        std::thread::sleep(Duration::from_millis(50));
+        db.refuse_writes(true);
+        let at = db.latest_ts();
+        let last = writers
+            .into_iter()
+            .flat_map(|writer| writer.join().unwrap())
+            .max();
+        assert!(last.is_some_and(|last| last <= at), "{last:?} after {at:?}");
+        assert!(db.writes_refused());
+
+        let mut tx = db.begin();
+        tx.stage_index(IndexPut {
+            tablet: tablet(),
+            id: "a".into(),
+            keys: vec![(IndexId::new("t/late"), b"k".to_vec())],
+            old_keys: vec![],
+        })
+        .unwrap();
+        db.commit(tx).unwrap();
+        db.refuse_writes(false);
+        let mut tx = db.begin();
+        put_doc(&mut tx, "b", "two", None);
+        db.commit(tx).unwrap();
         remove_db(&path);
     }
 
