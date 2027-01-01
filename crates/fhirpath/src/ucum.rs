@@ -4,6 +4,8 @@ use std::collections::BTreeMap;
 
 use rust_decimal::Decimal;
 
+use crate::value::rounded;
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Unit {
     pub factor: Decimal,
@@ -39,7 +41,7 @@ impl Measured {
         else {
             return false;
         };
-        converted.round_dp(scale) == self.value.round_dp(scale)
+        rounded(converted, scale) == rounded(self.value, scale)
     }
 
     /// `other`'s value in this one's unit, or `None` when it does not fit.

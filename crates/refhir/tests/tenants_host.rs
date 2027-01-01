@@ -12,6 +12,8 @@ use serde_json::{json, Value};
 
 mod common;
 use common::{admin_url, database_of_an_ordinary_role, free_port};
+#[path = "tenants_host/archive.rs"]
+mod archive;
 
 const TOKEN: &str = "test-admin-token";
 

@@ -167,6 +167,7 @@ where
         return next.run(request).await;
     }
     guard.note_refusal(&request);
+    let xml = crate::http::prefers_xml(request.headers(), request.uri().query());
     crate::http::discard_body(request, guard.max_request_bytes).await;
     let mut response = crate::http::outcome_response(
         StatusCode::UNAUTHORIZED,
@@ -177,7 +178,7 @@ where
         header::WWW_AUTHENTICATE,
         HeaderValue::from_static("X-Refhir-Gateway-Token"),
     );
-    response
+    crate::http::error_as_asked(response, xml, None).await
 }
 
 impl<F> Guard<F> {

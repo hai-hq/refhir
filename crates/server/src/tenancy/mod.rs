@@ -36,8 +36,8 @@ use tower::ServiceExt;
 use crate::governance::limiter::{Limiter, Single};
 use crate::http::TenantApp;
 pub use admin::{
-    admin_peer, AdminError, CreateTenant, DeleteTenant, HealthCardsChange, HealthCardsSettings,
-    LimitsChange, TenantAdmin, TenantSettings, UpdateTenant,
+    admin_peer, AdminError, CreateTenant, DeleteTenant, Grace, HealthCardsChange,
+    HealthCardsSettings, LimitsChange, TenantAdmin, TenantSettings, UpdateTenant, WriteArchive,
 };
 pub use metrics::TenantCounters;
 
@@ -592,6 +592,10 @@ impl TenantHost {
         let slots = self.slots.read().expect("slots");
         let slot = slots.get(name)?;
         let limit = slot.limits.storage_bytes?;
+        // A tenant that takes no writes stores nothing more, and says why.
+        if matches!(&slot.state, TenantState::Ready(app) if app.refuses_writes()) {
+            return None;
+        }
         // What was written since the last measurement counts until the next one; a tenant not
         // measured yet is held to that alone.
         let measured = self.storage(name).map_or(0, |(bytes, _)| bytes.total);
@@ -762,8 +766,9 @@ async fn dispatch(State(dispatch): State<Arc<Dispatch>>, request: Request<Body>)
     let admitted = match admit(host, &name, &request, path.as_ref()) {
         Ok(admitted) => admitted,
         Err(refused) => {
+            let xml = crate::http::prefers_xml(request.headers(), request.uri().query());
             crate::http::discard_body(request, host.config.max_request_bytes).await;
-            return refused;
+            return crate::http::error_as_asked(refused, xml, None).await;
         }
     };
     let stores = admitted.stores.then(|| declared_length(request.headers()));

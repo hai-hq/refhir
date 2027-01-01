@@ -1,8 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -100,9 +103,15 @@ func loadResources(dir string) ([]map[string]any, error) {
 }
 
 func parseJSONFile(data []byte) ([]map[string]any, error) {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	// A FHIR decimal keeps its digits: 38.60 is sent as 38.60, where a float64 makes it 38.6.
+	decoder.UseNumber()
 	var raw any
-	if err := json.Unmarshal(data, &raw); err != nil {
+	if err := decoder.Decode(&raw); err != nil {
 		return nil, err
+	}
+	if _, err := decoder.Token(); err != io.EOF {
+		return nil, errors.New("there is more after the JSON value")
 	}
 	return flattenAny(raw), nil
 }

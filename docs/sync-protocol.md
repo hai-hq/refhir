@@ -24,6 +24,8 @@ These are all the message types. There is no hello or connect message, no authen
 
 The server reads fields with default JSON rules: unknown extra fields are ignored, and every field listed below as required must be present.
 
+A decimal in a resource keeps the digits it is written with, in both directions: `38.60` is another value than `38.6` ([Decimals](fhir-api.md#decimals)). A client that decodes it to a floating-point number, and encodes that number again, changes it. Where the app writes back what it read, keep the text of the number.
+
 ## Connecting
 
 The URL is the server origin with the path `/sync`: `ws://host:port/sync`, or `wss://` when the server is behind TLS. The shipped clients accept an `http`, `https`, `ws`, or `wss` base URL and add `/sync` themselves.

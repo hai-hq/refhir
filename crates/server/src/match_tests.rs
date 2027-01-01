@@ -1026,8 +1026,8 @@ async fn a_request_that_cannot_be_read_is_a_400_with_an_operation_outcome() {
 
 #[tokio::test]
 async fn an_xml_body_is_refused_for_what_it_is() {
-    // The standard XML form of the request. It is not read, and it is not answered as if it had no
-    // resource in it.
+    // XML is read by the definition of its type, and this server has none of Parameters. The
+    // request is not answered as if it had no resource in it. (`xml_tests` has one that is read.)
     let xml = r#"<Parameters xmlns="http://hl7.org/fhir"><parameter><name value="resource"/><resource><Patient><identifier><system value="https://id.example.org/profile"/><value value="PRF-1001"/></identifier></Patient></resource></parameter></Parameters>"#;
     let (status, text) = send_text(
         &seeded(),
@@ -1037,13 +1037,13 @@ async fn an_xml_body_is_refused_for_what_it_is() {
         &[("content-type", "application/fhir+xml")],
     )
     .await;
-    assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE, "{text}");
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
     let outcome: Value = serde_json::from_str(&text).unwrap();
     assert_eq!(outcome["resourceType"], "OperationOutcome");
     assert!(outcome["issue"][0]["diagnostics"]
         .as_str()
         .unwrap()
-        .contains("XML"));
+        .contains("the definition of Parameters is not installed"));
 }
 
 #[tokio::test]
