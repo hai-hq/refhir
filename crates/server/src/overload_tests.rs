@@ -3,8 +3,8 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use axum::body::Body;
-use axum::http::{header, Request, StatusCode};
-use axum::routing::get;
+use axum::http::{header, Method, Request, StatusCode};
+use axum::routing::{get, post};
 use axum::Router;
 use http_body_util::BodyExt;
 use refhir_database::Database;
@@ -26,7 +26,15 @@ struct Reply {
 }
 
 async fn send(app: &Router, uri: &str) -> Reply {
-    let request = Request::builder().uri(uri).body(Body::empty()).unwrap();
+    send_as(app, Method::GET, uri).await
+}
+
+async fn send_as(app: &Router, method: Method, uri: &str) -> Reply {
+    let request = Request::builder()
+        .method(method)
+        .uri(uri)
+        .body(Body::empty())
+        .unwrap();
     let response = app.clone().oneshot(request).await.unwrap();
     let status = response.status();
     let retry_after = response
@@ -85,9 +93,11 @@ fn gated(limit: &RequestLimit) -> Gated {
             }
         }
     };
+    let fast = || async { "done" };
     let router = Router::new()
-        .route("/slow", get(slow))
-        .route("/fast", get(|| async { "done" }))
+        .route("/slow", get(slow.clone()).post(slow))
+        .route("/fast", get(fast).post(fast))
+        .route("/Patient/_search", post(fast))
         .route("/healthz", get(|| async { "ok" }))
         .layer(axum::middleware::from_fn_with_state(
             limit.clone(),
@@ -108,7 +118,7 @@ async fn requests_above_the_limit_get_503_with_retry_after() {
     let held: Vec<_> = (0..4)
         .map(|_| {
             let router = app.router.clone();
-            tokio::spawn(async move { send(&router, "/slow").await.status })
+            tokio::spawn(async move { send_as(&router, Method::POST, "/slow").await.status })
         })
         .collect();
     until("four requests in flight", || limit.in_flight() == 4).await;
@@ -141,7 +151,7 @@ async fn a_burst_runs_no_more_handlers_than_the_limit() {
     let requests: Vec<_> = (0..BURST)
         .map(|_| {
             let router = app.router.clone();
-            tokio::spawn(async move { send(&router, "/slow").await })
+            tokio::spawn(async move { send_as(&router, Method::POST, "/slow").await })
         })
         .collect();
     until("every request above the limit to be refused", || {
@@ -170,6 +180,41 @@ async fn a_burst_runs_no_more_handlers_than_the_limit() {
     assert_eq!((answered, shed), (LIMIT, BURST - LIMIT));
     assert_eq!(app.peak.load(Ordering::SeqCst), LIMIT);
     assert_eq!(limit.in_flight(), 0);
+}
+
+#[tokio::test]
+async fn reads_leave_a_quarter_of_the_places_to_writes() {
+    let limit = RequestLimit::new(8);
+    assert_eq!(limit.reserved_for_writes(), 2);
+    let app = gated(&limit);
+    let hold = |method: Method| {
+        let router = app.router.clone();
+        tokio::spawn(async move { send_as(&router, method, "/slow").await.status })
+    };
+    let mut held: Vec<_> = (0..6).map(|_| hold(Method::GET)).collect();
+    until("six reads in flight", || limit.in_flight() == 6).await;
+    assert_shed(&send(&app.router, "/fast").await);
+    assert_shed(&send_as(&app.router, Method::POST, "/Patient/_search").await);
+
+    held.extend((0..2).map(|_| hold(Method::POST)));
+    until("two writes in flight as well", || limit.in_flight() == 8).await;
+    assert_shed(&send_as(&app.router, Method::POST, "/fast").await);
+    assert_eq!(limit.refused(), 3);
+
+    app.gate.add_permits(8);
+    for request in held {
+        assert_eq!(request.await.unwrap(), StatusCode::OK);
+    }
+    assert_eq!(limit.in_flight(), 0);
+    assert_eq!(send(&app.router, "/fast").await.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_small_limit_keeps_no_place_for_writes() {
+    for max in 1..4 {
+        assert_eq!(RequestLimit::new(max).reserved_for_writes(), 0);
+    }
+    assert_eq!(RequestLimit::new(64).reserved_for_writes(), 16);
 }
 
 #[tokio::test]
