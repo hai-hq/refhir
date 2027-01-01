@@ -78,29 +78,33 @@ pub(super) async fn load(
     if let Some(refusal) = refuse_unauthenticated(&host, request.headers()) {
         return refusal;
     }
+    let waits = request
+        .headers()
+        .get(header::EXPECT)
+        .is_some_and(|expect| expect.as_bytes().eq_ignore_ascii_case(b"100-continue"));
+    let (parts, body) = request.into_parts();
+    let mut body = ReadBody::new(body, waits);
     let read_only = match query {
         Ok(Query(query)) => query.read_only,
-        Err(err) => return error(&AdminError::new(StatusCode::BAD_REQUEST, err.body_text())),
+        Err(err) => {
+            let refusal = error(&AdminError::new(StatusCode::BAD_REQUEST, err.body_text()));
+            return refused(body, refusal).await;
+        }
     };
     let path = match read_only {
         Some(read_only) => format!("{}?read_only={read_only}", path(&name)),
         None => path(&name),
     };
-    let waits = request
-        .headers()
-        .get(header::EXPECT)
-        .is_some_and(|expect| expect.as_bytes().eq_ignore_ascii_case(b"100-continue"));
     let here = primary(
         &host,
         Method::POST,
         &path,
-        request.headers(),
+        &parts.headers,
         PRIMARY_ANSWERS_WITHIN,
     );
-    let mut body = ReadBody::new(request.into_body(), waits);
     let sent = match here {
         Here::Yes => None,
-        Here::No(refusal) => return refusal,
+        Here::No(refusal) => return refused(body, refusal).await,
         Here::Sent(request) => Some(request),
     };
     if let Some(request) = sent {
@@ -115,7 +119,7 @@ pub(super) async fn load(
     }
     let admin = match admin(&host) {
         Ok(admin) => admin,
-        Err(response) => return response,
+        Err(response) => return refused(body, response).await,
     };
     let address = peer();
     // Not ended by the client going away once all of the archive is here: it then finds the tenant
@@ -136,6 +140,15 @@ pub(super) async fn load(
                 error(&err)
             }
         }
+    })
+    .await
+}
+
+/// `refusal`, once the client has sent all of its request: many clients read no answer before then.
+async fn refused(mut body: ReadBody, refusal: Response) -> Response {
+    on_a_thread(move || {
+        body.discard();
+        refusal
     })
     .await
 }
