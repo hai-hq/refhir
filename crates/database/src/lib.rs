@@ -16,8 +16,8 @@ mod transaction;
 mod write_log;
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -184,7 +184,6 @@ struct Committer {
     changes: change_log::ChangeLog,
     pending: write_log::PendingWrites,
     last_assigned_ts: Timestamp,
-    subscriptions: subscription::SubscriptionManager,
     occ_faults: usize,
 }
 
@@ -196,7 +195,6 @@ impl Committer {
             changes: change_log::ChangeLog::new(latest),
             pending: write_log::PendingWrites::default(),
             last_assigned_ts: latest,
-            subscriptions: subscription::SubscriptionManager::new(),
             occ_faults: 0,
         }
     }
@@ -383,6 +381,9 @@ impl Watermark {
     }
 }
 
+/// A published commit and the keys it wrote.
+type QueuedCommit = (Timestamp, Vec<(IndexId, Vec<u8>)>);
+
 pub struct Database {
     persistence: Arc<dyn Persistence>,
     reader: Arc<dyn PersistenceReader>,
@@ -391,6 +392,12 @@ pub struct Database {
     /// `latest_ts` take no lock.
     latest: AtomicU64,
     cv: Condvar,
+    /// Live queries. Taken after `state` when both are held.
+    subscriptions: Mutex<subscription::SubscriptionManager>,
+    /// Published commits not yet checked against the live queries, in commit order.
+    invalidations: Mutex<VecDeque<QueuedCommit>>,
+    /// Live queries, as of the last change under `subscriptions`.
+    live_subscriptions: AtomicUsize,
     commit_listeners: Mutex<Vec<UnboundedSender<Timestamp>>>,
     mode: Mode,
     counters: Counters,
@@ -469,6 +476,9 @@ impl Database {
             state: Mutex::new(Committer::new(latest)),
             latest: AtomicU64::new(latest.as_u64()),
             cv: Condvar::new(),
+            subscriptions: Mutex::new(subscription::SubscriptionManager::new()),
+            invalidations: Mutex::new(VecDeque::new()),
+            live_subscriptions: AtomicUsize::new(0),
             commit_listeners: Mutex::new(Vec::new()),
             mode,
             counters: Counters::default(),
@@ -832,7 +842,7 @@ impl Database {
         state.changes.known(ts, written);
         state.snapshot.push(ts);
         self.latest.store(ts.as_u64(), Ordering::Release);
-        state.subscriptions.invalidate(&keys, ts);
+        self.queue_invalidation(ts, &keys);
         tracing::debug!(
             target: ENGINE,
             commit_ts = ts.as_u64(),
@@ -846,6 +856,7 @@ impl Database {
         }
         self.cv.notify_all();
         drop(state);
+        self.drain_invalidations();
         // Recorded after the in-order pop, so the watermark never covers a timestamp whose
         // predecessor is still pending. Everything at or below it is already persisted.
         self.record_published(ts);
@@ -858,6 +869,39 @@ impl Database {
         for listener in listeners {
             let _ = listener.send(ts);
         }
+    }
+
+    /// Queues a published commit for the live queries. The caller holds `state`, so the queue is
+    /// in commit order. With no live query nothing is queued: one subscribed later checks its
+    /// read set against the write log, which already holds this commit.
+    fn queue_invalidation(&self, ts: Timestamp, keys: &[(IndexId, Vec<u8>)]) {
+        if self.live_subscriptions.load(Ordering::SeqCst) == 0 || keys.is_empty() {
+            return;
+        }
+        self.invalidations
+            .lock()
+            .expect("invalidations")
+            .push_back((ts, keys.to_vec()));
+    }
+
+    /// Checks the queued commits against the live queries, in order, outside the committer
+    /// lock. A thread that waits here finds its own commit done when it gets the lock: whoever
+    /// holds it drains the whole queue.
+    fn drain_invalidations(&self) {
+        let mut subscriptions = self.subscriptions.lock().expect("subscriptions");
+        loop {
+            let next = self
+                .invalidations
+                .lock()
+                .expect("invalidations")
+                .pop_front();
+            let Some((ts, keys)) = next else {
+                break;
+            };
+            subscriptions.invalidate(&keys, ts);
+        }
+        self.live_subscriptions
+            .store(subscriptions.len(), Ordering::SeqCst);
     }
 
     /// Writes the published watermark. Concurrent publishers share one write.
@@ -997,8 +1041,9 @@ impl Database {
             state.changes.unknown(ts);
             state.snapshot.push(ts);
             self.latest.store(ts.as_u64(), Ordering::Release);
-            state.subscriptions.invalidate(keys, ts);
+            self.queue_invalidation(ts, keys);
         }
+        self.drain_invalidations();
         self.notify_advanced();
         let listeners = self
             .commit_listeners
@@ -1191,7 +1236,7 @@ impl Database {
         query_id: u64,
         tx: UnboundedSender<Invalidation>,
     ) -> Result<SubToken, SubscribeError> {
-        let mut state = self.state.lock().expect("committer");
+        let state = self.state.lock().expect("committer");
         if state.reads_are_stale(&reads, ts) {
             tracing::debug!(
                 target: ENGINE,
@@ -1202,7 +1247,11 @@ impl Database {
             );
             return Err(SubscribeError::Stale);
         }
-        Ok(state.subscriptions.insert(query_id, reads, ts, tx))
+        let mut subscriptions = self.subscriptions.lock().expect("subscriptions");
+        let token = subscriptions.insert(query_id, reads, ts, tx);
+        self.live_subscriptions
+            .store(subscriptions.len(), Ordering::SeqCst);
+        Ok(token)
     }
 
     /// Whether a result that read `reads` at `ts` is still what a run now would read: no commit
@@ -1221,8 +1270,9 @@ impl Database {
         reads: ReadSet,
         ts: Timestamp,
     ) -> Result<(), SubscribeError> {
-        let mut state = self.state.lock().expect("committer");
-        if !state.subscriptions.contains(token) {
+        let state = self.state.lock().expect("committer");
+        let mut subscriptions = self.subscriptions.lock().expect("subscriptions");
+        if !subscriptions.contains(token) {
             return Err(SubscribeError::Gone);
         }
         if state.reads_are_stale(&reads, ts) {
@@ -1235,7 +1285,7 @@ impl Database {
             );
             return Err(SubscribeError::Stale);
         }
-        if state.subscriptions.refresh(token, reads, ts) {
+        if subscriptions.refresh(token, reads, ts) {
             Ok(())
         } else {
             Err(SubscribeError::Gone)
@@ -1243,11 +1293,10 @@ impl Database {
     }
 
     pub fn unsubscribe(&self, token: SubToken) {
-        self.state
-            .lock()
-            .expect("committer")
-            .subscriptions
-            .remove(token);
+        let mut subscriptions = self.subscriptions.lock().expect("subscriptions");
+        subscriptions.remove(token);
+        self.live_subscriptions
+            .store(subscriptions.len(), Ordering::SeqCst);
     }
 
     /// From now on, refuses (or takes again) every commit that writes a document. When this returns,
@@ -1770,6 +1819,42 @@ mod tests {
         let committed = handle.join().expect("thread").expect("commit");
         assert_eq!(committed.as_u64(), 2);
         assert_eq!(db.latest_ts(), committed);
+    }
+
+    #[test]
+    fn live_queries_are_checked_outside_the_committer_lock() {
+        let db = Arc::new(memory_db());
+        let mut query = db.begin();
+        assert!(query.get(&tablet(), "a", &by_id()).unwrap().is_none());
+        assert!(query.get(&tablet(), "b", &by_id()).unwrap().is_none());
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        db.subscribe(query.read_set().clone(), query.begin_timestamp(), 9, sender)
+            .unwrap();
+        let held = db.subscriptions.lock().unwrap();
+        let committer = {
+            let db = db.clone();
+            std::thread::spawn(move || {
+                let mut tx = db.begin();
+                put_doc(&mut tx, "a", "a1", None);
+                put_doc(&mut tx, "b", "b1", None);
+                db.commit(tx).unwrap()
+            })
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while db.latest_ts() == Timestamp::ZERO {
+            assert!(
+                Instant::now() < deadline,
+                "the commit waited for the live queries"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // Published, and the committer lock is free while the live queries wait.
+        assert!(db.state.try_lock().is_ok());
+        drop(held);
+        let ts = committer.join().unwrap();
+        // One commit of two keys the query read is one invalidation.
+        assert_eq!(receiver.try_recv().unwrap().write_ts, ts);
+        assert!(receiver.try_recv().is_err());
     }
 
     #[test]
