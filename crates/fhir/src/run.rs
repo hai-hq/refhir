@@ -207,6 +207,9 @@ fn run_in_transaction(
     let started = refhir_persistence::work::snapshot();
     for attempt in 0..=MAX_OCC_FAILURES {
         let mut tx = db.begin();
+        if let Some(limits) = db.transaction_limits() {
+            tx.set_limits(limits);
+        }
         let snapshot_ts = tx.begin_timestamp();
         tracing::debug!(
             target: ENGINE,
@@ -220,7 +223,13 @@ fn run_in_transaction(
         // A definition or code system that could not be read from the store was answered as if it
         // were not there. That is not an answer to give, or to commit a write on: the request
         // fails, as any other failure of the store does.
-        let mut value = match refhir_validate::watching_reads(|| body(&mut tx)) {
+        let ran = refhir_validate::watching_reads(|| body(&mut tx));
+        if let Some(breach) = tx.limit_breach() {
+            return Err(RunError::Fhir(FhirError::Unprocessable(
+                bundle::operation_outcome("too-costly", &breach),
+            )));
+        }
+        let mut value = match ran {
             Ok(Ok(value)) => value,
             Ok(Err(err)) => return Err(RunError::Fhir(err)),
             Err(failure) => return Err(RunError::Fhir(FhirError::Storage(failure))),
@@ -348,6 +357,11 @@ fn log_work(
         index_rows_written = work.index_rows_written,
         read_intervals = work.read_intervals,
         keys_checked = work.keys_checked,
+        enter_wait_ns = work.enter_wait_ns,
+        check_ns = work.check_ns,
+        precheck_ns = work.precheck_ns,
+        persist_ns = work.persist_ns,
+        publish_wait_ns = work.publish_wait_ns,
         pages_read = work.pages_read,
         pages_written = work.pages_written,
         "work"

@@ -5,25 +5,31 @@
 //! (`publish_commit`). Read-only transactions skip persistence.
 //! An uncertain persist exits the process: it cannot tell whether the transaction reached disk.
 
+mod cache;
 mod change_log;
 mod commit_bus;
+mod commit_limit;
 pub mod feed;
 mod reads;
 pub mod sink;
 mod snapshot_manager;
 mod subscription;
+mod table_counts;
 mod transaction;
+mod write_batcher;
 mod write_log;
 
+pub use commit_limit::{CommitLimit, COMMITS_FULL};
+
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use refhir_persistence::{
-    work, ConflictStrategy, DocumentLogEntry, PersistError, Persistence, PersistenceGlobalKey,
-    PersistenceReader, PoolStats, TimestampRange,
+    work, DocumentLogEntry, PersistError, Persistence, PersistenceGlobalKey, PersistenceReader,
+    PoolStats, TimestampRange,
 };
 use refhir_types::{IndexId, TabletId, Timestamp};
 use tokio::sync::mpsc::UnboundedSender;
@@ -60,7 +66,7 @@ pub use reads::ReadSet;
 pub use subscription::{Invalidation, SubToken};
 pub use transaction::{
     Body, Delete, DocumentWrite, IndexPut, Put, Revision, Scanned, ScannedEntry, ScannedRow,
-    ScannedText, Stored, Transaction, WrittenId,
+    ScannedText, Stored, Transaction, TransactionLimits, WrittenId,
 };
 
 /// OCC conflict, reduced to the index key and the write timestamp.
@@ -180,11 +186,9 @@ fn fenced_persist(message: String) -> ! {
 
 struct Committer {
     snapshot: snapshot_manager::SnapshotManager,
-    log: write_log::WriteLog,
     changes: change_log::ChangeLog,
     pending: write_log::PendingWrites,
     last_assigned_ts: Timestamp,
-    subscriptions: subscription::SubscriptionManager,
     occ_faults: usize,
 }
 
@@ -192,11 +196,9 @@ impl Committer {
     fn new(latest: Timestamp) -> Self {
         Self {
             snapshot: snapshot_manager::SnapshotManager::new(latest),
-            log: write_log::WriteLog::new(latest),
             changes: change_log::ChangeLog::new(latest),
             pending: write_log::PendingWrites::default(),
             last_assigned_ts: latest,
-            subscriptions: subscription::SubscriptionManager::new(),
             occ_faults: 0,
         }
     }
@@ -212,10 +214,15 @@ impl Committer {
         Ok(next)
     }
 
+    /// Checks `reads` against the commits after `validated_through`, published or pending, and
+    /// assigns the commit timestamp. The commits from `begin_ts` to `validated_through` were
+    /// checked before the committer lock.
     fn validate_commit(
         &mut self,
+        log: &write_log::WriteLog,
         reads: &ReadSet,
         begin_ts: Timestamp,
+        validated_through: Timestamp,
         keys: &[(IndexId, Vec<u8>)],
     ) -> Result<Timestamp, CommitError> {
         if self.occ_faults > 0 {
@@ -228,7 +235,7 @@ impl Committer {
             }));
         }
         let commit_ts = self.next_commit_ts()?;
-        if let Some(conflict) = self.log.is_stale(reads, begin_ts, commit_ts) {
+        if let Some(conflict) = log.is_stale(reads, validated_through, commit_ts) {
             tracing::debug!(
                 target: ENGINE,
                 begin_ts = begin_ts.as_u64(),
@@ -256,13 +263,11 @@ impl Committer {
         Ok(commit_ts)
     }
 
-    fn reads_are_stale(&self, reads: &ReadSet, ts: Timestamp) -> bool {
+    fn reads_are_stale(&self, log: &write_log::WriteLog, reads: &ReadSet, ts: Timestamp) -> bool {
         if ts > self.snapshot.latest_ts() {
             return true;
         }
-        self.log
-            .is_stale(reads, ts, self.snapshot.latest_ts())
-            .is_some()
+        log.is_stale(reads, ts, self.snapshot.latest_ts()).is_some()
             || self.pending.is_stale(reads).is_some()
     }
 }
@@ -273,13 +278,28 @@ pub struct DatabaseStats {
     pub commits: u64,
     pub occ_conflicts: u64,
     /// Waiting for the committer lock, then validating and assigning a timestamp.
+    /// The sum of `enter_wait_ns` and `check_ns`.
     pub validate_ns: u64,
+    /// Waiting for the committer lock before the conflict check.
+    pub enter_wait_ns: u64,
+    /// The conflict check and the timestamp, under the committer lock.
+    pub check_ns: u64,
+    /// The conflict check against the published commits, before the committer lock.
+    pub precheck_ns: u64,
     /// The persistence write: waiting for a connection plus the SQL transaction.
     pub persist_ns: u64,
     /// Waiting for earlier commits to publish before this one may.
     pub publish_wait_ns: u64,
     /// Writing the published-up-to watermark.
     pub watermark_ns: u64,
+    /// Calls to the persistence write made for commits. A group of commits is one call.
+    pub group_writes: u64,
+    /// Commits written by those calls.
+    pub group_commits: u64,
+    /// Reads answered from the cache kept across transactions.
+    pub cache_hits: u64,
+    /// Reads the cache could not answer.
+    pub cache_misses: u64,
     /// Refreshes of a read-only database that moved its snapshot forward.
     pub refreshes: u64,
     /// Reads of the index log (`load_index_writes`) by a read-only database.
@@ -292,6 +312,9 @@ struct Counters {
     commits: AtomicU64,
     occ_conflicts: AtomicU64,
     validate_ns: AtomicU64,
+    enter_wait_ns: AtomicU64,
+    check_ns: AtomicU64,
+    precheck_ns: AtomicU64,
     persist_ns: AtomicU64,
     publish_wait_ns: AtomicU64,
     watermark_ns: AtomicU64,
@@ -376,14 +399,26 @@ impl Watermark {
     }
 }
 
+/// A published commit and the keys it wrote.
+type QueuedCommit = (Timestamp, Vec<(IndexId, Vec<u8>)>);
+
 pub struct Database {
     persistence: Arc<dyn Persistence>,
     reader: Arc<dyn PersistenceReader>,
     state: Mutex<Committer>,
+    /// The write log. Written under `state`, so in commit order. Read without `state` to check a
+    /// commit before it takes the committer lock.
+    log: RwLock<write_log::WriteLog>,
     /// The snapshot's latest timestamp, stored under `state` each time it moves, so `begin` and
     /// `latest_ts` take no lock.
     latest: AtomicU64,
     cv: Condvar,
+    /// Live queries. Taken after `state` when both are held.
+    subscriptions: Mutex<subscription::SubscriptionManager>,
+    /// Published commits not yet checked against the live queries, in commit order.
+    invalidations: Mutex<VecDeque<QueuedCommit>>,
+    /// Live queries, as of the last change under `subscriptions`.
+    live_subscriptions: AtomicUsize,
     commit_listeners: Mutex<Vec<UnboundedSender<Timestamp>>>,
     mode: Mode,
     counters: Counters,
@@ -404,6 +439,16 @@ pub struct Database {
     follow_counters: FollowCounters,
     /// Runs before each commit takes a timestamp. See [`BeforeCommit`].
     before_commit: OnceLock<Arc<dyn BeforeCommit>>,
+    /// The limit on commits in progress, if one is set.
+    commit_limit: OnceLock<Arc<CommitLimit>>,
+    /// Writes validated commits in groups.
+    batcher: write_batcher::WriteBatcher,
+    /// The limits of an API transaction, if set.
+    transaction_limits: OnceLock<TransactionLimits>,
+    /// The live document count of each tablet. Kept by the writer only.
+    counts: Arc<table_counts::TableCounts>,
+    /// Documents and small index ranges kept across transactions. Kept by the writer only.
+    cache: Arc<cache::Cache>,
     /// Commits that write a document are refused. See [`Database::refuse_writes`].
     writes_refused: AtomicBool,
 }
@@ -460,8 +505,12 @@ impl Database {
             persistence,
             reader,
             state: Mutex::new(Committer::new(latest)),
+            log: RwLock::new(write_log::WriteLog::new(latest)),
             latest: AtomicU64::new(latest.as_u64()),
             cv: Condvar::new(),
+            subscriptions: Mutex::new(subscription::SubscriptionManager::new()),
+            invalidations: Mutex::new(VecDeque::new()),
+            live_subscriptions: AtomicUsize::new(0),
             commit_listeners: Mutex::new(Vec::new()),
             mode,
             counters: Counters::default(),
@@ -474,6 +523,11 @@ impl Database {
             follow: OnceLock::new(),
             follow_counters: FollowCounters::default(),
             before_commit: OnceLock::new(),
+            commit_limit: OnceLock::new(),
+            batcher: write_batcher::WriteBatcher::default(),
+            transaction_limits: OnceLock::new(),
+            counts: Arc::default(),
+            cache: Arc::new(cache::Cache::new(latest)),
             writes_refused: AtomicBool::new(false),
         }
     }
@@ -608,9 +662,16 @@ impl Database {
             commits: c.commits.load(Ordering::Relaxed),
             occ_conflicts: c.occ_conflicts.load(Ordering::Relaxed),
             validate_ns: c.validate_ns.load(Ordering::Relaxed),
+            enter_wait_ns: c.enter_wait_ns.load(Ordering::Relaxed),
+            check_ns: c.check_ns.load(Ordering::Relaxed),
+            precheck_ns: c.precheck_ns.load(Ordering::Relaxed),
             persist_ns: c.persist_ns.load(Ordering::Relaxed),
             publish_wait_ns: c.publish_wait_ns.load(Ordering::Relaxed),
             watermark_ns: c.watermark_ns.load(Ordering::Relaxed),
+            group_writes: self.batcher.writes.load(Ordering::Relaxed),
+            group_commits: self.batcher.commits.load(Ordering::Relaxed),
+            cache_hits: self.cache.hits.load(Ordering::Relaxed),
+            cache_misses: self.cache.misses.load(Ordering::Relaxed),
             refreshes: c.refreshes.load(Ordering::Relaxed),
             log_reads: c.log_reads.load(Ordering::Relaxed),
             pool: self.persistence.pool_stats(),
@@ -624,7 +685,14 @@ impl Database {
             snapshot_ts = snapshot_ts.as_u64(),
             "transaction opened at snapshot"
         );
-        Transaction::new(snapshot_ts, self.reader.clone())
+        let mut tx = Transaction::new(snapshot_ts, self.reader.clone());
+        if self.mode == Mode::Writer {
+            tx.counts = Some(self.counts.clone());
+            if self.persistence.caches_reads() {
+                tx.cache = Some(self.cache.clone());
+            }
+        }
+        tx
     }
 
     /// A transaction for reading the database as the commit at `ts` left it: what someone who gets
@@ -642,7 +710,8 @@ impl Database {
     /// transaction at a time may call it: a bulk load, whose log would otherwise keep every key
     /// it wrote.
     pub fn forget_writes_through(&self, ts: Timestamp) {
-        self.state.lock().expect("committer").log.forget_through(ts);
+        let _state = self.state.lock().expect("committer");
+        self.log.write().expect("write log").forget_through(ts);
     }
 
     pub fn commit(&self, tx: Transaction) -> Result<Timestamp, CommitError> {
@@ -700,6 +769,14 @@ impl Database {
         if writes_documents && self.writes_refused() {
             return Err(CommitError::WritesRefused);
         }
+        let _place = match self.commit_limit.get() {
+            Some(limit) => Some(
+                limit
+                    .enter()
+                    .ok_or_else(|| CommitError::Unavailable(COMMITS_FULL.into()))?,
+            ),
+            None => None,
+        };
         tx.require_indexed()
             .map_err(|err| CommitError::Persist(err.to_string()))?;
         let _prepared = match self.before_commit.get() {
@@ -712,17 +789,58 @@ impl Database {
             .map(|draft| (draft.index_id.clone(), draft.key.clone()))
             .collect();
         let begin_ts = tx.begin_timestamp();
+        tx.settle_reads();
         let read_intervals = tx.read_set().interval_count() as u64;
         work::add(|work| work.read_intervals += read_intervals);
+        // Before the committer lock, and in parallel with other commits: the published commits
+        // so far. Under the lock only the ones published since remain.
+        let prechecking = Instant::now();
+        let validated_through = {
+            let log = self.log.read().expect("write log");
+            let through = log.max_ts().max(begin_ts);
+            if let Some(conflict) = log.is_stale(tx.read_set(), begin_ts, through) {
+                tracing::debug!(
+                    target: ENGINE,
+                    begin_ts = begin_ts.as_u64(),
+                    index = conflict.index_id.as_str(),
+                    write_ts = conflict.write_ts.as_u64(),
+                    "occ conflict (before the committer lock)"
+                );
+                self.counters.occ_conflicts.fetch_add(1, Ordering::Relaxed);
+                return Err(CommitError::Occ(conflict));
+            }
+            through
+        };
+        let prechecked = prechecking.elapsed().as_nanos() as u64;
+        self.counters
+            .precheck_ns
+            .fetch_add(prechecked, Ordering::Relaxed);
+        work::add(|work| work.precheck_ns += prechecked);
         let validating = Instant::now();
         let commit_ts = {
             let mut state = self.state.lock().expect("committer");
+            let entered = validating.elapsed().as_nanos() as u64;
+            self.counters
+                .enter_wait_ns
+                .fetch_add(entered, Ordering::Relaxed);
+            work::add(|work| work.enter_wait_ns += entered);
             // Again, under the lock that `refuse_writes` takes: a commit is either in the queue it
             // waits for, or refused here.
             if writes_documents && self.writes_refused() {
                 return Err(CommitError::WritesRefused);
             }
-            match state.validate_commit(tx.read_set(), begin_ts, &keys) {
+            let checking = Instant::now();
+            let validated = state.validate_commit(
+                &self.log.read().expect("write log"),
+                tx.read_set(),
+                begin_ts,
+                validated_through,
+                &keys,
+            );
+            let checked = checking.elapsed().as_nanos() as u64;
+            self.counters.check_ns.fetch_add(checked, Ordering::Relaxed);
+            work::add(|work| work.check_ns += checked);
+            match validated {
                 Ok(ts) => ts,
                 Err(err) => {
                     if err.is_occ() {
@@ -747,19 +865,29 @@ impl Database {
             reads = tx.read_set().summary(),
             "commit validated, persisting"
         );
+        let expected = write_batcher::Expected::new(&self.batcher);
         tx.stamp_new_json(commit_ts, &mut stamp);
         let written = tx.written_documents();
+        let count_changes = tx.count_changes();
         let (documents, indexes) = tx.log_entries(commit_ts, drafts);
         let persisting = Instant::now();
+        let index_rows = indexes.len();
         work::add(|work| {
             work.calls += 1;
             work.documents_written += documents.len() as u64;
-            work.index_rows_written += indexes.len() as u64;
+            work.index_rows_written += index_rows as u64;
         });
-        let persisted = self
-            .persistence
-            .write(&documents, &indexes, ConflictStrategy::Error);
-        add_ns(&self.counters.persist_ns, persisting);
+        let (persisted, documents) = expected.write(
+            self.persistence.as_ref(),
+            self.persistence.max_concurrent_writes(),
+            documents,
+            indexes,
+        );
+        let persisted_ns = persisting.elapsed().as_nanos() as u64;
+        self.counters
+            .persist_ns
+            .fetch_add(persisted_ns, Ordering::Relaxed);
+        work::add(|work| work.persist_ns += persisted_ns);
         match persisted {
             Ok(()) => {}
             // The guard removes the pending entry and wakes the publishers.
@@ -774,12 +902,12 @@ impl Database {
             target: ENGINE,
             commit_ts = commit_ts.as_u64(),
             documents = documents.len(),
-            index_rows = indexes.len(),
+            index_rows,
             "persisted, publishing"
         );
         // `publish_commit` takes over the pending entry.
         pending.armed = false;
-        self.publish_commit(commit_ts, keys, written);
+        self.publish_commit(commit_ts, keys, written, &count_changes, &documents);
         self.counters.commits.fetch_add(1, Ordering::Relaxed);
         Ok((commit_ts, documents))
     }
@@ -791,20 +919,28 @@ impl Database {
         ts: Timestamp,
         keys: Vec<(IndexId, Vec<u8>)>,
         written: Vec<change_log::Written>,
+        count_changes: &[(TabletId, i64)],
+        documents: &[DocumentLogEntry],
     ) {
         let waiting = Instant::now();
         let mut state = self.state.lock().expect("committer");
         while state.pending.front_ts() != Some(ts) {
             state = self.cv.wait(state).expect("committer wait");
         }
-        add_ns(&self.counters.publish_wait_ns, waiting);
+        let waited = waiting.elapsed().as_nanos() as u64;
+        self.counters
+            .publish_wait_ns
+            .fetch_add(waited, Ordering::Relaxed);
+        work::add(|work| work.publish_wait_ns += waited);
         state.pending.pop_front();
         let prev_ts = state.snapshot.latest_ts();
-        state.log.append(ts, &keys);
+        self.log.write().expect("write log").append(ts, &keys);
         state.changes.known(ts, written);
+        self.counts.publish(ts, count_changes);
+        self.cache.publish(ts, documents, &keys);
         state.snapshot.push(ts);
         self.latest.store(ts.as_u64(), Ordering::Release);
-        state.subscriptions.invalidate(&keys, ts);
+        self.queue_invalidation(ts, &keys);
         tracing::debug!(
             target: ENGINE,
             commit_ts = ts.as_u64(),
@@ -818,6 +954,7 @@ impl Database {
         }
         self.cv.notify_all();
         drop(state);
+        self.drain_invalidations();
         // Recorded after the in-order pop, so the watermark never covers a timestamp whose
         // predecessor is still pending. Everything at or below it is already persisted.
         self.record_published(ts);
@@ -830,6 +967,39 @@ impl Database {
         for listener in listeners {
             let _ = listener.send(ts);
         }
+    }
+
+    /// Queues a published commit for the live queries. The caller holds `state`, so the queue is
+    /// in commit order. With no live query nothing is queued: one subscribed later checks its
+    /// read set against the write log, which already holds this commit.
+    fn queue_invalidation(&self, ts: Timestamp, keys: &[(IndexId, Vec<u8>)]) {
+        if self.live_subscriptions.load(Ordering::SeqCst) == 0 || keys.is_empty() {
+            return;
+        }
+        self.invalidations
+            .lock()
+            .expect("invalidations")
+            .push_back((ts, keys.to_vec()));
+    }
+
+    /// Checks the queued commits against the live queries, in order, outside the committer
+    /// lock. A thread that waits here finds its own commit done when it gets the lock: whoever
+    /// holds it drains the whole queue.
+    fn drain_invalidations(&self) {
+        let mut subscriptions = self.subscriptions.lock().expect("subscriptions");
+        loop {
+            let next = self
+                .invalidations
+                .lock()
+                .expect("invalidations")
+                .pop_front();
+            let Some((ts, keys)) = next else {
+                break;
+            };
+            subscriptions.invalidate(&keys, ts);
+        }
+        self.live_subscriptions
+            .store(subscriptions.len(), Ordering::SeqCst);
     }
 
     /// Writes the published watermark. Concurrent publishers share one write.
@@ -965,12 +1135,13 @@ impl Database {
             if ts <= state.snapshot.latest_ts() {
                 return false;
             }
-            state.log.append(ts, keys);
+            self.log.write().expect("write log").append(ts, keys);
             state.changes.unknown(ts);
             state.snapshot.push(ts);
             self.latest.store(ts.as_u64(), Ordering::Release);
-            state.subscriptions.invalidate(keys, ts);
+            self.queue_invalidation(ts, keys);
         }
+        self.drain_invalidations();
         self.notify_advanced();
         let listeners = self
             .commit_listeners
@@ -1163,8 +1334,8 @@ impl Database {
         query_id: u64,
         tx: UnboundedSender<Invalidation>,
     ) -> Result<SubToken, SubscribeError> {
-        let mut state = self.state.lock().expect("committer");
-        if state.reads_are_stale(&reads, ts) {
+        let state = self.state.lock().expect("committer");
+        if state.reads_are_stale(&self.log.read().expect("write log"), &reads, ts) {
             tracing::debug!(
                 target: ENGINE,
                 query_id,
@@ -1174,17 +1345,21 @@ impl Database {
             );
             return Err(SubscribeError::Stale);
         }
-        Ok(state.subscriptions.insert(query_id, reads, ts, tx))
+        let mut subscriptions = self.subscriptions.lock().expect("subscriptions");
+        let token = subscriptions.insert(query_id, reads, ts, tx);
+        self.live_subscriptions
+            .store(subscriptions.len(), Ordering::SeqCst);
+        Ok(token)
     }
 
     /// Whether a result that read `reads` at `ts` is still what a run now would read: no commit
     /// since `ts`, published or on its way, wrote what it read.
     pub fn is_current(&self, reads: &ReadSet, ts: Timestamp) -> bool {
-        !self
-            .state
-            .lock()
-            .expect("committer")
-            .reads_are_stale(reads, ts)
+        !self.state.lock().expect("committer").reads_are_stale(
+            &self.log.read().expect("write log"),
+            reads,
+            ts,
+        )
     }
 
     pub fn refresh_subscription(
@@ -1193,11 +1368,12 @@ impl Database {
         reads: ReadSet,
         ts: Timestamp,
     ) -> Result<(), SubscribeError> {
-        let mut state = self.state.lock().expect("committer");
-        if !state.subscriptions.contains(token) {
+        let state = self.state.lock().expect("committer");
+        let mut subscriptions = self.subscriptions.lock().expect("subscriptions");
+        if !subscriptions.contains(token) {
             return Err(SubscribeError::Gone);
         }
-        if state.reads_are_stale(&reads, ts) {
+        if state.reads_are_stale(&self.log.read().expect("write log"), &reads, ts) {
             tracing::debug!(
                 target: ENGINE,
                 sub_token = token.0,
@@ -1207,7 +1383,7 @@ impl Database {
             );
             return Err(SubscribeError::Stale);
         }
-        if state.subscriptions.refresh(token, reads, ts) {
+        if subscriptions.refresh(token, reads, ts) {
             Ok(())
         } else {
             Err(SubscribeError::Gone)
@@ -1215,11 +1391,10 @@ impl Database {
     }
 
     pub fn unsubscribe(&self, token: SubToken) {
-        self.state
-            .lock()
-            .expect("committer")
-            .subscriptions
-            .remove(token);
+        let mut subscriptions = self.subscriptions.lock().expect("subscriptions");
+        subscriptions.remove(token);
+        self.live_subscriptions
+            .store(subscriptions.len(), Ordering::SeqCst);
     }
 
     /// From now on, refuses (or takes again) every commit that writes a document. When this returns,
@@ -1245,6 +1420,26 @@ impl Database {
     /// Sets the work each commit does before it takes a timestamp. Only the first call counts.
     pub fn set_before_commit(&self, hook: Arc<dyn BeforeCommit>) {
         let _ = self.before_commit.set(hook);
+    }
+
+    /// Sets the limits of an API transaction. Only the first call counts.
+    pub fn set_transaction_limits(&self, limits: TransactionLimits) {
+        let _ = self.transaction_limits.set(limits);
+    }
+
+    /// The limits of an API transaction, if set.
+    pub fn transaction_limits(&self) -> Option<TransactionLimits> {
+        self.transaction_limits.get().copied()
+    }
+
+    /// Sets the limit on commits in progress. Only the first call counts.
+    pub fn set_commit_limit(&self, limit: Arc<CommitLimit>) {
+        let _ = self.commit_limit.set(limit);
+    }
+
+    /// The limit on commits in progress, if one is set.
+    pub fn commit_limit(&self) -> Option<&Arc<CommitLimit>> {
+        self.commit_limit.get()
     }
 
     /// Whether commits run work set with [`Database::set_before_commit`].
@@ -1489,8 +1684,8 @@ mod tests {
         assert_eq!(done.documents_read, 0);
         assert_eq!(done.documents_written, 2);
         assert_eq!(done.index_rows_written, 2);
-        // The `get` of b, and the keys of b and c.
-        assert_eq!(done.read_intervals, 3);
+        // The `get` of b and the key of b merge into one. The key of c is the other.
+        assert_eq!(done.read_intervals, 2);
         // The read of b, the write, and the watermark.
         assert_eq!(done.calls, 3);
     }
@@ -1715,6 +1910,7 @@ mod tests {
             entered: entered.clone(),
             release,
             fail_published: AtomicUsize::new(0),
+            fail_id: None,
         });
         let db = Arc::new(Database::open(persistence).unwrap());
         let mut seed = db.begin();
@@ -1742,6 +1938,373 @@ mod tests {
         let committed = handle.join().expect("thread").expect("commit");
         assert_eq!(committed.as_u64(), 2);
         assert_eq!(db.latest_ts(), committed);
+    }
+
+    #[test]
+    fn live_queries_are_checked_outside_the_committer_lock() {
+        let db = Arc::new(memory_db());
+        let mut query = db.begin();
+        assert!(query.get(&tablet(), "a", &by_id()).unwrap().is_none());
+        assert!(query.get(&tablet(), "b", &by_id()).unwrap().is_none());
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        db.subscribe(query.read_set().clone(), query.begin_timestamp(), 9, sender)
+            .unwrap();
+        let held = db.subscriptions.lock().unwrap();
+        let committer = {
+            let db = db.clone();
+            std::thread::spawn(move || {
+                let mut tx = db.begin();
+                put_doc(&mut tx, "a", "a1", None);
+                put_doc(&mut tx, "b", "b1", None);
+                db.commit(tx).unwrap()
+            })
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while db.latest_ts() == Timestamp::ZERO {
+            assert!(
+                Instant::now() < deadline,
+                "the commit waited for the live queries"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // Published, and the committer lock is free while the live queries wait.
+        assert!(db.state.try_lock().is_ok());
+        drop(held);
+        let ts = committer.join().unwrap();
+        // One commit of two keys the query read is one invalidation.
+        assert_eq!(receiver.try_recv().unwrap().write_ts, ts);
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_commit_above_the_limit_is_refused_at_once() {
+        let db = memory_db();
+        let limit = Arc::new(CommitLimit::new(1));
+        db.set_commit_limit(limit.clone());
+        let held = limit.enter().unwrap();
+        let mut tx = db.begin();
+        put_doc(&mut tx, "a", "one", None);
+        match db.commit(tx) {
+            Err(CommitError::Unavailable(message)) => assert_eq!(message, COMMITS_FULL),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(db.latest_ts(), Timestamp::ZERO);
+        drop(held);
+        let mut tx = db.begin();
+        put_doc(&mut tx, "a", "one", None);
+        db.commit(tx).unwrap();
+        assert_eq!(limit.in_progress(), 0);
+        // A read-only transaction takes no place.
+        let _held = limit.enter().unwrap();
+        db.commit(db.begin()).unwrap();
+    }
+
+    fn gated(
+        block_from: usize,
+        fail_id: Option<&'static [u8]>,
+    ) -> (Arc<GatedPersistence>, Arc<Gate>, Arc<Gate>) {
+        let (entered, release) = (Arc::new(Gate::new()), Arc::new(Gate::new()));
+        let persistence = Arc::new(GatedPersistence {
+            inner: SqlitePersistence::open_in_memory().unwrap(),
+            writes: AtomicUsize::new(0),
+            block_from,
+            block_until: block_from + 1,
+            entered: entered.clone(),
+            release: release.clone(),
+            fail_published: AtomicUsize::new(0),
+            fail_id,
+        });
+        (persistence, entered, release)
+    }
+
+    /// Starts a commit of `id` on its own thread.
+    fn commit_on_thread(
+        db: &Arc<Database>,
+        id: &'static str,
+    ) -> std::thread::JoinHandle<Result<Timestamp, CommitError>> {
+        let db = db.clone();
+        std::thread::spawn(move || {
+            let mut tx = db.begin();
+            put_doc(&mut tx, id, "x", None);
+            db.commit(tx)
+        })
+    }
+
+    fn wait_for_queue(db: &Database, len: usize) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while db.batcher.queued() < len {
+            assert!(Instant::now() < deadline, "commits did not queue");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn commits_that_wait_are_written_as_one_group_and_published_in_order() {
+        let (persistence, entered, release) = gated(0, None);
+        let db = Arc::new(Database::open(persistence).unwrap());
+        let first = commit_on_thread(&db, "a");
+        assert!(entered.wait_timeout(Duration::from_secs(5)));
+        let rest: Vec<_> = ["b", "c", "d", "e", "f"]
+            .into_iter()
+            .map(|id| commit_on_thread(&db, id))
+            .collect();
+        wait_for_queue(&db, 5);
+        release.signal();
+        let mut stamps = vec![first.join().unwrap().unwrap()];
+        for handle in rest {
+            stamps.push(handle.join().unwrap().unwrap());
+        }
+        stamps.sort();
+        assert_eq!(stamps.last().copied(), Some(db.latest_ts()));
+        assert_eq!(db.latest_ts().as_u64(), 6);
+        let stats = db.stats();
+        assert_eq!((stats.group_writes, stats.group_commits), (2, 6));
+        let mut tx = db.begin();
+        for id in ["a", "b", "c", "d", "e", "f"] {
+            assert!(tx.get(&tablet(), id, &by_id()).unwrap().is_some(), "{id}");
+        }
+    }
+
+    #[test]
+    fn a_group_that_fails_writes_each_commit_alone() {
+        let (persistence, entered, release) = gated(0, Some(b"bad"));
+        let db = Arc::new(Database::open(persistence).unwrap());
+        let first = commit_on_thread(&db, "a");
+        assert!(entered.wait_timeout(Duration::from_secs(5)));
+        let good = commit_on_thread(&db, "b");
+        let bad = commit_on_thread(&db, "bad");
+        let other = commit_on_thread(&db, "c");
+        wait_for_queue(&db, 3);
+        release.signal();
+        first.join().unwrap().unwrap();
+        good.join().unwrap().unwrap();
+        other.join().unwrap().unwrap();
+        assert!(matches!(bad.join().unwrap(), Err(CommitError::Persist(_))));
+        let mut tx = db.begin();
+        assert!(tx.get(&tablet(), "bad", &by_id()).unwrap().is_none());
+        for id in ["a", "b", "c"] {
+            assert!(tx.get(&tablet(), id, &by_id()).unwrap().is_some(), "{id}");
+        }
+        // The published timestamps have no gap the failed commit left.
+        let latest = db.latest_ts();
+        let mut tx = db.begin();
+        put_doc(&mut tx, "d", "x", None);
+        assert!(db.commit(tx).unwrap() > latest);
+    }
+
+    #[test]
+    fn under_the_lock_only_the_commits_after_the_precheck_are_checked() {
+        let index = by_id();
+        let key = exact_key("a");
+        let ts = |n| Timestamp::from_u64(n).unwrap();
+        let mut log = write_log::WriteLog::new(ts(0));
+        log.append(ts(1), &[(index.clone(), key.clone())]);
+        let mut committer = Committer::new(ts(1));
+        let mut reads = ReadSet::default();
+        reads.record(index.clone(), Interval::point(key.clone()));
+        // The commit at 1 was checked before the lock: it is not checked again.
+        assert!(committer
+            .validate_commit(&log, &reads, ts(0), ts(1), &[])
+            .is_ok());
+        committer.pending.pop_front();
+        committer.snapshot.push(ts(2));
+        log.append(ts(2), &[(index.clone(), key.clone())]);
+        // The commit at 2 came after the precheck: it is.
+        let conflict = committer
+            .validate_commit(&log, &reads, ts(0), ts(1), &[])
+            .unwrap_err();
+        assert!(conflict.is_occ());
+    }
+
+    #[test]
+    fn a_conflict_published_before_the_commit_is_found_before_the_lock() {
+        let db = memory_db();
+        let mut stale = db.begin();
+        assert!(stale.get(&tablet(), "a", &by_id()).unwrap().is_none());
+        put_doc(&mut stale, "b", "b1", None);
+        let mut first = db.begin();
+        put_doc(&mut first, "a", "a1", None);
+        db.commit(first).unwrap();
+        let before = work::snapshot();
+        assert!(db.commit(stale).unwrap_err().is_occ());
+        let spent = work::snapshot() - before;
+        assert_eq!(spent.check_ns, 0, "it never reached the committer lock");
+        assert_eq!(db.stats().occ_conflicts, 1);
+    }
+
+    #[test]
+    fn a_transaction_past_a_limit_fails_and_says_which() {
+        let db = memory_db();
+        let mut tx = db.begin();
+        for id in ["a", "b", "c"] {
+            put_doc(&mut tx, id, "x", None);
+        }
+        db.commit(tx).unwrap();
+        let limits = TransactionLimits {
+            max_rows_read: 2,
+            ..TransactionLimits::default()
+        };
+        let mut tx = db.begin();
+        tx.set_limits(limits);
+        assert!(tx.index_range(&by_id(), Interval::all()).is_err());
+        assert!(tx.limit_breach().unwrap().contains("rows"));
+        // Every read after it fails too.
+        assert!(tx.get(&tablet(), "a", &by_id()).is_err());
+
+        let mut tx = db.begin();
+        tx.set_limits(TransactionLimits {
+            max_writes: 2,
+            ..TransactionLimits::default()
+        });
+        put_doc(&mut tx, "d", "x", None);
+        put_doc(&mut tx, "e", "x", None);
+        // A second write of the same resource is not a new one.
+        put_doc(&mut tx, "e", "y", None);
+        assert!(tx.limit_breach().is_none());
+        let staged = tx.stage_put(Put {
+            tablet: tablet(),
+            id: "f".into(),
+            json: json!({"id": "f"}),
+            new_keys: vec![(by_id(), exact_key("f"))],
+            old_keys: vec![],
+            prev_ts: None,
+        });
+        assert!(staged.is_err());
+        assert!(tx.limit_breach().unwrap().contains("writes more than 2"));
+
+        let mut tx = db.begin();
+        tx.set_limits(TransactionLimits {
+            max_read_ranges: 2,
+            ..TransactionLimits::default()
+        });
+        for _ in 0..3 {
+            tx.get(&tablet(), "a", &by_id()).unwrap();
+        }
+        tx.get(&tablet(), "b", &by_id()).unwrap();
+        assert!(tx.limit_breach().is_none(), "the same range counts once");
+        assert!(tx.get(&tablet(), "c", &by_id()).is_err());
+        assert!(tx.limit_breach().unwrap().contains("index ranges"));
+    }
+
+    #[test]
+    fn table_counts_follow_creates_and_deletes_and_match_storage() {
+        let db = memory_db();
+        let mut tx = db.begin();
+        for id in ["a", "b", "c"] {
+            put_doc(&mut tx, id, "x", None);
+        }
+        db.commit(tx).unwrap();
+        // The first count is read from storage.
+        let mut tx = db.begin();
+        assert_eq!(tx.known_table_count(&tablet()), None);
+        assert_eq!(tx.table_count(&tablet(), &by_id()).unwrap(), Some(3));
+        let at_three = tx;
+        // An update leaves it, a create adds one, a delete takes one.
+        let mut tx = db.begin();
+        let a = tx.get(&tablet(), "a", &by_id()).unwrap().unwrap();
+        put_doc(&mut tx, "a", "y", a.ts);
+        put_doc(&mut tx, "d", "x", None);
+        put_doc(&mut tx, "e", "x", None);
+        let b = tx.get(&tablet(), "b", &by_id()).unwrap().unwrap();
+        tx.stage_delete(Delete {
+            tablet: tablet(),
+            id: "b".into(),
+            old_keys: vec![(by_id(), exact_key("b"))],
+            prev_ts: b.ts.unwrap(),
+        })
+        .unwrap();
+        db.commit(tx).unwrap();
+        let mut tx = db.begin();
+        assert_eq!(tx.known_table_count(&tablet()), Some(4));
+        assert_eq!(tx.table_count(&tablet(), &by_id()).unwrap(), Some(4));
+        let in_storage = tx.index_range(&by_id(), Interval::all()).unwrap().len();
+        assert_eq!(in_storage, 4);
+        // An older snapshot still has its own count.
+        assert_eq!(at_three.known_table_count(&tablet()), Some(3));
+        // A transaction that wrote to the tablet gets none.
+        let mut tx = db.begin();
+        put_doc(&mut tx, "f", "x", None);
+        assert_eq!(tx.table_count(&tablet(), &by_id()).unwrap(), None);
+    }
+
+    #[test]
+    fn the_cache_answers_repeated_reads_and_a_commit_takes_out_what_it_wrote() {
+        let db = memory_db();
+        let mut tx = db.begin();
+        put_doc(&mut tx, "a", "one", None);
+        db.commit(tx).unwrap();
+        let calls = || work::snapshot().calls;
+        // The first read fills the cache, the second is answered from it.
+        let mut tx = db.begin();
+        let first = tx.get(&tablet(), "a", &by_id()).unwrap().unwrap();
+        let at_one = db.begin();
+        let before = calls();
+        let mut tx = db.begin();
+        assert_eq!(
+            tx.get(&tablet(), "a", &by_id()).unwrap().unwrap().json,
+            first.json
+        );
+        assert_eq!(calls(), before, "no call to storage");
+        let rows = tx.index_range(&by_id(), Interval::all()).unwrap();
+        assert_eq!(rows.len(), 1);
+        let before = calls();
+        let mut again = db.begin();
+        assert_eq!(
+            again.index_range(&by_id(), Interval::all()).unwrap().len(),
+            1
+        );
+        assert_eq!(calls(), before, "the range came from the cache");
+        // A commit to the document and the range takes both out.
+        let mut tx = db.begin();
+        put_doc(&mut tx, "a", "two", first.ts);
+        put_doc(&mut tx, "b", "one", None);
+        db.commit(tx).unwrap();
+        let mut tx = db.begin();
+        assert_eq!(
+            tx.get(&tablet(), "a", &by_id()).unwrap().unwrap().json["body"],
+            "two"
+        );
+        assert_eq!(tx.index_range(&by_id(), Interval::all()).unwrap().len(), 2);
+        // An older snapshot still reads what it saw, never the newer state.
+        let mut old = at_one;
+        assert_eq!(
+            old.get(&tablet(), "a", &by_id()).unwrap().unwrap().json["body"],
+            "one"
+        );
+        assert_eq!(old.index_range(&by_id(), Interval::all()).unwrap().len(), 1);
+        assert!(db.stats().cache_hits >= 2);
+    }
+
+    #[test]
+    fn the_first_count_of_a_tablet_is_not_charged_to_the_limits() {
+        let db = memory_db();
+        let mut tx = db.begin();
+        for id in ["a", "b", "c"] {
+            put_doc(&mut tx, id, "x", None);
+        }
+        db.commit(tx).unwrap();
+        let limits = TransactionLimits {
+            max_rows_read: 2,
+            ..TransactionLimits::default()
+        };
+        let mut tx = db.begin();
+        tx.set_limits(limits);
+        assert_eq!(tx.table_count(&tablet(), &by_id()).unwrap(), Some(3));
+        assert!(tx.limit_breach().is_none());
+        let mut tx = db.begin();
+        tx.set_limits(limits);
+        assert_eq!(tx.known_table_count(&tablet()), Some(3));
+        // Past a limit, the count that reads storage fails as every read does.
+        let db = memory_db();
+        let mut tx = db.begin();
+        for id in ["a", "b", "c"] {
+            put_doc(&mut tx, id, "x", None);
+        }
+        db.commit(tx).unwrap();
+        let mut tx = db.begin();
+        tx.set_limits(limits);
+        assert!(tx.index_range(&by_id(), Interval::all()).is_err());
+        assert!(tx.table_count(&tablet(), &by_id()).is_err());
     }
 
     #[test]
@@ -1833,6 +2396,7 @@ mod tests {
             entered: entered.clone(),
             release,
             fail_published: AtomicUsize::new(0),
+            fail_id: None,
         });
         let db = Arc::new(Database::open(persistence).unwrap());
         assert_eq!(
@@ -1883,6 +2447,7 @@ mod tests {
             entered: Arc::new(Gate::new()),
             release: Arc::new(Gate::new()),
             fail_published: AtomicUsize::new(0),
+            fail_id: None,
         });
         let db = Arc::new(Database::open(persistence.clone()).unwrap());
         assert!(!db.watermark_failing());
@@ -2229,6 +2794,24 @@ mod tests {
     }
 
     #[test]
+    fn a_commit_reports_its_time_by_cause() {
+        let db = memory_db();
+        let before = work::snapshot();
+        let mut tx = db.begin();
+        put_doc(&mut tx, "a", "one", None);
+        db.commit(tx).unwrap();
+        let spent = work::snapshot() - before;
+        let stats = db.stats();
+        assert!(stats.enter_wait_ns + stats.check_ns <= stats.validate_ns);
+        assert!(stats.check_ns > 0);
+        assert!(stats.persist_ns > 0);
+        assert_eq!(spent.check_ns, stats.check_ns);
+        assert_eq!(spent.persist_ns, stats.persist_ns);
+        assert_eq!(spent.publish_wait_ns, stats.publish_wait_ns);
+        assert_eq!(spent.enter_wait_ns, stats.enter_wait_ns);
+    }
+
+    #[test]
     fn elapsed_time_is_added_to_a_counter() {
         // A start time in the past, so the answer does not depend on the clock's resolution
         // or on how fast the work being timed happens to be.
@@ -2293,6 +2876,8 @@ mod tests {
         release: Arc<Gate>,
         /// The next this many `advance_published_ts` calls fail.
         fail_published: AtomicUsize,
+        /// A write that holds a document with this id fails.
+        fail_id: Option<&'static [u8]>,
     }
 
     impl PersistenceReader for GatedPersistence {
@@ -2376,6 +2961,11 @@ mod tests {
                 self.entered.signal();
                 if !self.release.wait_timeout(Duration::from_secs(5)) {
                     return Err(PersistError::Definite("gate timeout".into()));
+                }
+            }
+            if let Some(bad) = self.fail_id {
+                if documents.iter().any(|document| document.id.id == bad) {
+                    return Err(PersistError::Definite("refused".into()));
                 }
             }
             self.inner.write(documents, indexes, conflict_strategy)

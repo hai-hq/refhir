@@ -27,7 +27,10 @@ type Writer struct {
 	// failed are the writes the server refused. They changed nothing. abandoned were never sent: the
 	// server was so far behind that waiting for them would only make the cell longer.
 	failed, abandoned int
-	gate              chan struct{} // limits the writes that are open at once
+	// shed are the answers that said the server had too many requests in flight. Each was sent
+	// again after the time the server asked for, so it is not a refused write.
+	shed int
+	gate chan struct{} // limits the writes that are open at once
 	// from and to are the measured part of the last play, in nanoseconds since 1970.
 	from, to int64
 	// serial makes each version differ from the one before, so that every update is a new version.
@@ -37,7 +40,17 @@ type Writer struct {
 const (
 	maxOpenWrites = 256
 	giveUpAfter   = 15 * time.Second
+	// maxShedRetries bounds how often one write is sent again after a 503.
+	maxShedRetries = 20
 )
+
+// retryAfter is how long a 503 asks the client to wait, or one second when it does not say.
+func retryAfter(h http.Header) time.Duration {
+	if s, err := strconv.Atoi(h.Get("Retry-After")); err == nil && s >= 0 {
+		return time.Duration(s) * time.Second
+	}
+	return time.Second
+}
 
 func newWriter(c *fhir.Client) *Writer {
 	return &Writer{c: c, ids: map[int]string{}, lanes: map[int]chan struct{}{}, gate: make(chan struct{}, maxOpenWrites)}
@@ -69,6 +82,28 @@ func (w *Writer) id(r int) string {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return w.ids[r]
+}
+
+// send sends one write. A 503 says the server had too many requests in flight and changed
+// nothing, so the write is sent again after the time the server asks for. sent and acked are the
+// times of the last attempt.
+func (w *Writer) send(ctx context.Context, method, path string, payload []byte) (resp *fhir.Response, sent, acked int64, err error) {
+	for attempt := 0; ; attempt++ {
+		sent = time.Now().UnixNano()
+		resp, err = w.c.Write(ctx, method, path, payload, nil)
+		acked = time.Now().UnixNano()
+		if err != nil || resp.Status != http.StatusServiceUnavailable || attempt == maxShedRetries {
+			return resp, sent, acked, err
+		}
+		w.mu.Lock()
+		w.shed++
+		w.mu.Unlock()
+		select {
+		case <-time.After(retryAfter(resp.Header)):
+		case <-ctx.Done():
+			return nil, sent, acked, ctx.Err()
+		}
+	}
 }
 
 // store sends items as one commit and returns what changed. It is a plain request for one item and
@@ -114,9 +149,7 @@ func (w *Writer) store(ctx context.Context, items []Item, serial int) (changes [
 	if single != nil {
 		payload, _ = json.Marshal(single)
 	}
-	sent = time.Now().UnixNano()
-	resp, err := w.c.Write(ctx, method, "/"+path, payload, nil)
-	acked = time.Now().UnixNano()
+	resp, sent, acked, err := w.send(ctx, method, "/"+path, payload)
 	if err != nil {
 		return nil, 0, sent, acked, "", err
 	}
@@ -171,7 +204,7 @@ func (w *Writer) setup(ctx context.Context, plan *Plan) ([]Resource, error) {
 	group.SetLimit(8)
 	for i := range w.gps {
 		group.Go(func() error {
-			resp, err := w.c.Write(gctx, http.MethodPost, "/Practitioner", []byte(`{"resourceType":"Practitioner"}`), nil)
+			resp, _, _, err := w.send(gctx, http.MethodPost, "/Practitioner", []byte(`{"resourceType":"Practitioner"}`))
 			if err != nil {
 				return err
 			}

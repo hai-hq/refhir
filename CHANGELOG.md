@@ -12,6 +12,48 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
 
 ### Added
 
+- **A commit reports its time by cause.** `GET /healthz?verbose=1` adds `time_ns.enter_wait` (the wait
+  for the committer lock) and `time_ns.check` (the conflict check) next to `validate`, `persist`,
+  and `publish_wait`. The `work` trace of each write has the same four times.
+- **The conflict check searches sorted read sets.** A read adds its interval to a buffer. The
+  buffer is sorted and merged in batches and before the commit, so the check finds a key with one
+  search. A pending commit adds no work until another commit checks it. Its keys are scanned at the
+  first check and sorted for later checks, which walk whichever side is smaller. `read_intervals`
+  in the `work` trace now counts merged intervals.
+- **Live queries are checked outside the committer lock.** A commit queues what it wrote in
+  commit order. The live queries are checked from that queue under their own lock, through an
+  interval map for each index, so a commit no longer holds the committer while they run. A commit
+  still returns after its live queries are told, and a transaction `Bundle` still wakes a query
+  once.
+- **The server limits writes in progress.** It runs at most `[server] max_commits_in_progress`
+  writes at once (`REFHIR_MAX_COMMITS_IN_PROGRESS`). The default is 32 for each database
+  connection, so 256 with the default pool. Above the limit, a write gets `503` at once, with
+  `Retry-After: 1`. See [Overload](deploy/production.md#overload).
+- **Commits that wait together are written together.** The committer writes waiting commits in
+  one SQL transaction (group commit). A write waits at most 1 ms for a group of 3. A group holds at
+  most 128 commits and 20,000 rows. Each commit still publishes in commit order.
+  `/healthz?verbose=1` shows `group_commit.writes` and `group_commit.commits`.
+- **Postgres writes several groups of commits at once,** up to half the connection pool. SQLite
+  keeps one write at a time on its one writer connection.
+- **Most of the conflict check runs before the committer lock.** A commit checks its reads against
+  the published commits first, in parallel with other commits. Under the lock it checks only the
+  commits published since then and the commits on their way. `time_ns.precheck` in
+  `/healthz?verbose=1` and `precheck_ns` in the `work` trace show the time of the first check.
+- **One request has limits on what it reads and writes.** `[transaction]` sets `max_rows_read`
+  (100,000), `max_bytes_read` (64 MiB), `max_read_ranges` (16,384), and `max_writes` (10,000).
+  Past a limit, the request gets `422` with an `OperationOutcome` (`too-costly`) that names the
+  limit. `refhir import` has no limits. See
+  [Transaction limits](docs/configuration.md#transaction-limits-transaction).
+- **The server keeps the count of each resource type in memory.** Each commit updates it. A
+  search of a whole type answers `_summary=count` and `_total=accurate` from it, so no row is
+  counted in storage. The search planner skips counting index rows for a type with few resources.
+  The first count of a type, which fills the count in memory, does not count against
+  `max_rows_read`.
+- **The server keeps documents and small index ranges in memory across requests.** A read by id,
+  and a read of an index range of at most 128 rows, fills the cache when it reads the newest
+  snapshot. Each commit removes what it wrote. Conformance resources and small types are then
+  read from memory. The cache holds at most 64 MiB of documents and 32 MiB of ranges.
+  `/healthz?verbose=1` shows `cache.hits` and `cache.misses`.
 - **A tenant can be archived, and loaded again years later.** `GET /admin/tenants/{name}/archive`
   answers one file with everything the tenant holds: every version of every resource, deletions, its
   files in the object store, and its audit trail with its hashes. It works for a tenant that is open or

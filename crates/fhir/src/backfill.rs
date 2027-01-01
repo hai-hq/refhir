@@ -625,6 +625,7 @@ fn try_index_documents(
 ) -> Result<(), CommitError> {
     let invalid = |err: &dyn std::fmt::Display| CommitError::Invalid(err.to_string());
     let mut tx = db.begin();
+    tx.skip_cache();
     let guard = catalog.read().expect("catalog");
     let model = guard.get(type_name).map_err(|err| invalid(&err))?;
     let tablet = model.tablet();

@@ -47,6 +47,8 @@ pub struct FileConfig {
     pub search: SearchSection,
     #[serde(default)]
     pub events: EventsSection,
+    #[serde(default)]
+    pub transaction: TransactionSection,
     /// Sections nothing here reads. A misspelt `[rate_limt]` would otherwise leave the server
     /// without the limit its operator thinks it has, so they are named at start-up.
     #[serde(flatten)]
@@ -221,6 +223,10 @@ pub struct ClusterSection {
     pub role: Option<String>,
     /// Where a replica sends writes and reads that need a newer snapshot than it has.
     pub primary_url: Option<String>,
+    /// A Postgres hot standby that a replica reads documents, indexes, and the watermark from.
+    pub postgres_read_url: Option<String>,
+    /// How often, in milliseconds, a replica with a read URL checks the standby's watermark.
+    pub postgres_read_poll_ms: Option<u64>,
     /// Most Postgres connections to open (default 8). On SQLite, the read connections opened
     /// next to the one writer (default: the CPU count, at least 4 and at most 16).
     pub db_pool: Option<usize>,
@@ -319,6 +325,8 @@ pub struct ServerSection {
     /// The most requests answered at once; 0 is no limit. See `[server] max_requests_in_flight`
     /// in `refhir.toml.example`.
     pub max_requests_in_flight: Option<usize>,
+    /// The most commits in progress at once; 0 is no limit.
+    pub max_commits_in_progress: Option<usize>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -662,6 +670,16 @@ pub struct EventsSection {
     pub view: Option<String>,
 }
 
+/// The most one API transaction may read and write. `0` is no limit.
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct TransactionSection {
+    pub max_rows_read: Option<usize>,
+    pub max_bytes_read: Option<usize>,
+    pub max_read_ranges: Option<usize>,
+    pub max_writes: Option<usize>,
+}
+
 /// How search reads the index, and where searches are answered. See `refhir_server::SearchConfig`.
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
@@ -816,8 +834,19 @@ pub enum PackagePlan {
     Bundled(FhirRelease, Vec<String>),
 }
 
+fn no_limit_at_zero(value: usize) -> usize {
+    if value == 0 {
+        usize::MAX
+    } else {
+        value
+    }
+}
+
 /// Requests in flight for each database connection, unless `max_requests_in_flight` says.
 pub const REQUESTS_PER_CONNECTION: usize = 8;
+
+/// Commits in progress for each database connection, unless `max_commits_in_progress` says.
+pub const COMMITS_PER_CONNECTION: usize = 32;
 
 /// Tokio's own default cap on blocking threads.
 pub const DEFAULT_MAX_BLOCKING_THREADS: usize = 512;
@@ -884,11 +913,18 @@ pub struct ResolvedConfig {
     /// The most requests answered at once: `None` is [`REQUESTS_PER_CONNECTION`] for each
     /// connection of the pool, `Some(0)` is no limit.
     pub max_requests_in_flight: Option<usize>,
+    /// The most commits in progress at once: `None` is [`COMMITS_PER_CONNECTION`] for each
+    /// connection of the pool, `Some(0)` is no limit.
+    pub max_commits_in_progress: Option<usize>,
     /// Observing by default: usage, the request log and the audit trail are on, and nothing is
     /// limited until an operator sizes a limit for their traffic.
     pub governance: GovernanceConfig,
     pub role: Role,
     pub primary_url: Option<String>,
+    /// See [`ClusterSection::postgres_read_url`].
+    pub postgres_read: Option<String>,
+    /// See [`ClusterSection::postgres_read_poll_ms`].
+    pub postgres_read_poll: Duration,
     /// Database connections to open at most; `None` means the default.
     pub db_pool: Option<usize>,
     pub commit_bus: CommitBusKind,
@@ -905,6 +941,8 @@ pub struct ResolvedConfig {
     /// The change feed at `GET /$changes`.
     pub events: refhir_server::EventsConfig,
     pub search: refhir_server::SearchConfig,
+    /// The limits of an API transaction.
+    pub transaction_limits: refhir_database::TransactionLimits,
 }
 
 impl ResolvedConfig {
@@ -917,6 +955,19 @@ impl ResolvedConfig {
                 pool_size.max(1).saturating_mul(REQUESTS_PER_CONNECTION),
             )),
         }
+    }
+
+    /// The limit on commits in progress for a process whose pool has `pool_size` connections.
+    pub fn commit_limit(
+        &self,
+        pool_size: usize,
+    ) -> Option<std::sync::Arc<refhir_database::CommitLimit>> {
+        let max = match self.max_commits_in_progress {
+            Some(0) => return None,
+            Some(count) => count,
+            None => pool_size.max(1).saturating_mul(COMMITS_PER_CONNECTION),
+        };
+        Some(std::sync::Arc::new(refhir_database::CommitLimit::new(max)))
     }
 
     pub fn defaults() -> Self {
@@ -959,9 +1010,12 @@ impl ResolvedConfig {
             max_blocking_threads: DEFAULT_MAX_BLOCKING_THREADS,
             blocking_keep_alive: DEFAULT_BLOCKING_KEEP_ALIVE,
             max_requests_in_flight: None,
+            max_commits_in_progress: None,
             governance: GovernanceConfig::observing(),
             role: Role::Primary,
             primary_url: None,
+            postgres_read: None,
+            postgres_read_poll: DEFAULT_POSTGRES_READ_POLL,
             db_pool: None,
             commit_bus: CommitBusKind::Database,
             cluster_secret: None,
@@ -971,6 +1025,7 @@ impl ResolvedConfig {
             mcp: refhir_server::McpConfig::default(),
             events: refhir_server::EventsConfig::default(),
             search: refhir_server::SearchConfig::default(),
+            transaction_limits: refhir_database::TransactionLimits::default(),
         }
     }
 
@@ -980,6 +1035,12 @@ impl ResolvedConfig {
         }
         if file.cluster.primary_url.is_some() {
             self.primary_url = file.cluster.primary_url.clone();
+        }
+        if file.cluster.postgres_read_url.is_some() {
+            self.postgres_read = file.cluster.postgres_read_url.clone();
+        }
+        if let Some(ms) = file.cluster.postgres_read_poll_ms {
+            self.postgres_read_poll = poll_interval(ms, "cluster.postgres_read_poll_ms")?;
         }
         if let Some(size) = file.cluster.db_pool {
             if size == 0 {
@@ -1031,6 +1092,9 @@ impl ResolvedConfig {
         }
         if let Some(count) = file.server.max_requests_in_flight {
             self.max_requests_in_flight = Some(count);
+        }
+        if let Some(count) = file.server.max_commits_in_progress {
+            self.max_commits_in_progress = Some(count);
         }
 
         match file.database.kind.as_deref() {
@@ -1247,6 +1311,20 @@ impl ResolvedConfig {
         self.apply_mcp(&file.mcp)?;
         self.apply_events(&file.events)?;
         self.apply_search(&file.search)?;
+        let limits = &mut self.transaction_limits;
+        for (value, slot) in [
+            (file.transaction.max_rows_read, &mut limits.max_rows_read),
+            (file.transaction.max_bytes_read, &mut limits.max_bytes_read),
+            (
+                file.transaction.max_read_ranges,
+                &mut limits.max_read_ranges,
+            ),
+            (file.transaction.max_writes, &mut limits.max_writes),
+        ] {
+            if let Some(value) = value {
+                *slot = no_limit_at_zero(value);
+            }
+        }
         self.apply_governance(file)
     }
 
@@ -1635,6 +1713,16 @@ fn package_plan_from_file(
     Ok(PackagePlan::Bundled(release, igs))
 }
 
+/// How often a replica with a read URL checks the standby's watermark by default.
+pub const DEFAULT_POSTGRES_READ_POLL: Duration = Duration::from_millis(25);
+
+fn poll_interval(ms: u64, name: &str) -> Result<Duration, String> {
+    if ms == 0 {
+        return Err(format!("{name} must be a positive number"));
+    }
+    Ok(Duration::from_millis(ms))
+}
+
 /// Environment overrides for secrets and URLs. Applied after the config file and before the CLI
 /// flags, so precedence is file < env < CLI.
 pub fn apply_env(cfg: &mut ResolvedConfig) -> Result<(), String> {
@@ -1643,6 +1731,15 @@ pub fn apply_env(cfg: &mut ResolvedConfig) -> Result<(), String> {
     }
     if let Some(url) = env_value("REFHIR_PRIMARY_URL") {
         cfg.primary_url = Some(url);
+    }
+    if let Some(url) = secret_env("REFHIR_POSTGRES_READ_URL")? {
+        cfg.postgres_read = Some(url);
+    }
+    if let Some(ms) = env_value("REFHIR_POSTGRES_READ_POLL_MS") {
+        let ms = ms
+            .parse::<u64>()
+            .map_err(|_| format!("REFHIR_POSTGRES_READ_POLL_MS must be a number, not `{ms}`"))?;
+        cfg.postgres_read_poll = poll_interval(ms, "REFHIR_POSTGRES_READ_POLL_MS")?;
     }
     if let Some(bus) = env_value("REFHIR_COMMIT_BUS") {
         cfg.commit_bus = CommitBusKind::parse(&bus)?;
@@ -1728,6 +1825,38 @@ pub fn apply_env(cfg: &mut ResolvedConfig) -> Result<(), String> {
                 "REFHIR_MAX_REQUESTS_IN_FLIGHT must be a number (0 for no limit), not `{count}`"
             )
         })?);
+    }
+    if let Some(count) = env_value("REFHIR_MAX_COMMITS_IN_PROGRESS") {
+        cfg.max_commits_in_progress = Some(count.parse::<usize>().map_err(|_| {
+            format!(
+                "REFHIR_MAX_COMMITS_IN_PROGRESS must be a number (0 for no limit), not `{count}`"
+            )
+        })?);
+    }
+    {
+        let limits = &mut cfg.transaction_limits;
+        for (name, slot) in [
+            (
+                "REFHIR_TRANSACTION_MAX_ROWS_READ",
+                &mut limits.max_rows_read,
+            ),
+            (
+                "REFHIR_TRANSACTION_MAX_BYTES_READ",
+                &mut limits.max_bytes_read,
+            ),
+            (
+                "REFHIR_TRANSACTION_MAX_READ_RANGES",
+                &mut limits.max_read_ranges,
+            ),
+            ("REFHIR_TRANSACTION_MAX_WRITES", &mut limits.max_writes),
+        ] {
+            if let Some(value) = env_value(name) {
+                let value = value.parse::<usize>().map_err(|_| {
+                    format!("{name} must be a number (0 for no limit), not `{value}`")
+                })?;
+                *slot = no_limit_at_zero(value);
+            }
+        }
     }
     if let Some(size) = env_value("REFHIR_DEFAULT_PAGE_SIZE") {
         cfg.default_page_size = size.parse::<usize>().map_err(|_| {
@@ -1985,6 +2114,23 @@ mod tests {
         apply_env(&mut cfg).unwrap();
         assert!(cfg.tenants.warm_up);
         std::env::remove_var("REFHIR_TENANTS_WARM_UP");
+    }
+
+    #[test]
+    fn the_standby_poll_comes_from_the_file_and_the_environment_overrides_it() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cfg = ResolvedConfig::defaults();
+        assert_eq!(cfg.postgres_read_poll, DEFAULT_POSTGRES_READ_POLL);
+        let file: FileConfig = toml::from_str("[cluster]\npostgres_read_poll_ms = 100\n").unwrap();
+        cfg.apply_file(&file).unwrap();
+        assert_eq!(cfg.postgres_read_poll, Duration::from_millis(100));
+        std::env::set_var("REFHIR_POSTGRES_READ_POLL_MS", "250");
+        let applied = apply_env(&mut cfg);
+        std::env::remove_var("REFHIR_POSTGRES_READ_POLL_MS");
+        applied.unwrap();
+        assert_eq!(cfg.postgres_read_poll, Duration::from_millis(250));
+        let zero: FileConfig = toml::from_str("[cluster]\npostgres_read_poll_ms = 0\n").unwrap();
+        assert!(ResolvedConfig::defaults().apply_file(&zero).is_err());
     }
 
     #[test]
@@ -2555,6 +2701,39 @@ mod tests {
         assert!(refused.unwrap_err().contains("REFHIR_MAX_BLOCKING_THREADS"));
         let file: FileConfig = toml::from_str("[server]\nmax_blocking_threads = 0\n").unwrap();
         assert!(ResolvedConfig::defaults().apply_file(&file).is_err());
+    }
+
+    #[test]
+    fn transaction_limits_have_defaults_and_can_be_set() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let cfg = ResolvedConfig::defaults();
+        assert_eq!(
+            cfg.transaction_limits,
+            refhir_database::TransactionLimits::default()
+        );
+        let mut cfg = resolved("[transaction]\nmax_writes = 5\nmax_rows_read = 0\n");
+        assert_eq!(cfg.transaction_limits.max_writes, 5);
+        assert_eq!(cfg.transaction_limits.max_rows_read, usize::MAX);
+        std::env::set_var("REFHIR_TRANSACTION_MAX_READ_RANGES", "7");
+        let applied = apply_env(&mut cfg);
+        std::env::remove_var("REFHIR_TRANSACTION_MAX_READ_RANGES");
+        applied.unwrap();
+        assert_eq!(cfg.transaction_limits.max_read_ranges, 7);
+    }
+
+    #[test]
+    fn the_commit_limit_follows_the_pool_unless_it_is_set() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::remove_var("REFHIR_MAX_COMMITS_IN_PROGRESS");
+        let cfg = ResolvedConfig::defaults();
+        assert_eq!(cfg.commit_limit(8).map(|limit| limit.max()), Some(256));
+        let mut cfg = resolved("[server]\nmax_commits_in_progress = 5\n");
+        assert_eq!(cfg.commit_limit(8).map(|limit| limit.max()), Some(5));
+        std::env::set_var("REFHIR_MAX_COMMITS_IN_PROGRESS", "0");
+        let applied = apply_env(&mut cfg);
+        std::env::remove_var("REFHIR_MAX_COMMITS_IN_PROGRESS");
+        applied.unwrap();
+        assert!(cfg.commit_limit(8).is_none(), "0 is no limit");
     }
 
     #[test]

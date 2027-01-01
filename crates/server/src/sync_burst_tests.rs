@@ -255,6 +255,10 @@ impl Persistence for Contended {
     ) -> Result<(), PersistError> {
         self.store.write_persistence_global(key, value)
     }
+    /// Writes wait here before SQLite's own lock, so several can be on their way at once.
+    fn max_concurrent_writes(&self) -> usize {
+        4
+    }
 }
 
 /// A primary on contended storage.

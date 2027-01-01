@@ -26,6 +26,8 @@ value. Set one of the two variables, not both. These variables have a `_FILE` fo
 | `REFHIR_PUBLIC_URL` | The server's public URL, used as the SMART issuer. Overrides `[server].public_url`. Required for SMART on a non-loopback bind. |
 | `REFHIR_ROLE` | `primary`, `standby` or `replica`. The same as `--role`. See [Several processes](/docs/operate/clustering/). |
 | `REFHIR_PRIMARY_URL` | Where a replica sends writes. The same as `--primary-url`. |
+| `REFHIR_POSTGRES_READ_URL` | A Postgres hot standby that a replica reads from. The same as `--postgres-read`. It also has a `_FILE` form. |
+| `REFHIR_POSTGRES_READ_POLL_MS` | How often, in milliseconds, a replica with `--postgres-read` checks the standby's watermark. The default is 25. Overrides `[cluster].postgres_read_poll_ms`. |
 | `REFHIR_COMMIT_BUS` | How a replica hears of the primary's commits: `database` (the default) or `primary`, a stream from the primary. Postgres only. Set the same value on every process. Overrides `[cluster].commit_bus`. There is no flag. See [The commit stream](/docs/operate/clustering/#the-commit-stream). |
 | `REFHIR_CLUSTER_SECRET` | The secret that the processes use on the commit stream: 16 characters or more, the same on every process. Make one with `openssl rand -hex 32`. Required with `REFHIR_COMMIT_BUS=primary`. Treat it as a database password, and keep it out of the config file. |
 | `REFHIR_DB_POOL` | A positive number: the most Postgres connections (default 8), or on SQLite the read connections next to the one writer (default: the CPU count, from 4 to 16). The same as `--db-pool`. |
@@ -44,6 +46,11 @@ value. Set one of the two variables, not both. These variables have a `_FILE` fo
 | `REFHIR_MAX_BLOCKING_THREADS` | The most threads that run database and engine work at once. The default is 512. Overrides `[server].max_blocking_threads`. There is no flag. |
 | `REFHIR_BLOCKING_KEEP_ALIVE_SECONDS` | How long an idle thread of that pool waits for work before it stops. The default is 60. Overrides `[server].blocking_keep_alive_seconds`. There is no flag. |
 | `REFHIR_MAX_REQUESTS_IN_FLIGHT` | The most requests the server answers at once. The default is 8 for each database connection, so 64 with the default pool. Above it, a request gets `503` at once, with `Retry-After: 1` and an `OperationOutcome` (`transient`). `0` turns the limit off. `/livez`, `/readyz` and `/healthz` are outside it. Overrides `[server].max_requests_in_flight`. There is no flag. |
+| `REFHIR_MAX_COMMITS_IN_PROGRESS` | The most writes in progress at once. The default is 32 for each database connection, so 256 with the default pool. Above it, a write gets `503` at once, with `Retry-After: 1` and an `OperationOutcome` (`transient`). `0` turns the limit off. Overrides `[server].max_commits_in_progress`. There is no flag. |
+| `REFHIR_TRANSACTION_MAX_ROWS_READ` | The most index rows and documents one request reads from storage. The default is 100000. Past it, the request gets `422` with an `OperationOutcome` (`too-costly`). `0` turns the limit off. Overrides `[transaction].max_rows_read`. There is no flag. |
+| `REFHIR_TRANSACTION_MAX_BYTES_READ` | The most bytes of resource JSON one request reads from storage. The default is 67108864 (64 MiB). `0` turns the limit off. Overrides `[transaction].max_bytes_read`. There is no flag. |
+| `REFHIR_TRANSACTION_MAX_READ_RANGES` | The most index ranges one request reads, after ranges that touch are merged. The default is 16384. `0` turns the limit off. Overrides `[transaction].max_read_ranges`. There is no flag. |
+| `REFHIR_TRANSACTION_MAX_WRITES` | The most resources one request creates, updates, or deletes. The default is 10000. `0` turns the limit off. Overrides `[transaction].max_writes`. There is no flag. |
 | `REFHIR_UPDATE_AS_CREATE` | Set to `true` to let `PUT [type]/[id]` create a resource under the id the client names. The same as `--update-as-create`. |
 | `REFHIR_SEARCH_WORK_HEADER` | `1` adds the `x-refhir-search-work` header to each search response, with the index rows and documents the search read. For profiling only: the counts include rows outside the caller's access. |
 
