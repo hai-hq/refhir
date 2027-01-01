@@ -411,6 +411,50 @@ impl Transaction {
             .collect())
     }
 
+    /// A part of `index_range_text`: the first `limit` rows of `interval` from key `from`, in key
+    /// order. To read a large range one part at a time, call it again from the key after the last
+    /// row, until a part holds fewer than `limit` rows.
+    ///
+    /// The first part (`from` is the start of `interval`) records all of `interval` as read. `None`
+    /// when storage cannot read a part, or when this transaction has writes to merge, which needs
+    /// the whole range: read it with `index_ranges_text` then.
+    pub fn index_range_text_page(
+        &mut self,
+        index: &IndexId,
+        interval: &Interval,
+        from: &[u8],
+        limit: usize,
+    ) -> Result<Option<Vec<ScannedText>>, PersistError> {
+        if self.has_writes() {
+            return Ok(None);
+        }
+        let part = Interval {
+            start: from.to_vec(),
+            end: interval.end.clone(),
+        };
+        let Some(scanned) = self
+            .reader
+            .index_scan_page(index, self.begin_ts, &part, limit)?
+        else {
+            return Ok(None);
+        };
+        if from == interval.start.as_slice() {
+            self.reads.record(index.clone(), interval.clone());
+        }
+        count_rows(scanned.len());
+        Ok(Some(
+            scanned
+                .into_iter()
+                .map(|row| ScannedRow {
+                    key: row.key,
+                    ts: Some(row.document.ts),
+                    id: row.document.id,
+                    payload: Body::Text(row.document.value),
+                })
+                .collect(),
+        ))
+    }
+
     /// The same rows, in the same order and recording the same read, without reading any document
     /// from storage. `entries_json` reads the ones a caller turns out to need.
     pub fn index_range_entries(

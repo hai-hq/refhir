@@ -151,6 +151,7 @@ pub(crate) fn suite(p: &PostgresPersistence) {
     conformance::exercise_index_scan_ids(p);
     conformance::exercise_index_sizes(p);
     conformance::exercise_index_scan_ranges(p);
+    conformance::exercise_index_scan_page(p);
     conformance::exercise_older_snapshots(p);
     conformance::exercise_index_scan_ids_counted(p);
 }

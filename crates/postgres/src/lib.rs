@@ -791,6 +791,37 @@ impl PersistenceReader for PostgresPersistence {
         })
     }
 
+    fn index_scan_page(
+        &self,
+        index_id: &IndexId,
+        read_timestamp: Timestamp,
+        interval: &Interval,
+        limit: usize,
+    ) -> Result<Option<Vec<IndexScanRow>>, PersistError> {
+        crate::off_runtime(|| {
+            let sql = sql_index_scan_page(self.scope, interval.end.is_some());
+            let ts = i64_ts(read_timestamp)?;
+            let id = index_id.as_bytes();
+            let limit = clamp_i64(limit);
+            let mut params: Vec<&(dyn ToSql + Sync)> = vec![&id, &ts, &interval.start];
+            if let Some(end) = &interval.end {
+                params.push(end);
+            }
+            params.push(&limit);
+            let mut guard = self.inner.lock()?;
+            let statement = guard.prepared(&sql)?;
+            let rows = guard
+                .client
+                .query(&statement, &with_tenant(params, &self.scope))
+                .map_err(definite)?;
+            drop(guard);
+            rows.iter()
+                .map(|row| scan_row(index_id, row))
+                .collect::<Result<Vec<_>, _>>()
+                .map(Some)
+        })
+    }
+
     fn ranges_per_statement(&self) -> usize {
         ARMS_PER_STATEMENT
     }
@@ -2296,6 +2327,49 @@ ORDER BY B.key {ord}
     )
 }
 
+/// The first rows of `sql_index_scan`, ascending, for keys from `$3` (to `$4` when `bounded`), no
+/// more than the next parameter. The tenant is the last.
+///
+/// It reads the primary key in its own order and keeps a row when it is the latest of its key. The
+/// `DISTINCT ON` of `sql_index_scan` sorts by `ts DESC` within each key, which Postgres may plan as
+/// a sort of the whole range before the limit. Here nothing is sorted, so the read stops at the
+/// limit. The latest row is a subquery for each row, not a join, so no wrong size estimate makes
+/// it read more.
+fn sql_index_scan_page(scope: Scope, bounded: bool) -> String {
+    let (upper, limit) = if bounded {
+        (" AND B.key < $4", 5)
+    } else {
+        ("", 4)
+    };
+    let tenant = limit + 1;
+    let (on_index, on_newer, on_document) = (
+        scope.and_in_at("B", tenant),
+        scope.and_in_at("E", tenant),
+        scope.and_in_at("D", tenant),
+    );
+    format!(
+        r#"
+SELECT B.key, C.ts, B.document_id, C.table_id, C.json_value, C.prev_ts
+FROM indexes B
+CROSS JOIN LATERAL (
+    SELECT D.ts, D.table_id, D.json_value, D.prev_ts, D.deleted
+    FROM documents D
+    WHERE {on_document}D.table_id = B.table_id AND D.id = B.document_id AND D.ts <= $2
+    ORDER BY D.ts DESC
+    LIMIT 1
+) C
+WHERE {on_index}B.index_id = $1 AND B.ts <= $2 AND B.key >= $3{upper} AND B.deleted = 0
+  AND B.ts = (
+    SELECT max(E.ts) FROM indexes E
+    WHERE {on_newer}E.index_id = B.index_id AND E.key = B.key AND E.ts <= $2
+  )
+  AND C.deleted = 0
+ORDER BY B.key ASC
+LIMIT ${limit}
+"#
+    )
+}
+
 /// The rows of index `$1` from key `$3` (to `$4` when `bounded`) at or before timestamp `$2`, in
 /// key order, and with `capped` no more than the next parameter. The tenant is the last.
 fn sql_index_scan_ids(
@@ -2707,6 +2781,7 @@ mod tests {
         conformance::exercise_index_scan_ids(&persistence);
         conformance::exercise_index_sizes(&persistence);
         conformance::exercise_index_scan_ranges(&persistence);
+        conformance::exercise_index_scan_page(&persistence);
         conformance::exercise_older_snapshots(&persistence);
         conformance::exercise_index_scan_ids_counted(&persistence);
         conformance::exercise_log_pages(&persistence);

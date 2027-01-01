@@ -500,6 +500,36 @@ impl PersistenceReader for SqlitePersistence {
             .collect()
     }
 
+    fn index_scan_page(
+        &self,
+        index_id: &IndexId,
+        read_timestamp: Timestamp,
+        interval: &Interval,
+        limit: usize,
+    ) -> Result<Option<Vec<IndexScanRow>>, PersistError> {
+        let ts = i64_ts(read_timestamp)?;
+        let limit = clamp_i64(limit);
+        let index_bytes = index_id.as_bytes();
+        let mut args: Vec<&dyn rusqlite::ToSql> = vec![&index_bytes, &ts, &limit, &interval.start];
+        if let Some(end) = &interval.end {
+            args.push(end);
+        }
+        let guard = self.read()?;
+        let mut stmt = guard
+            .connection
+            .prepare_cached(&page_sql(interval.end.is_some()))
+            .map_err(definite)?;
+        let raw = stmt
+            .query_map(args.as_slice(), scan_columns)
+            .map_err(definite)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(definite)?;
+        raw.into_iter()
+            .map(|columns| scan_row(index_id, columns))
+            .collect::<Result<Vec<_>, _>>()
+            .map(Some)
+    }
+
     /// One statement for each `RANGES_PER_STATEMENT` intervals: the rows whose key is in any of them,
     /// each then given to the list of every interval that holds it. SQLite prepares a statement
     /// for every scan, so a search over hundreds of ranges (the references to each of a few hundred
@@ -1253,6 +1283,36 @@ ORDER BY B.key {ord}
     )
 }
 
+/// The first rows of `scan_sql`, ascending, for keys from `?4` (to `?5` when `bounded`), no more
+/// than `?3`. It reads the primary key in its own order and keeps a row when it is the latest of
+/// its key, so the read stops at the limit. The `GROUP BY` of `scan_sql` is planned with a sort of
+/// the whole range before the limit.
+fn page_sql(bounded: bool) -> String {
+    let upper = if bounded { " AND B.key < ?5" } else { "" };
+    format!(
+        r#"
+SELECT B.key, C.ts, B.document_id, C.table_id, C.json_value, C.prev_ts
+FROM indexes B
+JOIN documents C
+  ON C.table_id = B.table_id
+ AND C.id = B.document_id
+ AND C.deleted = 0
+ AND C.ts = (
+    SELECT MAX(D.ts) FROM documents D
+    WHERE D.table_id = B.table_id AND D.id = B.document_id AND D.ts <= ?2
+ )
+WHERE B.index_id = ?1 AND B.ts <= ?2 AND B.key >= ?4{upper}
+  AND B.deleted = 0
+  AND B.ts = (
+    SELECT MAX(E.ts) FROM indexes E
+    WHERE E.index_id = B.index_id AND E.key = B.key AND E.ts <= ?2
+  )
+ORDER BY B.key ASC
+LIMIT ?3
+"#
+    )
+}
+
 /// The columns of a row of the statement `scan_sql` makes.
 type ScanColumns = (Vec<u8>, i64, Vec<u8>, Vec<u8>, Option<String>, Option<i64>);
 
@@ -1460,6 +1520,7 @@ mod tests {
         conformance::exercise_index_scan_ids(&persistence);
         conformance::exercise_index_sizes(&persistence);
         conformance::exercise_index_scan_ranges(&persistence);
+        conformance::exercise_index_scan_page(&persistence);
         conformance::exercise_older_snapshots(&persistence);
         conformance::exercise_index_scan_ids_counted(&persistence);
         conformance::exercise_log_pages(&persistence);

@@ -35,6 +35,13 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
 
 ### Fixed
 
+- **A search that sorts its matches holds one part of them at a time.** A search such as
+  `Observation?category=vital-signs&_sort=-date&_count=20` read every match, with its document,
+  before it kept the page. Many such searches at once made the server run out of memory. Now the
+  search reads its index range 2048 rows at a time. It keeps only the page and the matches that
+  sort before it. The answer does not change. A search without `_sort` that checks each row also
+  reads in parts, and with `_total=none` it stops after the page. A search that reads several
+  ranges, or that has `_has`, still reads all its rows at once.
 - **A `transaction` does the same whatever the order of its entries.** It processes `DELETE`, then
   `POST`, then `PUT` and `PATCH`, then `GET`, then conditional references, as FHIR R4 says, and
   answers in the order of the request. Before, most entries ran where they were listed. A search

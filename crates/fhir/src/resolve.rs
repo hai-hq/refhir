@@ -21,6 +21,11 @@ impl<'a> TxHost<'a> {
             catalog,
         }
     }
+
+    /// Runs `read` on the transaction that references resolve through.
+    pub fn with_tx<R>(&self, read: impl FnOnce(&mut Transaction) -> R) -> R {
+        read(&mut self.tx.borrow_mut())
+    }
 }
 
 impl Host for TxHost<'_> {
