@@ -14,6 +14,7 @@ pub mod sink;
 mod snapshot_manager;
 mod subscription;
 mod transaction;
+mod write_batcher;
 mod write_log;
 
 pub use commit_limit::{CommitLimit, COMMITS_FULL};
@@ -25,8 +26,8 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use refhir_persistence::{
-    work, ConflictStrategy, DocumentLogEntry, PersistError, Persistence, PersistenceGlobalKey,
-    PersistenceReader, PoolStats, TimestampRange,
+    work, DocumentLogEntry, PersistError, Persistence, PersistenceGlobalKey, PersistenceReader,
+    PoolStats, TimestampRange,
 };
 use refhir_types::{IndexId, TabletId, Timestamp};
 use tokio::sync::mpsc::UnboundedSender;
@@ -286,6 +287,10 @@ pub struct DatabaseStats {
     pub publish_wait_ns: u64,
     /// Writing the published-up-to watermark.
     pub watermark_ns: u64,
+    /// Calls to the persistence write made for commits. A group of commits is one call.
+    pub group_writes: u64,
+    /// Commits written by those calls.
+    pub group_commits: u64,
     /// Refreshes of a read-only database that moved its snapshot forward.
     pub refreshes: u64,
     /// Reads of the index log (`load_index_writes`) by a read-only database.
@@ -423,6 +428,8 @@ pub struct Database {
     before_commit: OnceLock<Arc<dyn BeforeCommit>>,
     /// The limit on commits in progress, if one is set.
     commit_limit: OnceLock<Arc<CommitLimit>>,
+    /// Writes validated commits in groups.
+    batcher: write_batcher::WriteBatcher,
     /// Commits that write a document are refused. See [`Database::refuse_writes`].
     writes_refused: AtomicBool,
 }
@@ -497,6 +504,7 @@ impl Database {
             follow_counters: FollowCounters::default(),
             before_commit: OnceLock::new(),
             commit_limit: OnceLock::new(),
+            batcher: write_batcher::WriteBatcher::default(),
             writes_refused: AtomicBool::new(false),
         }
     }
@@ -636,6 +644,8 @@ impl Database {
             persist_ns: c.persist_ns.load(Ordering::Relaxed),
             publish_wait_ns: c.publish_wait_ns.load(Ordering::Relaxed),
             watermark_ns: c.watermark_ns.load(Ordering::Relaxed),
+            group_writes: self.batcher.writes.load(Ordering::Relaxed),
+            group_commits: self.batcher.commits.load(Ordering::Relaxed),
             refreshes: c.refreshes.load(Ordering::Relaxed),
             log_reads: c.log_reads.load(Ordering::Relaxed),
             pool: self.persistence.pool_stats(),
@@ -791,18 +801,23 @@ impl Database {
             reads = tx.read_set().summary(),
             "commit validated, persisting"
         );
+        let expected = write_batcher::Expected::new(&self.batcher);
         tx.stamp_new_json(commit_ts, &mut stamp);
         let written = tx.written_documents();
         let (documents, indexes) = tx.log_entries(commit_ts, drafts);
         let persisting = Instant::now();
+        let index_rows = indexes.len();
         work::add(|work| {
             work.calls += 1;
             work.documents_written += documents.len() as u64;
-            work.index_rows_written += indexes.len() as u64;
+            work.index_rows_written += index_rows as u64;
         });
-        let persisted = self
-            .persistence
-            .write(&documents, &indexes, ConflictStrategy::Error);
+        let (persisted, documents) = expected.write(
+            self.persistence.as_ref(),
+            self.persistence.max_concurrent_writes(),
+            documents,
+            indexes,
+        );
         let persisted_ns = persisting.elapsed().as_nanos() as u64;
         self.counters
             .persist_ns
@@ -822,7 +837,7 @@ impl Database {
             target: ENGINE,
             commit_ts = commit_ts.as_u64(),
             documents = documents.len(),
-            index_rows = indexes.len(),
+            index_rows,
             "persisted, publishing"
         );
         // `publish_commit` takes over the pending entry.
@@ -1816,6 +1831,7 @@ mod tests {
             entered: entered.clone(),
             release,
             fail_published: AtomicUsize::new(0),
+            fail_id: None,
         });
         let db = Arc::new(Database::open(persistence).unwrap());
         let mut seed = db.begin();
@@ -1902,6 +1918,99 @@ mod tests {
         // A read-only transaction takes no place.
         let _held = limit.enter().unwrap();
         db.commit(db.begin()).unwrap();
+    }
+
+    fn gated(
+        block_from: usize,
+        fail_id: Option<&'static [u8]>,
+    ) -> (Arc<GatedPersistence>, Arc<Gate>, Arc<Gate>) {
+        let (entered, release) = (Arc::new(Gate::new()), Arc::new(Gate::new()));
+        let persistence = Arc::new(GatedPersistence {
+            inner: SqlitePersistence::open_in_memory().unwrap(),
+            writes: AtomicUsize::new(0),
+            block_from,
+            block_until: block_from + 1,
+            entered: entered.clone(),
+            release: release.clone(),
+            fail_published: AtomicUsize::new(0),
+            fail_id,
+        });
+        (persistence, entered, release)
+    }
+
+    /// Starts a commit of `id` on its own thread.
+    fn commit_on_thread(
+        db: &Arc<Database>,
+        id: &'static str,
+    ) -> std::thread::JoinHandle<Result<Timestamp, CommitError>> {
+        let db = db.clone();
+        std::thread::spawn(move || {
+            let mut tx = db.begin();
+            put_doc(&mut tx, id, "x", None);
+            db.commit(tx)
+        })
+    }
+
+    fn wait_for_queue(db: &Database, len: usize) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while db.batcher.queued() < len {
+            assert!(Instant::now() < deadline, "commits did not queue");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn commits_that_wait_are_written_as_one_group_and_published_in_order() {
+        let (persistence, entered, release) = gated(0, None);
+        let db = Arc::new(Database::open(persistence).unwrap());
+        let first = commit_on_thread(&db, "a");
+        assert!(entered.wait_timeout(Duration::from_secs(5)));
+        let rest: Vec<_> = ["b", "c", "d", "e", "f"]
+            .into_iter()
+            .map(|id| commit_on_thread(&db, id))
+            .collect();
+        wait_for_queue(&db, 5);
+        release.signal();
+        let mut stamps = vec![first.join().unwrap().unwrap()];
+        for handle in rest {
+            stamps.push(handle.join().unwrap().unwrap());
+        }
+        stamps.sort();
+        assert_eq!(stamps.last().copied(), Some(db.latest_ts()));
+        assert_eq!(db.latest_ts().as_u64(), 6);
+        let stats = db.stats();
+        assert_eq!((stats.group_writes, stats.group_commits), (2, 6));
+        let mut tx = db.begin();
+        for id in ["a", "b", "c", "d", "e", "f"] {
+            assert!(tx.get(&tablet(), id, &by_id()).unwrap().is_some(), "{id}");
+        }
+    }
+
+    #[test]
+    fn a_group_that_fails_writes_each_commit_alone() {
+        let (persistence, entered, release) = gated(0, Some(b"bad"));
+        let db = Arc::new(Database::open(persistence).unwrap());
+        let first = commit_on_thread(&db, "a");
+        assert!(entered.wait_timeout(Duration::from_secs(5)));
+        let good = commit_on_thread(&db, "b");
+        let bad = commit_on_thread(&db, "bad");
+        let other = commit_on_thread(&db, "c");
+        wait_for_queue(&db, 3);
+        release.signal();
+        first.join().unwrap().unwrap();
+        good.join().unwrap().unwrap();
+        other.join().unwrap().unwrap();
+        assert!(matches!(bad.join().unwrap(), Err(CommitError::Persist(_))));
+        let mut tx = db.begin();
+        assert!(tx.get(&tablet(), "bad", &by_id()).unwrap().is_none());
+        for id in ["a", "b", "c"] {
+            assert!(tx.get(&tablet(), id, &by_id()).unwrap().is_some(), "{id}");
+        }
+        // The published timestamps have no gap the failed commit left.
+        let latest = db.latest_ts();
+        let mut tx = db.begin();
+        put_doc(&mut tx, "d", "x", None);
+        assert!(db.commit(tx).unwrap() > latest);
     }
 
     #[test]
@@ -1993,6 +2102,7 @@ mod tests {
             entered: entered.clone(),
             release,
             fail_published: AtomicUsize::new(0),
+            fail_id: None,
         });
         let db = Arc::new(Database::open(persistence).unwrap());
         assert_eq!(
@@ -2043,6 +2153,7 @@ mod tests {
             entered: Arc::new(Gate::new()),
             release: Arc::new(Gate::new()),
             fail_published: AtomicUsize::new(0),
+            fail_id: None,
         });
         let db = Arc::new(Database::open(persistence.clone()).unwrap());
         assert!(!db.watermark_failing());
@@ -2471,6 +2582,8 @@ mod tests {
         release: Arc<Gate>,
         /// The next this many `advance_published_ts` calls fail.
         fail_published: AtomicUsize,
+        /// A write that holds a document with this id fails.
+        fail_id: Option<&'static [u8]>,
     }
 
     impl PersistenceReader for GatedPersistence {
@@ -2554,6 +2667,11 @@ mod tests {
                 self.entered.signal();
                 if !self.release.wait_timeout(Duration::from_secs(5)) {
                     return Err(PersistError::Definite("gate timeout".into()));
+                }
+            }
+            if let Some(bad) = self.fail_id {
+                if documents.iter().any(|document| document.id.id == bad) {
+                    return Err(PersistError::Definite("refused".into()));
                 }
             }
             self.inner.write(documents, indexes, conflict_strategy)

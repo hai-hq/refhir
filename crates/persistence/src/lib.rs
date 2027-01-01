@@ -587,6 +587,12 @@ pub trait Persistence: PersistenceReader {
         None
     }
 
+    /// How many calls to `write` may run at once. The committer writes at most this many groups
+    /// of commits in parallel.
+    fn max_concurrent_writes(&self) -> usize {
+        1
+    }
+
     /// Waits up to `timeout` for the writer to say it published a commit, and returns whether
     /// it did. A reader calls this between refreshes so it need not poll quickly: it wakes as
     /// soon as the writer announces something, and still looks every `timeout` in case an

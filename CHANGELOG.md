@@ -29,6 +29,12 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   writes at once (`REFHIR_MAX_COMMITS_IN_PROGRESS`). The default is 32 for each database
   connection, so 256 with the default pool. Above the limit, a write gets `503` at once, with
   `Retry-After: 1`. See [Overload](deploy/production.md#overload).
+- **Commits that wait together are written together.** The committer writes waiting commits in
+  one SQL transaction (group commit). A write waits at most 1 ms for a group of 3. A group holds at
+  most 128 commits and 20,000 rows. Each commit still publishes in commit order.
+  `/healthz?verbose=1` shows `group_commit.writes` and `group_commit.commits`.
+- **Postgres writes several groups of commits at once,** up to half the connection pool. SQLite
+  keeps one write at a time on its one writer connection.
 - **A tenant can be archived, and loaded again years later.** `GET /admin/tenants/{name}/archive`
   answers one file with everything the tenant holds: every version of every resource, deletions, its
   files in the object store, and its audit trail with its hashes. It works for a tenant that is open or

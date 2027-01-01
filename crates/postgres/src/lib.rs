@@ -1416,6 +1416,11 @@ impl Persistence for PostgresPersistence {
         Some(self.inner.stats())
     }
 
+    /// Half the pool, so reads keep connections while groups of commits are written.
+    fn max_concurrent_writes(&self) -> usize {
+        (self.inner.stats().max as usize / 2).max(1)
+    }
+
     fn publishes_notifications(&self) -> bool {
         true
     }
