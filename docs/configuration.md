@@ -233,6 +233,7 @@ Installing the same version again, or a version older than the one the server ho
 | `--role primary\|standby\|replica` | What this process does next to others on one database (or `REFHIR_ROLE`). Default `primary`. See [Several processes](clustering.md#several-processes-on-one-database) |
 | `--standby` | Same as `--role standby` |
 | `--primary-url url` | Where a replica sends writes (or `REFHIR_PRIMARY_URL`) |
+| `--postgres-read url` | A Postgres hot standby that a replica reads from (or `REFHIR_POSTGRES_READ_URL`) |
 | `--db-pool n` | Most Postgres connections (default 8). On SQLite, the read connections next to its one writer (default: the CPU count, at least 4 and at most 16). Or `REFHIR_DB_POOL` |
 | `REFHIR_DB_CHECKOUT_TIMEOUT` | The most seconds a request waits for a free database connection (default 5, `0` for no limit). After that, the request gets `503` with `Retry-After: 1`. The SQLite writer always waits |
 | `REFHIR_DB_STATEMENT_TIMEOUT` | The most seconds one statement runs on a Postgres pool connection (default 300, `0` for no limit). A package install and a migration have no limit |
