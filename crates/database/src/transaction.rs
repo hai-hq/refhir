@@ -205,6 +205,9 @@ impl Transaction {
         if let Some(count) = counts.at(tablet, self.begin_ts) {
             return Ok(Some(count));
         }
+        if self.breach.borrow().is_some() {
+            return Err(self.breached(String::new()));
+        }
         let all = Interval::all();
         let count = match self
             .reader
@@ -216,7 +219,8 @@ impl Transaction {
                 .index_scan_ids(by_id, self.begin_ts, &all, Order::Asc, None)?
                 .len(),
         };
-        self.read_rows(count, 0)?;
+        // Not charged to the limits: it runs once for each tablet, and later counts come from memory.
+        count_rows(count);
         counts.set_base(tablet, self.begin_ts, count);
         Ok(Some(count))
     }

@@ -2276,6 +2276,38 @@ mod tests {
     }
 
     #[test]
+    fn the_first_count_of_a_tablet_is_not_charged_to_the_limits() {
+        let db = memory_db();
+        let mut tx = db.begin();
+        for id in ["a", "b", "c"] {
+            put_doc(&mut tx, id, "x", None);
+        }
+        db.commit(tx).unwrap();
+        let limits = TransactionLimits {
+            max_rows_read: 2,
+            ..TransactionLimits::default()
+        };
+        let mut tx = db.begin();
+        tx.set_limits(limits);
+        assert_eq!(tx.table_count(&tablet(), &by_id()).unwrap(), Some(3));
+        assert!(tx.limit_breach().is_none());
+        let mut tx = db.begin();
+        tx.set_limits(limits);
+        assert_eq!(tx.known_table_count(&tablet()), Some(3));
+        // Past a limit, the count that reads storage fails as every read does.
+        let db = memory_db();
+        let mut tx = db.begin();
+        for id in ["a", "b", "c"] {
+            put_doc(&mut tx, id, "x", None);
+        }
+        db.commit(tx).unwrap();
+        let mut tx = db.begin();
+        tx.set_limits(limits);
+        assert!(tx.index_range(&by_id(), Interval::all()).is_err());
+        assert!(tx.table_count(&tablet(), &by_id()).is_err());
+    }
+
+    #[test]
     fn uncertain_persist_does_not_publish() {
         let persistence = Arc::new(UncertainPersistence {
             inner: SqlitePersistence::open_in_memory().unwrap(),

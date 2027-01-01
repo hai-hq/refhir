@@ -47,6 +47,8 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
 - **The server keeps the count of each resource type in memory.** Each commit updates it. A
   search of a whole type answers `_summary=count` and `_total=accurate` from it, so no row is
   counted in storage. The search planner skips counting index rows for a type with few resources.
+  The first count of a type, which fills the count in memory, does not count against
+  `max_rows_read`.
 - **The server keeps documents and small index ranges in memory across requests.** A read by id,
   and a read of an index range of at most 128 rows, fills the cache when it reads the newest
   snapshot. Each commit removes what it wrote. Conformance resources and small types are then
