@@ -221,6 +221,10 @@ pub struct ClusterSection {
     pub role: Option<String>,
     /// Where a replica sends writes and reads that need a newer snapshot than it has.
     pub primary_url: Option<String>,
+    /// A Postgres hot standby that a replica reads documents, indexes, and the watermark from.
+    pub postgres_read_url: Option<String>,
+    /// How often, in milliseconds, a replica with a read URL checks the standby's watermark.
+    pub postgres_read_poll_ms: Option<u64>,
     /// Most Postgres connections to open (default 8). On SQLite, the read connections opened
     /// next to the one writer (default: the CPU count, at least 4 and at most 16).
     pub db_pool: Option<usize>,
@@ -897,6 +901,10 @@ pub struct ResolvedConfig {
     pub governance: GovernanceConfig,
     pub role: Role,
     pub primary_url: Option<String>,
+    /// See [`ClusterSection::postgres_read_url`].
+    pub postgres_read: Option<String>,
+    /// See [`ClusterSection::postgres_read_poll_ms`].
+    pub postgres_read_poll: Duration,
     /// Database connections to open at most; `None` means the default.
     pub db_pool: Option<usize>,
     pub commit_bus: CommitBusKind,
@@ -984,6 +992,8 @@ impl ResolvedConfig {
             governance: GovernanceConfig::observing(),
             role: Role::Primary,
             primary_url: None,
+            postgres_read: None,
+            postgres_read_poll: DEFAULT_POSTGRES_READ_POLL,
             db_pool: None,
             commit_bus: CommitBusKind::Database,
             cluster_secret: None,
@@ -1002,6 +1012,12 @@ impl ResolvedConfig {
         }
         if file.cluster.primary_url.is_some() {
             self.primary_url = file.cluster.primary_url.clone();
+        }
+        if file.cluster.postgres_read_url.is_some() {
+            self.postgres_read = file.cluster.postgres_read_url.clone();
+        }
+        if let Some(ms) = file.cluster.postgres_read_poll_ms {
+            self.postgres_read_poll = poll_interval(ms, "cluster.postgres_read_poll_ms")?;
         }
         if let Some(size) = file.cluster.db_pool {
             if size == 0 {
@@ -1660,6 +1676,16 @@ fn package_plan_from_file(
     Ok(PackagePlan::Bundled(release, igs))
 }
 
+/// How often a replica with a read URL checks the standby's watermark by default.
+pub const DEFAULT_POSTGRES_READ_POLL: Duration = Duration::from_millis(25);
+
+fn poll_interval(ms: u64, name: &str) -> Result<Duration, String> {
+    if ms == 0 {
+        return Err(format!("{name} must be a positive number"));
+    }
+    Ok(Duration::from_millis(ms))
+}
+
 /// Environment overrides for secrets and URLs. Applied after the config file and before the CLI
 /// flags, so precedence is file < env < CLI.
 pub fn apply_env(cfg: &mut ResolvedConfig) -> Result<(), String> {
@@ -1668,6 +1694,15 @@ pub fn apply_env(cfg: &mut ResolvedConfig) -> Result<(), String> {
     }
     if let Some(url) = env_value("REFHIR_PRIMARY_URL") {
         cfg.primary_url = Some(url);
+    }
+    if let Some(url) = secret_env("REFHIR_POSTGRES_READ_URL")? {
+        cfg.postgres_read = Some(url);
+    }
+    if let Some(ms) = env_value("REFHIR_POSTGRES_READ_POLL_MS") {
+        let ms = ms
+            .parse::<u64>()
+            .map_err(|_| format!("REFHIR_POSTGRES_READ_POLL_MS must be a number, not `{ms}`"))?;
+        cfg.postgres_read_poll = poll_interval(ms, "REFHIR_POSTGRES_READ_POLL_MS")?;
     }
     if let Some(bus) = env_value("REFHIR_COMMIT_BUS") {
         cfg.commit_bus = CommitBusKind::parse(&bus)?;
@@ -2017,6 +2052,23 @@ mod tests {
         apply_env(&mut cfg).unwrap();
         assert!(cfg.tenants.warm_up);
         std::env::remove_var("REFHIR_TENANTS_WARM_UP");
+    }
+
+    #[test]
+    fn the_standby_poll_comes_from_the_file_and_the_environment_overrides_it() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cfg = ResolvedConfig::defaults();
+        assert_eq!(cfg.postgres_read_poll, DEFAULT_POSTGRES_READ_POLL);
+        let file: FileConfig = toml::from_str("[cluster]\npostgres_read_poll_ms = 100\n").unwrap();
+        cfg.apply_file(&file).unwrap();
+        assert_eq!(cfg.postgres_read_poll, Duration::from_millis(100));
+        std::env::set_var("REFHIR_POSTGRES_READ_POLL_MS", "250");
+        let applied = apply_env(&mut cfg);
+        std::env::remove_var("REFHIR_POSTGRES_READ_POLL_MS");
+        applied.unwrap();
+        assert_eq!(cfg.postgres_read_poll, Duration::from_millis(250));
+        let zero: FileConfig = toml::from_str("[cluster]\npostgres_read_poll_ms = 0\n").unwrap();
+        assert!(ResolvedConfig::defaults().apply_file(&zero).is_err());
     }
 
     #[test]
