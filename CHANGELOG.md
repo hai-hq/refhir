@@ -35,6 +35,10 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   `/healthz?verbose=1` shows `group_commit.writes` and `group_commit.commits`.
 - **Postgres writes several groups of commits at once,** up to half the connection pool. SQLite
   keeps one write at a time on its one writer connection.
+- **Most of the conflict check runs before the committer lock.** A commit checks its reads against
+  the published commits first, in parallel with other commits. Under the lock it checks only the
+  commits published since then and the commits on their way. `time_ns.precheck` in
+  `/healthz?verbose=1` and `precheck_ns` in the `work` trace show the time of the first check.
 - **A tenant can be archived, and loaded again years later.** `GET /admin/tenants/{name}/archive`
   answers one file with everything the tenant holds: every version of every resource, deletions, its
   files in the object store, and its audit trail with its hashes. It works for a tenant that is open or

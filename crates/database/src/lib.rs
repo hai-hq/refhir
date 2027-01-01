@@ -22,7 +22,7 @@ pub use commit_limit::{CommitLimit, COMMITS_FULL};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use refhir_persistence::{
@@ -184,7 +184,6 @@ fn fenced_persist(message: String) -> ! {
 
 struct Committer {
     snapshot: snapshot_manager::SnapshotManager,
-    log: write_log::WriteLog,
     changes: change_log::ChangeLog,
     pending: write_log::PendingWrites,
     last_assigned_ts: Timestamp,
@@ -195,7 +194,6 @@ impl Committer {
     fn new(latest: Timestamp) -> Self {
         Self {
             snapshot: snapshot_manager::SnapshotManager::new(latest),
-            log: write_log::WriteLog::new(latest),
             changes: change_log::ChangeLog::new(latest),
             pending: write_log::PendingWrites::default(),
             last_assigned_ts: latest,
@@ -214,10 +212,15 @@ impl Committer {
         Ok(next)
     }
 
+    /// Checks `reads` against the commits after `validated_through`, published or pending, and
+    /// assigns the commit timestamp. The commits from `begin_ts` to `validated_through` were
+    /// checked before the committer lock.
     fn validate_commit(
         &mut self,
+        log: &write_log::WriteLog,
         reads: &ReadSet,
         begin_ts: Timestamp,
+        validated_through: Timestamp,
         keys: &[(IndexId, Vec<u8>)],
     ) -> Result<Timestamp, CommitError> {
         if self.occ_faults > 0 {
@@ -230,7 +233,7 @@ impl Committer {
             }));
         }
         let commit_ts = self.next_commit_ts()?;
-        if let Some(conflict) = self.log.is_stale(reads, begin_ts, commit_ts) {
+        if let Some(conflict) = log.is_stale(reads, validated_through, commit_ts) {
             tracing::debug!(
                 target: ENGINE,
                 begin_ts = begin_ts.as_u64(),
@@ -258,13 +261,11 @@ impl Committer {
         Ok(commit_ts)
     }
 
-    fn reads_are_stale(&self, reads: &ReadSet, ts: Timestamp) -> bool {
+    fn reads_are_stale(&self, log: &write_log::WriteLog, reads: &ReadSet, ts: Timestamp) -> bool {
         if ts > self.snapshot.latest_ts() {
             return true;
         }
-        self.log
-            .is_stale(reads, ts, self.snapshot.latest_ts())
-            .is_some()
+        log.is_stale(reads, ts, self.snapshot.latest_ts()).is_some()
             || self.pending.is_stale(reads).is_some()
     }
 }
@@ -281,6 +282,8 @@ pub struct DatabaseStats {
     pub enter_wait_ns: u64,
     /// The conflict check and the timestamp, under the committer lock.
     pub check_ns: u64,
+    /// The conflict check against the published commits, before the committer lock.
+    pub precheck_ns: u64,
     /// The persistence write: waiting for a connection plus the SQL transaction.
     pub persist_ns: u64,
     /// Waiting for earlier commits to publish before this one may.
@@ -305,6 +308,7 @@ struct Counters {
     validate_ns: AtomicU64,
     enter_wait_ns: AtomicU64,
     check_ns: AtomicU64,
+    precheck_ns: AtomicU64,
     persist_ns: AtomicU64,
     publish_wait_ns: AtomicU64,
     watermark_ns: AtomicU64,
@@ -396,6 +400,9 @@ pub struct Database {
     persistence: Arc<dyn Persistence>,
     reader: Arc<dyn PersistenceReader>,
     state: Mutex<Committer>,
+    /// The write log. Written under `state`, so in commit order. Read without `state` to check a
+    /// commit before it takes the committer lock.
+    log: RwLock<write_log::WriteLog>,
     /// The snapshot's latest timestamp, stored under `state` each time it moves, so `begin` and
     /// `latest_ts` take no lock.
     latest: AtomicU64,
@@ -486,6 +493,7 @@ impl Database {
             persistence,
             reader,
             state: Mutex::new(Committer::new(latest)),
+            log: RwLock::new(write_log::WriteLog::new(latest)),
             latest: AtomicU64::new(latest.as_u64()),
             cv: Condvar::new(),
             subscriptions: Mutex::new(subscription::SubscriptionManager::new()),
@@ -641,6 +649,7 @@ impl Database {
             validate_ns: c.validate_ns.load(Ordering::Relaxed),
             enter_wait_ns: c.enter_wait_ns.load(Ordering::Relaxed),
             check_ns: c.check_ns.load(Ordering::Relaxed),
+            precheck_ns: c.precheck_ns.load(Ordering::Relaxed),
             persist_ns: c.persist_ns.load(Ordering::Relaxed),
             publish_wait_ns: c.publish_wait_ns.load(Ordering::Relaxed),
             watermark_ns: c.watermark_ns.load(Ordering::Relaxed),
@@ -677,7 +686,8 @@ impl Database {
     /// transaction at a time may call it: a bulk load, whose log would otherwise keep every key
     /// it wrote.
     pub fn forget_writes_through(&self, ts: Timestamp) {
-        self.state.lock().expect("committer").log.forget_through(ts);
+        let _state = self.state.lock().expect("committer");
+        self.log.write().expect("write log").forget_through(ts);
     }
 
     pub fn commit(&self, tx: Transaction) -> Result<Timestamp, CommitError> {
@@ -758,6 +768,30 @@ impl Database {
         tx.settle_reads();
         let read_intervals = tx.read_set().interval_count() as u64;
         work::add(|work| work.read_intervals += read_intervals);
+        // Before the committer lock, and in parallel with other commits: the published commits
+        // so far. Under the lock only the ones published since remain.
+        let prechecking = Instant::now();
+        let validated_through = {
+            let log = self.log.read().expect("write log");
+            let through = log.max_ts().max(begin_ts);
+            if let Some(conflict) = log.is_stale(tx.read_set(), begin_ts, through) {
+                tracing::debug!(
+                    target: ENGINE,
+                    begin_ts = begin_ts.as_u64(),
+                    index = conflict.index_id.as_str(),
+                    write_ts = conflict.write_ts.as_u64(),
+                    "occ conflict (before the committer lock)"
+                );
+                self.counters.occ_conflicts.fetch_add(1, Ordering::Relaxed);
+                return Err(CommitError::Occ(conflict));
+            }
+            through
+        };
+        let prechecked = prechecking.elapsed().as_nanos() as u64;
+        self.counters
+            .precheck_ns
+            .fetch_add(prechecked, Ordering::Relaxed);
+        work::add(|work| work.precheck_ns += prechecked);
         let validating = Instant::now();
         let commit_ts = {
             let mut state = self.state.lock().expect("committer");
@@ -772,7 +806,13 @@ impl Database {
                 return Err(CommitError::WritesRefused);
             }
             let checking = Instant::now();
-            let validated = state.validate_commit(tx.read_set(), begin_ts, &keys);
+            let validated = state.validate_commit(
+                &self.log.read().expect("write log"),
+                tx.read_set(),
+                begin_ts,
+                validated_through,
+                &keys,
+            );
             let checked = checking.elapsed().as_nanos() as u64;
             self.counters.check_ns.fetch_add(checked, Ordering::Relaxed);
             work::add(|work| work.check_ns += checked);
@@ -867,7 +907,7 @@ impl Database {
         work::add(|work| work.publish_wait_ns += waited);
         state.pending.pop_front();
         let prev_ts = state.snapshot.latest_ts();
-        state.log.append(ts, &keys);
+        self.log.write().expect("write log").append(ts, &keys);
         state.changes.known(ts, written);
         state.snapshot.push(ts);
         self.latest.store(ts.as_u64(), Ordering::Release);
@@ -1066,7 +1106,7 @@ impl Database {
             if ts <= state.snapshot.latest_ts() {
                 return false;
             }
-            state.log.append(ts, keys);
+            self.log.write().expect("write log").append(ts, keys);
             state.changes.unknown(ts);
             state.snapshot.push(ts);
             self.latest.store(ts.as_u64(), Ordering::Release);
@@ -1266,7 +1306,7 @@ impl Database {
         tx: UnboundedSender<Invalidation>,
     ) -> Result<SubToken, SubscribeError> {
         let state = self.state.lock().expect("committer");
-        if state.reads_are_stale(&reads, ts) {
+        if state.reads_are_stale(&self.log.read().expect("write log"), &reads, ts) {
             tracing::debug!(
                 target: ENGINE,
                 query_id,
@@ -1286,11 +1326,11 @@ impl Database {
     /// Whether a result that read `reads` at `ts` is still what a run now would read: no commit
     /// since `ts`, published or on its way, wrote what it read.
     pub fn is_current(&self, reads: &ReadSet, ts: Timestamp) -> bool {
-        !self
-            .state
-            .lock()
-            .expect("committer")
-            .reads_are_stale(reads, ts)
+        !self.state.lock().expect("committer").reads_are_stale(
+            &self.log.read().expect("write log"),
+            reads,
+            ts,
+        )
     }
 
     pub fn refresh_subscription(
@@ -1304,7 +1344,7 @@ impl Database {
         if !subscriptions.contains(token) {
             return Err(SubscribeError::Gone);
         }
-        if state.reads_are_stale(&reads, ts) {
+        if state.reads_are_stale(&self.log.read().expect("write log"), &reads, ts) {
             tracing::debug!(
                 target: ENGINE,
                 sub_token = token.0,
@@ -2011,6 +2051,46 @@ mod tests {
         let mut tx = db.begin();
         put_doc(&mut tx, "d", "x", None);
         assert!(db.commit(tx).unwrap() > latest);
+    }
+
+    #[test]
+    fn under_the_lock_only_the_commits_after_the_precheck_are_checked() {
+        let index = by_id();
+        let key = exact_key("a");
+        let ts = |n| Timestamp::from_u64(n).unwrap();
+        let mut log = write_log::WriteLog::new(ts(0));
+        log.append(ts(1), &[(index.clone(), key.clone())]);
+        let mut committer = Committer::new(ts(1));
+        let mut reads = ReadSet::default();
+        reads.record(index.clone(), Interval::point(key.clone()));
+        // The commit at 1 was checked before the lock: it is not checked again.
+        assert!(committer
+            .validate_commit(&log, &reads, ts(0), ts(1), &[])
+            .is_ok());
+        committer.pending.pop_front();
+        committer.snapshot.push(ts(2));
+        log.append(ts(2), &[(index.clone(), key.clone())]);
+        // The commit at 2 came after the precheck: it is.
+        let conflict = committer
+            .validate_commit(&log, &reads, ts(0), ts(1), &[])
+            .unwrap_err();
+        assert!(conflict.is_occ());
+    }
+
+    #[test]
+    fn a_conflict_published_before_the_commit_is_found_before_the_lock() {
+        let db = memory_db();
+        let mut stale = db.begin();
+        assert!(stale.get(&tablet(), "a", &by_id()).unwrap().is_none());
+        put_doc(&mut stale, "b", "b1", None);
+        let mut first = db.begin();
+        put_doc(&mut first, "a", "a1", None);
+        db.commit(first).unwrap();
+        let before = work::snapshot();
+        assert!(db.commit(stale).unwrap_err().is_occ());
+        let spent = work::snapshot() - before;
+        assert_eq!(spent.check_ns, 0, "it never reached the committer lock");
+        assert_eq!(db.stats().occ_conflicts, 1);
     }
 
     #[test]

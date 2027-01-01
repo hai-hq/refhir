@@ -30,6 +30,8 @@ pub struct Work {
     pub enter_wait_ns: u64,
     /// Nanoseconds of the conflict check under the committer lock.
     pub check_ns: u64,
+    /// Nanoseconds of the conflict check before the committer lock.
+    pub precheck_ns: u64,
     /// Nanoseconds of the persistence write.
     pub persist_ns: u64,
     /// Nanoseconds the commit waited for earlier commits to publish.
@@ -55,6 +57,7 @@ impl Sub for Work {
             keys_checked: self.keys_checked - before.keys_checked,
             enter_wait_ns: self.enter_wait_ns - before.enter_wait_ns,
             check_ns: self.check_ns - before.check_ns,
+            precheck_ns: self.precheck_ns - before.precheck_ns,
             persist_ns: self.persist_ns - before.persist_ns,
             publish_wait_ns: self.publish_wait_ns - before.publish_wait_ns,
             pages_read: self.pages_read - before.pages_read,
@@ -76,6 +79,7 @@ thread_local! {
             keys_checked: 0,
             enter_wait_ns: 0,
             check_ns: 0,
+            precheck_ns: 0,
             persist_ns: 0,
             publish_wait_ns: 0,
             pages_read: 0,

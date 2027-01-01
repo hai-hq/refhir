@@ -94,6 +94,11 @@ impl WriteLog {
         }
     }
 
+    /// The newest commit appended, or the timestamp the log began at.
+    pub fn max_ts(&self) -> Timestamp {
+        self.max_ts
+    }
+
     /// Drops every commit at or before `ts`.
     pub fn forget_through(&mut self, ts: Timestamp) {
         self.horizon = self.horizon.max(ts);
