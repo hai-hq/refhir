@@ -64,7 +64,7 @@ pub use reads::ReadSet;
 pub use subscription::{Invalidation, SubToken};
 pub use transaction::{
     Body, Delete, DocumentWrite, IndexPut, Put, Revision, Scanned, ScannedEntry, ScannedRow,
-    ScannedText, Stored, Transaction, WrittenId,
+    ScannedText, Stored, Transaction, TransactionLimits, WrittenId,
 };
 
 /// OCC conflict, reduced to the index key and the write timestamp.
@@ -437,6 +437,8 @@ pub struct Database {
     commit_limit: OnceLock<Arc<CommitLimit>>,
     /// Writes validated commits in groups.
     batcher: write_batcher::WriteBatcher,
+    /// The limits of an API transaction, if set.
+    transaction_limits: OnceLock<TransactionLimits>,
     /// Commits that write a document are refused. See [`Database::refuse_writes`].
     writes_refused: AtomicBool,
 }
@@ -513,6 +515,7 @@ impl Database {
             before_commit: OnceLock::new(),
             commit_limit: OnceLock::new(),
             batcher: write_batcher::WriteBatcher::default(),
+            transaction_limits: OnceLock::new(),
             writes_refused: AtomicBool::new(false),
         }
     }
@@ -1393,6 +1396,16 @@ impl Database {
         let _ = self.before_commit.set(hook);
     }
 
+    /// Sets the limits of an API transaction. Only the first call counts.
+    pub fn set_transaction_limits(&self, limits: TransactionLimits) {
+        let _ = self.transaction_limits.set(limits);
+    }
+
+    /// The limits of an API transaction, if set.
+    pub fn transaction_limits(&self) -> Option<TransactionLimits> {
+        self.transaction_limits.get().copied()
+    }
+
     /// Sets the limit on commits in progress. Only the first call counts.
     pub fn set_commit_limit(&self, limit: Arc<CommitLimit>) {
         let _ = self.commit_limit.set(limit);
@@ -2091,6 +2104,60 @@ mod tests {
         let spent = work::snapshot() - before;
         assert_eq!(spent.check_ns, 0, "it never reached the committer lock");
         assert_eq!(db.stats().occ_conflicts, 1);
+    }
+
+    #[test]
+    fn a_transaction_past_a_limit_fails_and_says_which() {
+        let db = memory_db();
+        let mut tx = db.begin();
+        for id in ["a", "b", "c"] {
+            put_doc(&mut tx, id, "x", None);
+        }
+        db.commit(tx).unwrap();
+        let limits = TransactionLimits {
+            max_rows_read: 2,
+            ..TransactionLimits::default()
+        };
+        let mut tx = db.begin();
+        tx.set_limits(limits);
+        assert!(tx.index_range(&by_id(), Interval::all()).is_err());
+        assert!(tx.limit_breach().unwrap().contains("rows"));
+        // Every read after it fails too.
+        assert!(tx.get(&tablet(), "a", &by_id()).is_err());
+
+        let mut tx = db.begin();
+        tx.set_limits(TransactionLimits {
+            max_writes: 2,
+            ..TransactionLimits::default()
+        });
+        put_doc(&mut tx, "d", "x", None);
+        put_doc(&mut tx, "e", "x", None);
+        // A second write of the same resource is not a new one.
+        put_doc(&mut tx, "e", "y", None);
+        assert!(tx.limit_breach().is_none());
+        let staged = tx.stage_put(Put {
+            tablet: tablet(),
+            id: "f".into(),
+            json: json!({"id": "f"}),
+            new_keys: vec![(by_id(), exact_key("f"))],
+            old_keys: vec![],
+            prev_ts: None,
+        });
+        assert!(staged.is_err());
+        assert!(tx.limit_breach().unwrap().contains("writes more than 2"));
+
+        let mut tx = db.begin();
+        tx.set_limits(TransactionLimits {
+            max_read_ranges: 2,
+            ..TransactionLimits::default()
+        });
+        for _ in 0..3 {
+            tx.get(&tablet(), "a", &by_id()).unwrap();
+        }
+        tx.get(&tablet(), "b", &by_id()).unwrap();
+        assert!(tx.limit_breach().is_none(), "the same range counts once");
+        assert!(tx.get(&tablet(), "c", &by_id()).is_err());
+        assert!(tx.limit_breach().unwrap().contains("index ranges"));
     }
 
     #[test]

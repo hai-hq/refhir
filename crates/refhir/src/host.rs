@@ -1023,6 +1023,7 @@ impl Manager {
             if let Some(limit) = &self.commit_limit {
                 db.set_commit_limit(limit.clone());
             }
+            db.set_transaction_limits(self.cfg.transaction_limits);
             let catalog = Arc::new(RwLock::new(
                 Catalog::open(store.as_ref()).map_err(|err| err.to_string())?,
             ));

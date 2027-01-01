@@ -39,6 +39,11 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   the published commits first, in parallel with other commits. Under the lock it checks only the
   commits published since then and the commits on their way. `time_ns.precheck` in
   `/healthz?verbose=1` and `precheck_ns` in the `work` trace show the time of the first check.
+- **One request has limits on what it reads and writes.** `[transaction]` sets `max_rows_read`
+  (100,000), `max_bytes_read` (64 MiB), `max_read_ranges` (16,384), and `max_writes` (10,000).
+  Past a limit, the request gets `422` with an `OperationOutcome` (`too-costly`) that names the
+  limit. `refhir import` has no limits. See
+  [Transaction limits](docs/configuration.md#transaction-limits-transaction).
 - **A tenant can be archived, and loaded again years later.** `GET /admin/tenants/{name}/archive`
   answers one file with everything the tenant holds: every version of every resource, deletions, its
   files in the object store, and its audit trail with its hashes. It works for a tenant that is open or

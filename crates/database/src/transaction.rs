@@ -3,6 +3,7 @@
 //! A transaction has a `begin_ts`, a `ReadSet` and buffered writes. Reads see `begin_ts`
 //! plus this transaction's own buffer.
 
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
@@ -120,6 +121,36 @@ pub(crate) struct BufferedWrite {
     pub indexed: bool,
 }
 
+/// The most one API transaction may read and write. `refhir import` sets none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TransactionLimits {
+    /// Index rows and documents read from storage.
+    pub max_rows_read: usize,
+    /// Bytes of document JSON read from storage.
+    pub max_bytes_read: usize,
+    /// Merged index ranges in the read set.
+    pub max_read_ranges: usize,
+    /// Documents created, updated, or deleted, and index-only writes.
+    pub max_writes: usize,
+}
+
+impl Default for TransactionLimits {
+    fn default() -> Self {
+        Self {
+            max_rows_read: 100_000,
+            max_bytes_read: 64 << 20,
+            max_read_ranges: 16_384,
+            max_writes: 10_000,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Spent {
+    rows: usize,
+    bytes: usize,
+}
+
 pub struct Transaction {
     begin_ts: Timestamp,
     reads: ReadSet,
@@ -130,6 +161,10 @@ pub struct Transaction {
     /// one resource) is answered from here, and `prefetch` fills it for many ids at once.
     known: HashMap<(TabletId, String), Option<DocumentLogEntry>>,
     reader: Arc<dyn PersistenceReader>,
+    limits: Option<TransactionLimits>,
+    spent: Cell<Spent>,
+    /// The first limit this transaction went over.
+    breach: RefCell<Option<String>>,
 }
 
 impl Transaction {
@@ -140,7 +175,93 @@ impl Transaction {
             writes: BTreeMap::new(),
             known: HashMap::new(),
             reader,
+            limits: None,
+            spent: Cell::new(Spent::default()),
+            breach: RefCell::new(None),
         }
+    }
+
+    /// Holds this transaction to `limits`. Past one, every read and write fails.
+    pub fn set_limits(&mut self, limits: TransactionLimits) {
+        self.limits = Some(limits);
+    }
+
+    /// What the first limit this transaction went over says, if it went over one.
+    pub fn limit_breach(&self) -> Option<String> {
+        self.breach.borrow().clone()
+    }
+
+    fn breached(&self, message: String) -> PersistError {
+        let mut breach = self.breach.borrow_mut();
+        let message = breach.get_or_insert(message).clone();
+        PersistError::Definite(message)
+    }
+
+    /// Past the read-range limit, merges the read set, so the limit counts merged ranges.
+    fn record_read(&mut self, index: IndexId, interval: Interval) {
+        self.reads.record(index, interval);
+        if let Some(limits) = self.limits {
+            if self.reads.interval_count() > limits.max_read_ranges {
+                self.reads.settle();
+            }
+        }
+    }
+
+    /// Counts a read from storage against the limits.
+    fn charge(&self, rows: usize, bytes: usize) -> Result<(), PersistError> {
+        let Some(limits) = self.limits else {
+            return Ok(());
+        };
+        if self.breach.borrow().is_some() {
+            return Err(self.breached(String::new()));
+        }
+        let mut spent = self.spent.get();
+        spent.rows = spent.rows.saturating_add(rows);
+        spent.bytes = spent.bytes.saturating_add(bytes);
+        self.spent.set(spent);
+        if spent.rows > limits.max_rows_read {
+            return Err(self.breached(format!(
+                "The request read more than {} rows, the limit for one transaction.",
+                limits.max_rows_read
+            )));
+        }
+        if spent.bytes > limits.max_bytes_read {
+            return Err(self.breached(format!(
+                "The request read more than {} bytes, the limit for one transaction.",
+                limits.max_bytes_read
+            )));
+        }
+        if self.reads.interval_count() > limits.max_read_ranges {
+            return Err(self.breached(format!(
+                "The request read more than {} index ranges, the limit for one transaction.",
+                limits.max_read_ranges
+            )));
+        }
+        Ok(())
+    }
+
+    /// Refuses a new write past the limit.
+    fn charge_write(&self, key: &(TabletId, String)) -> Result<(), PersistError> {
+        let Some(limits) = self.limits else {
+            return Ok(());
+        };
+        if self.writes.contains_key(key) || self.writes.len() < limits.max_writes {
+            return Ok(());
+        }
+        Err(self.breached(format!(
+            "The request writes more than {} resources, the limit for one transaction.",
+            limits.max_writes
+        )))
+    }
+
+    fn read_rows(&self, rows: usize, bytes: usize) -> Result<(), PersistError> {
+        count_rows(rows);
+        self.charge(rows, bytes)
+    }
+
+    fn read_documents(&self, documents: usize, bytes: usize) -> Result<(), PersistError> {
+        count_documents(documents);
+        self.charge(documents, bytes)
     }
 
     pub fn begin_timestamp(&self) -> Timestamp {
@@ -187,11 +308,11 @@ impl Transaction {
         &mut self,
         index: &IndexId,
     ) -> Result<Vec<(String, Vec<u8>)>, PersistError> {
-        self.reads.record(index.clone(), Interval::all());
+        self.record_read(index.clone(), Interval::all());
         let rows = self
             .reader
             .index_scan(index, self.begin_ts, &Interval::all(), Order::Asc)?;
-        count_rows(rows.len());
+        self.read_rows(rows.len(), scan_bytes(&rows))?;
         let mut keys = Vec::new();
         for row in rows {
             let Some(id) = row.document.id.id_str() else {
@@ -220,8 +341,7 @@ impl Transaction {
         id: &str,
         by_id: &IndexId,
     ) -> Result<Option<Stored>, PersistError> {
-        self.reads
-            .record(by_id.clone(), Interval::point(exact_key(id)));
+        self.record_read(by_id.clone(), Interval::point(exact_key(id)));
         let map_key = (tablet.clone(), id.to_string());
         let index_only = self
             .writes
@@ -245,7 +365,7 @@ impl Transaction {
                 &DocumentId::new(tablet.clone(), id.as_bytes()),
                 self.begin_ts,
             )?;
-            count_documents(usize::from(entry.is_some()));
+            self.read_documents(usize::from(entry.is_some()), entry_bytes(entry.as_ref()))?;
             self.known.insert(map_key.clone(), entry);
         }
         let Some(Some(entry)) = self.known.get(&map_key) else {
@@ -317,11 +437,11 @@ impl Transaction {
         interval: Interval,
     ) -> Result<Vec<ScannedText>, PersistError> {
         self.require_indexed()?;
-        self.reads.record(index.clone(), interval.clone());
+        self.record_read(index.clone(), interval.clone());
         let scanned = self
             .reader
             .index_scan(index, self.begin_ts, &interval, Order::Asc)?;
-        count_rows(scanned.len());
+        self.read_rows(scanned.len(), scan_bytes(&scanned))?;
         let persisted = scanned
             .into_iter()
             .map(|row| {
@@ -380,12 +500,15 @@ impl Transaction {
     ) -> Result<Vec<Vec<ScannedText>>, PersistError> {
         self.require_indexed()?;
         for interval in intervals {
-            self.reads.record(index.clone(), interval.clone());
+            self.record_read(index.clone(), interval.clone());
         }
         let scanned = self
             .reader
             .index_scan_ranges(index, self.begin_ts, intervals)?;
-        count_rows(scanned.iter().map(Vec::len).sum());
+        self.read_rows(
+            scanned.iter().map(Vec::len).sum(),
+            scanned.iter().map(|rows| scan_bytes(rows)).sum(),
+        )?;
         // A list too few would drop the last intervals' rows without a sign.
         if scanned.len() != intervals.len() {
             return Err(PersistError::Definite(format!(
@@ -424,11 +547,11 @@ impl Transaction {
         interval: Interval,
     ) -> Result<Vec<ScannedEntry>, PersistError> {
         self.require_indexed()?;
-        self.reads.record(index.clone(), interval.clone());
+        self.record_read(index.clone(), interval.clone());
         let scanned =
             self.reader
                 .index_scan_ids(index, self.begin_ts, &interval, Order::Asc, None)?;
-        count_rows(scanned.len());
+        self.read_rows(scanned.len(), 0)?;
         let persisted = scanned
             .into_iter()
             .map(|row| (row.key, None, row.id, None))
@@ -454,7 +577,7 @@ impl Transaction {
             rows.truncate(wanted);
             return Ok((rows, more));
         }
-        self.reads.record(index.clone(), interval.clone());
+        self.record_read(index.clone(), interval.clone());
         // One more than wanted shows whether there is more. A document with several keys in the
         // range is several entries but one row, so if the entries run out before the rows do, ask
         // for twice as many.
@@ -467,7 +590,7 @@ impl Transaction {
                 Order::Asc,
                 Some(limit),
             )?;
-            count_rows(entries.len());
+            self.read_rows(entries.len(), 0)?;
             let exhausted = entries.len() < limit;
             let persisted = entries
                 .into_iter()
@@ -510,7 +633,7 @@ impl Transaction {
             .collect();
         let mut rows = self.merge_scanned(index, &interval, persisted, |json| Some(json.clone()));
         if rows.len() > wanted || exhausted {
-            self.reads.record(index.clone(), interval);
+            self.record_read(index.clone(), interval);
             let more = rows.len() > wanted;
             rows.truncate(wanted);
             return Ok(Some((rows, more, total)));
@@ -555,7 +678,10 @@ impl Transaction {
         ids: &[DocumentId],
     ) -> Result<Vec<Option<DocumentLogEntry>>, PersistError> {
         let found = self.reader.latest_documents(ids, self.begin_ts)?;
-        count_documents(found.iter().flatten().count());
+        self.read_documents(
+            found.iter().flatten().count(),
+            found.iter().map(|entry| entry_bytes(entry.as_ref())).sum(),
+        )?;
         if found.len() != ids.len() {
             return Err(PersistError::Definite(format!(
                 "a read of {} documents came back with {} answers",
@@ -624,13 +750,15 @@ impl Transaction {
         id: &str,
         by_id: &IndexId,
     ) -> Result<Vec<Revision>, PersistError> {
-        self.reads
-            .record(by_id.clone(), Interval::point(exact_key(id)));
+        self.record_read(by_id.clone(), Interval::point(exact_key(id)));
         let entries = self.reader.document_history(
             &DocumentId::new(tablet.clone(), id.as_bytes()),
             self.begin_ts,
         )?;
-        count_documents(entries.len());
+        self.read_documents(
+            entries.len(),
+            entries.iter().map(|entry| entry_bytes(Some(entry))).sum(),
+        )?;
         entries.into_iter().map(revision_from_entry).collect()
     }
 
@@ -643,15 +771,17 @@ impl Transaction {
         offset: usize,
         limit: usize,
     ) -> Result<Vec<Revision>, PersistError> {
-        self.reads
-            .record(by_id.clone(), Interval::point(exact_key(id)));
+        self.record_read(by_id.clone(), Interval::point(exact_key(id)));
         let entries = self.reader.document_history_page(
             &DocumentId::new(tablet.clone(), id.as_bytes()),
             self.begin_ts,
             offset,
             limit,
         )?;
-        count_documents(entries.len());
+        self.read_documents(
+            entries.len(),
+            entries.iter().map(|entry| entry_bytes(Some(entry))).sum(),
+        )?;
         entries.into_iter().map(revision_from_entry).collect()
     }
 
@@ -675,7 +805,10 @@ impl Transaction {
             offset,
             limit,
         )?;
-        count_documents(entries.len());
+        self.read_documents(
+            entries.len(),
+            entries.iter().map(|entry| entry_bytes(Some(entry))).sum(),
+        )?;
         Ok(entries)
     }
 
@@ -690,12 +823,15 @@ impl Transaction {
             },
             Order::Desc,
         )?;
-        count_documents(entries.len());
+        self.read_documents(
+            entries.len(),
+            entries.iter().map(|entry| entry_bytes(Some(entry))).sum(),
+        )?;
         Ok(entries)
     }
 
     pub fn record_span(&mut self, index: IndexId, interval: Interval) {
-        self.reads.record(index, interval);
+        self.record_read(index, interval);
     }
 
     /// A historical row does not change, so this does not record a read.
@@ -711,7 +847,7 @@ impl Transaction {
         let found = self
             .reader
             .exact_revision(&DocumentId::new(tablet.clone(), id.as_bytes()), ts)?;
-        count_documents(usize::from(found.is_some()));
+        self.read_documents(usize::from(found.is_some()), entry_bytes(found.as_ref()))?;
         let Some(entry) = found else {
             return Ok(None);
         };
@@ -755,6 +891,7 @@ impl Transaction {
         self.record_keys(&put.old_keys);
         let json = put.json;
         let map_key = (put.tablet.clone(), put.id.clone());
+        self.charge_write(&map_key)?;
         if let Some(existing) = self.writes.get_mut(&map_key) {
             existing.index_only = false;
             existing.new_json = Some(json);
@@ -781,6 +918,7 @@ impl Transaction {
     pub fn stage_delete(&mut self, delete: Delete) -> Result<(), PersistError> {
         self.record_keys(&delete.old_keys);
         let map_key = (delete.tablet.clone(), delete.id.clone());
+        self.charge_write(&map_key)?;
         if let Some(existing) = self.writes.get_mut(&map_key) {
             if existing.prev_ts.is_none() && existing.old_keys.is_empty() {
                 self.writes.remove(&map_key);
@@ -812,6 +950,7 @@ impl Transaction {
         self.record_keys(&put.keys);
         self.record_keys(&put.old_keys);
         let map_key = (put.tablet.clone(), put.id.clone());
+        self.charge_write(&map_key)?;
         if let Some(existing) = self.writes.get_mut(&map_key) {
             if existing.index_only {
                 existing.new_keys.extend(put.keys);
@@ -911,8 +1050,7 @@ impl Transaction {
 
     fn record_keys(&mut self, keys: &[(IndexId, Vec<u8>)]) {
         for (index, key) in keys {
-            self.reads
-                .record(index.clone(), Interval::point(key.clone()));
+            self.record_read(index.clone(), Interval::point(key.clone()));
         }
     }
 }
@@ -951,6 +1089,16 @@ fn diff_keys(write: &BufferedWrite) -> Vec<IndexDraft> {
         }
     }
     drafts
+}
+
+fn entry_bytes(entry: Option<&DocumentLogEntry>) -> usize {
+    entry
+        .and_then(|entry| entry.value.as_ref())
+        .map_or(0, String::len)
+}
+
+fn scan_bytes(rows: &[refhir_persistence::IndexScanRow]) -> usize {
+    rows.iter().map(|row| row.document.value.len()).sum()
 }
 
 /// One call to storage that read `rows` index rows.

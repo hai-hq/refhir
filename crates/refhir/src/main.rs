@@ -618,6 +618,7 @@ fn serve(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
         import::refuse_unfinished(persistence.as_ref())?;
         let started = std::time::Instant::now();
         let db = Arc::new(Database::open(persistence)?);
+        db.set_transaction_limits(cfg.transaction_limits);
         if let Some(limit) = cfg.commit_limit(pool_size(&cfg)) {
             tracing::info!("at most {} commits in progress", limit.max());
             db.set_commit_limit(limit);
