@@ -167,6 +167,8 @@ pub struct Transaction {
     breach: RefCell<Option<String>>,
     /// The live document count of each tablet, from the database.
     pub(crate) counts: Option<Arc<crate::table_counts::TableCounts>>,
+    /// Documents and small index ranges kept across transactions, from the database.
+    pub(crate) cache: Option<Arc<crate::cache::Cache>>,
 }
 
 impl Transaction {
@@ -181,6 +183,7 @@ impl Transaction {
             spent: Cell::new(Spent::default()),
             breach: RefCell::new(None),
             counts: None,
+            cache: None,
         }
     }
 
@@ -253,6 +256,11 @@ impl Transaction {
     }
 
     /// What the first limit this transaction went over says, if it went over one.
+    /// Reads go to storage and fill no cache: for a bulk scan that reads each document once.
+    pub fn skip_cache(&mut self) {
+        self.cache = None;
+    }
+
     pub fn limit_breach(&self) -> Option<String> {
         self.breach.borrow().clone()
     }
@@ -427,11 +435,22 @@ impl Transaction {
             }
         }
         if !self.known.contains_key(&map_key) {
-            let entry = self.reader.latest_document(
-                &DocumentId::new(tablet.clone(), id.as_bytes()),
-                self.begin_ts,
-            )?;
-            self.read_documents(usize::from(entry.is_some()), entry_bytes(entry.as_ref()))?;
+            let document = DocumentId::new(tablet.clone(), id.as_bytes());
+            let cached = self
+                .cache
+                .as_ref()
+                .and_then(|cache| cache.document(&document, self.begin_ts));
+            let entry = match cached {
+                Some(entry) => Some(entry),
+                None => {
+                    let entry = self.reader.latest_document(&document, self.begin_ts)?;
+                    self.read_documents(usize::from(entry.is_some()), entry_bytes(entry.as_ref()))?;
+                    if let (Some(cache), Some(entry)) = (&self.cache, &entry) {
+                        cache.fill_document(self.begin_ts, entry);
+                    }
+                    entry
+                }
+            };
             self.known.insert(map_key.clone(), entry);
         }
         let Some(Some(entry)) = self.known.get(&map_key) else {
@@ -504,10 +523,23 @@ impl Transaction {
     ) -> Result<Vec<ScannedText>, PersistError> {
         self.require_indexed()?;
         self.record_read(index.clone(), interval.clone());
-        let scanned = self
-            .reader
-            .index_scan(index, self.begin_ts, &interval, Order::Asc)?;
-        self.read_rows(scanned.len(), scan_bytes(&scanned))?;
+        let cached = self
+            .cache
+            .as_ref()
+            .and_then(|cache| cache.range(index, &interval, self.begin_ts));
+        let scanned = match cached {
+            Some(rows) => rows,
+            None => {
+                let scanned =
+                    self.reader
+                        .index_scan(index, self.begin_ts, &interval, Order::Asc)?;
+                self.read_rows(scanned.len(), scan_bytes(&scanned))?;
+                if let Some(cache) = &self.cache {
+                    cache.fill_range(index, &interval, self.begin_ts, &scanned);
+                }
+                scanned
+            }
+        };
         let persisted = scanned
             .into_iter()
             .map(|row| {
@@ -743,11 +775,46 @@ impl Transaction {
         &self,
         ids: &[DocumentId],
     ) -> Result<Vec<Option<DocumentLogEntry>>, PersistError> {
-        let found = self.reader.latest_documents(ids, self.begin_ts)?;
+        let mut answers: Vec<Option<Option<DocumentLogEntry>>> = match &self.cache {
+            Some(cache) => ids
+                .iter()
+                .map(|id| cache.document(id, self.begin_ts).map(Some))
+                .collect(),
+            None => vec![None; ids.len()],
+        };
+        let missing: Vec<DocumentId> = ids
+            .iter()
+            .zip(&answers)
+            .filter(|(_, answer)| answer.is_none())
+            .map(|(id, _)| id.clone())
+            .collect();
+        let read = if missing.is_empty() {
+            Vec::new()
+        } else {
+            self.reader.latest_documents(&missing, self.begin_ts)?
+        };
         self.read_documents(
-            found.iter().flatten().count(),
-            found.iter().map(|entry| entry_bytes(entry.as_ref())).sum(),
+            read.iter().flatten().count(),
+            read.iter().map(|entry| entry_bytes(entry.as_ref())).sum(),
         )?;
+        if read.len() != missing.len() {
+            return Err(PersistError::Definite(format!(
+                "a read of {} documents came back with {} answers",
+                missing.len(),
+                read.len()
+            )));
+        }
+        if let Some(cache) = &self.cache {
+            for entry in read.iter().flatten() {
+                cache.fill_document(self.begin_ts, entry);
+            }
+        }
+        let mut read = read.into_iter();
+        for answer in answers.iter_mut().filter(|answer| answer.is_none()) {
+            *answer = read.next();
+        }
+        let found: Vec<Option<DocumentLogEntry>> =
+            answers.into_iter().map(Option::flatten).collect();
         if found.len() != ids.len() {
             return Err(PersistError::Definite(format!(
                 "a read of {} documents came back with {} answers",

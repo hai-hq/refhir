@@ -593,6 +593,12 @@ pub trait Persistence: PersistenceReader {
         1
     }
 
+    /// Whether the database may keep documents read from this store across transactions. A
+    /// store that changes documents as it reads them returns false.
+    fn caches_reads(&self) -> bool {
+        true
+    }
+
     /// Waits up to `timeout` for the writer to say it published a commit, and returns whether
     /// it did. A reader calls this between refreshes so it need not poll quickly: it wakes as
     /// soon as the writer announces something, and still looks every `timeout` in case an

@@ -5,6 +5,7 @@
 //! (`publish_commit`). Read-only transactions skip persistence.
 //! An uncertain persist exits the process: it cannot tell whether the transaction reached disk.
 
+mod cache;
 mod change_log;
 mod commit_bus;
 mod commit_limit;
@@ -295,6 +296,10 @@ pub struct DatabaseStats {
     pub group_writes: u64,
     /// Commits written by those calls.
     pub group_commits: u64,
+    /// Reads answered from the cache kept across transactions.
+    pub cache_hits: u64,
+    /// Reads the cache could not answer.
+    pub cache_misses: u64,
     /// Refreshes of a read-only database that moved its snapshot forward.
     pub refreshes: u64,
     /// Reads of the index log (`load_index_writes`) by a read-only database.
@@ -442,6 +447,8 @@ pub struct Database {
     transaction_limits: OnceLock<TransactionLimits>,
     /// The live document count of each tablet. Kept by the writer only.
     counts: Arc<table_counts::TableCounts>,
+    /// Documents and small index ranges kept across transactions. Kept by the writer only.
+    cache: Arc<cache::Cache>,
     /// Commits that write a document are refused. See [`Database::refuse_writes`].
     writes_refused: AtomicBool,
 }
@@ -520,6 +527,7 @@ impl Database {
             batcher: write_batcher::WriteBatcher::default(),
             transaction_limits: OnceLock::new(),
             counts: Arc::default(),
+            cache: Arc::new(cache::Cache::new(latest)),
             writes_refused: AtomicBool::new(false),
         }
     }
@@ -662,6 +670,8 @@ impl Database {
             watermark_ns: c.watermark_ns.load(Ordering::Relaxed),
             group_writes: self.batcher.writes.load(Ordering::Relaxed),
             group_commits: self.batcher.commits.load(Ordering::Relaxed),
+            cache_hits: self.cache.hits.load(Ordering::Relaxed),
+            cache_misses: self.cache.misses.load(Ordering::Relaxed),
             refreshes: c.refreshes.load(Ordering::Relaxed),
             log_reads: c.log_reads.load(Ordering::Relaxed),
             pool: self.persistence.pool_stats(),
@@ -678,6 +688,9 @@ impl Database {
         let mut tx = Transaction::new(snapshot_ts, self.reader.clone());
         if self.mode == Mode::Writer {
             tx.counts = Some(self.counts.clone());
+            if self.persistence.caches_reads() {
+                tx.cache = Some(self.cache.clone());
+            }
         }
         tx
     }
@@ -894,7 +907,7 @@ impl Database {
         );
         // `publish_commit` takes over the pending entry.
         pending.armed = false;
-        self.publish_commit(commit_ts, keys, written, &count_changes);
+        self.publish_commit(commit_ts, keys, written, &count_changes, &documents);
         self.counters.commits.fetch_add(1, Ordering::Relaxed);
         Ok((commit_ts, documents))
     }
@@ -907,6 +920,7 @@ impl Database {
         keys: Vec<(IndexId, Vec<u8>)>,
         written: Vec<change_log::Written>,
         count_changes: &[(TabletId, i64)],
+        documents: &[DocumentLogEntry],
     ) {
         let waiting = Instant::now();
         let mut state = self.state.lock().expect("committer");
@@ -923,6 +937,7 @@ impl Database {
         self.log.write().expect("write log").append(ts, &keys);
         state.changes.known(ts, written);
         self.counts.publish(ts, count_changes);
+        self.cache.publish(ts, documents, &keys);
         state.snapshot.push(ts);
         self.latest.store(ts.as_u64(), Ordering::Release);
         self.queue_invalidation(ts, &keys);
@@ -2210,6 +2225,54 @@ mod tests {
         let mut tx = db.begin();
         put_doc(&mut tx, "f", "x", None);
         assert_eq!(tx.table_count(&tablet(), &by_id()).unwrap(), None);
+    }
+
+    #[test]
+    fn the_cache_answers_repeated_reads_and_a_commit_takes_out_what_it_wrote() {
+        let db = memory_db();
+        let mut tx = db.begin();
+        put_doc(&mut tx, "a", "one", None);
+        db.commit(tx).unwrap();
+        let calls = || work::snapshot().calls;
+        // The first read fills the cache, the second is answered from it.
+        let mut tx = db.begin();
+        let first = tx.get(&tablet(), "a", &by_id()).unwrap().unwrap();
+        let at_one = db.begin();
+        let before = calls();
+        let mut tx = db.begin();
+        assert_eq!(
+            tx.get(&tablet(), "a", &by_id()).unwrap().unwrap().json,
+            first.json
+        );
+        assert_eq!(calls(), before, "no call to storage");
+        let rows = tx.index_range(&by_id(), Interval::all()).unwrap();
+        assert_eq!(rows.len(), 1);
+        let before = calls();
+        let mut again = db.begin();
+        assert_eq!(
+            again.index_range(&by_id(), Interval::all()).unwrap().len(),
+            1
+        );
+        assert_eq!(calls(), before, "the range came from the cache");
+        // A commit to the document and the range takes both out.
+        let mut tx = db.begin();
+        put_doc(&mut tx, "a", "two", first.ts);
+        put_doc(&mut tx, "b", "one", None);
+        db.commit(tx).unwrap();
+        let mut tx = db.begin();
+        assert_eq!(
+            tx.get(&tablet(), "a", &by_id()).unwrap().unwrap().json["body"],
+            "two"
+        );
+        assert_eq!(tx.index_range(&by_id(), Interval::all()).unwrap().len(), 2);
+        // An older snapshot still reads what it saw, never the newer state.
+        let mut old = at_one;
+        assert_eq!(
+            old.get(&tablet(), "a", &by_id()).unwrap().unwrap().json["body"],
+            "one"
+        );
+        assert_eq!(old.index_range(&by_id(), Interval::all()).unwrap().len(), 1);
+        assert!(db.stats().cache_hits >= 2);
     }
 
     #[test]

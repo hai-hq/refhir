@@ -49,6 +49,11 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   counted in storage. The search planner skips counting index rows for a type with few resources.
   The first count of a type, which fills the count in memory, does not count against
   `max_rows_read`.
+- **The server keeps documents and small index ranges in memory across requests.** A read by id,
+  and a read of an index range of at most 128 rows, fills the cache when it reads the newest
+  snapshot. Each commit removes what it wrote. Conformance resources and small types are then
+  read from memory. The cache holds at most 64 MiB of documents and 32 MiB of ranges.
+  `/healthz?verbose=1` shows `cache.hits` and `cache.misses`.
 - **A tenant can be archived, and loaded again years later.** `GET /admin/tenants/{name}/archive`
   answers one file with everything the tenant holds: every version of every resource, deletions, its
   files in the object store, and its audit trail with its hashes. It works for a tenant that is open or
