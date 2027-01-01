@@ -205,6 +205,8 @@ pub(crate) struct Manager {
     follower: Option<Arc<refhir_server::CommitFollower>>,
     /// The limit on requests in flight, which every tenant's server shares.
     request_limit: Option<refhir_server::RequestLimit>,
+    /// The limit on commits in progress, which every tenant's database shares.
+    commit_limit: Option<Arc<refhir_database::CommitLimit>>,
 }
 
 /// Runs the process: serves `listener` (and the admin listener, if any) until told to stop.
@@ -319,6 +321,7 @@ pub(crate) fn run(
         host.set_commit_stream_status(move || follower.status());
     }
     let request_limit = cfg.request_limit(pool_size);
+    let commit_limit = cfg.commit_limit(pool_size);
     match &request_limit {
         Some(limit) => tracing::info!(
             "at most {} requests in flight, for every tenant",
@@ -345,6 +348,7 @@ pub(crate) fn run(
         stream: stream.clone(),
         follower,
         request_limit,
+        commit_limit,
         cfg,
     });
     host.set_admin(manager.clone());
@@ -1016,6 +1020,9 @@ impl Manager {
             }
             crate::import::refuse_unfinished(as_persistence.as_ref())?;
             let db = Arc::new(Database::open(as_persistence).map_err(|err| err.to_string())?);
+            if let Some(limit) = &self.commit_limit {
+                db.set_commit_limit(limit.clone());
+            }
             let catalog = Arc::new(RwLock::new(
                 Catalog::open(store.as_ref()).map_err(|err| err.to_string())?,
             ));

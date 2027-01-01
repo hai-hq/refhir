@@ -323,6 +323,8 @@ pub struct ServerSection {
     /// The most requests answered at once; 0 is no limit. See `[server] max_requests_in_flight`
     /// in `refhir.toml.example`.
     pub max_requests_in_flight: Option<usize>,
+    /// The most commits in progress at once; 0 is no limit.
+    pub max_commits_in_progress: Option<usize>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -823,6 +825,9 @@ pub enum PackagePlan {
 /// Requests in flight for each database connection, unless `max_requests_in_flight` says.
 pub const REQUESTS_PER_CONNECTION: usize = 8;
 
+/// Commits in progress for each database connection, unless `max_commits_in_progress` says.
+pub const COMMITS_PER_CONNECTION: usize = 32;
+
 /// Tokio's own default cap on blocking threads.
 pub const DEFAULT_MAX_BLOCKING_THREADS: usize = 512;
 /// Longer than Tokio's 10 s, so a pause between bursts does not end the threads.
@@ -888,6 +893,9 @@ pub struct ResolvedConfig {
     /// The most requests answered at once: `None` is [`REQUESTS_PER_CONNECTION`] for each
     /// connection of the pool, `Some(0)` is no limit.
     pub max_requests_in_flight: Option<usize>,
+    /// The most commits in progress at once: `None` is [`COMMITS_PER_CONNECTION`] for each
+    /// connection of the pool, `Some(0)` is no limit.
+    pub max_commits_in_progress: Option<usize>,
     /// Observing by default: usage, the request log and the audit trail are on, and nothing is
     /// limited until an operator sizes a limit for their traffic.
     pub governance: GovernanceConfig,
@@ -925,6 +933,19 @@ impl ResolvedConfig {
                 pool_size.max(1).saturating_mul(REQUESTS_PER_CONNECTION),
             )),
         }
+    }
+
+    /// The limit on commits in progress for a process whose pool has `pool_size` connections.
+    pub fn commit_limit(
+        &self,
+        pool_size: usize,
+    ) -> Option<std::sync::Arc<refhir_database::CommitLimit>> {
+        let max = match self.max_commits_in_progress {
+            Some(0) => return None,
+            Some(count) => count,
+            None => pool_size.max(1).saturating_mul(COMMITS_PER_CONNECTION),
+        };
+        Some(std::sync::Arc::new(refhir_database::CommitLimit::new(max)))
     }
 
     pub fn defaults() -> Self {
@@ -967,6 +988,7 @@ impl ResolvedConfig {
             max_blocking_threads: DEFAULT_MAX_BLOCKING_THREADS,
             blocking_keep_alive: DEFAULT_BLOCKING_KEEP_ALIVE,
             max_requests_in_flight: None,
+            max_commits_in_progress: None,
             governance: GovernanceConfig::observing(),
             role: Role::Primary,
             primary_url: None,
@@ -1047,6 +1069,9 @@ impl ResolvedConfig {
         }
         if let Some(count) = file.server.max_requests_in_flight {
             self.max_requests_in_flight = Some(count);
+        }
+        if let Some(count) = file.server.max_commits_in_progress {
+            self.max_commits_in_progress = Some(count);
         }
 
         match file.database.kind.as_deref() {
@@ -1761,6 +1786,13 @@ pub fn apply_env(cfg: &mut ResolvedConfig) -> Result<(), String> {
         cfg.max_requests_in_flight = Some(count.parse::<usize>().map_err(|_| {
             format!(
                 "REFHIR_MAX_REQUESTS_IN_FLIGHT must be a number (0 for no limit), not `{count}`"
+            )
+        })?);
+    }
+    if let Some(count) = env_value("REFHIR_MAX_COMMITS_IN_PROGRESS") {
+        cfg.max_commits_in_progress = Some(count.parse::<usize>().map_err(|_| {
+            format!(
+                "REFHIR_MAX_COMMITS_IN_PROGRESS must be a number (0 for no limit), not `{count}`"
             )
         })?);
     }
@@ -2607,6 +2639,21 @@ mod tests {
         assert!(refused.unwrap_err().contains("REFHIR_MAX_BLOCKING_THREADS"));
         let file: FileConfig = toml::from_str("[server]\nmax_blocking_threads = 0\n").unwrap();
         assert!(ResolvedConfig::defaults().apply_file(&file).is_err());
+    }
+
+    #[test]
+    fn the_commit_limit_follows_the_pool_unless_it_is_set() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::remove_var("REFHIR_MAX_COMMITS_IN_PROGRESS");
+        let cfg = ResolvedConfig::defaults();
+        assert_eq!(cfg.commit_limit(8).map(|limit| limit.max()), Some(256));
+        let mut cfg = resolved("[server]\nmax_commits_in_progress = 5\n");
+        assert_eq!(cfg.commit_limit(8).map(|limit| limit.max()), Some(5));
+        std::env::set_var("REFHIR_MAX_COMMITS_IN_PROGRESS", "0");
+        let applied = apply_env(&mut cfg);
+        std::env::remove_var("REFHIR_MAX_COMMITS_IN_PROGRESS");
+        applied.unwrap();
+        assert!(cfg.commit_limit(8).is_none(), "0 is no limit");
     }
 
     #[test]
