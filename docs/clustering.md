@@ -129,7 +129,7 @@ You can also set `postgres_read_url` in `[cluster]` or `REFHIR_POSTGRES_READ_URL
 
 - Use `commit_bus = "database"`. The process refuses to start with `commit_bus = "primary"`, because a note can name rows that the standby has not replayed yet.
 - Do not use `--postgres-read` with `--all-tenants`.
-- A replica that reads a standby checks the watermark every 25 ms.
+- A replica that reads a standby checks the watermark every 25 ms. Each check is one small query on the standby. To change the interval, set `[cluster] postgres_read_poll_ms` or `REFHIR_POSTGRES_READ_POLL_MS`. A longer interval puts less load on the standby, and a replica then serves a commit later.
 - A replica serves a commit only after the standby replays it. To keep this delay short, watch the standby's replay lag.
 - To stop the standby from cancelling long searches, set `hot_standby_feedback = on` on the standby.
 

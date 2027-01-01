@@ -1078,7 +1078,9 @@ fn start_replica(
         // timer is only a safety net for a missed notice.
         // A notice from the primary can come before the standby replays the commit, so a
         // replica that reads a standby polls as if it had no notice.
-        db.start_refresher(if persistence_notifies && cfg.postgres_read.is_none() {
+        db.start_refresher(if cfg.postgres_read.is_some() {
+            cfg.postgres_read_poll
+        } else if persistence_notifies {
             REPLICA_NOTIFIED_REFRESH
         } else {
             REPLICA_REFRESH
