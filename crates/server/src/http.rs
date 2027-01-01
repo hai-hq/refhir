@@ -313,9 +313,22 @@ pub struct TenantApp {
     pub stop: Stop,
     public_url: PublicUrl,
     trust: crate::auth::TrustCell,
+    db: Arc<Database>,
 }
 
 impl TenantApp {
+    /// From now on, refuses (or takes again) every write, by whatever route, with `403`. What was
+    /// being committed is committed when this returns. A replica sends its writes to the primary,
+    /// so it is the primary that refuses them. The audit trail is kept whole meanwhile.
+    pub fn set_read_only(&self, read_only: bool) {
+        self.governance.keep_audit(read_only);
+        self.db.refuse_writes(read_only && !self.db.is_read_only());
+    }
+
+    pub(crate) fn refuses_writes(&self) -> bool {
+        self.db.writes_refused()
+    }
+
     /// Changes the address the server is reached at, from its next request on: what SMART
     /// discovery, token audiences, the Health Cards issuer and links name. How requests reach it
     /// does not change.
@@ -652,6 +665,7 @@ pub fn tenant_app(
         .route("/readyz", get(crate::health::readyz))
         .with_state(state);
     // Hooks, subscriptions and terminology fetches run where commits are made.
+    let served = db.clone();
     if !db.is_read_only() {
         crate::jobs::attach(
             db,
@@ -670,6 +684,7 @@ pub fn tenant_app(
         stop,
         public_url,
         trust,
+        db: served,
     }
 }
 

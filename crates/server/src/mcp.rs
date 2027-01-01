@@ -913,7 +913,7 @@ async fn handle(
 /// server's list the token may perform `interaction` on.
 fn writable(app: &AppState, auth: &SyncSession, interaction: &str) -> Vec<String> {
     let config = &app.config.mcp;
-    if !config.writes || app.db.is_read_only() {
+    if !config.writes || app.db.is_read_only() || app.db.writes_refused() {
         return Vec::new();
     }
     config

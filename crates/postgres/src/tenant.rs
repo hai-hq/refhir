@@ -15,7 +15,7 @@ use crate::migrate;
 use crate::{connect_client, definite, off_runtime, SharedConnections};
 
 /// The registry table. Its presence is what makes a database shared.
-const REGISTRY: &str = "refhir_tenants";
+pub(crate) const REGISTRY: &str = "refhir_tenants";
 
 /// The channel every change to the registry is announced on, so that the processes that serve
 /// many tenants pick a new one up, or stop serving a deleted one, at once.
@@ -152,6 +152,47 @@ fn any_tenant_id(client: &mut impl GenericClient, name: &str) -> Result<Option<i
     Ok(row.map(|row| row.get(0)))
 }
 
+/// What is being done to a tenant that is not served (`refhir_tenants.phase`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase {
+    /// Its rows are being written from an archive. It is also marked deleted and due, so that
+    /// whoever looks for tenants to remove takes what a loader that stopped half way left.
+    Loading,
+    /// Its rows are being removed, and some may be gone: it is not brought back.
+    Removing,
+}
+
+/// How long the rows of a closed (deleted) tenant are kept.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Keep {
+    /// This many seconds from now.
+    Seconds(u64),
+    /// Until someone says otherwise.
+    UntilTold,
+}
+
+impl Keep {
+    /// The seconds to bind, `NULL` for no end.
+    fn seconds(self) -> Option<i64> {
+        match self {
+            Keep::Seconds(secs) => Some(i64::try_from(secs).unwrap_or(i64::MAX / 1_000_000)),
+            Keep::UntilTold => None,
+        }
+    }
+}
+
+/// `purge_after` for a [`Keep`] bound as `$2`: `NULL` for no end.
+const KEPT_UNTIL: &str = "now() + make_interval(secs => $2::bigint::double precision)";
+
+/// The phase of a registry row, in a database whose registry has the column or in one that an older
+/// release made and nobody has migrated yet.
+const PHASE: &str = "to_jsonb(refhir_tenants) ->> 'phase'";
+
+/// First half of the key of the lock that an archive being read holds, shared, and that whoever
+/// removes the tenant takes for itself: a tenant is not removed under an archive. Its second half is
+/// the tenant's id, as for the writer lease.
+pub(crate) const ARCHIVE_NAMESPACE: i32 = 0x7265_6669;
+
 /// One tenant of a shared database.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Tenant {
@@ -166,8 +207,11 @@ pub struct Tenant {
     pub settings: JsonValue,
     /// When the tenant was deleted (ISO 8601, UTC). A deleted tenant is not served.
     pub deleted_at: Option<String>,
-    /// When a deleted tenant's rows are removed, and until when it can be restored.
+    /// When a deleted tenant's rows are removed, and until when it can be restored. `None` for one
+    /// whose rows are kept until told otherwise.
     pub purge_after: Option<String>,
+    /// What is being done to a tenant that is not served.
+    pub phase: Option<Phase>,
     /// When the registry last changed this tenant (created, settings changed, deleted, restored,
     /// or [touched](SharedConnections::touch_tenant)), as the database writes it. A process that
     /// serves the tenant compares it with the one it last acted on.
@@ -175,9 +219,34 @@ pub struct Tenant {
 }
 
 impl Tenant {
+    /// Whether no process may serve it: it was deleted, or is being loaded or removed.
     pub fn is_deleted(&self) -> bool {
         self.deleted_at.is_some()
     }
+
+    /// One word for where the tenant stands: `active`, `deleted`, `loading` or `removing`.
+    pub fn status(&self) -> &'static str {
+        match self.phase {
+            Some(Phase::Loading) => "loading",
+            Some(Phase::Removing) => "removing",
+            None if self.is_deleted() => "deleted",
+            None => "active",
+        }
+    }
+}
+
+/// The start of every refusal to change a tenant because of what is being done to it now: asked
+/// again later, the same request may go through. See [`is_busy`].
+const BUSY: &str = "not now: ";
+
+pub(crate) fn busy(why: impl std::fmt::Display) -> PersistError {
+    definite(format!("{BUSY}{why}"))
+}
+
+/// Whether `err` is a refusal because of what is being done to the tenant at the moment (it is being
+/// archived, loaded or removed), and not a failure.
+pub fn is_busy(err: &PersistError) -> bool {
+    err.to_string().contains(BUSY)
 }
 
 /// What [`SharedConnections::create_tenant`] did.
@@ -197,7 +266,7 @@ fn tenant_columns() -> String {
         format!(r#"to_char({column} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')"#)
     };
     format!(
-        "id, name, {CREATED_AT}, settings::text, {}, {}, updated_at::text",
+        "id, name, {CREATED_AT}, settings::text, {}, {}, updated_at::text, {PHASE}",
         at("deleted_at"),
         at("purge_after")
     )
@@ -214,6 +283,11 @@ fn tenant_from_row(row: &postgres::Row, primary_running: bool) -> Tenant {
         deleted_at: row.get(4),
         purge_after: row.get(5),
         updated_at: row.get(6),
+        phase: match row.get::<_, Option<&str>>(7) {
+            Some("loading") => Some(Phase::Loading),
+            Some("removing") => Some(Phase::Removing),
+            _ => None,
+        },
     }
 }
 
@@ -224,12 +298,37 @@ fn insert_tenant(
     name: &str,
     settings: &JsonValue,
 ) -> Result<Created, PersistError> {
+    insert_tenant_as(client, name, settings, false)
+}
+
+/// How long a tenant that was registered as being loaded is left alone before its loader has its
+/// writer lease, which says from then on that it is at work.
+const LOAD_STARTS_WITHIN: &str = "1 minute";
+
+/// [`insert_tenant`], or with `loading`, one that is being loaded ([`Phase::Loading`]).
+pub(crate) fn insert_tenant_as(
+    client: &mut impl GenericClient,
+    name: &str,
+    settings: &JsonValue,
+    loading: bool,
+) -> Result<Created, PersistError> {
     validate_name_syntax(name)?;
     let columns = tenant_columns();
+    // A registry that nobody has migrated yet has no `phase`.
+    let (also, values) = if loading {
+        (
+            ", phase, deleted_at, purge_after",
+            format!(", 'loading', now(), now() + interval '{LOAD_STARTS_WITHIN}'"),
+        )
+    } else {
+        ("", String::new())
+    };
     let inserted = client
         .query_opt(
             &format!(
-                "INSERT INTO {REGISTRY} (name, settings) VALUES ($1, $2::text::jsonb)                  ON CONFLICT (name) DO NOTHING RETURNING {columns}"
+                "INSERT INTO {REGISTRY} (name, settings{also}) \
+                 VALUES ($1, $2::text::jsonb{values}) \
+                 ON CONFLICT (name) DO NOTHING RETURNING {columns}"
             ),
             &[&name, &settings.to_string()],
         )
@@ -271,7 +370,7 @@ fn read_tenants(client: &mut impl GenericClient) -> Result<Vec<Tenant>, PersistE
     Ok(tenants)
 }
 
-fn read_tenant(
+pub(crate) fn read_tenant(
     client: &mut impl GenericClient,
     name: &str,
 ) -> Result<Option<Tenant>, PersistError> {
@@ -294,33 +393,88 @@ fn read_tenant(
     }
 }
 
-/// Marks tenant `name` deleted, its rows to be removed once `grace_secs` have passed. A tenant
-/// that is already deleted keeps the time it was given. `None` when there is no such tenant.
+/// Marks tenant `name` deleted, its rows to be removed once `keep` is over. A tenant that is already
+/// deleted keeps the time it was given (see [`mark_kept`]). `None` when there is no such tenant.
 fn mark_deleted(
     client: &mut impl GenericClient,
     name: &str,
-    grace_secs: u64,
+    keep: Keep,
 ) -> Result<Option<Tenant>, PersistError> {
-    let grace = i64::try_from(grace_secs).unwrap_or(i64::MAX / 1_000_000);
     let changed = client
         .execute(
             &format!(
-                "UPDATE {REGISTRY} SET deleted_at = now(),                  purge_after = now() + make_interval(secs => $2::bigint::double precision),                  updated_at = now()                  WHERE name = $1 AND id > 0 AND name <> '{WARM_TENANT}' AND deleted_at IS NULL"
+                "UPDATE {REGISTRY} SET deleted_at = now(), purge_after = {KEPT_UNTIL}, \
+                 updated_at = now() \
+                 WHERE name = $1 AND id > 0 AND name <> '{WARM_TENANT}' AND deleted_at IS NULL"
             ),
-            &[&name, &grace],
+            &[&name, &keep.seconds()],
         )
         .map_err(definite)?;
     if changed > 0 {
-        client
-            .batch_execute(&format!("NOTIFY {REGISTRY_CHANNEL}"))
-            .map_err(definite)?;
+        announce_registry(client)?;
     }
     read_tenant(client, name)
 }
 
+/// The condition on a closed tenant that may still be changed: nothing is being done to it, and if
+/// its day has come, nobody holds its lease (bound as `$n`), which whoever removes it would.
+fn changeable(n: usize) -> String {
+    format!(
+        "deleted_at IS NOT NULL AND {PHASE} IS NULL \
+         AND CASE WHEN purge_after IS NULL OR purge_after > now() THEN true \
+             ELSE pg_try_advisory_xact_lock(${n}, id) END"
+    )
+}
+
+/// Changes how long the rows of closed tenant `name` are kept, from now. `None` when there is no
+/// such tenant. One that is being loaded or removed is refused, and so is one that is not closed.
+fn mark_kept(
+    client: &mut impl GenericClient,
+    name: &str,
+    keep: Keep,
+) -> Result<Option<Tenant>, PersistError> {
+    let changed = client
+        .execute(
+            &format!(
+                "UPDATE {REGISTRY} SET purge_after = {KEPT_UNTIL}, updated_at = now() \
+                 WHERE name = $1 AND id > 0 AND name <> '{WARM_TENANT}' AND {}",
+                changeable(3)
+            ),
+            &[&name, &keep.seconds(), &crate::lease::LEASE_NAMESPACE],
+        )
+        .map_err(definite)?;
+    if changed > 0 {
+        announce_registry(client)?;
+    }
+    let tenant = read_tenant(client, name)?;
+    match &tenant {
+        Some(tenant) if changed == 0 && tenant.is_deleted() => Err(unchangeable(tenant)),
+        Some(_) if changed == 0 => Err(busy(format!(
+            "tenant `{name}` was restored meanwhile, so it is not closed"
+        ))),
+        _ => Ok(tenant),
+    }
+}
+
+/// Why closed tenant `tenant` could not be changed.
+fn unchangeable(tenant: &Tenant) -> PersistError {
+    let name = &tenant.name;
+    match tenant.phase {
+        Some(Phase::Loading) => busy(format!("tenant `{name}` is being loaded from an archive")),
+        Some(Phase::Removing) => busy(format!(
+            "tenant `{name}` is being removed, and part of what it had may be gone"
+        )),
+        None => busy(format!(
+            "tenant `{name}` is past its grace period, and is being removed or still has a \
+             primary running"
+        )),
+    }
+}
+
 /// Undoes [`mark_deleted`] while the tenant's rows are still there. `None` when there is no such
 /// tenant (it may have been removed already). One whose grace period is over is refused while its
-/// lease is held: whoever removes it holds that, and part of what it had may be gone.
+/// lease is held: whoever removes it holds that, and part of what it had may be gone. So is one
+/// whose removal began, whether or not it is still going on.
 fn mark_restored(
     client: &mut impl GenericClient,
     name: &str,
@@ -329,27 +483,20 @@ fn mark_restored(
         .execute(
             &format!(
                 "UPDATE {REGISTRY} SET deleted_at = NULL, purge_after = NULL, updated_at = now() \
-                 WHERE name = $1 AND id > 0 AND name <> '{WARM_TENANT}' \
-                 AND deleted_at IS NOT NULL \
-                 AND CASE WHEN purge_after > now() THEN true \
-                     ELSE pg_try_advisory_xact_lock($2, id) END"
+                 WHERE name = $1 AND id > 0 AND name <> '{WARM_TENANT}' AND {}",
+                changeable(2)
             ),
             &[&name, &crate::lease::LEASE_NAMESPACE],
         )
         .map_err(definite)?;
     if changed > 0 {
-        client
-            .batch_execute(&format!("NOTIFY {REGISTRY_CHANNEL}"))
-            .map_err(definite)?;
+        announce_registry(client)?;
     }
     let tenant = read_tenant(client, name)?;
-    if tenant.as_ref().is_some_and(Tenant::is_deleted) {
-        return Err(definite(format!(
-            "tenant `{name}` is past its grace period, and is being removed or still has a \
-             primary running"
-        )));
+    match &tenant {
+        Some(tenant) if tenant.is_deleted() => Err(unchangeable(tenant)),
+        _ => Ok(tenant),
     }
-    Ok(tenant)
 }
 
 /// Marks tenant `name` changed, and announces the registry as changed so that every process that
@@ -399,23 +546,33 @@ fn replace_settings(
     read_tenant(client, &tenant.name)
 }
 
-fn announce_registry(client: &mut impl GenericClient) -> Result<(), PersistError> {
+pub(crate) fn announce_registry(client: &mut impl GenericClient) -> Result<(), PersistError> {
     client
         .batch_execute(&format!("NOTIFY {REGISTRY_CHANNEL}"))
         .map_err(definite)
 }
 
-/// The deleted tenants whose grace period is over.
+/// The deleted tenants whose grace period is over, and the ones that a loader which is gone left half
+/// loaded. One that is being loaded now is somebody's: its lease is held.
 fn due(client: &mut impl GenericClient) -> Result<Vec<String>, PersistError> {
     let rows = client
         .query(
             &format!(
-                "SELECT name FROM {REGISTRY} WHERE id > 0 AND deleted_at IS NOT NULL                  AND purge_after <= now() ORDER BY id"
+                "SELECT name, id, {PHASE} FROM {REGISTRY} WHERE id > 0 \
+                 AND deleted_at IS NOT NULL AND purge_after <= now() ORDER BY id"
             ),
             &[],
         )
         .map_err(definite)?;
-    Ok(rows.into_iter().map(|row| row.get(0)).collect())
+    let mut names = Vec::with_capacity(rows.len());
+    for row in rows {
+        let phase: Option<&str> = row.get(2);
+        if phase == Some("loading") && crate::lease::is_held(client, row.get(1))? {
+            continue;
+        }
+        names.push(row.get(0));
+    }
+    Ok(names)
 }
 
 /// Something that moves with every change to the registry: the number of tenants and the newest
@@ -453,13 +610,18 @@ impl SharedConnections {
     }
 
     /// Deletes tenant `name`: no process serves it from now on, and its rows are removed once
-    /// `grace_secs` have passed (see [`SharedConnections::purge_due`]).
-    pub fn delete_tenant(
+    /// `keep` is over (see [`SharedConnections::tenants_due_for_purge`]).
+    pub fn delete_tenant(&self, name: &str, keep: Keep) -> Result<Option<Tenant>, PersistError> {
+        self.with_registry(|client| mark_deleted(client, name, keep))
+    }
+
+    /// Changes how long the rows of a tenant that is deleted already are kept, from now.
+    pub fn keep_deleted_tenant(
         &self,
         name: &str,
-        grace_secs: u64,
+        keep: Keep,
     ) -> Result<Option<Tenant>, PersistError> {
-        self.with_registry(|client| mark_deleted(client, name, grace_secs))
+        self.with_registry(|client| mark_kept(client, name, keep))
     }
 
     /// Brings back a deleted tenant whose rows have not been removed yet.
@@ -494,7 +656,17 @@ impl SharedConnections {
     /// whose lease no process holds, after `files` removed what it keeps outside the database.
     /// Returns how many rows went.
     pub fn purge_tenant(&self, name: &str, files: RemoveFiles<'_>) -> Result<u64, PersistError> {
-        purge(&self.url, name, true, files)
+        purge(&self.url, name, Removes::Due, files)
+    }
+
+    /// [`SharedConnections::purge_tenant`] for a deleted tenant whose grace period need not be
+    /// over: someone said to remove it now.
+    pub fn remove_deleted_tenant(
+        &self,
+        name: &str,
+        files: RemoveFiles<'_>,
+    ) -> Result<u64, PersistError> {
+        purge(&self.url, name, Removes::Deleted, files)
     }
 
     /// Makes the [`WARM_TENANT`], with the default settings, after removing one that an earlier
@@ -515,7 +687,7 @@ impl SharedConnections {
         let there = self.with_registry(|client| any_tenant_id(client, WARM_TENANT))?;
         match there {
             // What it was given stays for the tenants made after it.
-            Some(_) => purge_rows(&self.url, WARM_TENANT, false, false, &no_files),
+            Some(_) => purge_rows(&self.url, WARM_TENANT, Removes::Any, false, &no_files),
             None => Ok(0),
         }
     }
@@ -573,12 +745,25 @@ pub fn get_tenant(url: &str, name: &str) -> Result<Option<Tenant>, PersistError>
 pub fn soft_delete_tenant(
     url: &str,
     name: &str,
-    grace_secs: u64,
+    keep: Keep,
 ) -> Result<Option<Tenant>, PersistError> {
     validate_tenant_name(name)?;
     off_runtime(|| {
         let mut client = shared_client(url)?;
-        mark_deleted(&mut client, name, grace_secs)
+        mark_deleted(&mut client, name, keep)
+    })
+}
+
+/// See [`SharedConnections::keep_deleted_tenant`]. `None` when there is no such tenant.
+pub fn keep_deleted_tenant(
+    url: &str,
+    name: &str,
+    keep: Keep,
+) -> Result<Option<Tenant>, PersistError> {
+    validate_tenant_name(name)?;
+    off_runtime(|| {
+        let mut client = shared_client(url)?;
+        mark_kept(&mut client, name, keep)
     })
 }
 
@@ -616,7 +801,7 @@ pub fn purge_due_tenants(
     Ok(names
         .into_iter()
         .map(|name| {
-            let removed = purge(url, &name, true, files);
+            let removed = purge(url, &name, Removes::Due, files);
             (name, removed)
         })
         .collect())
@@ -674,19 +859,41 @@ pub fn delete_tenant_with(
     name: &str,
     files: RemoveFiles<'_>,
 ) -> Result<u64, PersistError> {
-    purge(url, name, false, files)
+    purge(url, name, Removes::Any, files)
 }
 
-/// The rows of tenant `name` and its registry row, removed; with `only_deleted`, only a tenant
-/// that is deleted and past its grace period.
+/// Which tenants a removal may take.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Removes {
+    /// Any, deleted or not.
+    Any,
+    /// Only one that is deleted.
+    Deleted,
+    /// Only one that is deleted and past its grace period.
+    Due,
+    /// Only the one with this id, while it is being loaded.
+    Load(i32),
+}
+
+/// The rows of tenant `name` and its registry row, removed, if `which` allows it.
 fn purge(
     url: &str,
     name: &str,
-    only_deleted: bool,
+    which: Removes,
     files: RemoveFiles<'_>,
 ) -> Result<u64, PersistError> {
     validate_tenant_name(name)?;
-    purge_rows(url, name, only_deleted, true, files)
+    purge_rows(url, name, which, true, files)
+}
+
+/// What a loader left of `tenant`, removed. Nothing is done when the tenant is gone, or its name is
+/// another's by now.
+pub(crate) fn purge_loading(
+    url: &str,
+    tenant: &Tenant,
+    files: RemoveFiles<'_>,
+) -> Result<u64, PersistError> {
+    purge_rows(url, &tenant.name, Removes::Load(tenant.id), true, files)
 }
 
 /// [`purge`] for a name that has been checked, or is not one a person chose. With `drop_shared`,
@@ -694,7 +901,7 @@ fn purge(
 fn purge_rows(
     url: &str,
     name: &str,
-    only_deleted: bool,
+    which: Removes,
     drop_shared: bool,
     files: RemoveFiles<'_>,
 ) -> Result<u64, PersistError> {
@@ -713,8 +920,11 @@ fn purge_rows(
                 )))
             }
         }
-        let id = any_tenant_id(&mut client, name)?
-            .ok_or_else(|| definite(format!("no tenant `{name}` in this database")))?;
+        let id = match (any_tenant_id(&mut client, name)?, which) {
+            (found, Removes::Load(id)) if found != Some(id) => return Ok(0),
+            (Some(id), _) => id,
+            (None, _) => return Err(definite(format!("no tenant `{name}` in this database"))),
+        };
         // Row-level security shows a connection only the rows of the tenant it serves, and these
         // are the rows to remove.
         crate::set_tenant(&mut client, crate::Scope::Tenant(id))?;
@@ -726,32 +936,49 @@ fn purge_rows(
             .map_err(definite)?
             .get(0);
         if !got {
-            return Err(definite(format!(
+            if read_tenant(&mut client, name)?
+                .is_some_and(|tenant| tenant.phase == Some(Phase::Loading))
+            {
+                return Err(busy(format!(
+                    "tenant `{name}` is being loaded from an archive"
+                )));
+            }
+            return Err(busy(format!(
                 "tenant `{name}` has a primary running. Stop the tenant's processes first"
             )));
         }
-        // Asked under the lease, which a restore of a tenant that is due takes too: from here on it
-        // is not brought back. One that was removed meanwhile has no row, and its name, by which
-        // its files are found, may be another tenant's by now.
-        let due: bool = client
-            .query_opt(
-                &format!(
-                    "SELECT deleted_at IS NOT NULL AND COALESCE(purge_after <= now(), false) \
-                     FROM {REGISTRY} WHERE id = $1"
-                ),
-                &[&id],
+        // An archive being read holds this lock with the others that read one. Taken for this
+        // session alone, and kept with the lease until the tenant is gone.
+        let unread: bool = client
+            .query_one(
+                "SELECT pg_try_advisory_lock($1, $2)",
+                &[&ARCHIVE_NAMESPACE, &id],
             )
             .map_err(definite)?
-            .ok_or_else(|| definite(format!("no tenant `{name}` in this database")))?
             .get(0);
-        if only_deleted && !due {
-            return Err(definite(format!(
-                "tenant `{name}` is not deleted, or its grace period is not over"
+        if !unread {
+            return Err(busy(format!(
+                "tenant `{name}` is being archived: it can be removed once the archive is written"
             )));
         }
         // Every table is checked before anything is removed, so that a role that may not delete
         // from one of them leaves the tenant whole instead of half removed.
         let keep_audit = audit_rows_stay(&mut client, name)?;
+        // From here on it is not brought back, nor archived, even if this stops half way: whoever
+        // looks for tenants to remove next goes on with it. Under the lease, which a restore of a
+        // tenant that is due takes too. One that was removed meanwhile has no row, and its name, by
+        // which its files are found, may be another tenant's by now.
+        let allowed = match which {
+            Removes::Any => "true",
+            Removes::Deleted => "deleted_at IS NOT NULL",
+            Removes::Due => "deleted_at IS NOT NULL AND COALESCE(purge_after <= now(), false)",
+            Removes::Load(_) => "phase IS NOT NULL",
+        };
+        let Some(before) = mark_removing(&mut client, id, allowed)? else {
+            return Err(definite(format!(
+                "tenant `{name}` is not deleted, or its grace period is not over"
+            )));
+        };
         // Before the rows: the files are found by the tenant's name, which is gone with them.
         let recorded: i64 = client
             .query_one(
@@ -760,7 +987,11 @@ fn purge_rows(
             )
             .map_err(definite)?
             .get(0);
-        files(name, recorded.unsigned_abs())?;
+        if let Err(err) = files(name, recorded.unsigned_abs()) {
+            // Every row is still there, so the tenant is what it was before this.
+            before.put_back(&mut client, id)?;
+            return Err(err);
+        }
         let shared: Vec<i64> = client
             .query(
                 "SELECT package_id FROM tenant_packages WHERE instance_id = $1 AND owner = 0",
@@ -801,6 +1032,95 @@ fn purge_rows(
         // The lease is the session's, and goes with it.
         Ok(removed)
     })
+}
+
+/// What the registry said of a tenant before [`mark_removing`].
+struct Before {
+    deleted_at: Option<String>,
+    purge_after: Option<String>,
+    phase: Option<String>,
+    knows_phases: bool,
+}
+
+/// Marks tenant `id` as being removed, if `allowed` (a condition on its row) holds: what the
+/// registry said before, or `None` when it does not hold, or there is no such tenant.
+fn mark_removing(
+    client: &mut postgres::Client,
+    id: i32,
+    allowed: &str,
+) -> Result<Option<Before>, PersistError> {
+    let knows_phases = knows_phases(client)?;
+    let mut tx = client.transaction().map_err(definite)?;
+    let row = tx
+        .query_opt(
+            &format!(
+                "SELECT deleted_at::text, purge_after::text, {PHASE} FROM {REGISTRY} \
+                 WHERE id = $1 AND {allowed} FOR UPDATE"
+            ),
+            &[&id],
+        )
+        .map_err(definite)?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let phase = if knows_phases {
+        ", phase = 'removing'"
+    } else {
+        ""
+    };
+    tx.execute(
+        &format!(
+            "UPDATE {REGISTRY} SET deleted_at = COALESCE(deleted_at, now()), \
+             purge_after = LEAST(COALESCE(purge_after, now()), now()), \
+             updated_at = now(){phase} WHERE id = $1"
+        ),
+        &[&id],
+    )
+    .map_err(definite)?;
+    announce_registry(&mut tx)?;
+    tx.commit().map_err(definite)?;
+    Ok(Some(Before {
+        deleted_at: row.get(0),
+        purge_after: row.get(1),
+        phase: row.get(2),
+        knows_phases,
+    }))
+}
+
+impl Before {
+    fn put_back(&self, client: &mut postgres::Client, id: i32) -> Result<(), PersistError> {
+        client
+            .execute(
+                &format!(
+                    "UPDATE {REGISTRY} SET deleted_at = $2::text::timestamptz, \
+                     purge_after = $3::text::timestamptz, updated_at = now() WHERE id = $1"
+                ),
+                &[&id, &self.deleted_at, &self.purge_after],
+            )
+            .map_err(definite)?;
+        if self.knows_phases {
+            client
+                .execute(
+                    &format!("UPDATE {REGISTRY} SET phase = $2 WHERE id = $1"),
+                    &[&id, &self.phase],
+                )
+                .map_err(definite)?;
+        }
+        announce_registry(client)
+    }
+}
+
+/// Whether the registry has the `phase` column (a command of this release can meet a database that
+/// an older one made and still serves).
+fn knows_phases(client: &mut impl GenericClient) -> Result<bool, PersistError> {
+    client
+        .query_one(
+            "SELECT EXISTS (SELECT 1 FROM pg_attribute \
+             WHERE attrelid = 'refhir_tenants'::regclass AND attname = 'phase' AND NOT attisdropped)",
+            &[],
+        )
+        .map(|row| row.get(0))
+        .map_err(definite)
 }
 
 /// Whether the tenant's audit rows stay when it is removed: they do when this role may not delete

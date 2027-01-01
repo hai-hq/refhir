@@ -12,6 +12,21 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
 
 ### Added
 
+- **A tenant can be archived, and loaded again years later.** `GET /admin/tenants/{name}/archive`
+  answers one file with everything the tenant holds: every version of every resource, deletions, its
+  files in the object store, and its audit trail with its hashes. It works for a tenant that is open or
+  closed. `POST /admin/tenants/{name}/archive` makes a tenant from that file, under the same name or
+  another, with the same version ids, dates, and history. An archive that was cut short or changed is
+  refused and leaves nothing. The file has no credentials in it, and its format is documented, so that
+  it can be read without ReFHIR. See [Tenant archives](docs/tenant-archive.md).
+- **A tenant can be read-only.** `read_only` in `POST /admin/tenants`, `PATCH /admin/tenants/{name}`, or
+  `?read_only=true` when an archive is loaded. Every read goes on and is audited. Every write, by any
+  route, is a `403`. See [A read-only tenant](docs/clustering.md#a-read-only-tenant).
+- **A deleted tenant can be kept with no end, and how long it is kept can be changed.**
+  `DELETE /admin/tenants/{name}?grace=none` closes a tenant and keeps its rows until you say otherwise.
+  Sent for a tenant that is already deleted, `grace` changes its day, and `grace=0` removes it now.
+  `refhir tenant delete --grace` does the same. Before, a `grace` for a deleted tenant was ignored. See
+  [Deleting a tenant](docs/clustering.md#deleting-a-tenant).
 - **The server refuses requests above a limit instead of running out of memory.** It answers at
   most `[server] max_requests_in_flight` requests at once (`REFHIR_MAX_REQUESTS_IN_FLIGHT`). The
   default is 8 for each database connection, so 64 with the default pool. Above the limit, a

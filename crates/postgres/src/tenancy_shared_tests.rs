@@ -174,7 +174,9 @@ fn a_purge_checks_what_the_role_may_delete_before_it_removes_anything() {
     let role = crate::tenancy_tests::APP_ROLE;
     let mut admin_client = client(&url);
     let shared = connections(&app, 2);
-    shared.delete_tenant("acme", 0).unwrap();
+    shared
+        .delete_tenant("acme", crate::Keep::Seconds(0))
+        .unwrap();
 
     admin_client
         .batch_execute(&format!("REVOKE DELETE ON indexes FROM {role}"))
@@ -579,14 +581,20 @@ fn the_registry_creates_deletes_restores_and_purges() {
         .unwrap();
 
     // Deleted: not opened again, and announced.
-    let deleted = shared.delete_tenant("acme", 3600).unwrap().unwrap();
+    let deleted = shared
+        .delete_tenant("acme", crate::Keep::Seconds(3600))
+        .unwrap()
+        .unwrap();
     assert!(deleted.is_deleted() && deleted.purge_after.is_some());
     assert!(watch.wait(Duration::from_secs(5)));
     assert_ne!(shared.registry_signature().unwrap(), signature);
     let refused = PostgresPersistence::open_tenant(&shared, "acme", 1);
     assert!(refused.is_err());
     // Deleting again keeps the time it was given.
-    let again = shared.delete_tenant("acme", 1).unwrap().unwrap();
+    let again = shared
+        .delete_tenant("acme", crate::Keep::Seconds(1))
+        .unwrap()
+        .unwrap();
     assert_eq!(again.purge_after, deleted.purge_after);
     assert!(shared.tenants_due_for_purge().unwrap().is_empty());
     assert!(
@@ -602,7 +610,9 @@ fn the_registry_creates_deletes_restores_and_purges() {
     assert!(PostgresPersistence::open_tenant(&shared, "acme", 1).is_ok());
 
     // Past its grace period it is removed, but not while its lease is held.
-    shared.delete_tenant("acme", 0).unwrap();
+    shared
+        .delete_tenant("acme", crate::Keep::Seconds(0))
+        .unwrap();
     assert_eq!(shared.tenants_due_for_purge().unwrap(), ["acme"]);
     let held = shared.purge_tenant("acme", &|_, _| panic!("held"));
     let held = held.unwrap_err().to_string();
@@ -623,7 +633,9 @@ fn the_registry_creates_deletes_restores_and_purges() {
     assert_eq!(rows(), before);
     assert_eq!(shared.tenants_due_for_purge().unwrap(), ["acme"]);
     assert!(!shared.restore_tenant("acme").unwrap().unwrap().is_deleted());
-    shared.delete_tenant("acme", 0).unwrap();
+    shared
+        .delete_tenant("acme", crate::Keep::Seconds(0))
+        .unwrap();
     // From the moment its files go, it is not brought back.
     let files = |name: &str, recorded: u64| {
         assert_eq!((name, recorded), ("acme", 2));
@@ -641,6 +653,103 @@ fn the_registry_creates_deletes_restores_and_purges() {
         shared.create_tenant("acme", &json!({})).unwrap(),
         Created::New(_)
     ));
+}
+
+/// A closed tenant can be kept with no end, and its day changed: nothing takes it until someone
+/// says so, and then it goes at once. One that is being removed or read is not changed.
+#[test]
+fn a_closed_tenant_is_kept_until_told_otherwise() {
+    use crate::{Keep, Phase};
+    let Some(admin) = test_url("tenancy: closed with no end") else {
+        return;
+    };
+    let url = shared(&admin, "tshkeep", &["acme", "other"]);
+    let shared = connections(&operator_url(&url), 2);
+    let held = shared
+        .delete_tenant("acme", Keep::UntilTold)
+        .unwrap()
+        .unwrap();
+    assert!(held.is_deleted() && held.purge_after.is_none());
+    assert!(shared.tenants_due_for_purge().unwrap().is_empty());
+    let refused = shared.purge_tenant("acme", &|_, _| panic!("not due"));
+    assert!(refused.is_err());
+    // It can be brought back, as any closed tenant can.
+    assert!(!shared.restore_tenant("acme").unwrap().unwrap().is_deleted());
+    let open = shared
+        .keep_deleted_tenant("acme", Keep::UntilTold)
+        .unwrap_err();
+    assert!(crate::is_busy(&open), "{open}");
+    assert!(shared
+        .keep_deleted_tenant("ghost", Keep::UntilTold)
+        .unwrap()
+        .is_none());
+
+    // Given a day, and then none again.
+    shared.delete_tenant("acme", Keep::UntilTold).unwrap();
+    let day = shared
+        .keep_deleted_tenant("acme", Keep::Seconds(3600))
+        .unwrap()
+        .unwrap();
+    assert!(day.purge_after.is_some());
+    let none = shared
+        .keep_deleted_tenant("acme", Keep::UntilTold)
+        .unwrap()
+        .unwrap();
+    assert!(none.purge_after.is_none());
+
+    // An archive being read holds the tenant: it is not removed, and its day stays as it was.
+    let id = crate::tenancy_tests::tenant_id(&url, "acme");
+    let mut reader = client(&url);
+    reader
+        .execute(
+            "SELECT pg_advisory_lock_shared($1, $2)",
+            &[&crate::tenant::ARCHIVE_NAMESPACE, &id],
+        )
+        .unwrap();
+    let busy = shared
+        .remove_deleted_tenant("acme", &|_, _| panic!("read"))
+        .unwrap_err();
+    assert!(crate::is_busy(&busy), "{busy}");
+    let after = shared.get_tenant("acme").unwrap().unwrap();
+    assert!(after.purge_after.is_none() && after.phase.is_none());
+    drop(reader);
+
+    // A file store that fails leaves the tenant as it was, with its day.
+    let down = |_: &str, _: u64| Err(refhir_persistence::PersistError::Definite("down".into()));
+    let removed = || (0..100).find_map(|_| shared.remove_deleted_tenant("acme", &down).err());
+    let failed = removed().unwrap().to_string();
+    assert!(
+        failed.contains("down") || failed.contains("archived"),
+        "{failed}"
+    );
+    let after = shared.get_tenant("acme").unwrap().unwrap();
+    assert!(after.purge_after.is_none() && after.phase.is_none());
+
+    // While it is being removed it says so, and is neither brought back nor given another day.
+    let files = |name: &str, _: u64| {
+        let now = shared.get_tenant(name).unwrap().unwrap();
+        assert_eq!(now.phase, Some(Phase::Removing));
+        assert_eq!(now.status(), "removing");
+        assert!(crate::is_busy(&shared.restore_tenant(name).unwrap_err()));
+        let kept = shared.keep_deleted_tenant(name, Keep::UntilTold);
+        assert!(crate::is_busy(&kept.unwrap_err()));
+        Ok(())
+    };
+    shared.remove_deleted_tenant("acme", &files).unwrap();
+    assert!(shared.get_tenant("acme").unwrap().is_none());
+
+    // One whose removal stopped half way is not brought back, and the next look finishes it.
+    shared.delete_tenant("other", Keep::UntilTold).unwrap();
+    client(&url)
+        .batch_execute(
+            "UPDATE refhir_tenants SET phase = 'removing', purge_after = now() \
+             WHERE name = 'other'",
+        )
+        .unwrap();
+    assert!(crate::is_busy(&shared.restore_tenant("other").unwrap_err()));
+    assert_eq!(shared.tenants_due_for_purge().unwrap(), ["other"]);
+    shared.purge_tenant("other", &|_, _| Ok(())).unwrap();
+    assert!(shared.get_tenant("other").unwrap().is_none());
 }
 
 /// The tenant a process makes at its start to get ready (see [`crate::WARM_TENANT`]) is opened as
@@ -666,7 +775,7 @@ fn the_warm_up_tenant_is_a_tenant_nobody_sees() {
         .unwrap()
         .is_none());
     assert!(shared
-        .delete_tenant(crate::WARM_TENANT, 0)
+        .delete_tenant(crate::WARM_TENANT, crate::Keep::Seconds(0))
         .unwrap()
         .is_none());
     assert!(shared.restore_tenant(crate::WARM_TENANT).unwrap().is_none());
@@ -744,7 +853,9 @@ fn a_tenants_settings_are_changed_in_the_registry_and_announced() {
     };
     for gone in [&nobody, &other] {
         if gone.name == "other" {
-            shared.delete_tenant("other", 3600).unwrap();
+            shared
+                .delete_tenant("other", crate::Keep::Seconds(3600))
+                .unwrap();
         }
         let updated = shared.update_tenant_settings(gone, &settings).unwrap();
         assert!(updated.is_none(), "{}", gone.name);
