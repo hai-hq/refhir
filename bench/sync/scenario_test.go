@@ -41,7 +41,7 @@ func TestScenario1(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(server.Close)
-	hooks, err := newHookServer("127.0.0.1:0", "")
+	hooks, err := newHookServer(server, "", "")
 	if err != nil {
 		t.Fatal(err)
 	}

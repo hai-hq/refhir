@@ -28,6 +28,7 @@ pub fn commit_operation(
     path: &str,
     args: &Value,
 ) -> Result<RunResult, RunError> {
+    run::refuse_if_writes_refused(db, path, args)?;
     if path == "ImplementationGuide/$install" {
         // Installing writes the conformance tables, which only the primary may do.
         if db.is_read_only() {

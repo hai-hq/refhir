@@ -1,4 +1,5 @@
 import type { Client } from "../client.js";
+import { parseJSON, stringifyJSON } from "../decimal.js";
 import { clip, HttpError } from "../errors.js";
 import { doRequest, fetchKeepingToken } from "../rest.js";
 import { checkCleartext } from "../url.js";
@@ -17,13 +18,13 @@ export function useBehaviorEngine(engine: BehaviorEngine | null) {
 }
 
 async function post(client: Client, path: string, body: JsonValue): Promise<JsonObject> {
-  const bytes = await doRequest(client, "POST", path, new TextEncoder().encode(JSON.stringify(body)));
-  return JSON.parse(new TextDecoder().decode(bytes)) as JsonObject;
+  const bytes = await doRequest(client, "POST", path, new TextEncoder().encode(stringifyJSON(body)));
+  return parseJSON(bytes) as JsonObject;
 }
 
 async function put(client: Client, path: string, body: JsonValue): Promise<JsonObject> {
-  const bytes = await doRequest(client, "PUT", path, new TextEncoder().encode(JSON.stringify(body)));
-  return JSON.parse(new TextDecoder().decode(bytes)) as JsonObject;
+  const bytes = await doRequest(client, "PUT", path, new TextEncoder().encode(stringifyJSON(body)));
+  return parseJSON(bytes) as JsonObject;
 }
 
 export function populate(client: Client, questionnaire: JsonValue, subject?: string): Promise<JsonObject> {
@@ -54,7 +55,7 @@ export async function behavior(
   response: JsonValue,
 ): Promise<JsonObject> {
   if (behaviorEngine) {
-    return JSON.parse(behaviorEngine(JSON.stringify(questionnaire), JSON.stringify(response))) as JsonObject;
+    return parseJSON(behaviorEngine(stringifyJSON(questionnaire), stringifyJSON(response))) as JsonObject;
   }
   return post(client, "/Questionnaire/$behavior", { questionnaire, response });
 }
@@ -176,7 +177,7 @@ async function postAbsolute(client: Client, url: URL, sendToken: boolean, body: 
   const response = await fetchKeepingToken(url.href, {
     method: "POST",
     headers,
-    body: JSON.stringify(body),
+    body: stringifyJSON(body),
   });
   if (response.status < 200 || response.status >= 300) {
     throw new HttpError(response.status, new Uint8Array(await response.arrayBuffer()));
