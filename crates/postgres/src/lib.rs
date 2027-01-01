@@ -2330,27 +2330,27 @@ ORDER BY B.key {ord}
 /// The first rows of `sql_index_scan`, ascending, for keys from `$3` (to `$4` when `bounded`), no
 /// more than the next parameter. The tenant is the last.
 ///
-/// It reads the primary key in its own order and keeps a row when it is the latest of its key. The
-/// `DISTINCT ON` of `sql_index_scan` sorts by `ts DESC` within each key, which Postgres may plan as
-/// a sort of the whole range before the limit. Here nothing is sorted, so the read stops at the
-/// limit. The latest row is a subquery for each row, not a join, so no wrong size estimate makes
-/// it read more.
+/// It reads the primary key in its own order, and keeps the last row of each key, which is its
+/// latest. `lead` finds the last row in the same pass, so nothing is sorted and the read stops at
+/// the limit. The `DISTINCT ON` of `sql_index_scan` sorts by `ts DESC` within each key, and a
+/// subquery for the latest row of each key probes the index again for every row.
 fn sql_index_scan_page(scope: Scope, bounded: bool) -> String {
     let (upper, limit) = if bounded {
-        (" AND B.key < $4", 5)
+        (" AND I.key < $4", 5)
     } else {
         ("", 4)
     };
     let tenant = limit + 1;
-    let (on_index, on_newer, on_document) = (
-        scope.and_in_at("B", tenant),
-        scope.and_in_at("E", tenant),
-        scope.and_in_at("D", tenant),
-    );
+    let (on_index, on_document) = (scope.and_in_at("I", tenant), scope.and_in_at("D", tenant));
     format!(
         r#"
 SELECT B.key, C.ts, B.document_id, C.table_id, C.json_value, C.prev_ts
-FROM indexes B
+FROM (
+    SELECT I.key, I.deleted, I.table_id, I.document_id,
+           lead(I.key) OVER (ORDER BY I.key, I.ts) AS next_key
+    FROM indexes I
+    WHERE {on_index}I.index_id = $1 AND I.ts <= $2 AND I.key >= $3{upper}
+) B
 CROSS JOIN LATERAL (
     SELECT D.ts, D.table_id, D.json_value, D.prev_ts, D.deleted
     FROM documents D
@@ -2358,12 +2358,7 @@ CROSS JOIN LATERAL (
     ORDER BY D.ts DESC
     LIMIT 1
 ) C
-WHERE {on_index}B.index_id = $1 AND B.ts <= $2 AND B.key >= $3{upper} AND B.deleted = 0
-  AND B.ts = (
-    SELECT max(E.ts) FROM indexes E
-    WHERE {on_newer}E.index_id = B.index_id AND E.key = B.key AND E.ts <= $2
-  )
-  AND C.deleted = 0
+WHERE (B.next_key IS NULL OR B.next_key <> B.key) AND B.deleted = 0 AND C.deleted = 0
 ORDER BY B.key ASC
 LIMIT ${limit}
 "#
