@@ -118,6 +118,15 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   - A number with an exponent is answered with one: `1e2` comes back as `1e+2`, where it was `100.0`. A
     number too large for a double, such as `1e999`, was a `400` as JSON that cannot be read, and is now
     refused as an invalid decimal.
+- **A tenant with a code system or a value set of its own opens, and is loaded from an archive,
+  without reading every package again.** On a host with `--all-tenants`, tenants share one
+  compiled catalog. A tenant that had written one `CodeSystem`, `ValueSet`, or `SearchParameter`
+  through the API did not share it. Each time it was opened, restored, or loaded, the server read
+  and compiled all of its packages again. A load also expanded every value set of every package
+  again. That took the same time for a tenant of 40 resources as for a large one. The tenant now
+  takes the shared catalog and adds its own definitions to it, and a load expands only the
+  tenant's own value sets. A tenant that defines a canonical URL that one of its packages defines
+  too still has everything read, as does a tenant with a package that no other tenant has.
 - **The TypeScript client keeps the digits of a decimal.** It read `38.60` as the number `38.6`, so
   an app that read a resource and wrote it back dropped the zero. Now the digits are beside the
   number, and the client writes them back: from a watch, a mutation, and the SDC functions. An app

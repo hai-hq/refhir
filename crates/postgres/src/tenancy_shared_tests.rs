@@ -1316,10 +1316,13 @@ fn tenants_of_one_pool_with_the_same_definitions_say_the_same_catalog() {
         Some(r#"{"expansion":0}"#)
     );
 
-    // A tenant's own terminology is not in the shared rows, so it shares nothing from then on.
+    // A tenant's own terminology is not in the shared rows: what it shares is what it shared, and
+    // the package that holds the rest is named beside it. A definition of its own, or a package, is
+    // no longer something to add.
     install(&d, &package, "sha-1").unwrap();
-    assert!(d.shared_catalog().unwrap().is_some());
+    let before = d.shared_catalog().unwrap().expect("d shares");
     let local = d.ensure_local_package("4.0.1").unwrap();
+    assert_eq!(d.shared_catalog().unwrap().expect("d shares").own, None);
     d.upsert_terminology(
         local,
         &NewTerminology {
@@ -1329,5 +1332,18 @@ fn tenants_of_one_pool_with_the_same_definitions_say_the_same_catalog() {
         },
     )
     .unwrap();
+    let after = d.shared_catalog().unwrap().expect("d still shares");
+    assert_eq!((after.key, after.own), (before.key, Some(local)));
+    let rows = d.load_terminology_of(local).unwrap();
+    assert_eq!(rows.len(), 1);
+    postgres::Client::connect(&url, postgres::NoTls)
+        .unwrap()
+        .batch_execute(&format!(
+            "INSERT INTO structure_definitions \
+                 (instance_id, package_id, url, type_name, kind, is_abstract, json) \
+             SELECT instance_id, package_id, 'http://example.org/own', 'Own', 'resource', 0, '{{}}' \
+             FROM tenant_packages WHERE package_id = {local}"
+        ))
+        .unwrap();
     assert!(d.shared_catalog().unwrap().is_none());
 }

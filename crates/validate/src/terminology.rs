@@ -3503,6 +3503,39 @@ impl MemoryTerminology {
         updates
     }
 
+    /// This terminology with `own` added to it, which reads what it does not hold from where `own`
+    /// reads it: both were loaded as stored, and `own` is what one of the packages in `order`
+    /// (every package, in the order they are loaded) adds to the others. The result is the
+    /// terminology that loading all of it at once gives, since which definition and which
+    /// expansion answer for a canonical URL depends on the rows of that URL alone. `None` when both
+    /// have rows of one, for that can only be settled by a load that has them all.
+    pub fn with_own(&self, own: MemoryTerminology, order: &[Scope]) -> Option<Self> {
+        let mut systems = own.systems.by_url.keys();
+        let mut value_sets = own.defined.keys().chain(own.expansions.keys());
+        if systems.any(|url| self.systems.by_url.contains_key(url))
+            || value_sets
+                .any(|url| self.defined.contains_key(url) || self.expansions.contains_key(url))
+        {
+            return None;
+        }
+        let mut joined = self.clone();
+        joined.systems.by_url.extend(own.systems.by_url);
+        joined.systems.loader = own.systems.loader;
+        joined.loader = own.loader;
+        joined.expansions.extend(own.expansions);
+        joined.unexpanded.extend(own.unexpanded);
+        joined.defined.extend(own.defined);
+        joined.others.extend(own.others);
+        joined.reasons.extend(own.reasons);
+        joined.uses.extend(own.uses);
+        // Translations come in the order the maps are loaded.
+        joined.maps.extend(own.maps);
+        joined
+            .maps
+            .sort_by_key(|map| order.iter().position(|package| *package == map.scope));
+        Some(joined)
+    }
+
     /// Whether any value set waits to be expanded, which [`Self::expand_waiting`] tries.
     pub fn has_unexpanded(&self) -> bool {
         !self.unexpanded.is_empty()
@@ -9449,6 +9482,69 @@ mod tests {
             lazy.squeeze();
             assert_alike(&held, &lazy);
             assert_alike(&held, &lazy);
+        }
+    }
+
+    #[test]
+    fn what_one_package_adds_to_loaded_terminology_answers_as_loading_it_all_does() {
+        const OWN: Scope = 9;
+        let system = "http://example.org/own";
+        let own = package(
+            OWN,
+            vec![
+                versioned_system(system, "1", &["a", "own"]),
+                value_set(
+                    "http://example.org/own-set",
+                    json!({"include": [{"system": system}, {"system": SYS}]}),
+                ),
+                value_set(
+                    "http://example.org/own-waiting",
+                    json!({"include": [{"system": "http://example.org/not-installed"}]}),
+                ),
+                json!({"resourceType": "ConceptMap", "url": "http://example.org/own-map",
+                       "group": [{"source": "http://example.org/tree", "target": system,
+                                  "element": [{"code": "leaf", "target": [
+                                      {"code": "own", "equivalence": "equivalent"}]}]}]}),
+            ],
+        );
+        for (packages, release) in lazy_scenarios() {
+            // The package is the last that was installed, or the first.
+            for resources in [together(&[&packages, &own]), together(&[&own, &packages])] {
+                let stored = stored_expansions(&resources, release);
+                let (added, kept): (Vec<_>, Vec<_>) =
+                    stored.iter().cloned().partition(|(scope, _)| *scope == OWN);
+                let (base, _) = lazily(&packages, &kept, release);
+                // What the package adds is read from the store that has everything.
+                let (whole, shelf) = lazily(&resources, &stored, release);
+                let mut builder = TerminologyBuilder::for_source(release, shelf);
+                for (scope, resource) in &own {
+                    builder.add_stored_resource(*scope, &row_key(resource), resource.clone());
+                }
+                for (scope, document) in &added {
+                    builder.add_stored_expansion(*scope, &url_of(document), document);
+                }
+                let mut order: Vec<Scope> = resources.iter().map(|(scope, _)| *scope).collect();
+                order.dedup();
+                let joined = base.with_own(builder.finish(), &order).unwrap();
+                assert_alike(&held(&resources, &stored, release), &joined);
+                // What a later change is worked out from is the same as well.
+                assert_eq!(joined.uses, whole.uses);
+                let maps = |terms: &MemoryTerminology| -> Vec<(Scope, String)> {
+                    let of = |map: &super::MapRef| (map.scope, map.url.clone());
+                    terms.maps.iter().map(of).collect()
+                };
+                assert_eq!(maps(&joined), maps(&whole));
+            }
+        }
+        // A canonical URL that both define is answered by one of the two, and which is not decided
+        // here.
+        let (base, _) = lazily(&own, &[], None);
+        for resource in [
+            versioned_system(system, "2", &["b"]),
+            value_set("http://example.org/own-set", json!({"include": []})),
+        ] {
+            let (again, _) = lazily(&package(1, vec![resource]), &[], None);
+            assert!(base.with_own(again, &[OWN, 1]).is_none());
         }
     }
 

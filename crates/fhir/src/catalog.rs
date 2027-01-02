@@ -230,6 +230,10 @@ struct Core {
     /// from the rows every tenant shares, and not from one tenant's own. A write of a tenant's
     /// own terminology makes that wrong (see [`Catalog::detach_from_shared`]).
     reads_shared_rows: bool,
+    /// The catalog tenants share that this one was made from by adding what a tenant has of its
+    /// own (see [`Catalog::open_beside`]). Holding it keeps it from being let go, and compiled
+    /// again for the next tenant, while the tenants there are all have something of their own.
+    _beside: Option<Arc<Core>>,
     /// The CapabilityStatement, by `update_create`.
     capability: CapabilityCache,
 }
@@ -535,6 +539,7 @@ impl Catalog {
                 questionnaires: Vec::new(),
                 stale_expansions: false,
                 reads_shared_rows: false,
+                _beside: None,
                 capability: CapabilityCache::default(),
             }),
             reference_policy: ReferencePolicy::Strict,
@@ -586,7 +591,7 @@ impl Catalog {
         let source = store
             .shared()
             .map(|shared| Arc::new(StoreSource::new(shared)) as Arc<dyn TermSource>);
-        CompiledTerminology::open(store, fhir_version.as_deref(), source)
+        CompiledTerminology::open(store, fhir_version.as_deref(), source, None)
     }
 
     /// Make terminology read by [`Self::open_terminology`] ready to replace this catalog's own: it
@@ -625,8 +630,9 @@ impl Catalog {
     /// A store whose catalog is made of what its tenants share (see
     /// [`ConformanceStore::shared_catalog`]) gets the compiled catalog the other tenants of the
     /// process hold, if there is one, without reading the tables, and makes it for them to share if
-    /// there is not. A change to a catalog that shares makes it a copy of its own first, so one
-    /// tenant's definitions never reach another.
+    /// there is not. What the tenant wrote through the API is added to a copy of it, so a tenant
+    /// that has some reads that much more, and not everything again. A change to a catalog that
+    /// shares makes it a copy of its own first, so one tenant's definitions never reach another.
     pub fn open(store: &dyn ConformanceStore) -> Result<Self, PersistError> {
         match store.shared_catalog() {
             Ok(Some(shared)) => {
@@ -646,23 +652,48 @@ impl Catalog {
     }
 
     /// [`Self::open`] for a catalog that is not shared with other tenants: it reads what it holds
-    /// no more than an index of from this store's own rows.
+    /// no more than an index of from this store's own rows. It costs the same however little the
+    /// store has of its own, so it is said in the log, as a catalog compiled to share is.
     pub(crate) fn open_own(store: &dyn ConformanceStore) -> Result<Self, PersistError> {
+        let started = std::time::Instant::now();
         let source = store
             .shared()
             .map(|shared| Arc::new(StoreSource::new(shared)));
-        Self::open_from(store, source)
+        let catalog = Self::open_from(store, source)?;
+        if !catalog.core.types.is_empty() {
+            tracing::info!(
+                target: "refhir_engine",
+                "compiled a catalog that is not shared, in {:.1?}",
+                started.elapsed()
+            );
+        }
+        Ok(catalog)
     }
 
-    /// The catalog of what `shared` is the key of, or `None` if the rows changed while it was
-    /// being made, so that it is not what the key says.
+    /// The catalog of a store that says `shared`: the one its tenants share, with what the store
+    /// has of its own added to a copy. `None` if the rows changed while it was being made, so that
+    /// it is not what the key says, or if what the store has of its own cannot just be added.
     fn open_shared(
         store: &dyn ConformanceStore,
         shared: SharedCatalog,
     ) -> Result<Option<Self>, PersistError> {
-        let core = SharedCores::get_or_build(&shared.key, || {
+        let Some(core) = Self::shared_core(store, &shared)? else {
+            return Ok(None);
+        };
+        match shared.own {
+            Some(_) => Self::open_beside(store, core, shared.own),
+            None => Ok(Some(Self::from_core(core))),
+        }
+    }
+
+    /// The compiled catalog of what `shared` is the key of, without what the store has of its own.
+    fn shared_core(
+        store: &dyn ConformanceStore,
+        shared: &SharedCatalog,
+    ) -> Result<Option<Arc<Core>>, PersistError> {
+        SharedCores::get_or_build(&shared.key, || {
             let source = Arc::new(StoreSource::new(shared.source.clone()));
-            let mut catalog = Self::open_from(store, Some(source))?;
+            let mut catalog = Self::open_without(store, Some(source), shared.own)?;
             // The key was made before the tables were read. A core built from rows another writer
             // changed since would be kept for every tenant with the old key.
             match store.shared_catalog() {
@@ -672,8 +703,81 @@ impl Catalog {
             let core = Arc::get_mut(&mut catalog.core).expect("a catalog just built is not shared");
             core.reads_shared_rows = true;
             Ok(Some(catalog.core))
-        })?;
-        Ok(core.map(Self::from_core))
+        })
+    }
+
+    /// A catalog of `base` and the rows of `own`, the package that holds what was written through
+    /// the API, which reads what it does not hold from `store`'s own rows: what
+    /// [`Self::open_own`] gives, for the cost of the tenant's rows and not of everything its
+    /// packages hold. `None` if it might not be, and everything has to be read: what the tenant
+    /// wrote is under a canonical URL that a package has too, say.
+    fn open_beside(
+        store: &dyn ConformanceStore,
+        base: Arc<Core>,
+        own: Option<i64>,
+    ) -> Result<Option<Self>, PersistError> {
+        let Some(reader) = store.shared() else {
+            return Ok(None);
+        };
+        let packages = store.load_packages()?;
+        if packages.first().map(|package| &package.fhir_version) != base.fhir_version.as_ref() {
+            return Ok(None);
+        }
+        let order: Vec<i64> = packages.iter().map(|package| package.id).collect();
+        let source: Arc<dyn TermSource> = Arc::new(StoreSource::new(reader));
+        let mut compiler = TerminologyCompiler::new(base.fhir_version.as_deref(), Some(source));
+        let mut types = base.types.clone();
+        if let Some(own) = own {
+            compiler.add_resources(&store.load_terminology_of(own)?)?;
+            compiler.add_expansions(&store.load_expansions_of(own)?)?;
+            if !store.load_search_parameters_of(own)?.is_empty() {
+                for model in types.values_mut() {
+                    model.params = Vec::new();
+                }
+                add_parameters(&mut types, &store.load_search_parameters()?);
+            }
+        }
+        if !compiler.compartment_definitions.is_empty() || !compiler.questionnaires.is_empty() {
+            return Ok(None);
+        }
+        let added = compiler.finish();
+        let Some(mut terms) = base.terms.with_own(added.terms, &order) else {
+            return Ok(None);
+        };
+        terms.hold(&base.schema.checked_value_sets());
+        Ok(Some(Self::from_core(Arc::new(Core {
+            fhir_version: base.fhir_version.clone(),
+            types,
+            path_model: base.path_model.clone(),
+            schema: base.schema.clone(),
+            terms,
+            compartments: base.compartments.clone(),
+            questionnaires: base.questionnaires.clone(),
+            stale_expansions: base.stale_expansions || added.stale_expansions,
+            reads_shared_rows: false,
+            capability: CapabilityCache::default(),
+            _beside: Some(base),
+        }))))
+    }
+
+    /// The catalog of this store, reading from its own rows whether or not it has any: made from
+    /// the one its tenants share if it can be, and by reading everything if not.
+    fn open_reading_own(store: &dyn ConformanceStore) -> Result<Self, PersistError> {
+        match store.shared_catalog() {
+            Ok(Some(shared)) => {
+                if let Some(base) = Self::shared_core(store, &shared)? {
+                    if let Some(catalog) = Self::open_beside(store, base, shared.own)? {
+                        return Ok(catalog);
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(err) => tracing::warn!(
+                target: "refhir_engine",
+                "could not tell whether the catalog can be shared, loading one of its own: {err}"
+            ),
+        }
+        Self::open_own(store)
     }
 
     /// Whether this catalog reads what it does not hold from rows that tenants share, which a
@@ -689,13 +793,10 @@ impl Catalog {
         catalog: &RwLock<Self>,
         store: &dyn ConformanceStore,
     ) -> Result<(), PersistError> {
-        {
-            let current = catalog.read().expect("catalog");
-            if !current.reads_shared_rows() || current.detach_deferred() {
-                return Ok(());
-            }
+        if !catalog.read().expect("catalog").reads_shared_rows() {
+            return Ok(());
         }
-        let own = Self::open_own(store)?;
+        let own = Self::open_reading_own(store)?;
         let mut guard = catalog.write().expect("catalog");
         if guard.reads_shared_rows() {
             guard.take_definitions_of(own);
@@ -713,20 +814,35 @@ impl Catalog {
         store: &dyn ConformanceStore,
         source: Option<Arc<StoreSource>>,
     ) -> Result<Self, PersistError> {
+        Self::open_without(store, source, None)
+    }
+
+    /// [`Self::open_from`], passing over the rows of the package `without`.
+    fn open_without(
+        store: &dyn ConformanceStore,
+        source: Option<Arc<StoreSource>>,
+        without: Option<i64>,
+    ) -> Result<Self, PersistError> {
         let lazy = source.is_some();
-        let packages = store.load_packages()?;
-        let fhir_version = packages.first().map(|package| package.fhir_version.clone());
-        drop(packages);
+        let fhir_version = store
+            .load_packages()?
+            .into_iter()
+            .find(|package| Some(package.id) != without)
+            .map(|package| package.fhir_version);
         let terminology = CompiledTerminology::open(
             store,
             fhir_version.as_deref(),
             source.clone().map(|source| source as Arc<dyn TermSource>),
+            without,
         )?;
         let mut definitions =
             DefinitionsCompiler::new(source.map(|source| source as Arc<dyn DefinitionSource>));
         store.visit_structure_definitions(&mut |rows| definitions.add(&rows))?;
         let mut definitions = definitions.finish();
-        add_parameters(&mut definitions.types, &store.load_search_parameters()?);
+        let mut parameters = store.load_search_parameters()?;
+        parameters.retain(|row| Some(row.package_id) != without);
+        add_parameters(&mut definitions.types, &parameters);
+        drop(parameters);
         let mut catalog = Self::assemble(fhir_version, definitions, terminology);
         if lazy {
             // The base types are held, and so is what they bind: the value sets a code is checked
@@ -758,6 +874,7 @@ impl Catalog {
             questionnaires: terminology.questionnaires,
             stale_expansions: terminology.stale_expansions,
             reads_shared_rows: false,
+            _beside: None,
             capability: CapabilityCache::default(),
         }))
     }
@@ -800,14 +917,14 @@ impl Catalog {
         self.core.stale_expansions
     }
 
-    /// The catalog that tenants with the same definitions hold, if this store's are such, as
-    /// [`Catalog::open`] gives it, and `None` if they are not.
+    /// The catalog that tenants with the same definitions hold, if this store's are such and it has
+    /// nothing of its own, and `None` if not.
     pub(crate) fn open_if_shared(
         store: &dyn ConformanceStore,
     ) -> Result<Option<Self>, PersistError> {
         match store.shared_catalog()? {
-            Some(shared) => Self::open_shared(store, shared),
-            None => Ok(None),
+            Some(shared) if shared.own.is_none() => Self::open_shared(store, shared),
+            _ => Ok(None),
         }
     }
 
@@ -858,18 +975,19 @@ impl Catalog {
         self.rebuild_in_place = enabled;
     }
 
-    /// Whether [`Catalog::detach_from_shared`] is put off.
+    /// Whether expanding the value sets that wait for a package leaves the catalog one that reads
+    /// the rows tenants share (see [`Catalog::set_detach_deferred`]).
     pub fn detach_deferred(&self) -> bool {
         self.detach_deferred
     }
 
-    /// Put off making the catalog one of the tenant's own when the tenant's terminology changes
-    /// (it expands the value sets that waited for a package, say), until [`crate::share_catalog`]
-    /// settles which catalog the tenant holds. Loading the tenant's own rows reads and compiles
-    /// everything again, which a tenant that is about to hold the shared catalog does not need: what
-    /// it changed is kept in the copy of the catalog it changed, and what the store then says it
-    /// holds decides the catalog it ends with. Only a server that is still starting may ask for it,
-    /// since a catalog that answers requests must read what it was changed by.
+    /// Put off making the catalog one of the tenant's own when it expands the value sets that waited
+    /// for a package, until [`crate::share_catalog`] settles which catalog the tenant holds. A
+    /// tenant that is about to hold the shared catalog does not need one of its own: what it
+    /// changed is kept in the copy of the catalog it changed, and what the store then says it holds
+    /// decides the catalog it ends with. Only a server that is still starting may ask for it, since a
+    /// catalog that answers requests must read what it was changed by. Terminology that is
+    /// written is never put off: expanding it reads it.
     pub fn set_detach_deferred(&mut self, deferred: bool) {
         self.detach_deferred = deferred;
     }
@@ -1407,15 +1525,22 @@ pub(crate) struct CompiledTerminology {
 impl CompiledTerminology {
     /// The tables read a page at a time and compiled, the code systems indexed and dropped as
     /// they are parsed. With a `source`, what is not needed to answer a question is left in the
-    /// store.
+    /// store. The rows of the package `without` are passed over.
     fn open(
         store: &dyn ConformanceStore,
         fhir_version: Option<&str>,
         source: Option<Arc<dyn TermSource>>,
+        without: Option<i64>,
     ) -> Result<Self, PersistError> {
         let mut compiler = TerminologyCompiler::new(fhir_version, source);
-        store.visit_terminology(&mut |rows| compiler.add_resources(&rows))?;
-        store.visit_expansions(&mut |rows| compiler.add_expansions(&rows))?;
+        store.visit_terminology(&mut |mut rows| {
+            rows.retain(|row| Some(row.package_id) != without);
+            compiler.add_resources(&rows)
+        })?;
+        store.visit_expansions(&mut |mut rows| {
+            rows.retain(|row| Some(row.package_id) != without);
+            compiler.add_expansions(&rows)
+        })?;
         Ok(compiler.finish())
     }
 }

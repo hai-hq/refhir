@@ -662,7 +662,13 @@ pub(crate) fn expand_waiting(store: &dyn ConformanceStore, catalog: &RwLock<Cata
         return;
     }
     // The expansions made are stored under the tenant's own rows.
-    if let Err(err) = Catalog::detach_from_shared(catalog, store) {
+    let deferred = catalog.read().expect("catalog").detach_deferred();
+    let detached = if deferred {
+        Ok(())
+    } else {
+        Catalog::detach_from_shared(catalog, store)
+    };
+    if let Err(err) = detached {
         tracing::warn!(
             target: "refhir_engine",
             "could not expand the value sets that were waiting for a package: {err}"

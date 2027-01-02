@@ -37,7 +37,14 @@ impl Deployment {
                 std::fs::copy(&path, package.join(path.file_name().unwrap())).unwrap();
             }
         }
-        for name in ["Binary", "Observation", "Quantity", "Subscription"] {
+        for name in [
+            "Binary",
+            "CodeSystem",
+            "Observation",
+            "Quantity",
+            "Subscription",
+            "ValueSet",
+        ] {
             let file = format!("StructureDefinition-{name}.json");
             std::fs::copy(fixtures.join("r4").join(&file), package.join(&file)).unwrap();
         }
@@ -158,8 +165,9 @@ fn packed(text: &str) -> Vec<u8> {
     out.finish().unwrap()
 }
 
-/// A tenant with resources of several versions, one deleted, one deleted and made again, and a file
-/// in the object store that two resources share.
+/// A tenant with resources of several versions, one deleted, one deleted and made again, a file in
+/// the object store that two resources share, and terminology of its own: a code system, a value set
+/// of its codes, and one that cannot be expanded.
 fn fill(host: &Host, tenant: &str, family: &str) {
     for (id, name) in [("p1", family), ("p2", "Gone"), ("p3", "First")] {
         assert_eq!(put_patient(host, tenant, id, name), 201);
@@ -197,6 +205,21 @@ fn fill(host: &Host, tenant: &str, family: &str) {
             201
         );
     }
+    let include = |system: &str| json!({"include": [{"system": system}]});
+    for resource in [
+        json!({"resourceType": "CodeSystem", "id": "own", "url": "http://example.org/own",
+            "version": "1", "status": "active", "content": "complete",
+            "concept": [{"code": "a", "display": family}]}),
+        json!({"resourceType": "ValueSet", "id": "own", "url": "http://example.org/own-set",
+            "status": "active", "compose": include("http://example.org/own")}),
+        json!({"resourceType": "ValueSet", "id": "waiting", "url": "http://example.org/waiting",
+            "status": "active", "compose": include("http://example.org/not-installed")}),
+    ] {
+        let text = |name: &str| resource[name].as_str().unwrap().to_string();
+        let path = format!("{}/{}", text("resourceType"), text("id"));
+        let (status, body) = send(host, tenant, "PUT", &path, resource);
+        assert_eq!(status, 201, "{body}");
+    }
 }
 
 /// What a client sees of what [`fill`] made.
@@ -218,7 +241,14 @@ fn seen(host: &Host, tenant: &str) -> Vec<(String, u16, Value)> {
         "Observation?_summary=count".into(),
         "Observation?subject:Patient.name=Again&_sort=date&_include=Observation:subject&_count=50"
             .into(),
+        "CodeSystem/$lookup?system=http://example.org/own&code=a".into(),
     ];
+    for (set, code) in [("own-set", "a"), ("own-set", "b"), ("waiting", "a")] {
+        paths.push(format!(
+            "ValueSet/$validate-code?url=http://example.org/{set}\
+             &system=http://example.org/own&code={code}"
+        ));
+    }
     for id in ["p1", "p3"] {
         let (_, history) = get(host, tenant, &format!("Patient/{id}/_history"));
         for entry in history["entry"].as_array().expect("a history") {
@@ -302,9 +332,10 @@ fn a_tenant_is_archived_removed_and_loaded_as_it_was() {
         .unwrap()
         .contains(&json!("example.archive@1.2.3")));
     let of = |kind: &str| lines.iter().filter(|line| line["kind"] == kind).count();
-    // p1 twice, p2 and its deletion, p3 with a deletion between, 30 observations, two files.
-    assert_eq!(of("document"), 2 + 2 + 3 + 30 + 2);
-    assert_eq!(trailer["documents"], 39);
+    // p1 twice, p2 and its deletion, p3 with a deletion between, 30 observations, two files, and
+    // the terminology.
+    assert_eq!(of("document"), 2 + 2 + 3 + 30 + 2 + 3);
+    assert_eq!(trailer["documents"], 42);
     assert_eq!(
         trailer["objects"], 1,
         "a file two resources share is there once"
@@ -325,7 +356,7 @@ fn a_tenant_is_archived_removed_and_loaded_as_it_was() {
     let (status, removed) = delete(&host, "acme", "&grace=0");
     assert_eq!(status, 200, "{removed}");
     assert_eq!(removed["status"], "removed", "{removed}");
-    assert!(removed["removed_rows"].as_u64().unwrap() > 39);
+    assert!(removed["removed_rows"].as_u64().unwrap() > 42);
     assert_eq!(
         host.admin("GET", "/admin/tenants/acme/archive", None).0,
         404
@@ -338,6 +369,16 @@ fn a_tenant_is_archived_removed_and_loaded_as_it_was() {
         deployment.fake.keys()
     );
     assert_eq!(get(&host, "other", "Patient/p1").0, 200);
+
+    // What costs as much as all the packages hold, however small the tenant is: compiling their
+    // definitions, and expanding all their value sets. A tenant with terminology of its own is
+    // loaded and opened with neither, since another tenant holds what the packages give it.
+    let everything_read = |host: &Host| {
+        let log = host.log();
+        ["compiled a catalog", "expanded every value set again"]
+            .map(|line| log.matches(line).count())
+    };
+    let read_before = everything_read(&host);
 
     // Loaded under its own name, it answers as it did. Whoever asks for it meanwhile is told that
     // it is active once it is served, and not when its last row is written.
@@ -357,15 +398,21 @@ fn a_tenant_is_archived_removed_and_loaded_as_it_was() {
     });
     assert_eq!(status, 201, "{loaded}\n{}", host.log());
     assert_eq!(loaded["status"], "active", "{loaded}");
-    assert_eq!(loaded["served"]["status"], "ready", "{loaded}");
+    assert_eq!(
+        loaded["served"]["status"],
+        "ready",
+        "{loaded}\n{}",
+        host.log()
+    );
     assert_eq!(
         loaded["loaded"],
-        json!({"documents": 39, "objects": 1, "audit_rows": trail.len()})
+        json!({"documents": 42, "objects": 1, "audit_rows": trail.len()})
     );
     assert_eq!(loaded["missing_packages"], json!([]));
     for (was, is) in before.iter().zip(seen(&host, "acme")) {
         assert_eq!(was, &is);
     }
+    assert_eq!(everything_read(&host), read_before, "{}", host.log());
     let after = deployment.trail("acme");
     assert_eq!(after[..trail.len()], trail[..], "the trail is as it was");
     let (status, chain) = get(&host, "acme", "_audit/verify");
@@ -384,6 +431,20 @@ fn a_tenant_is_archived_removed_and_loaded_as_it_was() {
         "{version}"
     );
     assert_eq!(get(&host, "acme", "Patient?name=Ann").1["total"], 0);
+
+    // Closed and opened again, it has its terminology, and reads no more for it than that.
+    assert_eq!(delete(&host, "acme", "&grace=none").0, 200);
+    let (status, body) = host.admin("POST", "/admin/tenants/acme/restore", None);
+    assert_eq!(status, 200, "{body}");
+    let terminology = |answers: Vec<(String, u16, Value)>| -> Vec<(String, u16, Value)> {
+        let asked = answers.into_iter();
+        asked.filter(|(path, _, _)| path.contains('$')).collect()
+    };
+    assert_eq!(
+        terminology(seen(&host, "acme")),
+        terminology(before.clone())
+    );
+    assert_eq!(everything_read(&host), read_before, "{}", host.log());
 
     // A name that is taken, by a tenant that is open or closed.
     assert_eq!(load_archive(&host, "acme", "", &archive).0, 409);

@@ -15,7 +15,7 @@ use postgres::{Client, NoTls};
 use refhir_database::Database;
 use refhir_fhir::{
     install_builtin_terminology, install_package_dir, install_prepared, minir4_dir, share_catalog,
-    write_prepared, Catalog, ConformanceStore, FhirError, PackageFetcher,
+    shared_catalogs_compiled, write_prepared, Catalog, ConformanceStore, FhirError, PackageFetcher,
 };
 use refhir_postgres::test_support::with_database as database_url;
 use refhir_postgres::{PostgresPersistence, SharedConnections, SharedOptions};
@@ -367,9 +367,33 @@ fn tenants_with_the_same_definitions_hold_one_catalog_and_a_change_is_a_tenants_
         "the catalog still reads the rows tenants share"
     );
     assert!(b_catalog.reads_shared_rows());
-    assert!(d.store.shared_catalog().unwrap().is_none());
     assert!(b_catalog.get("Patient").is_ok());
-    drop(d);
+    // What it wrote is all it has of its own, so opening its catalog again compiles nothing that
+    // the others hold: it is theirs, with what the tenant wrote, and answers as one that read
+    // everything does.
+    let beside = d.store.shared_catalog().unwrap().expect("shares the rest");
+    assert_eq!(beside.key, key_b);
+    assert!(beside.own.is_some());
+    let compiled = shared_catalogs_compiled();
+    let again = measure(|| Catalog::open(&d.store).unwrap());
+    assert_eq!(shared_catalogs_compiled(), compiled);
+    assert!(
+        again.peak * 2 < first.peak,
+        "opening it again peaked at {} KiB, compiling everything at {} KiB",
+        again.peak >> 10,
+        first.peak >> 10
+    );
+    let (again, whole) = (again.value, Catalog::open_whole(&d.store).unwrap());
+    let looked_up = |catalog: &Catalog| {
+        let own = catalog
+            .terms()
+            .lookup("http://example.org/d-own", None, "one");
+        own.expect("the code the tenant wrote")
+    };
+    assert_eq!(looked_up(&again), looked_up(&whole));
+    assert_eq!(again.search_fingerprint(), whole.search_fingerprint());
+    assert!(!again.reads_shared_rows());
+    drop((again, whole, d));
 
     // The catalog reads through a source that belongs to no tenant, so it goes on working when
     // the tenant it was first made from is deleted.
