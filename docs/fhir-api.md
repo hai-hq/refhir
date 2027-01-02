@@ -536,10 +536,13 @@ A history of a resource, of a type, or of the server comes in pages, newest firs
   `Observation?code-value-quantity=http://loinc.org|72514-3$gt5` reads the index rows of that code
   whose value is above 5. It does not read every Observation with the code. This applies when the
   first component is a token and the second is a number, a quantity, or a date. The index holds a
-  quantity by its value. When the search names a unit, the match checks the unit. Without `_sort`,
-  the matches come in the order of the value. A composite of your own whose first component is a
-  number or a quantity has no index: a search by it alone reads every resource of the type. Put the
-  token first.
+  quantity by its value, and by its system and code when it has both. A quantity search with the
+  prefix `gt`, `ge`, `lt`, `le`, `sa`, or `eb` counts its matches from the index and reads only the
+  documents of the page. The search must give no unit, or a system and a code for the unit and a
+  system for the first code (`http://loinc.org|72514-3$gt5|http://unitsofmeasure.org|{score}`).
+  Other quantity searches check each value they read. Without `_sort`, the matches come in the order
+  of the value. A composite of your own whose first component is a number or a quantity has no
+  index: a search by it alone reads every resource of the type. Put the token first.
 - **`near` finds places by distance** (`Location?near=6.45|3.40|10|km`: latitude, longitude, then
   the distance and its units). The units are kilometers when they are left out (`mi` is miles). A
   search that names no distance reaches 10. A place is found when it is no farther from the

@@ -12,7 +12,8 @@ use refhir_fhirpath::{days_in_month, Expr, Host, Model};
 use refhir_types::{
     identifier_interval, identifier_key, number_key, number_range, pair_key, pair_range,
     quantity_key, quantity_range, string_at_most, string_exact, string_interval, string_key,
-    string_span, token_key, valid_id, wide_pair_interval, wide_pair_key, IndexId, Interval,
+    string_span, token_key, valid_id, wide_end_pair_key, wide_end_pair_range, wide_pair_key,
+    wide_pair_range, IndexId, Interval,
 };
 use serde_json::Value;
 
@@ -419,13 +420,17 @@ impl Extractor {
     /// saved earlier. A NUL in a string query would match the NUL that ends every string key. And a
     /// code with no system (`|[code]`) reads the keys of the code in any system.
     ///
-    /// A quantity search in the UCUM system is proven too (`quantity_proves`).
+    /// A quantity search in the UCUM system is proven too (`quantity_proves`), and a composite of a
+    /// token and a quantity compared at one end (`pair_proves`).
     ///
     /// This trusts the keys: they are as the code that reads them would write them. After a release
     /// that changes how a value is turned into keys, rows saved by the old release keep their old
     /// keys until they are written again, and a search no longer sets aside the ones that would
     /// not match now, as its second check did. Nothing guards against that but re-indexing.
     pub fn index_proves(&self, query: &str) -> bool {
+        if let Source::Composite { parts, .. } = &self.source {
+            return !self.world && pair_proves(parts, query);
+        }
         if !matches!(self.source, Source::Path(_)) || self.world {
             return false;
         }
@@ -474,6 +479,40 @@ impl Extractor {
     /// referenced resource, the clock, a profile, or a value set.
     pub fn reads_world(&self) -> bool {
         self.world
+    }
+
+    /// This reference parameter with each `focus.where(resolve() is T)` read as `focus`, for a
+    /// caller that keeps only the references to `T` that name a stored `T`: such a reference
+    /// resolves to a `T`, so the filter keeps it. It reads no other resource. `None` when the
+    /// expression asks the host anything else, or filters to another type.
+    pub fn without_resolve_to(&self, target: &str) -> Option<Extractor> {
+        let Source::Path(expr) = &self.source else {
+            return None;
+        };
+        if self.kind != SearchKind::Reference {
+            return None;
+        }
+        let mut operands = Vec::new();
+        for operand in expr.union_operands() {
+            let focus = match operand.resolve_filter() {
+                Some((focus, type_name)) if type_name.trim_start_matches("FHIR.") == target => {
+                    focus
+                }
+                Some(_) => return None,
+                None => operand,
+            };
+            if focus.depends_on_host() {
+                return None;
+            }
+            operands.push(focus.clone());
+        }
+        Some(Extractor {
+            kind: self.kind,
+            source: Source::Path(Expr::union_of(operands)?),
+            targets: self.targets.clone(),
+            world: false,
+            phones: self.phones,
+        })
     }
 
     /// Whether the index range that `probe(query)` selects holds every resource of type `base` that
@@ -1296,8 +1335,20 @@ fn pair_keys_at(
     if tokens.is_empty() {
         return;
     }
+    if second.kind == SearchKind::Quantity {
+        let spans = quantities_of(&eval_items(&second.expr, node, path_model, host));
+        for token in tokens {
+            for span in &spans {
+                quantity_pair_keys(token, span, id, keys);
+                if let Some(unit) = unit_token(token, span.system.as_deref(), span.code.as_deref())
+                {
+                    quantity_pair_keys(&unit, span, id, keys);
+                }
+            }
+        }
+        return;
+    }
     let mut values = Vec::new();
-    let mut wide = false;
     match second.kind {
         SearchKind::Number => {
             let items = eval_items(&second.expr, node, path_model, host);
@@ -1307,18 +1358,6 @@ fn pair_keys_at(
                     .filter(|value| value.is_finite())
                     .map(|value| number_key(value, id)),
             );
-        }
-        SearchKind::Quantity => {
-            let items = eval_items(&second.expr, node, path_model, host);
-            for span in quantities_of(&items) {
-                if span.start == span.end && span.exact == span.start {
-                    if span.exact.is_finite() {
-                        values.push(number_key(span.exact, id));
-                    }
-                } else {
-                    wide = true;
-                }
-            }
         }
         SearchKind::Date => {
             let (texts, ranges) = date_reads(&second.expr, node, path_model, host);
@@ -1334,16 +1373,42 @@ fn pair_keys_at(
     }
     for token in tokens {
         keys.extend(values.iter().map(|value| pair_key(token, value)));
-        if wide {
-            keys.push(wide_pair_key(token, id));
-        }
     }
 }
 
+/// The pair keys of `token` and one quantity: a point by its value, and a range by where it starts
+/// and where it ends, so that a prefix reads the end it compares.
+fn quantity_pair_keys(token: &str, span: &Span, id: &str, keys: &mut Vec<Vec<u8>>) {
+    if span.start == span.end && span.exact == span.start {
+        if span.exact.is_finite() {
+            keys.push(pair_key(token, &number_key(span.exact, id)));
+        }
+    } else if !span.start.is_nan() && !span.end.is_nan() {
+        keys.push(wide_pair_key(token, &number_key(span.start, id)));
+        keys.push(wide_end_pair_key(token, &number_key(span.end, id)));
+    }
+}
+
+/// The token that the pair keys of a quantity with both a system and a code are also held under,
+/// so that a search in that unit reads only its values. Only a token with a system has one: each
+/// coding has a token with its system and one without, and one extra key is enough.
+fn unit_token(token: &str, system: Option<&str>, code: Option<&str>) -> Option<String> {
+    let (system, code) = (system?, code?);
+    if !token.contains('|') {
+        return None;
+    }
+    Some(format!(
+        "{token}{UNIT_TOKEN_MARK}{system}{UNIT_TOKEN_MARK}{code}"
+    ))
+}
+
+/// Parts a `unit_token`. No code or system holds it.
+const UNIT_TOKEN_MARK: char = '\u{1}';
+
 /// The ranges of pair keys that hold every item that matches `query`, a token and a value: the
-/// probe of the value as its own kind would read it, within the token. A quantity reads the values
-/// whatever their unit, and the wide keys of the token. `None` when the composite has no pair keys,
-/// or the probe of the value cannot narrow (`ne`, a date `ap`).
+/// probe of the value as its own kind would read it, within the token. A quantity is read as
+/// `quantity_pair_probe` says. `None` when the composite has no pair keys, or the probe of the value
+/// cannot narrow (`ne`, a date `ap`).
 fn pair_probe(parts: &[Part], query: &str) -> Option<Vec<Interval>> {
     let (first, second) = pair_parts(parts)?;
     let (token, value) = query.split_once('$')?;
@@ -1358,14 +1423,7 @@ fn pair_probe(parts: &[Part], query: &str) -> Option<Vec<Interval>> {
             Probe::Range(interval) => vec![interval],
             _ => return None,
         },
-        SearchKind::Quantity => {
-            let (op, rest) = split_prefix(value);
-            let (span, _, _) = quantity_query(rest)?;
-            match bound_probe(op, &span, "") {
-                Probe::Range(interval) => vec![interval],
-                _ => return None,
-            }
-        }
+        SearchKind::Quantity => return quantity_pair_probe(token, value),
         SearchKind::Date => match date_probe(value) {
             Probe::Dates(intervals) => intervals,
             Probe::Prefix(text) => vec![string_interval(text)],
@@ -1373,14 +1431,54 @@ fn pair_probe(parts: &[Part], query: &str) -> Option<Vec<Interval>> {
         },
         _ => return None,
     };
-    let mut intervals: Vec<Interval> = values
-        .iter()
-        .map(|interval| pair_range(token, interval))
-        .collect();
-    if second.kind == SearchKind::Quantity {
-        intervals.push(wide_pair_interval(token));
+    Some(
+        values
+            .iter()
+            .map(|interval| pair_range(token, interval))
+            .collect(),
+    )
+}
+
+/// The pair ranges of `token` that hold every item whose quantity matches `value`: the points the
+/// prefix reads, and the ranges of quantities by the end it compares. `eq` and `ap` read each range
+/// that starts early enough. A value with a system and a code reads the keys of that unit alone.
+fn quantity_pair_probe(token: &str, value: &str) -> Option<Vec<Interval>> {
+    let (op, rest) = split_prefix(value);
+    let (span, system, code) = quantity_query(rest)?;
+    let Probe::Range(points) = bound_probe(op, &span, "") else {
+        return None;
+    };
+    let token =
+        unit_token(token, system.as_deref(), code.as_deref()).unwrap_or_else(|| token.to_string());
+    let ranges = match op {
+        "gt" | "sa" | "ge" => wide_end_pair_range(&token, &points),
+        "lt" | "eb" | "le" => wide_pair_range(&token, &points),
+        "eq" => wide_pair_range(&token, &number_range(None, Some(span.end))),
+        _ => wide_pair_range(&token, &Interval::all()),
+    };
+    Some(vec![pair_range(&token, &points), ranges])
+}
+
+/// Whether the pair ranges of `query` hold only its matches (`index_proves`): a token that a token
+/// index proves, and a quantity with a prefix that compares one end of it. No unit reads every
+/// unit, and a unit with a `unit_token` reads the keys of that unit. Any other unit reads values
+/// that do not match.
+fn pair_proves(parts: &[Part], query: &str) -> bool {
+    if !pair_parts(parts).is_some_and(|(_, second)| second.kind == SearchKind::Quantity) {
+        return false;
     }
-    Some(intervals)
+    let Some((token, value)) = query.split_once('$') else {
+        return false;
+    };
+    let (op, rest) = split_prefix(value);
+    !token.is_empty()
+        && code_with_no_system(token).is_none()
+        && matches!(op, "gt" | "ge" | "lt" | "le" | "sa" | "eb")
+        && quantity_query(rest).is_some_and(|(_, system, code)| {
+            (system.is_none() && code.is_none())
+                || unit_token(token, system.as_deref(), code.as_deref()).is_some()
+        })
+        && pair_probe(parts, query).is_some()
 }
 
 fn probe_kind(kind: Option<SearchKind>, query: &str) -> Probe<'_> {
@@ -3650,13 +3748,14 @@ mod tests {
     }
 
     /// Checks that every stored value a query matches has a key in the ranges its probe reads, and
-    /// that the probe reads pair ranges for each query in `narrowed`.
-    fn pair_probe_holds_every_match(kind: &str, stored: &[Value], queries: &[String]) {
+    /// that a proven query reads no key of a value it does not match. Returns how many proven reads
+    /// there were.
+    fn pair_probe_holds_every_match(kind: &str, stored: &[Value], queries: &[String]) -> usize {
         let host = EmptyHost;
         let model = Model::new();
         let extractor = pair_composite(kind);
         let index = IndexId::new("Observation/code-amount");
-        let mut matched = 0;
+        let (mut matched, mut proven) = (0, 0);
         for amount in stored {
             let resource = with_amounts(std::slice::from_ref(amount));
             let keys: Vec<Vec<u8>> = extractor
@@ -3668,21 +3767,28 @@ mod tests {
                 let Probe::Pairs(ranges) = extractor.probe(query) else {
                     panic!("{query} does not read pair keys");
                 };
-                if !extractor.matches(&resource, query, &model, &host) {
-                    continue;
+                let read = keys
+                    .iter()
+                    .any(|key| ranges.iter().any(|range| range.contains(key)));
+                let matches = extractor.matches(&resource, query, &model, &host);
+                if matches {
+                    matched += 1;
+                    assert!(read, "{query} matches {amount} but reads none of its keys");
                 }
-                matched += 1;
-                assert!(
-                    keys.iter()
-                        .any(|key| ranges.iter().any(|range| range.contains(key))),
-                    "{query} matches {amount} but reads none of its keys"
-                );
+                if read && extractor.index_proves(query) {
+                    proven += 1;
+                    assert!(
+                        matches,
+                        "{query} is proven and reads {amount}, which it does not match"
+                    );
+                }
             }
         }
         assert!(
             matched > queries.len(),
             "too few matches to test: {matched}"
         );
+        proven
     }
 
     fn pair_queries(values: &[&str], ops: &[&str], tokens: &[&str], units: &[&str]) -> Vec<String> {
@@ -3876,18 +3982,61 @@ mod tests {
         ] {
             stored.push(point(value, "{score}"));
             stored.push(point(value, "mg"));
+            stored.push(json!({"value": value, "system": "http://example.org", "code": "mg"}));
+            stored.push(json!({"value": value, "unit": "mg"}));
         }
         stored.push(json!({"value": 5.005}));
         stored.push(json!({"low": point(2.0, "mg"), "high": point(8.0, "mg")}));
         stored.push(json!({"low": point(6.0, "mg")}));
         stored.push(json!({"high": point(1.0, "mg")}));
+        stored.push(json!({"low": {"value": 4.0}, "high": {"value": 7.0}}));
         let queries = pair_queries(
             &["5", "5.0", "5.005", "-3", "0", "100", "4.995"],
             &PAIR_OPS,
             &PAIR_TOKENS,
-            &["", "|mg", "|http://unitsofmeasure.org|mg", "||mg"],
+            &[
+                "",
+                "|mg",
+                "|http://unitsofmeasure.org|mg",
+                "|http://example.org|mg",
+                "|http://unitsofmeasure.org|{score}",
+                "||mg",
+            ],
         );
-        pair_probe_holds_every_match("quantity", &stored, &queries);
+        let proven = pair_probe_holds_every_match("quantity", &stored, &queries);
+        assert!(
+            proven > queries.len(),
+            "too few proven reads to test: {proven}"
+        );
+    }
+
+    #[test]
+    fn only_a_composite_quantity_compared_at_one_end_is_proven() {
+        let extractor = pair_composite("quantity");
+        for query in [
+            "http://loinc.org|72514-3$gt5.005",
+            "72514-3$le5",
+            "http://loinc.org|72514-3$sa5|http://unitsofmeasure.org|mg",
+            "http://loinc.org|72514-3$lt5|http://example.org|{score}",
+        ] {
+            assert!(extractor.index_proves(query), "{query}");
+        }
+        for query in [
+            "http://loinc.org|72514-3$5",
+            "http://loinc.org|72514-3$eq5",
+            "http://loinc.org|72514-3$ap5",
+            "http://loinc.org|72514-3$ne5",
+            "http://loinc.org|72514-3$gt5||mg",
+            "http://loinc.org|72514-3$gt5|mg",
+            "http://loinc.org|72514-3$gt5|http://unitsofmeasure.org|",
+            "72514-3$gt5|http://unitsofmeasure.org|mg",
+            "|72514-3$gt5",
+            "http://loinc.org|$gt5",
+            "$gt5",
+        ] {
+            assert!(!extractor.index_proves(query), "{query}");
+        }
+        assert!(!pair_composite("number").index_proves("72514-3$gt5"));
     }
 
     #[test]
@@ -3903,7 +4052,7 @@ mod tests {
             &PAIR_TOKENS,
             &[""],
         );
-        pair_probe_holds_every_match("number", &stored, &queries);
+        assert_eq!(pair_probe_holds_every_match("number", &stored, &queries), 0);
     }
 
     #[test]
@@ -3934,7 +4083,7 @@ mod tests {
             &PAIR_TOKENS,
             &[""],
         );
-        pair_probe_holds_every_match("date", &stored, &queries);
+        assert_eq!(pair_probe_holds_every_match("date", &stored, &queries), 0);
     }
 
     #[test]
@@ -4889,6 +5038,45 @@ mod tests {
             reference_parameter("reference", json!(sixteen)).reference_id("1"),
             ReferenceId::Typed(types) if types.len() == 16
         ));
+    }
+
+    #[test]
+    fn a_reference_to_a_stored_resource_of_the_type_is_read_without_resolving_it() {
+        let parameter = |expression: &str| {
+            compile_parameter(
+                &json!({"code": "p", "type": "reference", "expression": expression}),
+                &BTreeMap::new(),
+            )
+            .unwrap()
+        };
+        let model = Model::new();
+        let condition = json!({"resourceType": "Condition",
+            "subject": {"reference": "Patient/p1"}, "asserter": {"reference": "Practitioner/d1"}});
+        let patient = parameter("Condition.subject.where(resolve() is Patient)");
+        assert!(patient.reads_world());
+        let plain = patient.without_resolve_to("Patient").unwrap();
+        assert!(!plain.reads_world());
+        assert_eq!(
+            plain.indexed(&condition, &model, &EmptyHost),
+            ["Patient/p1"]
+        );
+        assert!(patient.without_resolve_to("Group").is_none());
+        let either =
+            parameter("Condition.subject.where(resolve() is Patient) | Condition.asserter")
+                .without_resolve_to("Patient")
+                .unwrap();
+        let mut read = either.indexed(&condition, &model, &EmptyHost);
+        read.sort();
+        assert_eq!(read, ["Patient/p1", "Practitioner/d1"]);
+        for expression in [
+            "Condition.subject.where(resolve() is Patient) | Condition.asserter.where(resolve() is Practitioner)",
+            "Condition.subject.where(resolve().active)",
+        ] {
+            assert!(
+                parameter(expression).without_resolve_to("Patient").is_none(),
+                "{expression}"
+            );
+        }
     }
 
     #[test]

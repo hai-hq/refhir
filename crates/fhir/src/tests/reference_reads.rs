@@ -248,6 +248,54 @@ fn has_searches_the_other_type_first_when_it_holds_less() {
     }
 }
 
+/// `_has:Condition:patient` reads `Condition.subject.where(resolve() is Patient)`. A search of a
+/// code that every patient has reads no Patient to resolve a reference, and decodes only the page.
+#[test]
+fn has_of_a_code_every_patient_has_decodes_only_the_page() {
+    let harness = clinic(20);
+    create(&harness, patient(999));
+    create(&harness, condition("ghost", "p999", COMMON));
+    apply(&harness, "Patient/delete", json!({"id": "p999"}));
+    create(
+        &harness,
+        json!({"resourceType": "Group", "id": "g1", "type": "person", "actual": true}),
+    );
+    create(
+        &harness,
+        json!({"resourceType": "Condition", "id": "group",
+            "code": {"coding": [{"system": "http://snomed.info/sct", "code": "444814009"}]},
+            "subject": {"reference": "Group/g1"}}),
+    );
+    let everyone: Vec<String> = (0..20).map(|n| format!("p{n:03}")).collect();
+    for page in PAGES {
+        let query: Vec<(&str, &str)> = [("_has:Condition:patient:code", COMMON)]
+            .iter()
+            .chain(page)
+            .copied()
+            .collect();
+        let (bundle, work, _, _) = search(&harness, "Patient", &query);
+        assert_eq!(bundle["total"], 20, "{query:?}");
+        assert_eq!(bundle, reference(&harness, "Patient", &query), "{query:?}");
+        assert_eq!(work.searched, 1, "{query:?}: {work:?}");
+        let shown = in_order(&bundle).len();
+        if page.iter().all(|(name, _)| *name != "_sort") {
+            assert_eq!(
+                (work.decoded, work.checked),
+                (shown, 0),
+                "{query:?}: {work:?}"
+            );
+        }
+    }
+    let (bundle, _, _, _) = search(
+        &harness,
+        "Patient",
+        &[("_has:Condition:patient:code", COMMON)],
+    );
+    let mut found = in_order(&bundle);
+    found.sort();
+    assert_eq!(found, everyone);
+}
+
 #[test]
 fn a_chain_reads_what_refers_to_the_resources_it_found() {
     let harness = clinic(220);

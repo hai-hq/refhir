@@ -1,5 +1,6 @@
 //! A quantity index holds each UCUM value in the canonical unit of its dimension. A database made
-//! before that holds each value in its own unit, and the migration rebuilds the index.
+//! before that holds each value in its own unit, and the migration rebuilds the index. A composite
+//! index of a code and a quantity is rebuilt the same way for its keys by unit.
 
 use super::*;
 
@@ -258,6 +259,151 @@ fn a_database_made_before_ucum_keys_has_its_quantity_index_rebuilt_when_the_new_
     check(&harness);
     let connection = rusqlite::Connection::open(&path).unwrap();
     assert_eq!(quantity_keys(&connection), new_keys, "an old key was left");
+    drop(harness);
+    remove();
+}
+
+/// The live keys of the composite index of a code and a value, as `(document id, key)`.
+fn composite_keys(connection: &rusqlite::Connection) -> Vec<(String, Vec<u8>)> {
+    let mut statement = connection
+        .prepare(
+            "SELECT document_id, key FROM indexes i WHERE index_id = ?1 AND deleted = 0 \
+             AND ts = (SELECT max(ts) FROM indexes j WHERE j.index_id = i.index_id AND j.key = i.key) \
+             ORDER BY document_id, key",
+        )
+        .unwrap();
+    statement
+        .query_map([b"Observation/code-value-quantity".as_slice()], |row| {
+            let id: Vec<u8> = row.get(0)?;
+            Ok((String::from_utf8(id).unwrap(), row.get(1)?))
+        })
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+#[test]
+fn a_database_made_before_unit_pair_keys_has_its_composite_index_rebuilt_when_the_new_release_starts(
+) {
+    use crate::catalog::CatalogClock;
+
+    let path = std::env::temp_dir().join(format!(
+        "refhir-composite-units-{}-{:?}.sqlite",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let remove = || {
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    };
+    remove();
+    const UCUM: &str = "http://unitsofmeasure.org";
+    let amounts = [
+        ("obs-ucum", 81.0, Some(UCUM)),
+        ("obs-example", 83.0, Some("http://example.org")),
+        ("obs-text", 85.0, None),
+    ];
+    let search = |harness: &Harness, query: &str| {
+        let bundle = apply(
+            harness,
+            "Observation/search",
+            json!({"code-value-quantity": query}),
+        );
+        let mut ids = matched_ids(&bundle);
+        ids.sort();
+        ids
+    };
+    let check = |harness: &Harness| {
+        let weight = "http://loinc.org|29463-7";
+        assert_eq!(
+            search(harness, &format!("{weight}$gt80|{UCUM}|kg")),
+            ["obs-ucum"]
+        );
+        assert_eq!(
+            search(harness, &format!("{weight}$gt80|http://example.org|kg")),
+            ["obs-example"]
+        );
+        assert_eq!(
+            search(harness, &format!("{weight}$gt80")),
+            ["obs-example", "obs-text", "obs-ucum"]
+        );
+    };
+    let new_keys;
+    {
+        let persistence = SqlitePersistence::open(&path).unwrap();
+        let db = Database::open(Arc::new(persistence.clone())).unwrap();
+        let harness = Harness {
+            store: persistence,
+            db,
+            catalog: std::sync::RwLock::new(Catalog::empty()),
+        };
+        install_package_dir(&harness.store, &harness.db, &harness.catalog, r4_dir()).unwrap();
+        for (id, value, system) in &amounts {
+            let amount = match system {
+                Some(system) => json!({"value": value, "system": system, "code": "kg"}),
+                None => json!({"value": value, "unit": "kg"}),
+            };
+            let resource = json!({"resourceType": "Observation", "id": id, "status": "final",
+                "code": {"coding": [{"system": "http://loinc.org", "code": "29463-7"}]},
+                "valueQuantity": amount});
+            apply(
+                &harness,
+                "Observation/create",
+                json!({"resource": resource}),
+            );
+        }
+        check(&harness);
+        new_keys = composite_keys(&rusqlite::Connection::open(&path).unwrap());
+    }
+    // What the release before left: no key under a token and a unit, schema version 12, and
+    // nothing owed.
+    {
+        let connection = rusqlite::Connection::open(&path).unwrap();
+        for (id, value, system) in &amounts {
+            let Some(system) = system else {
+                continue;
+            };
+            let unit = format!("http://loinc.org|29463-7\u{1}{system}\u{1}kg");
+            let key = refhir_types::pair_key(&unit, &refhir_types::number_key(*value, id));
+            let deleted = connection
+                .execute(
+                    "DELETE FROM indexes WHERE index_id = ?1 AND key = ?2",
+                    rusqlite::params![b"Observation/code-value-quantity".as_slice(), key],
+                )
+                .unwrap();
+            assert_eq!(deleted, 1, "{id} had a key under {unit}");
+        }
+        assert_ne!(composite_keys(&connection), new_keys);
+        connection
+            .execute_batch(
+                "DELETE FROM schema_migrations WHERE version >= 13; \
+                 DELETE FROM index_backfills; DELETE FROM backfill_parameter;",
+            )
+            .unwrap();
+    }
+
+    let persistence = SqlitePersistence::open(&path).unwrap();
+    let db = Database::open(Arc::new(persistence.clone())).unwrap();
+    let (loaded, _) = Catalog::open_consistent(&persistence, CatalogClock::Latest).unwrap();
+    let harness = Harness {
+        store: persistence,
+        db,
+        catalog: std::sync::RwLock::new(loaded),
+    };
+    assert!(harness
+        .catalog
+        .read()
+        .unwrap()
+        .get("Observation")
+        .unwrap()
+        .ready_param("code-value-quantity")
+        .is_none());
+    run_backfills(&harness.store, &harness.db, &harness.catalog).unwrap();
+    assert!(!harness.catalog.read().unwrap().has_pending_parameters());
+    check(&harness);
+    let connection = rusqlite::Connection::open(&path).unwrap();
+    assert_eq!(composite_keys(&connection), new_keys, "a key is missing");
     drop(harness);
     remove();
 }

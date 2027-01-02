@@ -72,6 +72,11 @@ pub(crate) static MIGRATIONS: &[Migration] = &[
         name: "quantity_systems",
         sql: include_str!("../migrations/0012_quantity_systems.sql"),
     },
+    Migration {
+        version: 13,
+        name: "composite_units",
+        sql: include_str!("../migrations/0013_composite_units.sql"),
+    },
 ];
 
 /// The same steps for a database in the shared tenant layout. A database has one stream or the
@@ -166,6 +171,11 @@ pub(crate) static SHARED_MIGRATIONS: &[Migration] = &[
         version: 18,
         name: "quantity_systems",
         sql: include_str!("../migrations-shared/0018_quantity_systems.sql"),
+    },
+    Migration {
+        version: 19,
+        name: "composite_units",
+        sql: include_str!("../migrations-shared/0019_composite_units.sql"),
     },
 ];
 
@@ -499,7 +509,7 @@ mod tests {
         PostgresPersistence::connect(&url).unwrap();
         assert_eq!(
             versions(&mut client),
-            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
         );
         for table in [
             "usage_daily",
@@ -528,7 +538,7 @@ mod tests {
         PostgresPersistence::connect(&url).unwrap();
         let mut client = connect(&url);
         let applied = read_applied(&mut client).unwrap();
-        assert_eq!(applied.len(), 12);
+        assert_eq!(applied.len(), 13);
         assert_eq!(applied[0].version, 1);
         assert_eq!(applied[0].checksum, MIGRATIONS[0].checksum());
         assert!(
@@ -544,7 +554,7 @@ mod tests {
         PostgresPersistence::connect(&url).unwrap();
         assert_eq!(
             versions(&mut client),
-            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
         );
     }
 
@@ -591,7 +601,7 @@ mod tests {
 
         assert_eq!(
             versions(&mut client),
-            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
         );
         assert_eq!(
             read_applied(&mut client).unwrap()[0].checksum,
@@ -633,7 +643,7 @@ mod tests {
         PostgresPersistence::connect(&url).unwrap();
         assert_eq!(
             versions(&mut client),
-            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
         );
         assert_eq!(existing(&mut client).unwrap(), Existing::Complete);
         let cursor: String = client
@@ -669,7 +679,7 @@ mod tests {
         assert!(index_is_valid(&mut client));
         assert_eq!(
             versions(&mut client),
-            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
         );
     }
 
@@ -683,7 +693,7 @@ mod tests {
         let mut client = connect(&url);
         client
             .execute(
-                "INSERT INTO schema_migrations (version, checksum) VALUES (13, 'from-the-future')",
+                "INSERT INTO schema_migrations (version, checksum) VALUES (14, 'from-the-future')",
                 &[],
             )
             .unwrap();
@@ -692,7 +702,7 @@ mod tests {
             Ok(_) => panic!("a database from a newer version was opened"),
             Err(err) => err.to_string(),
         };
-        assert!(err.contains("schema version 13"), "{err}");
+        assert!(err.contains("schema version 14"), "{err}");
         assert!(err.contains("newer ReFHIR"), "{err}");
 
         // A replica refuses at once too, instead of waiting for a primary that cannot help.
@@ -708,7 +718,7 @@ mod tests {
         assert!(!migration_report(&url).unwrap().can_start());
         assert_eq!(
             versions(&mut client),
-            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13],
+            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14],
             "nothing was written"
         );
     }
@@ -730,7 +740,7 @@ mod tests {
         assert!(err.contains("checksum"), "{err}");
     }
 
-    static FAILING: [Migration; 13] = [
+    static FAILING: [Migration; 14] = [
         Migration {
             version: 1,
             name: "baseline",
@@ -793,6 +803,11 @@ mod tests {
         },
         Migration {
             version: 13,
+            name: "composite_units",
+            sql: include_str!("../migrations/0013_composite_units.sql"),
+        },
+        Migration {
+            version: 14,
             name: "half_done",
             // The table is created, then the second statement fails.
             sql: "CREATE TABLE half_done (x INTEGER); INSERT INTO no_such_table VALUES (1);",
@@ -809,7 +824,7 @@ mod tests {
         let url = fresh_database(&admin, "mfail");
         let mut client = connect(&url);
         let err = run(&mut client, &FAILING).unwrap_err().to_string();
-        assert!(err.contains("migration 13 (half_done) failed"), "{err}");
+        assert!(err.contains("migration 14 (half_done) failed"), "{err}");
         assert!(err.contains("no_such_table"), "{err}");
         assert!(!exists(&mut client, "half_done"));
         assert!(!exists(&mut client, "documents"));
@@ -820,18 +835,18 @@ mod tests {
         assert!(run(&mut client, &FAILING).is_err());
         assert_eq!(
             versions(&mut client),
-            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
         );
         assert!(!exists(&mut client, "half_done"));
         assert!(exists(&mut client, "documents"));
         // And the connection is usable afterwards: the failed transaction did not wedge it.
         assert_eq!(
             versions(&mut client),
-            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
         );
     }
 
-    static WITH_SECOND: [Migration; 13] = [
+    static WITH_SECOND: [Migration; 14] = [
         Migration {
             version: 1,
             name: "baseline",
@@ -894,6 +909,11 @@ mod tests {
         },
         Migration {
             version: 13,
+            name: "composite_units",
+            sql: include_str!("../migrations/0013_composite_units.sql"),
+        },
+        Migration {
+            version: 14,
             name: "probe",
             // Not idempotent: a second run is an error.
             sql: "CREATE TABLE probe (n INTEGER); INSERT INTO probe VALUES (1);",
@@ -929,7 +949,7 @@ mod tests {
         let mut client = connect(&url);
         assert_eq!(
             versions(&mut client),
-            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
+            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
         );
         let rows: i64 = client
             .query_one("SELECT COUNT(*) FROM probe", &[])
@@ -952,7 +972,7 @@ mod tests {
         }
         assert_eq!(
             versions(&mut client),
-            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
+            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
         );
         let rows: i64 = client
             .query_one("SELECT COUNT(*) FROM probe", &[])
@@ -989,7 +1009,7 @@ mod tests {
         waiter.join().unwrap().unwrap();
         assert_eq!(
             versions(&mut holder),
-            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
         );
     }
 
@@ -1167,7 +1187,7 @@ mod tests {
         );
         assert_eq!(
             versions(&mut client),
-            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
         );
     }
 

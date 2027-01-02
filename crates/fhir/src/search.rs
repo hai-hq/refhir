@@ -294,6 +294,8 @@ struct Checks<'a> {
     /// Leave the `_has` clauses out of the check, which then says whether a resource satisfies the
     /// rest: how the places `_has` is asked about are found.
     without_has: bool,
+    /// Every row read matches: each clause is a `_has` whose ids the rows were read by.
+    settled: bool,
 }
 
 /// What a search did, so a test can see that the work follows the page, not the matches.
@@ -604,6 +606,7 @@ fn find_page(
             chain_ids: &chain_ids,
             has_ids: &[],
             without_has: true,
+            settled: false,
         };
         let (has_ids, has_work, decoded) = has_sets(
             tx,
@@ -616,6 +619,12 @@ fn find_page(
         )?;
         checks.has_ids = &has_ids;
         checks.without_has = false;
+        checks.settled = controls.compartments.is_empty()
+            && !clauses.is_empty()
+            && clauses
+                .iter()
+                .zip(&has_first)
+                .all(|(clause, ids)| matches!(clause, Clause::Has { .. }) && ids.is_some());
         let rows = rows.unwrap_or_else(|| TextRows::whole(whole));
         let (page, total, mut work) = page_by_checking(
             tx,
@@ -847,8 +856,26 @@ fn page_by_checking(
     let mut ranked = Vec::new();
     let mut total = 0usize;
     let mut at = 0usize;
+    let settled = checks.settled && !sorted && decoded.is_none();
     while let Some(row) = rows.next(&host)? {
         at += 1;
+        if settled {
+            if total >= controls.offset && kept.len() < limit {
+                let id = row.id.id_str().unwrap_or("").to_string();
+                let resource = if controls.ids_only {
+                    Value::Null
+                } else {
+                    work.decoded += 1;
+                    decorate(row.json()?, &id, row.ts)
+                };
+                kept.push((id, resource));
+            }
+            total += 1;
+            if total >= stop_at {
+                break;
+            }
+            continue;
+        }
         let json = match decoded.as_mut() {
             // Read and checked against every clause but `_has` already: a row that failed is not
             // looked at again, and one that passed is not decoded again.
@@ -1050,6 +1077,7 @@ pub(crate) fn search_reference_reading(
             chain_ids: &chain_ids,
             has_ids: &[],
             without_has: true,
+            settled: false,
         },
         &controls,
         (&[], &has_first),
@@ -1073,6 +1101,7 @@ pub(crate) fn search_reference_reading(
             chain_ids: &chain_ids,
             has_ids: &has_ids,
             without_has: false,
+            settled: false,
         };
         if !row_matches(catalog, model, &row.json, &checks, &controls, &host) {
             continue;
@@ -3047,13 +3076,13 @@ fn has_set_by_search(
     let Some(param) = other.ready_param(ref_param) else {
         return Ok(ids);
     };
+    // Only the ids of stored resources of `model` can match, so a `resolve()` to it needs no read.
+    let plain = param.extractor.without_resolve_to(&model.name);
+    let extractor = plain.as_ref().unwrap_or(&param.extractor);
     let host = TxHost::new(tx, catalog);
     let suffix = format!("/{}", model.name);
     for (_, resource) in &found {
-        for reference in param
-            .extractor
-            .indexed(resource, catalog.path_model(), &host)
-        {
+        for reference in extractor.indexed(resource, catalog.path_model(), &host) {
             let Some((type_name, id)) = reference.rsplit_once('/') else {
                 continue;
             };
@@ -3192,6 +3221,12 @@ impl<'a> HasProbe<'a> {
         work: &mut Work,
     ) -> Result<BTreeSet<String>, FhirError> {
         let index = other.search_index(&self.refers.name);
+        // Each place is stored, so a `resolve()` to its type needs no read.
+        let plain = self.refers.extractor.without_resolve_to(&model.name);
+        let (extractor, proves) = match &plain {
+            Some(plain) => (plain, false),
+            None => (&self.refers.extractor, true),
+        };
         let mut matched = BTreeSet::new();
         // Two statements at a time, whatever the backend holds in one: every place's own range is
         // read in them.
@@ -3210,10 +3245,9 @@ impl<'a> HasProbe<'a> {
                     let json = row.json()?;
                     // The reference as the type holds it names this place, as the index says, unless
                     // the value can differ from what was indexed (a `resolve()` in the expression).
-                    if !self.refers.extractor.index_proves(token)
-                        && !self
-                            .refers
-                            .extractor
+                    let proven = proves && extractor.index_proves(token);
+                    if !proven
+                        && !extractor
                             .indexed(&json, catalog.path_model(), &host)
                             .contains(token)
                     {
@@ -3525,6 +3559,7 @@ fn row_matches(
         chain_ids,
         has_ids,
         without_has,
+        settled: _,
     } = *checks;
     for within in &controls.compartments {
         if !in_compartment(
