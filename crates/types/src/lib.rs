@@ -369,53 +369,63 @@ const PAIR_MARK: u8 = 1;
 /// What follows the token in a `wide_pair_key`.
 const WIDE_PAIR_MARK: u8 = 2;
 
+/// What follows the token in a `wide_end_pair_key`. After `IDENTIFIER_MARK`, which came first.
+const WIDE_END_PAIR_MARK: u8 = 4;
+
 fn pair_prefix(token: &str, mark: u8) -> Vec<u8> {
     let mut key = exact_key(token);
     key.push(mark);
     key
 }
 
-/// Composite key: a token, then the key of a second value read with it (`number_key`,
-/// `string_key`). The keys of one token sort by that value.
-pub fn pair_key(token: &str, value_key: &[u8]) -> Vec<u8> {
-    let mut key = pair_prefix(token, PAIR_MARK);
+fn marked_key(token: &str, mark: u8, value_key: &[u8]) -> Vec<u8> {
+    let mut key = pair_prefix(token, mark);
     key.extend_from_slice(value_key);
     key
 }
 
-/// The pair keys of `token` whose value key is in `values`.
-pub fn pair_range(token: &str, values: &Interval) -> Interval {
-    let mut start = pair_prefix(token, PAIR_MARK);
-    start.extend_from_slice(&values.start);
+fn marked_range(token: &str, mark: u8, values: &Interval) -> Interval {
     let end = match &values.end {
-        Some(end) => {
-            let mut key = pair_prefix(token, PAIR_MARK);
-            key.extend_from_slice(end);
-            key
-        }
-        None => pair_prefix(token, PAIR_MARK + 1),
+        Some(end) => marked_key(token, mark, end),
+        None => pair_prefix(token, mark + 1),
     };
     Interval {
-        start,
+        start: marked_key(token, mark, &values.start),
         end: Some(end),
     }
 }
 
-/// Composite key for a token read with a value that no single key can place: a range of
-/// quantities.
-pub fn wide_pair_key(token: &str, doc_id: &str) -> Vec<u8> {
-    let mut key = pair_prefix(token, WIDE_PAIR_MARK);
-    key.push(0);
-    key.extend_from_slice(doc_id.as_bytes());
-    key
+/// Composite key: a token, then the key of a second value read with it (`number_key`,
+/// `string_key`). The keys of one token sort by that value.
+pub fn pair_key(token: &str, value_key: &[u8]) -> Vec<u8> {
+    marked_key(token, PAIR_MARK, value_key)
 }
 
-/// Every `wide_pair_key` of `token`.
-pub fn wide_pair_interval(token: &str) -> Interval {
-    Interval {
-        start: pair_prefix(token, WIDE_PAIR_MARK),
-        end: Some(pair_prefix(token, WIDE_PAIR_MARK + 1)),
-    }
+/// The pair keys of `token` whose value key is in `values`.
+pub fn pair_range(token: &str, values: &Interval) -> Interval {
+    marked_range(token, PAIR_MARK, values)
+}
+
+/// Composite key for a token read with a range of quantities, by the `number_key` of where the
+/// range starts.
+pub fn wide_pair_key(token: &str, start_key: &[u8]) -> Vec<u8> {
+    marked_key(token, WIDE_PAIR_MARK, start_key)
+}
+
+/// The `wide_pair_key`s of `token` whose start is in `starts`.
+pub fn wide_pair_range(token: &str, starts: &Interval) -> Interval {
+    marked_range(token, WIDE_PAIR_MARK, starts)
+}
+
+/// Composite key for a token read with a range of quantities, by the `number_key` of where the
+/// range ends.
+pub fn wide_end_pair_key(token: &str, end_key: &[u8]) -> Vec<u8> {
+    marked_key(token, WIDE_END_PAIR_MARK, end_key)
+}
+
+/// The `wide_end_pair_key`s of `token` whose end is in `ends`.
+pub fn wide_end_pair_range(token: &str, ends: &Interval) -> Interval {
+    marked_range(token, WIDE_END_PAIR_MARK, ends)
 }
 
 /// What follows the token in an `identifier_key`, so that a reference range never reads one.
@@ -535,7 +545,8 @@ mod tests {
         assert!(above.contains(&pair(f64::MAX, "o2")));
         assert!(!above.contains(&pair(4.9, "o1")));
         assert!(!above.contains(&pair_key("abd", &number_key(6.0, "o1"))));
-        assert!(!above.contains(&wide_pair_key("abc", "o1")));
+        assert!(!above.contains(&wide_pair_key("abc", &number_key(6.0, "o1"))));
+        assert!(!above.contains(&wide_end_pair_key("abc", &number_key(6.0, "o1"))));
         let below = pair_range("abc", &number_range(None, Some(5.0)));
         assert!(below.contains(&pair(-1.0, "o1")));
         assert!(!below.contains(&pair(5.0, "o1")));
@@ -543,12 +554,19 @@ mod tests {
 
         let token = token_interval("abc");
         assert!(!token.contains(&pair(5.0, "o1")));
-        assert!(!token.contains(&wide_pair_key("abc", "o1")));
-        let wide = wide_pair_interval("abc");
-        assert!(wide.contains(&wide_pair_key("abc", "o1")));
-        assert!(!wide.contains(&pair(f64::MAX, "o1")));
-        assert!(!wide.contains(&token_key("abc", "o1")));
-        assert!(!wide.contains(&wide_pair_key("abcd", "o1")));
+        assert!(!token.contains(&wide_pair_key("abc", &number_key(6.0, "o1"))));
+        let starts = wide_pair_range("abc", &number_range(None, Some(5.0)));
+        assert!(starts.contains(&wide_pair_key("abc", &number_key(f64::NEG_INFINITY, "o1"))));
+        assert!(!starts.contains(&wide_pair_key("abc", &number_key(5.0, "o1"))));
+        assert!(!starts.contains(&wide_end_pair_key("abc", &number_key(1.0, "o1"))));
+        assert!(!starts.contains(&pair(1.0, "o1")));
+        assert!(!starts.contains(&token_key("abc", "o1")));
+        assert!(!starts.contains(&wide_pair_key("abcd", &number_key(1.0, "o1"))));
+        let ends = wide_end_pair_range("abc", &number_range(Some(5.0), None));
+        assert!(ends.contains(&wide_end_pair_key("abc", &number_key(f64::INFINITY, "o1"))));
+        assert!(!ends.contains(&wide_end_pair_key("abc", &number_key(4.0, "o1"))));
+        assert!(!ends.contains(&wide_pair_key("abc", &number_key(6.0, "o1"))));
+        assert!(!ends.contains(&identifier_key("abc", "o1")));
     }
 
     #[test]

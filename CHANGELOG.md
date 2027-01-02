@@ -93,6 +93,23 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
 
 ### Fixed
 
+- **A `_has` search of a common code reads no document to resolve a reference.** A search such as
+  `Patient?_has:Condition:patient:code=http://snomed.info/sct|314529007&_count=20` found the
+  Conditions with the code. Then it read the Patient of each Condition again to check that the
+  reference was to a Patient. On benchmark scale S, every one of the 1,123 patients matched, and
+  the search took about 300 ms. Now a reference to a Patient is read as it is written, because only
+  a stored Patient can match. When each parameter of a search is a `_has` that was found first,
+  the search decodes only the documents of the page. The matches do not change.
+- **A composite search of a code and a quantity reads only the documents of the page.** A search
+  such as `Observation?code-value-quantity=http://loinc.org|72514-3$gt5.005&_count=20` read and
+  checked every match, with its document, to count them for `total`. Now a composite index holds a
+  range of quantities by where the range starts and by where it ends. It also holds each value by
+  its system and code when it has both. A search with the prefix `gt`, `ge`, `lt`, `le`, `sa`, or
+  `eb` counts its matches from the index. The search must give no unit, or a system and a code for
+  the unit and a system for the first code. The matches do not change. **Schema migration 13 (19 in
+  the shared tenant layout) makes the first start after an upgrade rebuild each composite index.**
+  In the shared tenant layout, migration 19 also rebuilds each quantity index, which migration 18
+  did not do. Back up the database first ([Schema migrations](docs/migrations.md)).
 - **A large transaction Bundle does not slow down as its read set grows.** A transaction merges
   the index ranges it reads, so that its commit can check a key with one search. Past half the
   limit of 16,384 ranges, it merged the whole set again after almost every read. In a local test,

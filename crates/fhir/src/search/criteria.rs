@@ -157,6 +157,7 @@ impl Query {
             chain_ids: &[],
             has_ids: &[],
             without_has: false,
+            settled: false,
         };
         let host = TxHost::new(tx, catalog);
         if !row_matches(catalog, model, resource, &own, &self.controls, &host) {

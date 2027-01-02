@@ -317,6 +317,44 @@ const CASES: &[Case] = &[
         )],
         expected: &["wt-kg-72", "wt-kg-80", "wt-kg-81", "wt-kg-88"],
     },
+    // No unit: the number alone, in any unit.
+    Case {
+        params: &[("code-value-quantity", "http://loinc.org|29463-7$gt80")],
+        expected: &[
+            "wt-kg-81",
+            "wt-kg-88",
+            "wt-kg-88-1",
+            "wt-g-85000",
+            "wt-g-79000",
+            "wt-lb-190",
+            "wt-lb-150",
+            "wt-kg-nosystem",
+        ],
+    },
+    Case {
+        params: &[("code-value-quantity", "http://loinc.org|29463-7$lt72")],
+        expected: &["wt-kg-70", "wt-kg-71-9"],
+    },
+    // A code with no system: that code in any system, or in none.
+    Case {
+        params: &[("code-value-quantity", "http://loinc.org|29463-7$gt80||kg")],
+        expected: &["wt-kg-81", "wt-kg-88", "wt-kg-88-1", "wt-kg-nosystem"],
+    },
+    // A system and a code: that unit alone.
+    Case {
+        params: &[(
+            "code-value-quantity",
+            "http://loinc.org|72514-3$gt5|http://example.org|{score}",
+        )],
+        expected: &["score-example"],
+    },
+    Case {
+        params: &[(
+            "code-value-quantity",
+            "http://loinc.org|72514-3$gt5||{score}",
+        )],
+        expected: &["score-ucum", "score-example"],
+    },
     // 5. A systolic pressure above 140: the code and the value of the same component.
     Case {
         params: &[(
@@ -405,7 +443,8 @@ fn check_cases(call: Call) {
 }
 
 /// A search in the UCUM system counts its matches from the index and reads only the page. A search
-/// of a code in any system checks each value it reads.
+/// of a code in any system checks each value it reads. A composite of a code and a quantity does
+/// the same, with no unit too.
 fn check_work(call: Call) {
     let search = |query: &str| {
         take_search_work();
@@ -427,6 +466,30 @@ fn check_work(call: Call) {
     assert_eq!((work.index_pages, work.decoded), (1, 1), "{work}");
     let (page, total, work) = search("gt80||kg");
     assert_eq!((page, total), (2, json!(6)));
+    assert_eq!((work.checked_pages, work.decoded), (1, 8), "{work}");
+
+    // A composite compared at one end, with no unit or with a system and a code, does the same.
+    let composite = |query: &str| {
+        take_search_work();
+        let bundle = call(
+            "Observation/search",
+            json!({"code-value-quantity": query, "_count": "2"}),
+        );
+        (
+            matched(&bundle).len(),
+            bundle["total"].clone(),
+            take_search_work(),
+        )
+    };
+    let weight = "http://loinc.org|29463-7";
+    let (page, total, work) = composite(&format!("{weight}$gt80"));
+    assert_eq!((page, total), (2, json!(8)));
+    assert_eq!((work.index_pages, work.decoded), (1, 2), "{work}");
+    let (page, total, work) = composite(&format!("{weight}$gt80|http://unitsofmeasure.org|kg"));
+    assert_eq!((page, total), (2, json!(3)));
+    assert_eq!((work.index_pages, work.decoded), (1, 2), "{work}");
+    let (page, total, work) = composite(&format!("{weight}$gt80||kg"));
+    assert_eq!((page, total), (2, json!(4)));
     assert_eq!((work.checked_pages, work.decoded), (1, 8), "{work}");
 }
 

@@ -662,6 +662,7 @@ fn try_answer(
             chain_ids: &[],
             has_ids: &[],
             without_has: false,
+            settled: false,
         };
         for ((id, matched), document) in page.ids.iter().zip(documents) {
             let id = id.id_str().unwrap_or("").to_string();
