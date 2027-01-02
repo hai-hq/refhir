@@ -93,6 +93,11 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
 
 ### Fixed
 
+- **A tenant that is closed and opened again keeps its writer lease.** A host checks the leases of its
+  tenants every 2 seconds. A tenant that was restored, or loaded from an archive, at the moment of a
+  check could be taken for one that another process took over. The host then stopped it and opened it
+  again, and its requests got `503` in between. Now the check goes by the lease the host holds at
+  that moment. A tenant that another process really took over is still stopped.
 - **A search that sorts its matches holds one part of them at a time.** A search such as
   `Observation?category=vital-signs&_sort=-date&_count=20` read every match, with its document,
   before it kept the page. Many such searches at once made the server run out of memory. Now the

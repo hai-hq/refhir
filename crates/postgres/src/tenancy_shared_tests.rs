@@ -365,6 +365,44 @@ fn losing_one_tenants_lease_leaves_the_others() {
     b.write(&[doc("on", 5, "x")], &[], ConflictStrategy::Error)
         .unwrap();
     assert_eq!(first.lease.held().len(), 1);
+    // The lock went with it: another process takes the tenant.
+    let second = connections(&operator_url(&url), 1);
+    let taken = PostgresPersistence::open_tenant(&second, "a", 1).unwrap();
+    assert!(matches!(
+        taken.try_acquire_writer_lease().unwrap(),
+        Lease::Held { .. }
+    ));
+}
+
+/// A lease check copies the epochs it goes by, and then waits for the lease session. A tenant closed
+/// and opened again in between has a newer epoch, and it is this process's own: the tenant stays
+/// held. It used to be taken for one that another process took over, and stopped.
+#[test]
+fn a_tenant_opened_again_during_a_lease_check_stays_held() {
+    let Some(admin) = test_url("tenancy: opened again during a lease check") else {
+        return;
+    };
+    let url = shared(&admin, "tshagain", &["a"]);
+    let first = connections(&operator_url(&url), 2);
+    let open = |process: &Arc<SharedConnections>| {
+        let tenant = PostgresPersistence::open_tenant(process, "a", 1).unwrap();
+        let lease = tenant.try_acquire_writer_lease().unwrap();
+        (tenant, lease)
+    };
+    let (before, lease) = open(&first);
+    assert!(matches!(lease, Lease::Held { .. }), "{lease:?}");
+
+    let copied = first.lease.held_epochs();
+    before.release_writer_lease();
+    let (again, lease) = open(&first);
+    assert!(matches!(lease, Lease::Held { .. }), "{lease:?}");
+    first.lease.check_epochs(copied);
+
+    assert!(!again.writer_lease_lost());
+    assert_eq!(first.lease.held().len(), 1);
+    // The lock is held too: another process finds the tenant busy.
+    let second = connections(&operator_url(&url), 1);
+    assert!(matches!(open(&second).1, Lease::Busy));
 }
 
 /// A lease check that Postgres cancels (it waited past the session's `statement_timeout`, here on a

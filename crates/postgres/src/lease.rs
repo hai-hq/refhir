@@ -393,13 +393,7 @@ impl LeaseHub {
     fn reopen(&self, session: &mut Option<Conn>, reason: &str) {
         // Dropping it closes it, and with it any lock it still had.
         *session = None;
-        let held: Vec<(i32, u64)> = self
-            .held
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .iter()
-            .map(|(id, held)| (*id, held.epoch))
-            .collect();
+        let held = self.held_epochs();
         if held.is_empty() {
             return;
         }
@@ -493,15 +487,24 @@ impl LeaseHub {
         ))
     }
 
-    /// Checks every held tenant's epoch once, in one round trip.
-    fn check(&self) {
-        let held: Vec<(i32, u64)> = self
-            .held
+    /// Every held tenant, with the epoch this process holds it at.
+    pub(crate) fn held_epochs(&self) -> Vec<(i32, u64)> {
+        self.held
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .iter()
             .map(|(id, held)| (*id, held.epoch))
-            .collect();
+            .collect()
+    }
+
+    /// Checks every held tenant's epoch once, in one round trip.
+    fn check(&self) {
+        self.check_epochs(self.held_epochs());
+    }
+
+    /// [`Self::check`] of the leases in `held`, a copy that can be out of date by the time the
+    /// session is free.
+    pub(crate) fn check_epochs(&self, held: Vec<(i32, u64)>) {
         if held.is_empty() {
             return;
         }
@@ -555,25 +558,28 @@ impl LeaseHub {
                 Some(text) => format!("epoch is now {text}, this process held {epoch}"),
                 None => "the writer epoch row is gone".to_string(),
             };
-            let state = self
-                .held
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .remove(&id)
-                .and_then(|held| held.state.upgrade());
-            // Its writes are fenced by the epoch already; the lock goes too, so whoever moved
-            // the epoch is not kept waiting for it.
-            if let Some(client) = self
-                .session
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .as_mut()
-            {
-                let _ = client.execute(
-                    "SELECT pg_advisory_unlock($1, $2)",
-                    &[&LEASE_NAMESPACE, &id],
-                );
-            }
+            let state = {
+                // An open holds the session from before it moves the epoch until the new one is in
+                // `held`, so with the session locked `held` has the last epoch this process took.
+                let mut session = self.session.lock().unwrap_or_else(|p| p.into_inner());
+                let mut leases = self.held.lock().unwrap_or_else(|p| p.into_inner());
+                // Closed since the copy was made, or closed and opened again: the lease that was
+                // checked is over, and the one held now, if any, is for the next check.
+                if leases.get(&id).map(|lease| lease.epoch) != Some(epoch) {
+                    continue;
+                }
+                let state = leases.remove(&id).and_then(|lease| lease.state.upgrade());
+                drop(leases);
+                // Its writes are fenced by the epoch already; the lock goes too, so whoever moved
+                // the epoch is not kept waiting for it.
+                if let Some(client) = session.as_mut() {
+                    let _ = client.execute(
+                        "SELECT pg_advisory_unlock($1, $2)",
+                        &[&LEASE_NAMESPACE, &id],
+                    );
+                }
+                state
+            };
             if let Some(state) = state {
                 state.mark_lost(&format!("tenant {id}: {reason}"));
             }
