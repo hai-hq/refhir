@@ -97,6 +97,8 @@ pub enum Probe<'a> {
     Dates(Vec<Interval>),
     /// Inclusive start, exclusive end, over number or quantity keys.
     Range(Interval),
+    /// Any of these quantity ranges: a code with no system, under the UCUM keys and its own.
+    Ranges(Vec<Interval>),
     /// Ranges of the pair keys of a composite (`pair_keys`): one token, and the values of the
     /// second component that can match.
     Pairs(Vec<Interval>),
@@ -417,6 +419,8 @@ impl Extractor {
     /// saved earlier. A NUL in a string query would match the NUL that ends every string key. And a
     /// code with no system (`|[code]`) reads the keys of the code in any system.
     ///
+    /// A quantity search in the UCUM system is proven too (`quantity_proves`).
+    ///
     /// This trusts the keys: they are as the code that reads them would write them. After a release
     /// that changes how a value is turned into keys, rows saved by the old release keep their old
     /// keys until they are written again, and a search no longer sets aside the ones that would
@@ -429,6 +433,7 @@ impl Extractor {
             SearchKind::Token | SearchKind::Reference => code_with_no_system(query).is_none(),
             SearchKind::Uri => true,
             SearchKind::String => !query.contains('\0'),
+            SearchKind::Quantity => quantity_proves(query),
             _ => false,
         }
     }
@@ -630,7 +635,11 @@ impl Extractor {
         let mut rows = match self.probe("") {
             Probe::Token(_) | Probe::Tokens(_) => token_rows(index, id, &values),
             Probe::Prefix(_) | Probe::Dates(_) => string_rows(index, id, &values),
-            Probe::Range(_) | Probe::Pairs(_) | Probe::Cells { .. } | Probe::Scan => Vec::new(),
+            Probe::Range(_)
+            | Probe::Ranges(_)
+            | Probe::Pairs(_)
+            | Probe::Cells { .. }
+            | Probe::Scan => Vec::new(),
         };
         rows.extend(pairs.into_iter().map(|key| (index.clone(), key)));
         if self.indexes_spans() {
@@ -1630,27 +1639,70 @@ fn number_probe(query: &str) -> Probe<'_> {
 
 fn quantity_probe(query: &str) -> Probe<'_> {
     let (op, rest) = split_prefix(query);
-    let Some((span, _system, code)) = quantity_query(rest) else {
+    let Some((span, system, code)) = quantity_query(rest) else {
         return Probe::Scan;
     };
     let Some(code) = code else {
         return Probe::Range(Interval::all());
     };
-    match canonical_unit(&code) {
+    let ucum = match canonical_unit(&code) {
         Some((unit, factor)) => bound_probe(op, &scaled(&span, factor), &unit),
-        None => bound_probe(op, &span, &code),
+        None => bound_probe(op, &span, &ucum_code(&code)),
+    };
+    match system.as_deref() {
+        Some(UCUM) => ucum,
+        Some(_) => bound_probe(op, &span, &code),
+        // The code in any system: the UCUM values under the UCUM keys, the others under the code.
+        None => match (ucum, bound_probe(op, &span, &code)) {
+            (Probe::Range(ucum), Probe::Range(own)) => Probe::Ranges(vec![ucum, own]),
+            _ => Probe::Scan,
+        },
     }
 }
 
-/// A value whose code is a UCUM unit is indexed in the canonical unit of its dimension, so that a
-/// search in another unit of that dimension reads it. Any other value is indexed in its own unit.
+/// Whether the quantity range of `query` holds only its matches (`index_proves`). A search in the
+/// UCUM system reads the UCUM keys, which hold UCUM values alone, each at a point of its span.
+/// `ap` compares the distance, which the range does not give exactly.
+fn quantity_proves(query: &str) -> bool {
+    let (op, rest) = split_prefix(query);
+    if !matches!(op, "eq" | "gt" | "ge" | "lt" | "le" | "sa" | "eb") {
+        return false;
+    }
+    quantity_query(rest)
+        .is_some_and(|(_, system, code)| system.as_deref() == Some(UCUM) && code.is_some())
+}
+
+/// A UCUM value is indexed under a UCUM key: in the canonical unit of its dimension when its code
+/// has one, so that a search in another unit of that dimension reads it, and in its own unit when
+/// not. Any other value is indexed under its own code.
 fn indexed_quantity_key(span: &Span, id: &str) -> Vec<u8> {
     let code = span.code.as_deref().unwrap_or("");
+    let point = canonical_point(span)
+        .filter(|_| span.system.as_deref() == Some(UCUM) && span.code.is_some());
+    let Some(point) = point else {
+        return quantity_key(code, span.exact, id);
+    };
     match canonical_unit(code) {
-        Some((unit, factor)) => quantity_key(&unit, span.exact * factor, id),
-        None => quantity_key(code, span.exact, id),
+        Some((unit, factor)) => quantity_key(&unit, point * factor, id),
+        None => quantity_key(&ucum_code(code), point, id),
     }
 }
+
+/// Where a UCUM key puts `span`: its value, or for a range the nearest point of it. Every prefix
+/// but `ap` matches the span when it matches that point. `None` for a range that ends before it
+/// starts.
+fn canonical_point(span: &Span) -> Option<f64> {
+    (span.start <= span.end).then(|| span.exact.clamp(span.start, span.end))
+}
+
+/// The index code of a UCUM unit that has no canonical unit (`{score}`, `mm[Hg]`).
+fn ucum_code(code: &str) -> String {
+    format!("{UCUM_MARK}{code}")
+}
+
+/// Starts the code of a UCUM value whose unit has no canonical unit, apart from the same code in
+/// another system.
+const UCUM_MARK: char = '\u{2}';
 
 /// Starts the code of a canonical unit in the index, apart from the codes of other units.
 const CANONICAL_MARK: char = '\u{1}';
@@ -3457,12 +3509,13 @@ mod tests {
         );
         assert_eq!(keys.len(), 1, "quantity was not indexed");
         let key = &keys[0].1;
-        let Probe::Range(interval) = quantity.probe("gt5||mg") else {
-            panic!("gt5||mg should be a range");
+        let ucum = "|http://unitsofmeasure.org|mg";
+        let Probe::Range(interval) = quantity.probe(&format!("gt5{ucum}")) else {
+            panic!("gt5{ucum} should be a range");
         };
         assert!(interval.contains(key));
-        let Probe::Range(low) = quantity.probe("gt6||mg") else {
-            panic!("gt6||mg should be a range");
+        let Probe::Range(low) = quantity.probe(&format!("gt6{ucum}")) else {
+            panic!("gt6{ucum} should be a range");
         };
         assert!(!low.contains(key));
     }
@@ -3650,7 +3703,7 @@ mod tests {
     const PAIR_TOKENS: [&str; 2] = ["http://loinc.org|72514-3", "72514-3"];
 
     #[test]
-    fn a_quantity_probe_reads_every_value_that_matches_in_any_unit() {
+    fn a_quantity_probe_reads_every_match_and_a_proven_one_reads_nothing_else() {
         let host = EmptyHost;
         let model = Model::new();
         let extractor = compile_parameter(
@@ -3669,6 +3722,12 @@ mod tests {
             }
             stored.push(json!({"value": value, "unit": "kg"}));
             stored.push(json!({"value": value, "system": "http://example.org", "code": "kg"}));
+            stored.push(json!({"value": value, "code": "g"}));
+            stored.push(json!({"value": value, "system": "http://example.org", "code": "{score}"}));
+            stored.push(json!({"low": ucum(value, "kg"), "high": ucum(value + 9.0, "kg")}));
+            stored.push(json!({"low": ucum(value, "g")}));
+            stored.push(json!({"high": ucum(value - 90.0, "kg")}));
+            stored.push(json!({"low": ucum(value + 9.0, "kg"), "high": ucum(value, "kg")}));
         }
         let mut queries = Vec::new();
         for op in ["", "eq", "gt", "lt", "ge", "le", "sa", "eb", "ap"] {
@@ -3679,28 +3738,39 @@ mod tests {
                     "|http://unitsofmeasure.org|g",
                     "|http://unitsofmeasure.org|[lb_av]",
                     "|http://unitsofmeasure.org|mm[Hg]",
+                    "|http://unitsofmeasure.org|{score}",
                     "||kg",
                     "||g",
+                    "||{score}",
                     "|http://example.org|kg",
                 ] {
                     queries.push(format!("{op}{value}{unit}"));
                 }
             }
         }
-        let mut matched = 0;
+        let (mut matched, mut proven) = (0, 0);
         for amount in &stored {
             let resource = json!({"resourceType": "Observation", "valueQuantity": amount});
             let keys = extractor.keys(&resource, "o1", &index, &model, &host);
             assert_eq!(keys.len(), 1, "{amount}");
             for query in &queries {
-                let Probe::Range(range) = extractor.probe(query) else {
-                    panic!("{query} is not a range");
+                let ranges = match extractor.probe(query) {
+                    Probe::Range(range) => vec![range],
+                    Probe::Ranges(ranges) => ranges,
+                    _ => panic!("{query} is not a range"),
                 };
-                if extractor.matches(&resource, query, &model, &host) {
+                let read = ranges.iter().any(|range| range.contains(&keys[0].1));
+                let matches = extractor.matches(&resource, query, &model, &host);
+                // A range is keyed at one point, so `eq` can match it elsewhere.
+                if matches && amount.get("value").is_some() {
                     matched += 1;
+                    assert!(read, "{query} matches {amount} but does not read it");
+                }
+                if read && extractor.index_proves(query) {
+                    proven += 1;
                     assert!(
-                        range.contains(&keys[0].1),
-                        "{query} matches {amount} but does not read it"
+                        matches,
+                        "{query} is proven and reads {amount}, which it does not match"
                     );
                 }
             }
@@ -3709,6 +3779,37 @@ mod tests {
             matched > queries.len(),
             "too few matches to test: {matched}"
         );
+        assert!(
+            proven > queries.len(),
+            "too few proven reads to test: {proven}"
+        );
+    }
+
+    #[test]
+    fn only_a_quantity_search_in_the_ucum_system_is_proven() {
+        let extractor = compile_parameter(
+            &json!({"code": "value-quantity", "type": "quantity", "expression": "Observation.valueQuantity"}),
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        for query in [
+            "gt0.635|http://unitsofmeasure.org|ug/mL",
+            "5|http://unitsofmeasure.org|kg",
+            "le5|http://unitsofmeasure.org|{score}",
+            "gt5|http://unitsofmeasure.org|mm[Hg]",
+        ] {
+            assert!(extractor.index_proves(query), "{query}");
+        }
+        for query in [
+            "gt5",
+            "gt5||kg",
+            "gt5|http://example.org|kg",
+            "ap5|http://unitsofmeasure.org|kg",
+            "ne5|http://unitsofmeasure.org|kg",
+            "gt5|http://unitsofmeasure.org|",
+        ] {
+            assert!(!extractor.index_proves(query), "{query}");
+        }
     }
 
     #[test]

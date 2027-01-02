@@ -98,6 +98,16 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   check could be taken for one that another process took over. The host then stopped it and opened it
   again, and its requests got `503` in between. Now the check goes by the lease the host holds at
   that moment. A tenant that another process really took over is still stopped.
+- **A quantity search in the UCUM system reads only the documents of the page.** A search such as
+  `Observation?value-quantity=gt0.635|http://unitsofmeasure.org|ug/mL&_count=20` read and checked
+  every match, with its document, to count them for `total`. The index did not hold the system of a
+  value, so each match needed a check. On benchmark scale S, this search read 131,516 documents for a
+  page of 20. Now a quantity index holds each UCUM value under a UCUM key, in the canonical unit of
+  its dimension or in its own unit. A search in the UCUM system counts its matches from the index
+  and reads only the page. The matches do not change. A search of a code with no system reads the
+  UCUM keys and the keys of the code. **Schema migration 12 (18 in the shared tenant layout) makes
+  the first start after an upgrade rebuild each quantity index.** Back up the database first
+  ([Schema migrations](docs/migrations.md)).
 - **A search that sorts its matches holds one part of them at a time.** A search such as
   `Observation?category=vital-signs&_sort=-date&_count=20` read every match, with its document,
   before it kept the page. Many such searches at once made the server run out of memory. Now the
