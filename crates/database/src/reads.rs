@@ -1,27 +1,40 @@
 //! Read set.
 //!
 //! Each read records index intervals. A later write conflicts when one of its
-//! index keys falls inside an interval. A read adds its interval to a buffer.
-//! The buffer is sorted and merged into the intervals of its index in batches,
-//! and before a commit checks it, so a key is checked with one search.
+//! index keys falls inside an interval. A read adds its interval to a small buffer.
+//! The buffer is sorted and merged into a B-tree of the intervals of its index in
+//! batches, and before a commit checks it. A merge costs O(log n) for each buffered
+//! interval, whatever the size of the set, and a key is checked with one search.
 
-use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::ops::Bound::{Excluded, Included, Unbounded};
 
 use refhir_types::{IndexId, Interval};
 
 /// Start and exclusive end. `None` is no end.
 type Range = (Vec<u8>, Option<Vec<u8>>);
 
-/// The fewest buffered intervals that start a merge.
-const SETTLE_AT_LEAST: usize = 64;
+/// Buffered intervals that start a merge. Lookups scan the buffer.
+const SETTLE_AT: usize = 64;
+
+#[cfg(test)]
+thread_local! {
+    static VISITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts ranges that a merge or a lookup touches, for tests.
+#[inline]
+fn visit(_ranges: usize) {
+    #[cfg(test)]
+    VISITS.with(|visits| visits.set(visits.get() + _ranges as u64));
+}
 
 /// Intervals on one index.
 #[derive(Clone, Debug, Default)]
 pub struct IntervalSet {
-    /// Sorted by start and disjoint. No two touch.
-    ranges: Vec<Range>,
-    /// Recorded since the last `settle`, in read order.
+    /// Start to exclusive end. Disjoint, and no two touch.
+    ranges: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+    /// Recorded since the last `settle`, in read order. Fewer than `SETTLE_AT`.
     fresh: Vec<Range>,
 }
 
@@ -31,10 +44,7 @@ impl IntervalSet {
         if end.as_deref().is_some_and(|end| end <= start.as_slice()) {
             return;
         }
-        let at = self
-            .ranges
-            .partition_point(|(from, _)| from.as_slice() <= start.as_slice());
-        if let Some((_, to)) = at.checked_sub(1).map(|at| &self.ranges[at]) {
+        if let Some((_, to)) = self.last_from(&start) {
             let covered = match (to, &end) {
                 (None, _) => true,
                 (Some(to), Some(end)) => end <= to,
@@ -45,8 +55,7 @@ impl IntervalSet {
             }
         }
         self.fresh.push((start, end));
-        // The buffer grows with the set, so each interval is merged O(log n) times.
-        if self.fresh.len() >= SETTLE_AT_LEAST.max(self.ranges.len()) {
+        if self.fresh.len() >= SETTLE_AT {
             self.settle();
         }
     }
@@ -58,48 +67,71 @@ impl IntervalSet {
         }
         let mut fresh = std::mem::take(&mut self.fresh);
         fresh.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        let settled = std::mem::take(&mut self.ranges);
-        let mut merged: Vec<Range> = Vec::with_capacity(settled.len() + fresh.len());
-        let mut settled = settled.into_iter().peekable();
-        let mut added = fresh.drain(..).peekable();
-        loop {
-            let next = match (settled.peek(), added.peek()) {
-                (Some(old), Some(new)) if old.0 <= new.0 => settled.next(),
-                (_, Some(_)) => added.next(),
-                (Some(_), None) => settled.next(),
-                (None, None) => break,
-            };
-            let (start, end) = next.expect("peeked");
-            match merged.last_mut() {
-                Some(last) if last.1.as_deref().is_none_or(|e| e >= start.as_slice()) => {
-                    last.1 = max_end(last.1.take(), end);
-                }
-                _ => merged.push((start, end)),
-            }
+        for (start, end) in fresh.drain(..) {
+            self.merge(start, end);
         }
-        drop(added);
         self.fresh = fresh;
-        self.ranges = merged;
+    }
+
+    fn merge(&mut self, start: Vec<u8>, mut end: Option<Vec<u8>>) {
+        visit(1);
+        let grows = self
+            .last_from(&start)
+            .is_some_and(|(_, to)| to.as_deref().is_none_or(|to| to >= start.as_slice()));
+        // Later ranges that the interval meets or touches join it.
+        while let Some(from) = self
+            .ranges
+            .range::<[u8], _>((Excluded(start.as_slice()), Unbounded))
+            .next()
+            .filter(|(from, _)| end.as_deref().is_none_or(|end| from.as_slice() <= end))
+            .map(|(from, _)| from.clone())
+        {
+            visit(1);
+            let to = self.ranges.remove(&from).expect("a range found above");
+            end = max_end(end, to);
+        }
+        if grows {
+            let (_, to) = self
+                .ranges
+                .range_mut::<[u8], _>((Unbounded, Included(start.as_slice())))
+                .next_back()
+                .expect("the range before");
+            *to = max_end(to.take(), end);
+        } else {
+            self.ranges.insert(start, end);
+        }
+    }
+
+    /// The range that starts last at or before `key`.
+    fn last_from(&self, key: &[u8]) -> Option<(&Vec<u8>, &Option<Vec<u8>>)> {
+        self.ranges
+            .range::<[u8], _>((Unbounded, Included(key)))
+            .next_back()
     }
 
     pub fn contains(&self, key: &[u8]) -> bool {
-        let at = self
-            .ranges
-            .partition_point(|(start, _)| start.as_slice() <= key);
-        let settled = at > 0 && within(key, &self.ranges[at - 1]);
-        settled || self.fresh.iter().any(|range| within(key, range))
+        visit(1 + self.fresh.len());
+        let settled = self
+            .last_from(key)
+            .is_some_and(|(from, to)| within(key, from, to.as_deref()));
+        settled
+            || self
+                .fresh
+                .iter()
+                .any(|(from, to)| within(key, from, to.as_deref()))
     }
 
     /// Whether `[start, end)` meets an interval.
     pub fn overlaps_range(&self, start: &[u8], end: Option<&[u8]>) -> bool {
+        visit(1 + self.fresh.len());
         let before_end = |from: &[u8]| end.is_none_or(|end| from < end);
-        let at = self
-            .ranges
-            .partition_point(|(from, _)| from.as_slice() <= start);
-        let settled = (at > 0 && within(start, &self.ranges[at - 1]))
+        let settled = self
+            .last_from(start)
+            .is_some_and(|(from, to)| within(start, from, to.as_deref()))
             || self
                 .ranges
-                .get(at)
+                .range::<[u8], _>((Excluded(start), Unbounded))
+                .next()
                 .is_some_and(|(from, _)| before_end(from));
         settled
             || self
@@ -115,32 +147,32 @@ impl IntervalSet {
 
     /// Sorted and disjoint once settled.
     pub fn iter(&self) -> impl Iterator<Item = (&[u8], Option<&[u8]>)> {
-        self.ranges
-            .iter()
-            .chain(&self.fresh)
+        let settled = self.ranges.iter();
+        let fresh = self.fresh.iter().map(|(start, end)| (start, end));
+        settled
+            .chain(fresh)
             .map(|(start, end)| (start.as_slice(), end.as_deref()))
-    }
-
-    fn settled(&self) -> Cow<'_, [Range]> {
-        if self.fresh.is_empty() {
-            return Cow::Borrowed(&self.ranges);
-        }
-        let mut copy = self.clone();
-        copy.settle();
-        Cow::Owned(copy.ranges)
     }
 }
 
 impl PartialEq for IntervalSet {
     fn eq(&self, other: &Self) -> bool {
-        self.settled() == other.settled()
+        if self.fresh.is_empty() && other.fresh.is_empty() {
+            return self.ranges == other.ranges;
+        }
+        let settled = |set: &Self| {
+            let mut set = set.clone();
+            set.settle();
+            set.ranges
+        };
+        settled(self) == settled(other)
     }
 }
 
 impl Eq for IntervalSet {}
 
-fn within(key: &[u8], (start, end): &Range) -> bool {
-    start.as_slice() <= key && end.as_deref().is_none_or(|end| key < end)
+fn within(key: &[u8], start: &[u8], end: Option<&[u8]>) -> bool {
+    start <= key && end.is_none_or(|end| key < end)
 }
 
 fn max_end(a: Option<Vec<u8>>, b: Option<Vec<u8>>) -> Option<Vec<u8>> {
@@ -289,6 +321,43 @@ mod tests {
         assert!(set.overlaps_range(b"d", None));
         assert!(!set.overlaps_range(b"a", Some(b"c")));
         assert!(!set.overlaps_range(b"e", None));
+    }
+
+    /// Near the range limit a transaction merges its read set after most reads, as
+    /// `Transaction::record_read` does. A lookup scans at most the buffer, and a merge touches a
+    /// few ranges for each interval, whatever the size of the set.
+    #[test]
+    fn work_near_the_range_limit_grows_with_the_reads() {
+        const LIMIT: usize = 4_096;
+        let key = |n: usize| (2 * n as u32).to_be_bytes().to_vec();
+        let mut set = IntervalSet::default();
+        let record = |set: &mut IntervalSet, interval: Interval| {
+            let probe = interval.start.clone();
+            set.insert(interval);
+            if set.len() > LIMIT {
+                set.settle();
+                assert!(set.len() <= LIMIT, "the reads stay under the limit");
+            }
+            assert!(set.contains(&probe));
+        };
+        VISITS.with(|visits| visits.set(0));
+        for n in 0..LIMIT - 1 {
+            record(&mut set, Interval::point(key(n)));
+        }
+        // Each read extends a range it touches, so the merged count stays one under the limit.
+        for n in 0..LIMIT - 1 {
+            let mut start = key(n);
+            start.push(0);
+            let mut end = start.clone();
+            end.push(0);
+            record(&mut set, range(&start, Some(&end)));
+        }
+        set.settle();
+        assert_eq!(set.len(), LIMIT - 1);
+        let reads = 2 * (LIMIT - 1) as u64;
+        let visits = VISITS.with(std::cell::Cell::get);
+        let bound = (SETTLE_AT as u64 + 4) * reads;
+        assert!(visits <= bound, "{visits} visits for {reads} reads");
     }
 
     /// The set answers as a plain list of the same intervals does.

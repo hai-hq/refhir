@@ -93,6 +93,13 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
 
 ### Fixed
 
+- **A large transaction Bundle does not slow down as its read set grows.** A transaction merges
+  the index ranges it reads, so that its commit can check a key with one search. Past half the
+  limit of 16,384 ranges, it merged the whole set again after almost every read. In a local test,
+  the merges of a Bundle of 3,400 resources touched 22.8 million ranges. A Bundle of 2,550
+  resources touched 44,000. The `ingest` workload of the S data set on one connection ran about 6
+  times slower than on 0.3.0. Now the merged ranges are in a B-tree, and a read costs O(log n) at
+  any size of the set. The read set and the conflict checks do not change.
 - **A quantity search in the UCUM system reads only the documents of the page.** A search such as
   `Observation?value-quantity=gt0.635|http://unitsofmeasure.org|ug/mL&_count=20` read and checked
   every match, with its document, to count them for `total`. The index did not hold the system of a
