@@ -95,16 +95,29 @@ fn a_prepared_file_beside_the_binary_is_found_without_being_named() {
     let bind = format!("127.0.0.1:{}", free_port());
     let log = dir.join("beside.log");
     let file_log = std::fs::File::create(&log).unwrap();
-    let mut child = std::process::Command::new(&binary)
+    let mut command = std::process::Command::new(&binary);
+    command
         .current_dir(&*dir)
         .args(["--memory", "--bind", &bind])
         .env_clear()
         .env("REFHIR_PACKAGE_REGISTRY", UNREACHABLE_REGISTRY)
         .env("REFHIR_PACKAGE_CACHE", dir.join("packages"))
         .stdout(Stdio::from(file_log.try_clone().unwrap()))
-        .stderr(Stdio::from(file_log))
-        .spawn()
-        .unwrap();
+        .stderr(Stdio::from(file_log));
+    // A child that another test forks while the copy is open holds its write handle until it
+    // execs, and until then the copy cannot run.
+    let busy_until = Instant::now() + Duration::from_secs(10);
+    let mut child = loop {
+        match command.spawn() {
+            Err(err)
+                if err.kind() == std::io::ErrorKind::ExecutableFileBusy
+                    && Instant::now() < busy_until =>
+            {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            spawned => break spawned.unwrap(),
+        }
+    };
     let deadline = Instant::now() + Duration::from_secs(30);
     let ready = loop {
         if ureq::get(&format!("http://{bind}/readyz"))
