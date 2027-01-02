@@ -365,6 +365,44 @@ fn losing_one_tenants_lease_leaves_the_others() {
     b.write(&[doc("on", 5, "x")], &[], ConflictStrategy::Error)
         .unwrap();
     assert_eq!(first.lease.held().len(), 1);
+    // The lock went with it: another process takes the tenant.
+    let second = connections(&operator_url(&url), 1);
+    let taken = PostgresPersistence::open_tenant(&second, "a", 1).unwrap();
+    assert!(matches!(
+        taken.try_acquire_writer_lease().unwrap(),
+        Lease::Held { .. }
+    ));
+}
+
+/// A lease check copies the epochs it goes by, and then waits for the lease session. A tenant closed
+/// and opened again in between has a newer epoch, and it is this process's own: the tenant stays
+/// held. It used to be taken for one that another process took over, and stopped.
+#[test]
+fn a_tenant_opened_again_during_a_lease_check_stays_held() {
+    let Some(admin) = test_url("tenancy: opened again during a lease check") else {
+        return;
+    };
+    let url = shared(&admin, "tshagain", &["a"]);
+    let first = connections(&operator_url(&url), 2);
+    let open = |process: &Arc<SharedConnections>| {
+        let tenant = PostgresPersistence::open_tenant(process, "a", 1).unwrap();
+        let lease = tenant.try_acquire_writer_lease().unwrap();
+        (tenant, lease)
+    };
+    let (before, lease) = open(&first);
+    assert!(matches!(lease, Lease::Held { .. }), "{lease:?}");
+
+    let copied = first.lease.held_epochs();
+    before.release_writer_lease();
+    let (again, lease) = open(&first);
+    assert!(matches!(lease, Lease::Held { .. }), "{lease:?}");
+    first.lease.check_epochs(copied);
+
+    assert!(!again.writer_lease_lost());
+    assert_eq!(first.lease.held().len(), 1);
+    // The lock is held too: another process finds the tenant busy.
+    let second = connections(&operator_url(&url), 1);
+    assert!(matches!(open(&second).1, Lease::Busy));
 }
 
 /// A lease check that Postgres cancels (it waited past the session's `statement_timeout`, here on a
@@ -1316,10 +1354,13 @@ fn tenants_of_one_pool_with_the_same_definitions_say_the_same_catalog() {
         Some(r#"{"expansion":0}"#)
     );
 
-    // A tenant's own terminology is not in the shared rows, so it shares nothing from then on.
+    // A tenant's own terminology is not in the shared rows: what it shares is what it shared, and
+    // the package that holds the rest is named beside it. A definition of its own, or a package, is
+    // no longer something to add.
     install(&d, &package, "sha-1").unwrap();
-    assert!(d.shared_catalog().unwrap().is_some());
+    let before = d.shared_catalog().unwrap().expect("d shares");
     let local = d.ensure_local_package("4.0.1").unwrap();
+    assert_eq!(d.shared_catalog().unwrap().expect("d shares").own, None);
     d.upsert_terminology(
         local,
         &NewTerminology {
@@ -1329,5 +1370,18 @@ fn tenants_of_one_pool_with_the_same_definitions_say_the_same_catalog() {
         },
     )
     .unwrap();
+    let after = d.shared_catalog().unwrap().expect("d still shares");
+    assert_eq!((after.key, after.own), (before.key, Some(local)));
+    let rows = d.load_terminology_of(local).unwrap();
+    assert_eq!(rows.len(), 1);
+    postgres::Client::connect(&url, postgres::NoTls)
+        .unwrap()
+        .batch_execute(&format!(
+            "INSERT INTO structure_definitions \
+                 (instance_id, package_id, url, type_name, kind, is_abstract, json) \
+             SELECT instance_id, package_id, 'http://example.org/own', 'Own', 'resource', 0, '{{}}' \
+             FROM tenant_packages WHERE package_id = {local}"
+        ))
+        .unwrap();
     assert!(d.shared_catalog().unwrap().is_none());
 }

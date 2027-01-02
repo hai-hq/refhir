@@ -12,7 +12,10 @@ use refhir_persistence::{
     ParamStatus, StoredSearchParameter, StoredTerminology,
 };
 use refhir_types::{DocumentId, IndexId, Interval, Order, TabletId, Timestamp};
-use refhir_validate::{is_other_value_set, winning_scopes, TerminologyBuilder, TerminologyChange};
+use refhir_validate::{
+    is_other_value_set, winning_scopes, ExpansionFailure, MemoryTerminology, TerminologyBuilder,
+    TerminologyChange,
+};
 use serde_json::Value;
 
 use crate::error::FhirError;
@@ -155,6 +158,17 @@ fn repair_tables(
     catalog: &std::sync::RwLock<crate::catalog::Catalog>,
 ) -> Result<(), FhirError> {
     let local_id = local_package(store, catalog)?;
+    // What the tables have of the tenant's own, by key. It is read once: to ask for the row of each
+    // resource reads through the terminology of every installed package each time.
+    let mut own: BTreeMap<String, String> = store
+        .load_terminology_of(local_id)?
+        .into_iter()
+        .map(|row| (row.url, row.json))
+        .collect();
+    // If it is nothing (an archive that is loaded writes the resources alone), none of what is found
+    // below was half done before, and nothing but what it touches has to be worked out again.
+    let had_own = !own.is_empty();
+    let mut written: Vec<String> = Vec::new();
     let mut term_dirty = false;
     for type_name in ["ValueSet", "CodeSystem", "ConceptMap"] {
         if !catalog.read().expect("catalog").contains(type_name) {
@@ -164,18 +178,33 @@ fn repair_tables(
         // The key each live resource is stored under now. A row under any other key for the same
         // resource is left over from a version it no longer has.
         let mut keys: BTreeMap<String, String> = BTreeMap::new();
+        let mut stale: Vec<(String, Value)> = Vec::new();
         for id in &live {
             let Some(resource) = live_json(db, type_name, id)? else {
                 continue;
             };
-            if let Some(key) = row_key(&resource) {
-                keys.insert(id.clone(), key);
-            }
-            if terminology_current(store, local_id, &resource)? {
+            let Some(key) = row_key(&resource) else {
+                continue;
+            };
+            keys.insert(id.clone(), key.clone());
+            let row = own.get(&key).map(String::as_str);
+            if terminology_current(store, catalog, local_id, &resource, row)? {
                 continue;
             }
-            if project_terminology(store, local_id, &resource, false)? {
-                term_dirty = true;
+            // Its row is about to be another: a second resource with this key is not what it holds.
+            own.remove(&key);
+            stale.push((key, resource));
+        }
+        let urls: Vec<String> = stale
+            .iter()
+            .map(|(key, _)| canonical_url(key).to_string())
+            .collect();
+        let elsewhere = terminology_owned_elsewhere(store, local_id, &urls)?;
+        for (key, resource) in stale {
+            if !elsewhere.contains(canonical_url(&key)) {
+                store_terminology(store, local_id, &key, &resource)?;
+                written.push(key);
+                term_dirty |= had_own;
             }
         }
         if delete_orphan_terminology(store, local_id, type_name, &keys)? {
@@ -189,9 +218,9 @@ fn repair_tables(
     if catalog.read().expect("catalog").expansions_stale() {
         term_dirty = true;
     }
-    if term_dirty {
-        sync_expansions(store)?;
-        package::publish(store, catalog)?;
+    // Whoever asked for the repair tells the other processes of it, if this does not publish.
+    if term_dirty || !written.is_empty() {
+        settle_terminology(store, catalog, local_id, &written, &[], term_dirty)?;
     }
 
     if catalog.read().expect("catalog").contains("SearchParameter") {
@@ -339,33 +368,23 @@ fn project_writes(
             }
         }
         drop_unversioned_row(store, local_id, &resource, &key, &mut removed)?;
-        if project_terminology(store, local_id, &resource, true)? {
-            written.push(key);
+        let url = canonical_url(&key).to_string();
+        if !terminology_owned_elsewhere(store, local_id, &[url])?.is_empty() {
+            return Err(FhirError::Invalid(format!(
+                "canonical {} belongs to an installed package",
+                resource["url"].as_str().unwrap_or(&key)
+            )));
         }
+        store_terminology(store, local_id, &key, &resource)?;
+        written.push(key);
     }
-    if rebuild || !written.is_empty() || !removed.is_empty() {
-        // The terminology changed and nothing else did, so only what the change touches is
-        // recomputed. If that cannot be done, the full rebuild gives the same answer.
-        let applied = if rebuild {
-            None
-        } else {
-            Some(apply_terminology(
-                store, catalog, local_id, &written, &removed,
-            ))
-        };
-        if matches!(applied, Some(Ok(()))) {
-            // Nothing was loaded again here, so nothing told the other processes: a replica and a
-            // standby follow counters, and only a publish moved them. This changed the
-            // terminology alone, so that is what they are told, and what they load.
-            package::announce_terminology(store)?;
-        } else {
-            if let Some(Err(err)) = &applied {
-                tracing::warn!(error = %err, "incremental terminology update failed; rebuilding");
-            }
-            // Publishing announces the change as well, so this is told once either way.
-            sync_expansions(store)?;
-            package::publish(store, catalog)?;
-        }
+    if (rebuild || !written.is_empty() || !removed.is_empty())
+        && !settle_terminology(store, catalog, local_id, &written, &removed, rebuild)?
+    {
+        // Nothing was loaded again here, so nothing told the other processes: a replica and a
+        // standby follow counters, and only a publish moved them. This changed the terminology
+        // alone, so that is what they are told, and what they load.
+        package::announce_terminology(store)?;
     }
 
     let parameters_written = interesting
@@ -409,6 +428,32 @@ fn project_writes(
     finish_parameters(store, db, catalog, local_id, changed, jobs)
 }
 
+/// Bring the stored expansions and the catalog up to date with the terminology rows that were
+/// `written` and `removed`. The terminology changed and nothing else did, so only what the change
+/// touches is recomputed, unless `rebuild` says that it is not all there is to do. If it cannot be
+/// done, the full rebuild gives the same answer. Returns whether that published the catalog, which
+/// tells the other processes: if not, the caller has to.
+fn settle_terminology(
+    store: &dyn ConformanceStore,
+    catalog: &std::sync::RwLock<crate::catalog::Catalog>,
+    local_id: i64,
+    written: &[String],
+    removed: &[(String, String)],
+    rebuild: bool,
+) -> Result<bool, FhirError> {
+    if !rebuild {
+        match apply_terminology(store, catalog, local_id, written, removed) {
+            Ok(()) => return Ok(false),
+            Err(err) => {
+                tracing::warn!(error = %err, "incremental terminology update failed; rebuilding");
+            }
+        }
+    }
+    sync_expansions(store)?;
+    package::publish(store, catalog)?;
+    Ok(true)
+}
+
 fn finish_parameters(
     store: &dyn ConformanceStore,
     db: &Database,
@@ -434,24 +479,13 @@ fn finish_parameters(
     crate::backfill::run_backfills(store, db, catalog)
 }
 
-fn project_terminology(
+/// Store `resource` in the package of the tenant's own, under `key` (see [`row_key`]).
+fn store_terminology(
     store: &dyn ConformanceStore,
     local_id: i64,
+    key: &str,
     resource: &Value,
-    strict: bool,
-) -> Result<bool, FhirError> {
-    let url = resource
-        .get("url")
-        .and_then(|value| value.as_str())
-        .ok_or_else(|| FhirError::Invalid("url is required".into()))?;
-    if terminology_owned_elsewhere(store, local_id, url)? {
-        if strict {
-            return Err(FhirError::Invalid(format!(
-                "canonical {url} belongs to an installed package"
-            )));
-        }
-        return Ok(false);
-    }
+) -> Result<(), FhirError> {
     let resource_type = resource
         .get("resourceType")
         .and_then(|value| value.as_str())
@@ -461,11 +495,11 @@ fn project_terminology(
         local_id,
         &NewTerminology {
             resource_type,
-            url: row_key(resource).unwrap_or_else(|| url.to_string()),
+            url: key.to_string(),
             json: resource.to_string(),
         },
     )?;
-    Ok(true)
+    Ok(())
 }
 
 /// The key a terminology resource is stored under. A code system with a version is stored as
@@ -668,25 +702,18 @@ fn parameter_current(
     Ok(true)
 }
 
+/// Whether the tables are up to date with `resource`, whose row in them is `row`.
 fn terminology_current(
     store: &dyn ConformanceStore,
+    catalog: &std::sync::RwLock<crate::catalog::Catalog>,
     local_id: i64,
     resource: &Value,
+    row: Option<&str>,
 ) -> Result<bool, FhirError> {
     let Some(url) = resource.get("url").and_then(|value| value.as_str()) else {
         return Ok(true);
     };
-    let Some(key) = row_key(resource) else {
-        return Ok(true);
-    };
-    let stored = store.load_terminology_for(&[url.to_string()])?;
-    let Some(row) = stored
-        .iter()
-        .find(|row| row.package_id == local_id && row.url == key)
-    else {
-        return Ok(false);
-    };
-    if comparable(&row.json) != comparable_value(resource) {
+    if row.is_none_or(|row| comparable(row) != comparable_value(resource)) {
         return Ok(false);
     }
     if resource
@@ -694,12 +721,24 @@ fn terminology_current(
         .and_then(|value| value.as_str())
         == Some("ValueSet")
     {
-        let expansions = store.load_expansions()?;
-        return Ok(expansions.iter().any(|row| {
-            row.package_id == local_id && canonical_url(&row.url) == canonical_url(url)
-        }));
+        let url = canonical_url(url);
+        return Ok(store.load_expansion_json(local_id, url)?.is_some()
+            || !is_expandable(catalog.read().expect("catalog").terms(), url));
     }
     Ok(true)
+}
+
+/// Whether the value set `url`, which has no expansion stored, should have one. One that cannot be
+/// expanded (it draws on a code system that is not installed, say) has none to store, and is as it
+/// should be: to call it out of date would rebuild every expansion at each start.
+fn is_expandable(terms: &MemoryTerminology, url: &str) -> bool {
+    terms.why_not_expanded(url).is_none_or(|reasons| {
+        reasons.iter().any(|reason| match reason {
+            ExpansionFailure::NotExpanded { value_set }
+            | ExpansionFailure::NotLoaded { value_set } => value_set == url,
+            _ => false,
+        })
+    })
 }
 
 fn delete_orphan_terminology(
@@ -928,7 +967,10 @@ pub(crate) fn apply_terminology(
     }
 }
 
+/// Work out every stored expansion again from every stored resource. It costs what the installed
+/// packages hold, however little changed, so it is said in the log.
 fn sync_expansions(store: &dyn ConformanceStore) -> Result<(), FhirError> {
+    let started = std::time::Instant::now();
     let terminology = store.load_terminology()?;
     let existing = store.load_expansions()?;
     // The release the first package was written for, as the catalog takes it. Without it an
@@ -987,6 +1029,11 @@ fn sync_expansions(store: &dyn ConformanceStore) -> Result<(), FhirError> {
     for (package_id, expansions) in &by_package {
         store.replace_expansions(*package_id, expansions)?;
     }
+    tracing::info!(
+        target: "refhir_engine",
+        "expanded every value set again, in {:.1?}",
+        started.elapsed()
+    );
     Ok(())
 }
 
@@ -1119,15 +1166,18 @@ fn check_terminology(
     Ok(())
 }
 
+/// Those of the canonical `urls` that a package other than the tenant's own has terminology under.
 fn terminology_owned_elsewhere(
     store: &dyn ConformanceStore,
     local_id: i64,
-    url: &str,
-) -> Result<bool, FhirError> {
-    let stored = store.load_terminology_for(&[canonical_url(url).to_string()])?;
-    Ok(stored
+    urls: &[String],
+) -> Result<BTreeSet<String>, FhirError> {
+    Ok(store
+        .load_terminology_for(urls)?
         .iter()
-        .any(|row| row.package_id != local_id && canonical_url(&row.url) == canonical_url(url)))
+        .filter(|row| row.package_id != local_id)
+        .map(|row| canonical_url(&row.url).to_string())
+        .collect())
 }
 
 fn candidate_resources(path: &str, args: &Value) -> Vec<Value> {

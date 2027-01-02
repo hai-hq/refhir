@@ -327,13 +327,16 @@ moment. So a pool that is shared is not a way across tenants.
 validates and searches with) is held in memory. For the R4 core packages, it is tens of megabytes.
 Tenants that hold the same definitions share **one compiled copy** in a process. That is every
 tenant given the release's own packages and nothing of its own. Each such tenant adds only what is
-its own: a few megabytes for the connections, caches, and search parameters it keeps. Tenants
-given the same packages of their own (listed when they were created, or given with `--package`)
-also share one compiled copy. A tenant whose catalog was changed by writing a SearchParameter,
-CodeSystem, ValueSet, or ConceptMap holds a catalog of its own, and counts the full amount. A
-change to a shared catalog is made to a copy for the tenant that makes it, so it is
-never seen by another tenant. A process opens a few tenants at a time when it starts, so a restart
-does not compile every catalog at once.
+its own: a few megabytes for the connections, caches, and search parameters it keeps. Tenants given
+the same packages of their own (listed when they were created, or given with `--package`) also share
+one compiled copy. A tenant that wrote a SearchParameter, CodeSystem, ValueSet, or ConceptMap holds
+a catalog of its own: a copy of the shared one with what it wrote added. The copy is made from the
+compiled one, so such a tenant opens, and is
+[loaded from an archive](tenant-archive.md#load-an-archive), without compiling the packages again.
+What it wrote is never seen by another tenant. Two things make a tenant compile a whole catalog when
+it opens: a package that only it holds, and terminology of its own under the canonical URL of a
+package's. `refhir` then logs `compiled a catalog that is not shared`. A process opens a few tenants
+at a time when it starts, so a restart does not compile every catalog at once.
 
 ### How long a new tenant takes
 

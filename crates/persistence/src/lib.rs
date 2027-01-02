@@ -769,8 +769,12 @@ impl ParamStatus {
 /// What [`ConformanceStore::shared_catalog`] says about a catalog that tenants can share.
 #[derive(Clone)]
 pub struct SharedCatalog {
-    /// Names the content: equal keys, equal catalogs.
+    /// Names the content: equal keys, equal catalogs, apart from the rows of `own`.
     pub key: String,
+    /// The package that holds what the store has beside the shared catalog, if it has anything:
+    /// the terminology and search parameters written through the API. Neither the key nor the
+    /// source knows of them.
+    pub own: Option<i64>,
     /// Reads the definitions and terminology a catalog of this key is made of, one row at a time,
     /// as the catalog needs them. It belongs to no tenant, so it outlives whichever tenant's store
     /// the catalog was first made from.
@@ -1404,12 +1408,13 @@ pub trait ConformanceStore: Send + Sync {
         None
     }
 
-    /// Whether the catalog this store gives is made of nothing but what other stores of the same
-    /// database hold too: the definitions every tenant shares, and nothing of its own. If so, the
-    /// key names exactly that content (two stores with the same key give the same catalog), and
-    /// the source reads it without depending on any one tenant. A process that serves many tenants
-    /// then compiles it once and its tenants share it. `None`, the default, is a store whose
-    /// catalog is its own.
+    /// Whether the catalog this store gives is made of what other stores of the same database hold
+    /// too: the definitions every tenant shares, with no more of its own than what was written
+    /// through the API ([`SharedCatalog::own`]). If so, the key names exactly the shared content
+    /// (two stores with the same key share the same catalog), and the source reads it without
+    /// depending on any one tenant. A process that serves many tenants then compiles it once, its
+    /// tenants share it, and one that has something of its own adds that to a copy. `None`, the
+    /// default, is a store whose catalog is its own.
     fn shared_catalog(&self) -> Result<Option<SharedCatalog>, PersistError> {
         Ok(None)
     }
@@ -1421,6 +1426,15 @@ pub trait ConformanceStore: Send + Sync {
     fn load_terminology_of(&self, package_id: i64) -> Result<Vec<StoredTerminology>, PersistError> {
         Ok(self
             .load_terminology()?
+            .into_iter()
+            .filter(|row| row.package_id == package_id)
+            .collect())
+    }
+
+    /// The expansion rows of one package. See [`ConformanceStore::load_terminology_of`].
+    fn load_expansions_of(&self, package_id: i64) -> Result<Vec<StoredExpansion>, PersistError> {
+        Ok(self
+            .load_expansions()?
             .into_iter()
             .filter(|row| row.package_id == package_id)
             .collect())

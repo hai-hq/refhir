@@ -43,11 +43,18 @@ Two installers give a digest today:
 ### One compiled catalog for each process
 
 `Catalog::open` (`crates/fhir/src/catalog.rs`) asks the store `shared_catalog()`. The store says yes
-only when every package of the tenant is a shared one, its `refhir.local` package is empty, and its
-own extra expansions are few (`sql_shared_catalog`). The key names the database, the shared
+only when every package of the tenant but `refhir.local` is a shared one, and its own extra
+expansions are few (`sql_shared_catalog`). The key names the database, the shared
 package ids, a hash of the tenant's search parameters, and a hash of the extras. `SharedCores`
 compiles one `Core` for each key and hands the same `Arc` to every tenant with that key. The core
 holds the types, the schema, and the terminology index, and its loader caches.
+
+A tenant with rows in `refhir.local` (the terminology and search parameters written through the API)
+has the same key, and the store names that package beside it (`SharedCatalog::own`). The core is
+compiled without its rows. `Catalog::open_beside` adds them to a copy of the core that reads from the
+tenant's own rows. Every canonical URL is answered from the rows of that URL alone, so the copy is
+the catalog that reading everything gives, and it costs what the tenant wrote and not what the
+packages hold. When the tenant and a package both have rows of one URL, everything is read.
 
 A tenant that fails the test compiles and holds a `Core` of its own.
 

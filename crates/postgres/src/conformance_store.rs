@@ -293,10 +293,10 @@ fn sql_shared_catalog_extras(tenant: i32) -> String {
 }
 
 /// What [`ConformanceStore::shared_catalog`] asks of the database for tenant `tenant`: the ids of
-/// the shared packages it has, in its order; how many of its own packages are not `refhir.local`,
-/// and how many rows its own packages hold; a hash of what it holds in place of the search
-/// parameters of the shared packages, and of the types it has yet to index them for; how many
-/// expansions the shared copy holds that it does not; and how many it
+/// the shared packages it has, in its order; how many of its own packages are not `refhir.local`
+/// or hold structure definitions; the id of `refhir.local` if that holds anything; a hash of what
+/// it holds in place of the search parameters of the shared packages, and of the types it has yet
+/// to index them for; how many expansions the shared copy holds that it does not; and how many it
 /// holds that the shared copy does not (or holds otherwise), how big they are, a hash of them, and
 /// the rows themselves as a JSON array of (package id, url, json) if there are few enough to carry;
 /// and which database this is, since the packages' ids are the database's own.
@@ -312,15 +312,16 @@ fn sql_shared_catalog(tenant: i32) -> String {
          SELECT \
            (SELECT COALESCE(string_agg(package_id::text, ',' ORDER BY seq), '') \
               FROM links WHERE owner = 0), \
-           (SELECT count(*) FROM own WHERE name <> 'refhir.local'), \
-           (SELECT (SELECT count(*) FROM structure_definitions \
-                      WHERE instance_id = {tenant} AND package_id IN (SELECT package_id FROM own)) \
-                 + (SELECT count(*) FROM terminology \
-                      WHERE instance_id = {tenant} AND package_id IN (SELECT package_id FROM own)) \
-                 + (SELECT count(*) FROM search_parameters \
-                      WHERE instance_id = {tenant} AND package_id IN (SELECT package_id FROM own)) \
-                 + (SELECT count(*) FROM value_set_expansion \
-                      WHERE instance_id = {tenant} AND package_id IN (SELECT package_id FROM own))), \
+           (SELECT count(*) FROM own WHERE name <> 'refhir.local' OR EXISTS ( \
+              SELECT 1 FROM structure_definitions d \
+              WHERE d.instance_id = {tenant} AND d.package_id = own.package_id)), \
+           (SELECT min(package_id) FROM own WHERE \
+              EXISTS (SELECT 1 FROM terminology r \
+                      WHERE r.instance_id = {tenant} AND r.package_id = own.package_id) \
+              OR EXISTS (SELECT 1 FROM search_parameters r \
+                      WHERE r.instance_id = {tenant} AND r.package_id = own.package_id) \
+              OR EXISTS (SELECT 1 FROM value_set_expansion r \
+                      WHERE r.instance_id = {tenant} AND r.package_id = own.package_id)), \
            (SELECT COALESCE(md5(string_agg(concat_ws('|', package_id, url, base, code, param_type, \
                         COALESCE(expression, ''), status, removed, md5(json)), ',' \
                         ORDER BY package_id, url, base)), '') \
@@ -958,21 +959,21 @@ impl ConformanceStore for PostgresPersistence {
         })?;
         let ids: String = row.get(0);
         let own_other: i64 = row.get(1);
-        let own_rows: i64 = row.get(2);
+        let own: Option<i64> = row.get(2);
         let params: String = row.get(3);
         let missing: i64 = row.get(4);
         let (extra_count, extra_bytes): (i64, i64) = (row.get(5), row.get(6));
         let extras_hash: String = row.get(7);
         let extras_json: String = row.get(8);
         let database: String = row.get(9);
-        // Only a tenant whose catalog is made of shared packages and nothing of its own can share
-        // one: its own package (the one a primary makes at its first start, `refhir.local`) must be
-        // empty, it must hold every expansion the shared copy does, and what it holds beyond them
-        // (the value sets that a package it has brought something to expand, which it expanded
-        // itself) must be few, since the catalog carries them.
+        // Only a tenant whose definitions are those of shared packages can share a catalog: of its
+        // own it may have what was written through the API, in the package a primary makes at its
+        // first start (`refhir.local`), which is added to a copy. It must hold every expansion the
+        // shared copy does, and what it holds beyond them (the value sets that a package it has
+        // brought something to expand, which it expanded itself) must be few, since the catalog
+        // carries them.
         let shareable = !ids.is_empty()
             && own_other == 0
-            && own_rows == 0
             && missing == 0
             && extra_count <= MAX_OVERLAY_ROWS
             && extra_bytes <= MAX_OVERLAY_BYTES;
@@ -990,6 +991,7 @@ impl ConformanceStore for PostgresPersistence {
         };
         Ok(Some(SharedCatalog {
             key: format!("postgres:{database}:{ids}:{params}:{extras_hash}"),
+            own,
             source: Arc::new(base),
         }))
     }
@@ -1168,6 +1170,23 @@ impl ConformanceStore for PostgresPersistence {
                 )
                 .map_err(definite)?;
             Ok(rows.iter().map(terminology_from).collect())
+        })
+    }
+
+    fn load_expansions_of(&self, package_id: i64) -> Result<Vec<StoredExpansion>, PersistError> {
+        crate::off_runtime(|| {
+            let mut guard = self.inner.lock()?;
+            let rows = guard
+                .client
+                .query(
+                    &format!(
+                        "SELECT package_id, url, json FROM {} WHERE package_id = $1 ORDER BY url",
+                        overlay::expansions(self.scope, "e")
+                    ),
+                    &[&package_id],
+                )
+                .map_err(definite)?;
+            Ok(rows.iter().map(expansion_from).collect())
         })
     }
 
