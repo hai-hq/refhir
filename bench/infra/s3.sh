@@ -4,6 +4,7 @@
 #
 #   s3.sh dataset S                   load machine, as root: gets or builds the data set
 #   s3.sh dataset S --put-manifest    the same, and puts manifests it writes again in the bucket
+#   s3.sh dataset S --backends postgres  prepares only these databases (default sqlite,postgres)
 #   s3.sh fetch KEY refhir.sqlite     server or database machine: one prepared database
 #   s3.sh results results/<folder>    copies a results folder to the bucket
 #
@@ -26,9 +27,17 @@ build=$dir/build.sh
 # The files of a prepared key. The Synthea key holds every other file of the data set.
 prepared_files=(refhir.sqlite refhir.sqlite.packages refhir.dump refhir.dump.packages load-sqlite.json load-postgres.json manifest.sha256)
 # Files of the load machine only.
-local_files=(prepared.sha256 refhir.sqlite.unchecked refhir.dump.unchecked)
+local_files=(prepared.key prepared.sha256 refhir.sqlite.unchecked refhir.dump.unchecked)
 
 die() { echo "s3.sh: $*" >&2; exit 1; }
+
+database_of() { # backend
+  case "$1" in
+    sqlite) echo refhir.sqlite ;;
+    postgres) echo refhir.dump ;;
+    *) die "no backend $1: give sqlite or postgres" ;;
+  esac
+}
 
 same_settings() { # file, JSON
   [ "$(jq -S . "$1")" = "$(jq -S . <<< "$2")" ]
@@ -94,7 +103,9 @@ put_synthea() { # folder, key
 }
 
 dataset() {
-  local scale=$1 put=${2:-} set=$dir/dataset settings synthea version packages manifest prepared name described=0 same_counts=
+  local scale=$1 put=$2 backends
+  IFS=, read -r -a backends <<< "$3"
+  local set=$dir/dataset settings synthea version packages manifest prepared name described=0 same_counts=
   run apt-get install -y -q openjdk-17-jre-headless docker.io jq > /dev/null
   run systemctl enable --now docker
   need_aws
@@ -142,24 +153,45 @@ dataset() {
   # A release number holds many commits, and a commit can change the index rows.
   [ -z "${BENCH_REFHIR_COMMIT:-}" ] || version=$version-${BENCH_REFHIR_COMMIT:0:12}
   prepared=bench/datasets/prepared/$scale/$version/$packages
+  # Prepare files of another build or other packages are not reused. Files with no key are from
+  # an older harness, so they go too.
+  if [ "$DRY_RUN" != 1 ] && [ "$(cat "$set/prepared.key" 2> /dev/null)" != "$prepared" ]; then
+    for name in "${prepared_files[@]}" "${local_files[@]}"; do
+      if [ -e "$set/$name" ]; then
+        echo "$set holds the prepare files of $(cat "$set/prepared.key" 2> /dev/null || echo 'an unknown key'): removing them"
+        break
+      fi
+    done
+    (cd "$set" && rm -f "${prepared_files[@]}" "${local_files[@]}")
+    echo "$prepared" > "$set/prepared.key"
+  fi
+  local backend file missing=() made=(manifest.sha256)
   if complete "$prepared"; then
     echo "prepared databases from $s3/$prepared"
+    run aws s3 cp "$s3/$prepared/SHA256SUMS" "$set/prepared.sha256" --only-show-errors
+    for backend in "${backends[@]}"; do
+      [ "$DRY_RUN" = 1 ] || grep -q "  $(database_of "$backend")\$" "$set/prepared.sha256" || missing+=("$backend")
+    done
     # The server and the database machine take the databases from the bucket themselves.
     run aws s3 sync "$s3/$prepared/" "$set/" --only-show-errors --exclude SHA256SUMS --exclude refhir.sqlite --exclude refhir.dump
-    run aws s3 cp "$s3/$prepared/SHA256SUMS" "$set/prepared.sha256" --only-show-errors
     check "$set" prepared.sha256 refhir.sqlite refhir.dump
     # A key prepared from the old manifest.json is used when describe changed only its version.
     [ "$DRY_RUN" = 1 ] || [ "$(cat "$set/manifest.sha256")" = "$manifest" ] ||
       { [ -n "$same_counts" ] && [ "$(cat "$set/manifest.sha256")" = "$same_counts" ]; } ||
       die "$s3/$prepared was prepared from another manifest.json: remove that key to prepare it again"
   else
-    # A database that an earlier prepare saved is kept: its .packages file is written last. It is
-    # checked again when it failed its check, or when manifest.json is newer.
-    local backend file todo=() recheck=() flags=(--refhir-bin "$dir/refhir" --package-bundle "$dir/refhir-packages.bundle")
-    for backend in sqlite postgres; do
-      file=refhir.sqlite
-      [ "$backend" = sqlite ] || file=refhir.dump
-      if [ "$DRY_RUN" != 1 ] && [ -e "$set/$file.packages" ] && [ "$(cat "$set/$file.packages")" = "$packages" ]; then
+    missing=("${backends[@]}")
+    run rm -f "$set/manifest.sha256" "$set/prepared.sha256"
+    [ "$DRY_RUN" = 1 ] || echo "$manifest" > "$set/manifest.sha256"
+  fi
+  if [ ${#missing[@]} -gt 0 ]; then
+    # A database that an earlier prepare of this key saved is kept: its .packages file is written
+    # last. It is checked again when it failed its check, or when manifest.json is newer.
+    local todo=() recheck=() flags=(--refhir-bin "$dir/refhir" --package-bundle "$dir/refhir-packages.bundle")
+    for backend in "${missing[@]}"; do
+      file=$(database_of "$backend")
+      made+=("$file" "$file.packages" "load-$backend.json")
+      if [ "$DRY_RUN" != 1 ] && [ -e "$set/$file" ] && [ -e "$set/$file.packages" ] && [ "$(cat "$set/$file.packages")" = "$packages" ]; then
         if [ -e "$set/$file.unchecked" ] || [ ! "$set/$file.packages" -nt "$set/manifest.json" ]; then
           echo "$file from an earlier prepare: checking it against manifest.json again"
           recheck+=("$backend")
@@ -171,25 +203,25 @@ dataset() {
         todo+=("$backend")
       fi
     done
-    run rm -f "$set/manifest.sha256" "$set/prepared.sha256"
     if [ ${#recheck[@]} -gt 0 ]; then
       run "$dir/data" prepare --check --dir "$set" --backends "$(IFS=,; echo "${recheck[*]}")" "${flags[@]}"
     fi
     if [ ${#todo[@]} -gt 0 ]; then
       run "$dir/data" prepare --dir "$set" --backends "$(IFS=,; echo "${todo[*]}")" "${flags[@]}"
     fi
+    # The key keeps the lines of the backends it already has.
     if [ "$DRY_RUN" = 1 ]; then
-      shown sha256sum "${prepared_files[@]}" ">" "$set/prepared.sha256"
+      shown sha256sum "${made[@]}" ">>" "$set/prepared.sha256"
     else
-      echo "$manifest" > "$set/manifest.sha256"
-      (cd "$set" && sha256sum "${prepared_files[@]}") > "$set/prepared.sha256"
+      (cd "$set" && { grep -v -E "  ($(IFS='|'; echo "${made[*]//./\\.}"))\$" prepared.sha256 2> /dev/null || true; sha256sum "${made[@]}"; } | sort -k2) > "$set/prepared.sha256.part"
+      mv "$set/prepared.sha256.part" "$set/prepared.sha256"
     fi
-    for name in "${prepared_files[@]}"; do
+    for name in "${made[@]}"; do
       run aws s3 cp "$set/$name" "$s3/$prepared/$name" --only-show-errors
     done
     run aws s3 cp "$set/prepared.sha256" "$s3/$prepared/SHA256SUMS" --only-show-errors
     run rm -f "$set/refhir.sqlite" "$set/refhir.dump"
-    echo "prepared databases in $s3/$prepared"
+    echo "prepared ${missing[*]} in $s3/$prepared"
   fi
   [ -z "${SUDO_USER:-}" ] || run chown -R "$SUDO_USER:" "$set"
   [ "$DRY_RUN" = 1 ] || echo "$prepared" > "$dir/prepared.key"
@@ -246,8 +278,20 @@ results() {
 }
 
 case "${1:-}" in
-  dataset) [ $# = 2 ] || { [ $# = 3 ] && [ "$3" = --put-manifest ]; } || die "dataset SCALE [--put-manifest]"; dataset "$2" "${3:-}" ;;
+  dataset)
+    scale=${2:-} put='' backends=sqlite,postgres
+    [ -n "$scale" ] || die "dataset SCALE [--backends LIST] [--put-manifest]"
+    shift 2
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --put-manifest) put=$1; shift ;;
+        --backends) [ $# -ge 2 ] || die "--backends needs a list"; backends=$2; shift 2 ;;
+        *) die "dataset SCALE [--backends LIST] [--put-manifest]" ;;
+      esac
+    done
+    dataset "$scale" "$put" "$backends"
+    ;;
   fetch) [ $# = 3 ] || die "fetch KEY FILE"; fetch "$2" "$3" ;;
   results) [ $# = 2 ] || die "results FOLDER"; results "$2" ;;
-  *) sed -n '2,11p' "$0" | cut -c3- >&2; exit 2 ;;
+  *) sed -n '2,12p' "$0" | cut -c3- >&2; exit 2 ;;
 esac

@@ -8,7 +8,7 @@ import (
 	"testing"
 )
 
-// fakeAWS is the part of the aws CLI that `s3.sh results` uses, over a folder.
+// fakeAWS is the part of the aws CLI that s3.sh uses, over a folder.
 const fakeAWS = `#!/usr/bin/env bash
 set -euo pipefail
 where() { case "$1" in s3://*) echo "$FAKE_S3/${1#s3://}" ;; *) echo "$1" ;; esac; }
@@ -18,7 +18,15 @@ case "$1 $2" in
     while [ $# -gt 0 ]; do case "$1" in --bucket) bucket=$2; shift 2 ;; --prefix) prefix=$2; shift 2 ;; *) shift ;; esac; done
     if [ -e "$FAKE_S3/$bucket/$prefix" ]; then echo "$prefix"; else echo None; fi ;;
   "s3 cp") to=$(where "$4"); mkdir -p "$(dirname "$to")"; cp "$(where "$3")" "$to" ;;
-  "s3 sync") to=$(where "$4"); mkdir -p "$to"; cp -r "$(where "$3")/." "$to" ;;
+  "s3 sync")
+    from=$(where "$3") to=$(where "$4") skip=' '
+    shift 4
+    while [ $# -gt 0 ]; do case "$1" in --exclude) skip+="$2 "; shift 2 ;; *) shift ;; esac; done
+    mkdir -p "$to"
+    for file in "$from"/*; do
+      case "$skip" in *" $(basename "$file") "*) continue ;; esac
+      cp -r "$file" "$to/"
+    done ;;
   *) echo "fake aws: $*" >&2; exit 2 ;;
 esac
 `

@@ -124,7 +124,10 @@ for role in "${roles[@]}"; do
   fi
   ssh_to "$host" "sudo BENCH_DB_PASSWORD='${BENCH_DB_PASSWORD}' $remote/setup-host.sh ${role%[0-9]}"
   if [ "$role" = load ] && [ -n "$scale" ]; then
-    ssh_to "$host" "sudo $remote/detach.sh dataset $remote/s3.sh dataset $scale"
+    # A Postgres run uses no SQLite database, so none is prepared.
+    prepare=postgres
+    [ "$backend" != sqlite ] || prepare=sqlite
+    ssh_to "$host" "sudo $remote/detach.sh dataset $remote/s3.sh dataset $scale --backends $prepare"
     prepared=$(ssh_to "$host" cat "$remote/prepared.key")
     [ "$DRY_RUN" != 1 ] || prepared=bench/datasets/prepared/$scale/'<version>-<commit>/<packages-sha256>'
     case "$prepared" in bench/datasets/prepared/*) ;; *) echo "setup.sh: the load machine has no prepared key" >&2; exit 1 ;; esac
