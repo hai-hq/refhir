@@ -17,7 +17,9 @@ use std::sync::{Arc, RwLock};
 
 use postgres::{Client, NoTls};
 use refhir_database::Database;
-use refhir_fhir::{import_resource, install_package_dir, r4_dir, run, Catalog, ConformanceStore};
+use refhir_fhir::{
+    import_resource, install_package_dir, r4_dir, run, take_search_work, Catalog, ConformanceStore,
+};
 use refhir_postgres::test_support::with_database;
 use refhir_postgres::PostgresPersistence;
 use refhir_sqlite::SqlitePersistence;
@@ -25,6 +27,7 @@ use serde_json::{json, Value};
 
 const UCUM: &str = "http://unitsofmeasure.org";
 const LOINC: &str = "http://loinc.org";
+const EXAMPLE: &str = "http://example.org";
 const BODY_WEIGHT: &str = "29463-7";
 
 /// Body weights: id, value, UCUM code. In kg: 85000 g is 85, 79000 g is 79, 190 [lb_av] is 86.2,
@@ -103,6 +106,23 @@ fn fixture() -> Vec<Value> {
         "3141-9",
         json!({"value": 95, "unit": "kg", "system": UCUM, "code": "kg"}),
     ));
+    // 90 kg in a system that is not UCUM.
+    resources.push(observation(
+        "wt-kg-example",
+        "3141-9",
+        json!({"value": 90, "unit": "kg", "system": EXAMPLE, "code": "kg"}),
+    ));
+    // A score, a unit with no canonical unit, in UCUM and in another system.
+    resources.push(observation(
+        "score-ucum",
+        "72514-3",
+        json!({"value": 7, "system": UCUM, "code": "{score}"}),
+    ));
+    resources.push(observation(
+        "score-example",
+        "72514-3",
+        json!({"value": 8, "system": EXAMPLE, "code": "{score}"}),
+    ));
     // Body height, 180 cm.
     resources.push(observation(
         "ht-cm-180",
@@ -136,6 +156,7 @@ const CASES: &[Case] = &[
             "wt-lb-150",
             "wt-kg-nosystem",
             "wt-other-code",
+            "wt-kg-example",
             "ht-cm-180",
         ],
     },
@@ -185,7 +206,26 @@ const CASES: &[Case] = &[
             "wt-kg-88-1",
             "wt-kg-nosystem",
             "wt-other-code",
+            "wt-kg-example",
         ],
+    },
+    // Another system: its own values, and no conversion.
+    Case {
+        params: &[("value-quantity", "gt80|http://example.org|kg")],
+        expected: &["wt-kg-example"],
+    },
+    // A unit with no canonical unit: the system decides, and no system takes both.
+    Case {
+        params: &[("value-quantity", "gt5|http://unitsofmeasure.org|{score}")],
+        expected: &["score-ucum"],
+    },
+    Case {
+        params: &[("value-quantity", "gt5|http://example.org|{score}")],
+        expected: &["score-example"],
+    },
+    Case {
+        params: &[("value-quantity", "gt5||{score}")],
+        expected: &["score-ucum", "score-example"],
     },
     // The same search in g finds the same resources.
     Case {
@@ -361,6 +401,33 @@ fn check_cases(call: Call) {
         }
     }
     assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+    check_work(call);
+}
+
+/// A search in the UCUM system counts its matches from the index and reads only the page. A search
+/// of a code in any system checks each value it reads.
+fn check_work(call: Call) {
+    let search = |query: &str| {
+        take_search_work();
+        let bundle = call(
+            "Observation/search",
+            json!({"value-quantity": query, "_count": "2"}),
+        );
+        (
+            matched(&bundle).len(),
+            bundle["total"].clone(),
+            take_search_work(),
+        )
+    };
+    let (page, total, work) = search("gt80|http://unitsofmeasure.org|kg");
+    assert_eq!((page, total), (2, json!(6)));
+    assert_eq!((work.index_pages, work.decoded), (1, 2), "{work}");
+    let (page, total, work) = search("gt5|http://unitsofmeasure.org|{score}");
+    assert_eq!((page, total), (1, json!(1)));
+    assert_eq!((work.index_pages, work.decoded), (1, 1), "{work}");
+    let (page, total, work) = search("gt80||kg");
+    assert_eq!((page, total), (2, json!(6)));
+    assert_eq!((work.checked_pages, work.decoded), (1, 8), "{work}");
 }
 
 /// The query of a `next` link, as the arguments of a search.

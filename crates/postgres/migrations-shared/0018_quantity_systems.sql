@@ -1,0 +1,11 @@
+-- Version 18: a quantity index holds a value under a UCUM key only when the value is in
+-- the UCUM system. The same change as version 12 of the SQLite schema (see
+-- `crates/sqlite/migrations/0012_quantity_systems.sql`), made for each tenant in turn: each
+-- `quantity` parameter that the tenant has indexed, of a type it has a document of, goes back to
+-- `pending`, and a backfill is queued for the type.
+--
+-- A shared parameter gets a `pending` row of the tenant's own, as in version 16, which goes when its
+-- backfill is done.
+--
+-- FROZEN once released: add a new numbered migration instead of editing this file.
+
