@@ -331,12 +331,12 @@ its own: a few megabytes for the connections, caches, and search parameters it k
 the same packages of their own (listed when they were created, or given with `--package`) also share
 one compiled copy. A tenant that wrote a SearchParameter, CodeSystem, ValueSet, or ConceptMap holds
 a catalog of its own: a copy of the shared one with what it wrote added. The copy is made from the
-compiled one, so such a tenant opens, and is [loaded from an
-archive](tenant-archive.md#load-an-archive), without compiling the packages again. What it wrote is
-never seen by another tenant. Two things make a tenant compile a whole catalog when it opens: a
-package that only it holds, and terminology of its own under the canonical URL of a package's.
-`refhir` then logs `compiled a catalog that is not shared`. A process opens a few tenants at a time
-when it starts, so a restart does not compile every catalog at once.
+compiled one, so such a tenant opens, and is
+[loaded from an archive](tenant-archive.md#load-an-archive), without compiling the packages again.
+What it wrote is never seen by another tenant. Two things make a tenant compile a whole catalog when
+it opens: a package that only it holds, and terminology of its own under the canonical URL of a
+package's. `refhir` then logs `compiled a catalog that is not shared`. A process opens a few tenants
+at a time when it starts, so a restart does not compile every catalog at once.
 
 ### How long a new tenant takes
 
