@@ -100,6 +100,16 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   resources touched 44,000. The `ingest` workload of the S data set on one connection ran about 6
   times slower than on 0.3.0. Now the merged ranges are in a B-tree, and a read costs O(log n) at
   any size of the set. The read set and the conflict checks do not change.
+- **A quantity search in the UCUM system reads only the documents of the page.** A search such as
+  `Observation?value-quantity=gt0.635|http://unitsofmeasure.org|ug/mL&_count=20` read and checked
+  every match, with its document, to count them for `total`. The index did not hold the system of a
+  value, so each match needed a check. On benchmark scale S, this search read 131,516 documents for a
+  page of 20. Now a quantity index holds each UCUM value under a UCUM key, in the canonical unit of
+  its dimension or in its own unit. A search in the UCUM system counts its matches from the index
+  and reads only the page. The matches do not change. A search of a code with no system reads the
+  UCUM keys and the keys of the code. **Schema migration 12 (18 in the shared tenant layout) makes
+  the first start after an upgrade rebuild each quantity index.** Back up the database first
+  ([Schema migrations](docs/migrations.md)).
 - **A search that sorts its matches holds one part of them at a time.** A search such as
   `Observation?category=vital-signs&_sort=-date&_count=20` read every match, with its document,
   before it kept the page. Many such searches at once made the server run out of memory. Now the

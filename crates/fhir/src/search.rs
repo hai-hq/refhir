@@ -2114,6 +2114,7 @@ fn probe_ranges(probe: Probe<'_>) -> Option<(u8, Vec<Interval>)> {
         Probe::Prefix(text) => (2, vec![string_interval(text)]),
         Probe::Dates(intervals) => (DATE_RANK, intervals),
         Probe::Range(interval) => (3, vec![interval]),
+        Probe::Ranges(intervals) => (3, intervals),
         Probe::Cells {
             ranges,
             narrow: false,
