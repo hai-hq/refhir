@@ -57,8 +57,8 @@ var FeatureVariants = []Variant{
 }
 
 // BaseConfig is the config file of every benchmark server, before a variant's lines. A remote server
-// gets the same text through --reset. The largest Synthea Bundle is past the default
-// request limit, and Suite B's hook receiver is on a private address. A write that names what it rests
+// gets the same text through --reset. The largest Synthea Bundles are past the default
+// request limit and entry limit, and Suite B's hook receiver is on a private address. A write that names what it rests
 // on is checked in any case; bench/replay also plays agents that do not name it.
 // The harness opens more /sync sockets and live queries for one caller than the server allows by
 // default. The keys sit before [server] so that the config has no [rate_limit] table, and rate
@@ -69,6 +69,7 @@ rate_limit.max_live_queries = 0
 
 [server]
 max_request_bytes = 268435456
+max_bundle_entries = 1000000
 
 [features]
 subscription_private_endpoints = true
