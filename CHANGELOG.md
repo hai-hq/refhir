@@ -93,11 +93,13 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
 
 ### Fixed
 
-- **A tenant that is closed and opened again keeps its writer lease.** A host checks the leases of its
-  tenants every 2 seconds. A tenant that was restored, or loaded from an archive, at the moment of a
-  check could be taken for one that another process took over. The host then stopped it and opened it
-  again, and its requests got `503` in between. Now the check goes by the lease the host holds at
-  that moment. A tenant that another process really took over is still stopped.
+- **A large transaction Bundle does not slow down as its read set grows.** A transaction merges
+  the index ranges it reads, so that its commit can check a key with one search. Past half the
+  limit of 16,384 ranges, it merged the whole set again after almost every read. In a local test,
+  the merges of a Bundle of 3,400 resources touched 22.8 million ranges. A Bundle of 2,550
+  resources touched 44,000. The `ingest` workload of the S data set on one connection ran about 6
+  times slower than on 0.3.0. Now the merged ranges are in a B-tree, and a read costs O(log n) at
+  any size of the set. The read set and the conflict checks do not change.
 - **A quantity search in the UCUM system reads only the documents of the page.** A search such as
   `Observation?value-quantity=gt0.635|http://unitsofmeasure.org|ug/mL&_count=20` read and checked
   every match, with its document, to count them for `total`. The index did not hold the system of a
@@ -142,6 +144,11 @@ protocol. When it does, the entry says so under **Changed**. Database upgrades a
   takes the shared catalog and adds its own definitions to it, and a load expands only the
   tenant's own value sets. A tenant that defines a canonical URL that one of its packages defines
   too still has everything read, as does a tenant with a package that no other tenant has.
+- **A tenant that is closed and opened again keeps its writer lease.** A host checks the leases of its
+  tenants every 2 seconds. A tenant that was restored, or loaded from an archive, at the moment of a
+  check could be taken for one that another process took over. The host then stopped it and opened it
+  again, and its requests got `503` in between. Now the check goes by the lease the host holds at
+  that moment. A tenant that another process really took over is still stopped.
 - **The TypeScript client keeps the digits of a decimal.** It read `38.60` as the number `38.6`, so
   an app that read a resource and wrote it back dropped the zero. Now the digits are beside the
   number, and the client writes them back: from a watch, a mutation, and the SDC functions. An app
