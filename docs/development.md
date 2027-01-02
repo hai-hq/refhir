@@ -68,6 +68,12 @@ Check that the Markdown links still resolve:
 python3 scripts/check-doc-links.py
 ```
 
+Run the link checker's own tests:
+
+```bash
+python3 -m unittest discover -s scripts -p "test_*.py"
+```
+
 ## Release builds
 
 `[profile.release]` in `Cargo.toml` uses thin LTO and one codegen unit, so the compiler can inline
