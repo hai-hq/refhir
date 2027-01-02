@@ -144,7 +144,7 @@ With `--build-dataset` in place of `--dataset`, `setup.sh` does these steps:
 
 1. On the load machine, it installs Java 17 and Docker. The machine runs the `data` program that `setup.sh` builds, so it does not need Go.
 2. It gets the Synthea output from the bucket. If the bucket does not have it, the load machine runs `build.sh S --no-prepare --jobs <cores>` and uploads the output.
-3. It gets the prepared databases for this ReFHIR version and this packages bundle from the bucket. If the bucket does not have them, the load machine prepares them and uploads them.
+3. It gets the prepared databases for this ReFHIR version and this packages bundle from the bucket. If the bucket does not have them, the load machine prepares them and uploads them. With `--backend postgres` or `postgres-replicas`, it prepares only `refhir.dump`. With `--backend sqlite`, it prepares only `refhir.sqlite`. If the key holds only the other database, the load machine prepares the missing one and adds it to the key.
 4. The server gets `refhir.sqlite` from the bucket, and the database machine gets `refhir.dump`. The load machine does not copy them, so it needs no SSH access to the other machines for this step.
 
 If the connection stops, run `setup.sh` again. It uses each part that is already in the bucket or on the machine. The load machine has a 200 GB disk for the build. `LOAD_DISK` sets another size.
@@ -162,7 +162,8 @@ If the connection stops, run `setup.sh` again. It uses each part that is already
 - The setup compares the `settings.json` of the Synthea key with the output of `build.sh <scale> --settings`. If the date or the zone is different, the setup stops.
 - If the manifests of the Synthea key are missing or from an older harness, the load machine writes them again. It also writes its own `SHA256SUMS` again. The bucket keeps its copy. To replace the copy in the bucket, run `s3.sh dataset <scale> --put-manifest` as root on the load machine.
 - `manifest.sha256` is the SHA-256 of the `manifest.json` that the databases were prepared from. If it does not match the Synthea key, the setup stops. A key prepared from a manifest that differs from the new one in its version only is used.
-- A database that the load machine saved earlier, but did not check against the current `manifest.json`, is checked again. It is not loaded again.
+- The load machine records the key of its prepare files in `dataset/prepared.key`. Before it uses any of them, it compares that key with the new one. It removes the prepare files of another key, and the prepare files that have no recorded key.
+- A database that the load machine saved earlier for the same key, but did not check against the current `manifest.json`, is checked again. It is not loaded again.
 - `<refhir-version>` comes from `refhir --version`. A build between two releases reports the last release, so use a release build. A release that adds a migration, such as 0.2.1, gets a new key, and the load machine prepares the databases again.
 - `<packages-sha256>` is the SHA-256 of the packages bundle. It is the same value as the `.packages` files.
 
@@ -220,6 +221,8 @@ These are the `us-east-1` prices at the time of writing. Check the [S3 prices](h
 
 Two workloads have no arrival rate. `ingest` sends the next Bundle on a connection when the last one is stored, as an import does, and `export` is one long job.
 
+Some Synthea Bundles hold more than 10,000 entries, the default of `[server] max_bundle_entries`. The harness's server config sets it to 1,000,000, so that the server takes every file. `server.config` in `run.json` records the value. `refhir import` has no entry limit.
+
 `--ingest-timeout` sets how long an ingest Bundle waits for its answer. The default is 10 minutes. A Bundle without an answer in this time counts as failed, and the cell goes on.
 
 `coldstart` starts the server itself, so run it on the server machine: `--local --on-server --workloads coldstart --image <image>`.
@@ -272,7 +275,9 @@ After the last write, a cell waits until every client is right, or until nothing
 
 **A rate is sustained** when no write failed or was given up, the p95 from the send is at most 1 second (plus the interval for a polling arm), and the last quarter of the window is not much slower than the first half (a median of at most twice as long, or 100 ms). Without the limit of 1 second, an arm that coalesces would sustain any rate, with views that grow old. The writes rename patients and never move one on or off a worklist. A missed removal makes a view old until a later write heals it, so with removals a Subscription arm would sustain no rate at all. Scenarios 1 and 6 measure removals.
 
-A live query can end with a transient error, and then the client asks again, as the [protocol](../docs/sync-protocol.md) says. `lost_live_queries` counts these. The run's folder has three files for each cell, `<cell>-plan`, `-writes` and `-views.ndjson.gz`: what was to be written, what was written, and what each client showed.
+A live query can end with a transient error, and then the client asks again, as the [protocol](../docs/sync-protocol.md) says. `lost_live_queries` counts these.
+
+A server that is busy can refuse a request with `503` or `429` and change nothing. While the clients connect, each client sends a refused request again: the first search, the Subscription, the websocket, or the `/sync` connection. It waits at least as long as `Retry-After` asks, and the wait grows after each refusal. After 2 minutes of refusals, the cell fails. `start_retries` counts these requests. A checkpoint read that the server refuses is sent again in the same way, and `checkpoint_retries` counts it. In scenario 9, a refusal is a result, because the time to the first result is what the scenario measures. The run's folder has three files for each cell, `<cell>-plan`, `-writes` and `-views.ndjson.gz`: what was to be written, what was written, and what each client showed.
 
 ## Suite C: agents that act while the data changes
 
