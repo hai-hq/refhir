@@ -157,7 +157,7 @@ func (o *options) run(ctx context.Context) error {
 	}
 	r.Settings = map[string]any{
 		"rate_limit": "off", "seed": seed, "warmup_s": o.Warmup.Seconds(), "window_s": o.Window.Seconds(),
-		"max_open_writes": maxOpenWrites, "sustained_p95_ms": sustainedP95.Milliseconds(), "settle_max_s": settleMax.Seconds(), "give_up_after_s": giveUpAfter.Seconds(), "poll_phase": "random",
+		"max_open_writes": maxOpenWrites, "sustained_p95_ms": sustainedP95.Milliseconds(), "settle_max_s": settleMax.Seconds(), "give_up_after_s": giveUpAfter.Seconds(), "poll_phase": "random", "refused_retry_max_s": patienceFor.Seconds(),
 	}
 	hooks, err := newHookServer(t, o.hookListen, o.hookURL)
 	if err != nil {

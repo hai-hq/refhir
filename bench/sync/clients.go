@@ -53,6 +53,10 @@ type Fleet struct {
 	errors int64        // searches that failed
 	sample string       // what the first of them said
 	lost   atomic.Int64 // times the server gave up a live query, so that the client had to ask again
+	// patient sends again a startup request that the server refused. Without it, as in scenario 9,
+	// a refusal is a result.
+	patient bool
+	retries atomic.Int64 // startup requests sent again after a refusal
 
 	clients []*viewer
 	wires   []*Wire
@@ -207,7 +211,7 @@ func (v *viewer) search(ctx context.Context, minTS string) ([]wireResource, erro
 	}
 	at := time.Now()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("the search of %s: HTTP %d: %.200s", v.query.Key, resp.StatusCode, body)
+		return nil, answerError(resp.StatusCode, resp.Header, fmt.Sprintf("the search of %s: HTTP %d: %.200s", v.query.Key, resp.StatusCode, body))
 	}
 	view, resources, err := v.f.views.parse(v.query, body)
 	if err != nil {
@@ -263,6 +267,24 @@ func (f *Fleet) start(parent context.Context, queries []Query) error {
 		}
 	}
 	return f.err()
+}
+
+// startRetries is the counter of startup requests sent again, or nil when a refusal is a result.
+func (f *Fleet) startRetries() *atomic.Int64 {
+	if !f.patient {
+		return nil
+	}
+	return &f.retries
+}
+
+// firstSearch runs the client's first search, again while the server refuses it.
+func (v *viewer) firstSearch(ctx context.Context) ([]wireResource, error) {
+	var resources []wireResource
+	err := patiently(ctx, v.f.startRetries(), func() (err error) {
+		resources, err = v.search(ctx, "")
+		return err
+	})
+	return resources, err
 }
 
 // settleMax is the longest that clients get to catch up after the last write.
@@ -339,7 +361,7 @@ func (f *Fleet) close(ctx context.Context) {
 // poll runs the search again at a fixed interval. Clients start at different moments of the
 // interval, as real ones do.
 func (v *viewer) poll(ctx context.Context, every time.Duration) error {
-	if _, err := v.search(ctx, ""); err != nil {
+	if _, err := v.firstSearch(ctx); err != nil {
 		return err
 	}
 	phase := time.Duration(rand.Int64N(int64(every)))
@@ -363,8 +385,16 @@ func (v *viewer) poll(ctx context.Context, every time.Duration) error {
 	return nil
 }
 
-// subscribe stores a Subscription for the client's query.
-func (v *viewer) subscribe(ctx context.Context, channel object) (string, error) {
+// subscribe stores a Subscription for the client's query, again while the server refuses it.
+func (v *viewer) subscribe(ctx context.Context, channel object) (id string, err error) {
+	err = patiently(ctx, v.f.startRetries(), func() (err error) {
+		id, err = v.subscribeOnce(ctx, channel)
+		return err
+	})
+	return id, err
+}
+
+func (v *viewer) subscribeOnce(ctx context.Context, channel object) (string, error) {
 	body, _ := json.Marshal(object{"resourceType": "Subscription", "status": "requested", "reason": "benchmark", "criteria": v.query.criteria(), "channel": channel})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, v.f.primary+"/Subscription", bytes.NewReader(body))
 	if err != nil {
@@ -382,7 +412,7 @@ func (v *viewer) subscribe(ctx context.Context, channel object) (string, error) 
 	}
 	var got wireResource
 	if err := json.Unmarshal(answer, &got); err != nil || resp.StatusCode != http.StatusCreated {
-		return "", fmt.Errorf("create a Subscription: HTTP %d: %.200s", resp.StatusCode, answer)
+		return "", answerError(resp.StatusCode, resp.Header, fmt.Sprintf("create a Subscription: HTTP %d: %.200s", resp.StatusCode, answer))
 	}
 	v.f.mu.Lock()
 	v.f.subs = append(v.f.subs, got.ID)
@@ -460,14 +490,16 @@ func (v *viewer) socket(ctx context.Context, naive bool) error {
 	}
 	url := "ws" + strings.TrimPrefix(v.f.primary, "http") + "/Subscription/" + id + "/$websocket"
 	dial := func() (*websocket.Conn, error) {
-		conn, _, err := websocket.Dial(ctx, url, &websocket.DialOptions{HTTPClient: v.wire.http})
+		conn, resp, err := websocket.Dial(ctx, url, &websocket.DialOptions{HTTPClient: v.wire.http})
 		if err == nil {
 			conn.SetReadLimit(-1)
+		} else if resp != nil {
+			err = answerError(resp.StatusCode, resp.Header, fmt.Sprintf("open the websocket: %v", err))
 		}
 		return conn, err
 	}
-	conn, err := dial()
-	if err != nil {
+	var conn *websocket.Conn
+	if err := patiently(ctx, v.f.startRetries(), func() (err error) { conn, err = dial(); return err }); err != nil {
 		return err
 	}
 	local := &localCopy{}
@@ -483,7 +515,8 @@ func (v *viewer) socket(ctx context.Context, naive bool) error {
 		}
 		return err
 	}
-	if err := begin(); err != nil {
+	if err := patiently(ctx, v.f.startRetries(), begin); err != nil {
+		_ = conn.CloseNow()
 		return err
 	}
 	v.f.running.Go(func() {
@@ -601,13 +634,17 @@ func (v *viewer) hook(ctx context.Context) error {
 	if _, err := v.subscribe(ctx, object{"type": "rest-hook", "endpoint": h.base + path, "payload": "application/fhir+json"}); err != nil {
 		return err
 	}
-	_, err := v.search(ctx, "")
+	_, err := v.firstSearch(ctx)
 	return err
 }
 
 // live opens one /sync connection with a live query for each client on it.
 func (f *Fleet) live(ctx context.Context, wire *Wire, clients []*viewer) error {
-	c, err := refhir.Dial(ctx, clients[0].base, append(slices.Clone(f.dial), refhir.WithHTTPClient(wire.http))...)
+	var c *refhir.Client
+	err := patiently(ctx, f.startRetries(), func() (err error) {
+		c, err = refhir.Dial(ctx, clients[0].base, append(slices.Clone(f.dial), refhir.WithHTTPClient(wire.http))...)
+		return err
+	})
 	if err != nil {
 		return err
 	}

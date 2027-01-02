@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/hai-hq/refhir/bench/internal/fhir"
@@ -40,6 +41,7 @@ type stage struct {
 	writer  *Writer
 	oracle  *Oracle
 	queries []Query
+	retries atomic.Int64 // checkpoint reads sent again after a refusal
 }
 
 func (b *bench) prepare(ctx context.Context, s spec) (*stage, error) {
@@ -79,12 +81,15 @@ func (st *stage) checkpoint(ctx context.Context, c *fhir.Client) error {
 		queries = queries[:maxChecked]
 	}
 	for _, q := range queries {
-		resp, err := c.Do(ctx, http.MethodGet, c.Primary+q.path(), nil, nil)
+		var resp *fhir.Response
+		err := patiently(ctx, &st.retries, func() (err error) {
+			if resp, err = c.Do(ctx, http.MethodGet, c.Primary+q.path(), nil, nil); err == nil && resp.Status != http.StatusOK {
+				err = answerError(resp.Status, resp.Header, fmt.Sprintf("checkpoint: %s: HTTP %d: %s", q.path(), resp.Status, fhir.Diagnostics(resp.Body)))
+			}
+			return err
+		})
 		if err != nil {
 			return err
-		}
-		if resp.Status != http.StatusOK {
-			return fmt.Errorf("checkpoint: %s: HTTP %d: %s", q.path(), resp.Status, fhir.Diagnostics(resp.Body))
 		}
 		view, _, err := parseView(resp.Body)
 		if err != nil {
@@ -137,6 +142,7 @@ func (b *bench) cell(ctx context.Context, s spec) (*run.Cell, error) {
 		queries[i] = st.queries[i%len(st.queries)]
 	}
 	f := b.fleet(s)
+	f.patient = true
 	before := b.serverRSS(ctx)
 	connecting := time.Now()
 	if err := f.start(ctx, queries); err != nil {
@@ -257,6 +263,8 @@ func (b *bench) cell(ctx context.Context, s spec) (*run.Cell, error) {
 		"pushes":                        float64(v.Pushes),
 		"client_errors":                 float64(f.errors),
 		"lost_live_queries":             float64(f.lost.Load()),
+		"start_retries":                 float64(f.retries.Load()),
+		"checkpoint_retries":            float64(st.retries.Load()),
 		"refused_writes":                float64(st.writer.failed),
 		"abandoned_writes":              float64(st.writer.abandoned),
 		"shed_writes":                   float64(st.writer.shed),
